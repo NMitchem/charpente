@@ -10228,3 +10228,12 @@ plan `565aacab`. No product code changed.
 - **Still owed:** the tag `v0.7.0` at `770d95dd` and its GitHub release, carrying CHANGELOG's
   0.7.0 section, both Noah's to push. docs/BENCH.md's wire numbers predate intent rows, so no
   0.7.0 figure is quoted until they are measured again.
+
+## 2026-11-27 — `intent` and a webhook whose id is in the body
+
+- **GUIDE §5 said a payment provider puts its event id in a header.** Stripe's docs dedupe on
+  the event id in the body, name no id header, and say one change can arrive as two events with
+  different ids, so `intent = header(…)` doesn't serve it. GUIDE §5 now says `intent` serves a
+  sender with an id header, and that any other sender keeps its own dedupe table, checked in the
+  same transaction as the effect. PLAN's F2 row says a verified Stripe webhook waits on it, and
+  that stage 2's billing brief is likely to need one.

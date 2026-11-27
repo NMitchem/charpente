@@ -1474,9 +1474,9 @@ read it, so a GET handler that writes is outside this contract and runs again
 on every copy.
 
 **A webhook names its sender's header.** A sender that retries its own
-deliveries, such as a payment provider, puts its event id in a header of its
-own and never sends `Idempotency-Key`. The route names that header with
-`intent = header("…")`, and reads the id from there instead:
+deliveries never sends `Idempotency-Key`. When it puts its event id in a header
+of its own, the route names that header with `intent = header("…")`, and reads
+the id from there instead:
 
 ```rust
 use charpente::http::ApiError;
@@ -1501,6 +1501,13 @@ This example is an unauthenticated `public` write, and a handler cannot yet read
 the sender's signature header (PLAN.md's after-launch row "A `#[route]` that
 reads a request header"), so it is not a verified payment webhook: do not copy it
 as one.
+
+`intent` does not help a sender whose event id is in the body. Stripe is one:
+its docs dedupe on the event id in the body, name no id header, and say one
+change can arrive as two events with different ids, which are two intents here.
+Such a route keeps its own table of the deliveries it has handled, keyed as the
+sender's docs say, and checks it in the same transaction as the effect, so the
+row and the effect commit together or not at all.
 
 Everything in this section holds with `X-Event-Id` in `Idempotency-Key`'s
 place: a delivery re-sent under one event id is answered once, a delivery
