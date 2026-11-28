@@ -10237,3 +10237,64 @@ plan `565aacab`. No product code changed.
   sender with an id header, and that any other sender keeps its own dedupe table, checked in the
   same transaction as the effect. PLAN's F2 row says a verified Stripe webhook waits on it, and
   that stage 2's billing brief is likely to need one.
+
+## 2026-11-28 — two outside reports on 0.7.0, and Drive's tail waits for a re-issue
+
+- **The reports.** Agent A re-ran its eval on 0.7.0 (2026-11-27): its commitment ledger, unchanged,
+  and a fresh docs-only build, a pharmacy pickup app. A second agent checked the 1.0 plan against
+  a critique that came with the reports. The critique's author is unknown, and it was written
+  against the docs from before 2026-11-26. Each of its points maps to the 1.0 section, DECISIONS
+  §16, or a trigger-gated row.
+  - Agent A's ledger compiles on 0.7.0 with no edits, and its sim batches are byte-identical to
+    0.6.0's: `delivered_exactly_once` fails 12 runs a batch under `outbound_outage`, a correct catch
+    of the app giving up during an outage, which an evaluation-only run never fixes.
+  - The pharmacy pickup build is green, red-green 10 of 10, mutants 25 caught, 8 missed, 15
+    unviable, 1 timeout.
+- **Follow-ups agent A ran on request (2026-11-28), in its numbers.**
+  - With `charpente = "=0.7.0"` and `charpente-sim = "=0.7.0"` from the registry, `charpente test
+    --mutants` ran with no refusal: 26 caught, 7 missed, 15 unviable, 1 timeout. The refusal its
+    evals have hit since 0.4.0 comes from their path dependencies on a local checkout, and PLAN's
+    row now says so.
+  - The ledger's fix is an `on_dead` re-issue at once plus a settle loop in its hand driver (GUIDE
+    §8: "or loops as `recover` does"). Both batches went green, 162 and 181 tested, 0 failed.
+    Re-issuing at once alone left 10 of 12 failing (reported, not in a surviving log): outages of
+    1800 s and 4 h outlast its fixed 600 s tail. A variant that re-issues an hour on also went
+    green, because its loop runs while any job is Pending, whatever its due time.
+  - The two mutants its builds leave alive, a notification job's `call` guard replaced by `true`
+    and its `&&` by `||`, are the same pair in its 0.4.0, 0.6.0 and 0.7.0 builds. No property
+    asserted zero deliveries for a cancel landing after the enqueue. PLAN's state-machine row
+    records it as evidence, since a guard on an effect does not fire that row's trigger.
+  - A solo same-seed ledger batch took 886.2 s of wall time on 0.7.0 and 897.5 s on 0.6.0 (CPU
+    1276.5 s and 1376.6 s), over the same 256 runs. The eval's slower figures had another batch
+    running on the same VM. These are observations, not BENCH figures. Max RSS over the full batch
+    was 35.8 MiB on 0.7.0 and 554.4 MiB on 0.6.0, and about 37 MiB on both at 8 runs. Nobody has
+    explained the gap.
+- **Found: Drive's tail stopped short of a re-issue.** `Drive::recover`'s tail treated a re-issue
+  due after its wall time like a delayed job and stopped there, so a run whose outbound job died in
+  an outage and re-issued later ended with the effect still owed. Agent A's hand loop does not stop
+  there, so its delayed variant going green said nothing about `Drive`. Two tests in
+  `crates/charpente-sim/tests/drive.rs` pin it, both red before the fix:
+  - `a_re_issue_scheduled_later_is_waited_for` (seed `0xD7_0B09`, a 4 h outage, a re-issue an hour
+    on): the tail stopped with the chain's fifth link Pending at attempt 0.
+  - `a_re_issue_chain_that_never_ends_fails_at_the_cap` (seed `0xD7_0B0A`, a remote that answers
+    503): `recover` returned `Ok` at 450 s, with the effect owed.
+- **The fix.** `unsettled` collects the keys of Dead rows, and a Pending row that carries one keeps
+  the tail running however late it is due. The fifth link then runs in a second extension, as predicted. Two hand
+  mutations each turned `a_delayed_outbound_job_is_not_waited_for` red: the Dead filter flipped to
+  `!=`, and every keyed row counted as owed. No job row is ever deleted, so a re-issue's Dead
+  source stays in the store. No recorded batch has a later re-issue under `Drive`. GUIDE §6 and §8,
+  DESIGN, the `recover` doc comment, `examples/api.rs` and CHANGELOG (0.8.0, unreleased) give the
+  new rule.
+- **PLAN.** Stage 1's verdict says how a green one is re-checked. Stage 2's spec states how many
+  builds each arm gets. Stage 3's promise packs name the two questions the second agent's review
+  answered: whether a pack can survive a charpente upgrade untouched (the leading option, a pack that
+  reads only `describe` and the recorded trace with those formats held from 1.0.0, narrows §15
+  and so reopens that entry), and
+  whether the builder may read the pack (read, not edit; holdouts outside charpente).
+- **The gate** for `d7c289e2`: `cargo fmt --all --check` and `cargo clippy --workspace
+  --all-targets -- -D warnings` clean; `cargo test --workspace --no-fail-fast` exit 0, 106 of 106
+  `test result: ok`, 2420 passed, 66 ignored. GUIDE's prose changed after that run started, so
+  `cargo test -p guide-examples --no-fail-fast` ran again on the committed bytes: 11 of 11.
+  Fresh seeds: charpente-sim's six integration suites at base `0x71c785defbbc2153`, 103 passed;
+  sim-fixture, invoicing and outbound-fixture at 10,000 runs per check under master
+  `0x0bbe0737fb2b0674`, 14 of 14 checks green.
