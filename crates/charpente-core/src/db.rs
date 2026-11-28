@@ -1345,7 +1345,7 @@ pub struct Tx<'a> {
 }
 
 impl<'a> Tx<'a> {
-    /// `pub(crate)`, deliberately, not `pub` (Noah ruling): a `pub`
+    /// `pub(crate)`, deliberately, not `pub` (maintainer ruling): a `pub`
     /// constructor would let an app holding a `&Db` mint a free-floating
     /// `Tx` from `Db::snapshot()`, write into it, drop it, and lose the
     /// writes silently — exactly the bug class `examples/invoicing/DEMO.md`
@@ -3517,7 +3517,7 @@ fn check_replay_version(
 
 // ---------------------------------------------------- horizon breadcrumb
 
-/// Design A (`.superpowers/sdd/horizon-collapse-investigation.md`, Noah-ruled,
+/// Design A (`.superpowers/sdd/horizon-collapse-investigation.md`, maintainer-ruled,
 /// progress.md line 252): the recovery-horizon rule's ONLY witness used to be
 /// the store's own `applied_seq` — a store discard-and-rebuild (`Db::open`,
 /// below) erases it before `Engine::recover` ever runs, so a durable
@@ -4071,12 +4071,12 @@ impl Db {
         // tail uses (`CommitFailure::invalidates`), not discarded. A lone
         // transaction does have a partial-batch question after all — the
         // degenerate one — and answering it differently here is what broke
-        // batch-of-one response identity (Noah ruling 2026-08-12). A record
+        // batch-of-one response identity (maintainer ruling 2026-08-12). A record
         // that reached the store keeps its `Ok` even if the cadence
         // checkpoint then failed.
         //
         // But only swallow a failure something ELSE will report (T6 review
-        // I-1, Noah ruling 2026-08-12). The original form ended "the engine
+        // I-1, maintainer ruling 2026-08-12). The original form ended "the engine
         // is poisoned either way and the kernel stops on its own check",
         // which is measurably false: `write_horizon_breadcrumb` is raw
         // `Disk` IO behind neither `Wal::guard` nor `DiskBackend`, so a sync
@@ -5487,14 +5487,14 @@ impl CommitFailure {
     ///
     /// The one rule, so the single-transaction path (`Db::transact`), the
     /// `App` one-request path and the kernel's batched tail cannot answer the
-    /// same question differently. They did diverge (group-commit T6, Noah
+    /// same question differently. They did diverge (group-commit T6, the maintainer
     /// ruling 2026-08-12): the batched path honoured `applied` while the
     /// others discarded it, so a batch of one answered 200 where an unbatched
     /// request answered 500 — spec §7's identity holding on the disk trace
     /// and breaking on the response.
     ///
     /// **It keys on what the participant SAW, not on what it wrote** (T6
-    /// review C-1, Noah ruling 2026-08-12). The earlier form asked only
+    /// review C-1, maintainer ruling 2026-08-12). The earlier form asked only
     /// "which record did you stage", on the premise that a request staging
     /// nothing had nothing for a commit to make uncertain. That premise is
     /// false: `Group::stage` points every participant's `tx` at the group

@@ -38,7 +38,7 @@ pub struct KernelObs {
     /// dispatch rather than by the sink.
     pub stats_requests: u64,
     /// This layer's own device bracket samples, taken either side of the
-    /// `Kernel::run` batch window (interlude spec §4.2, Noah ruling
+    /// `Kernel::run` batch window (interlude spec §4.2, maintainer ruling
     /// 2026-08-10). Through T8 this was `device_ceiling` — layer 1's one-shot
     /// `device.syncs_per_sec` from a separate invocation — and the shipped
     /// refusal message itself named the gap: "this layer takes no bracket
@@ -74,7 +74,7 @@ pub struct KernelAccounting {
     pub acked_writes_per_sec: f64,
     pub log_records_per_sec: f64,
     /// The measured window itself, published as a field rather than left to
-    /// prose (T6 review, I-4 / Noah ruling). This layer reads neither
+    /// prose (T6 review, I-4 / maintainer ruling). This layer reads neither
     /// `--warmup` nor `--duration` — the two the artifact's methodology header
     /// carries — so without this field the header describes a window this
     /// layer never used.
@@ -113,7 +113,7 @@ pub fn kernel_accounting(k: &KernelObs) -> Result<KernelAccounting, String> {
     if let Some(reason) = &k.heartbeat {
         invalid.push(reason.clone());
     }
-    // T6 review, C-1 / Noah ruling: the BATCH-shaped floor, which bounds the
+    // T6 review, C-1 / maintainer ruling: the BATCH-shaped floor, which bounds the
     // measured window and not the operator's `--requests` input. The
     // duration-bounded `degenerate_window_reason` shipped here first and was
     // checking an input, leaving the window unbounded entirely.
@@ -173,7 +173,7 @@ pub fn kernel_accounting(k: &KernelObs) -> Result<KernelAccounting, String> {
     // deliberate: if the job counter ever disagrees, the published number shows
     // it instead of hiding it behind an assumed multiplier.
     let log_records_per_sec = (k.requests_planned + k.stats_jobs_done) as f64 / secs;
-    // T6 review, M-5 / Noah ruling: this layer's physical ceiling —
+    // T6 review, M-5 / maintainer ruling: this layer's physical ceiling —
     // `syncs_per_sec` (the DURABLE SYNC rate this batch actually paid) cannot
     // exceed the device's own durable rate, which `device_ratio` gates on
     // below. `log_records_per_sec` stays published beside it (each request
@@ -606,7 +606,7 @@ mod tests {
         assert!(a.invalid.is_empty(), "{:?}", a.invalid);
     }
 
-    /// T6 review, M-5 / Noah ruling: the SYNC rate is what the device
+    /// T6 review, M-5 / maintainer ruling: the SYNC rate is what the device
     /// ceiling bounds one-for-one — `healthy()`'s fixture below is tuned so
     /// `syncs_per_sec == log_records_per_sec` (the pre-batching shape, still
     /// pinned by `while_one_commit_costs_one_fsync_the_gate_input_is_unchanged`),

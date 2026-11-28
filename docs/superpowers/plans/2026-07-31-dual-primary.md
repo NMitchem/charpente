@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust, `charpente-core` `Disk`/`Net`/`Conn` traits (poll-shaped, no blocking), `charpente-sim` for fault-injected properties, `crates/edge-harness` for the wire-level tripwire.
 
-**Spec:** `docs/superpowers/specs/2026-07-31-dual-primary-design.md`. Ruling (Noah, 2026-07-31): option **(c)**.
+**Spec:** `docs/superpowers/specs/2026-07-31-dual-primary-design.md`. Ruling (the maintainer, 2026-07-31): option **(c)**.
 **Investigation:** `.superpowers/sdd/dual-primary-investigation.md`.
 
 ## Global Constraints
@@ -60,18 +60,18 @@ impossible to commit green on its own; (2) the integration tests reach `role` as
 
 **Format.** `<addr>\n<addr>\n…\n<n> <crc32 hex>` — addresses joined by `\n`, then a trailer line carrying the COUNT and the CRC of the joined body. The empty set stores as `"\n0 <crc of empty>"`, so "cleared" and "never written" are indistinguishable on read and both yield `vec![]`.
 
-> **SUPERSEDED THREE TIMES — this section is the historical Task 1 format.** Task 1b (Noah-ruled
+> **SUPERSEDED THREE TIMES — this section is the historical Task 1 format.** Task 1b (maintainer-ruled
 > 2026-07-31) split it into **two files** (`witnesses.0`/`witnesses.1`, so `WITNESS_FILE` is gone)
-> and added a **generation** to the trailer; Task 1b's fix round 1 (Noah-ruled 2026-08-01) brought
+> and added a **generation** to the trailer; Task 1b's fix round 1 (maintainer-ruled 2026-08-01) brought
 > the generation and count **inside the CRC** and added `open_witnesses`, which establishes both
-> slots at `Repl::open` before any content is ever written; fix round 2 (Noah decision C, same
+> slots at `Repl::open` before any content is ever written; fix round 2 (maintainer decision C, same
 > day) added the leading **format marker line**, parsed before and independently of the CRC, so a
 > format bump is a named error rather than something indistinguishable from corruption. The
 > shipped format is `charpente-witnesses-v1\n<addr>\n…\n<gen> <count> <crc32 hex>`, the CRC
 > covering everything before itself.
 > **`crates/charpente/src/repl/witnesses.rs` is authoritative.**
 
-**AMENDED 2026-07-31 (Noah's ruling, after the Task 1 review).** The original format was
+**AMENDED 2026-07-31 (the maintainer's ruling, after the Task 1 review).** The original format was
 `…\n<crc32 hex>` with no count. The reviewer constructed a truncation that loads cleanly as a
 SHORTER set: `["10.0.0.1:7001", "ce6f4d26host.internal:7002"]` cut to 22 bytes, because
 `ce6f4d26 == crc32("10.0.0.1:7001")`. That is ~2⁻³² for arbitrary addresses but **constructible**,

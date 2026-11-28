@@ -88,7 +88,7 @@ fn a_staged_transaction_sees_an_earlier_one_in_the_same_group() {
     g.commit().expect("commit");
 }
 
-/// The assertion deferred from Task 3 (Noah ruling, 2026-08-11): isolation is
+/// The assertion deferred from Task 3 (maintainer ruling, 2026-08-11): isolation is
 /// what makes panic-safety structural per spec §2, and `stage` is where it
 /// first becomes publicly observable.
 #[test]

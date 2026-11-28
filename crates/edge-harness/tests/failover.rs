@@ -801,7 +801,7 @@ fn run_oracle(
                  demote/re-seed refusal byte-exact",
             );
         }
-        // RULED (Noah, 2026-07-26 — see task-12-report.md): the brief's
+        // RULED (the maintainer, 2026-07-26 — see task-12-report.md): the brief's
         // literal text additionally claimed the restarted old primary
         // "exits nonzero". At the time this was ruled a brief error, not a
         // product bug: `Repl::open` does NOT error on the notice itself, and

@@ -134,12 +134,12 @@ pub struct ReadAccounting {
 /// signal the ratio is supposed to carry).
 ///
 /// The threshold and the comparison moved to `measure::DEVICE_RATIO_SLACK` /
-/// `measure::implausible_ratio` at the T6 review's M-5 (Noah ruling), leaving
+/// `measure::implausible_ratio` at the T6 review's M-5 (maintainer ruling), leaving
 /// the PROSE here where it is true: this layer's physics is one `wal.sync()`
 /// per transaction, and the bracket samples this message cites exist only
 /// around the core write window.
 ///
-/// **2026-08-10 interlude (Noah ruling).** Both of the candidate causes the
+/// **2026-08-10 interlude (maintainer ruling).** Both of the candidate causes the
 /// shipped message used to *offer the reader* have since been measured, and
 /// both were real, so neither is offered as a guess any more — they are fixed
 /// instead. Cause (2), the op-shape mismatch, is gone: `device_bracket_sample`
@@ -214,7 +214,7 @@ pub fn write_accounting(duration: Duration, w: &WriteObs) -> Result<WriteAccount
     }
     // Refuse a degenerate write window by name — parity with
     // `device::timed_loop` — before anything downstream treats the op count as
-    // a real measurement (T5 review, C-3 / Noah ruling #2). The caller stops
+    // a real measurement (T5 review, C-3 / maintainer ruling #2). The caller stops
     // its heartbeat before calling in, so this early return leaks no thread.
     if let Some(reason) = degenerate_window_reason("core write", w.ops, duration) {
         return Err(reason);
@@ -310,7 +310,7 @@ pub fn read_accounting(duration: Duration, r: &ReadObs) -> Result<ReadAccounting
     // (tripping the write arm above under ~20ms), three to four orders of
     // magnitude earlier, so any duration small enough to reach here would
     // already have returned Err from the write arm. Kept for parity with
-    // `device::timed_loop`'s shared floor — Noah ruling #2 asked for BOTH
+    // `device::timed_loop`'s shared floor — maintainer ruling #2 asked for BOTH
     // core loops to carry it, so this arm is not removable on unreachability
     // grounds. It was the fifth assertion this sub-project found that could
     // not fail through the path that reaches it. Extracting the accounting is
@@ -406,7 +406,7 @@ mod tests {
         assert!(err.contains("WriteObs::syncs"), "must name the fix: {err}");
     }
 
-    // T5 review, C-1 / Noah ruling #1: a physically-impossible ratio must be
+    // T5 review, C-1 / maintainer ruling #1: a physically-impossible ratio must be
     // named, not silently published. Pure function — no hardware timing
     // dependency — so this asserts the gate itself, independent of whether
     // a real run happens to reproduce a >1.0 ratio (the review saw it 2 of

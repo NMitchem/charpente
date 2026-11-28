@@ -306,7 +306,7 @@ fn open_node(
         // is the fix. Counted separately from the generic inconclusive
         // bucket ("repl:witness-file-inconclusive") so this residual,
         // newly-introduced permanent-unavailability path stays measurable,
-        // not invisible (fix round 1, Noah's ruling — a genuinely torn
+        // not invisible (fix round 1, the maintainer's ruling — a genuinely torn
         // NON-empty witness file is a real design fork, escalated
         // separately, not fixed here). (This comment is kept byte-identical
         // at every copy of this arm — replication.rs's two sites, auth.rs,
@@ -2482,7 +2482,7 @@ fn expected_diverged_behind(pos_seq: u64, base: u64) -> String {
 }
 
 /// The diverged-BEHIND re-seed hole (dossier
-/// `.superpowers/sdd/diverged-behind-investigation.md`, Noah-ruled Design B,
+/// `.superpowers/sdd/diverged-behind-investigation.md`, maintainer-ruled Design B,
 /// 2026-07-16): a converged follower holding a PROVEN record at seq N
 /// reconnects to a primary that forked BELOW N. The primary recovered past an
 /// above-horizon corruption cut (dropping its own frame at N), stayed Primary,
@@ -6055,7 +6055,7 @@ fn open_kernel(
         // is the fix. Counted separately from the generic inconclusive
         // bucket ("repl:witness-file-inconclusive") so this residual,
         // newly-introduced permanent-unavailability path stays measurable,
-        // not invisible (fix round 1, Noah's ruling — a genuinely torn
+        // not invisible (fix round 1, the maintainer's ruling — a genuinely torn
         // NON-empty witness file is a real design fork, escalated
         // separately, not fixed here). (This comment is kept byte-identical
         // at every copy of this arm — replication.rs's two sites, auth.rs,
@@ -10495,7 +10495,7 @@ fn a_switchover_is_refused_while_the_witness_gate_is_still_verifying() {
     );
 }
 
-/// O-5 (Noah ruling 2, task 1b): a torn `clear_witnesses` on a demote path is
+/// O-5 (maintainer ruling 2, task 1b): a torn `clear_witnesses` on a demote path is
 /// never re-attempted, so the authoritative clear belongs on the PROMOTE path
 /// — and BEFORE the durable role flip, so an interrupted promote is merely
 /// incomplete (still a follower, stale set inert, `charpente promote` retries)

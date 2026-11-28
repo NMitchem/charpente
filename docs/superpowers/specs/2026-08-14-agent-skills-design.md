@@ -11,7 +11,7 @@ coding agent as the primary developer persona."
 
 None of it is encoded anywhere an agent can find. `.claude/` contains one empty
 `worktrees/` directory. There are no skills and no agent definitions, at any scope, on this
-machine or in this repo. The discipline is transmitted by Noah re-typing it into each task
+machine or in this repo. The discipline is transmitted by the maintainer re-typing it into each task
 brief, which is why the briefs run 8–13 KB and why the same instructions appear in all of
 them.
 
@@ -48,7 +48,7 @@ rules at 7% signal. Both research passes reached this independently; the second 
 plainly: "the cheapest way to make subagents cheaper here is trimming CLAUDE.md, not trimming
 personas."
 
-## Scope (Noah rulings, 2026-08-14)
+## Scope (maintainer rulings, 2026-08-14)
 
 1. **RED-first, for real.** Anthropic's `writing-skills` carries an Iron Law — "NO SKILL
    WITHOUT A FAILING TEST FIRST" — and its own control condition: "if the control doesn't
@@ -132,7 +132,7 @@ one with the most ledger evidence behind it.
 
 **Content:**
 - The four required parts of a property — workload fn, recovery/classify loop, `require:`
-  coverage keys, end-state oracle. Noah's own words from the T8b brief: "a swarm property
+  coverage keys, end-state oracle. The maintainer's own words from the T8b brief: "a swarm property
   without an end-state oracle is a crash test, not a property."
 - The vacuity checklist, every entry from a real finding: can this assertion fail — construct
   the state where it does; comparisons trivially true at zero (`0 < 0`); assertions true either

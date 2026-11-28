@@ -96,7 +96,7 @@ fn canonical(db: &mut Db, i: u64) -> io::Result<u64> {
     })
 }
 
-/// Interlude spec §4.2 (Noah ruling, 2026-08-10): this no longer takes layer
+/// Interlude spec §4.2 (maintainer ruling, 2026-08-10): this no longer takes layer
 /// 1's `device.syncs_per_sec`. The gate divides by the brackets taken either
 /// side of this function's own write window, so a one-shot sample from a
 /// separate invocation is no longer an input to any decision here.
@@ -132,7 +132,7 @@ pub fn run(
         i += 1;
     }
 
-    // T5 review, C-1 / Noah ruling #1: bracket the measured write window
+    // T5 review, C-1 / maintainer ruling #1: bracket the measured write window
     // with an independent device-sync sample on either side.
     //
     // T5 re-review, N-2 (Important): the bracket samples are PUBLISHED

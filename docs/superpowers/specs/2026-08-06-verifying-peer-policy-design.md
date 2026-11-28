@@ -1,6 +1,6 @@
 # M2 interlude — what a `Verifying` node may do as a replication peer
 
-Status: DRAFT, awaiting Noah's sign-off. Ruling (Noah, 2026-08-06): the seed refusal
+Status: DRAFT, awaiting the maintainer's sign-off. Ruling (the maintainer, 2026-08-06): the seed refusal
 **never lapses** while the gate is shut — not at `WITNESS_DEADLINE_NANOS`, not on a timer.
 Closes Minor 5 from M2 sub-project 0b, which that sub-project's Task 5 review ACCEPTED as
 not-fixed and whose first fix attempt was made, measured, and reverted

@@ -666,7 +666,7 @@ Record the diff stat (the installer's hunk unchanged — `grep` exit 1 means no 
 Sub-project 4's line becomes `4. **Claims audit** [shipped <today>; spec \`docs/superpowers/specs/2026-09-21-claims-audit-design.md\`]. The bare-metal Linux BENCH run …` (the rest of the paragraph unchanged). Exit criterion (c) becomes: `(c) every number in README.md and MANIFESTO.md that is a claim about charpente is in docs/BENCH.md or absent, and every other figure cites its source or carries no digits (held by \`claims_census\`).` The "After launch" table gains a row in its existing two-column shape:
 
 ```markdown
-| **Bare-metal Linux BENCH run** (owed since 2026-08-15) | A Linux box Noah runs docs/BENCH.md's protocol on. Resizes README's scaling paragraph, which since 2026-09-21 states the laptop figure and says no bare-metal run exists. |
+| **Bare-metal Linux BENCH run** (owed since 2026-08-15) | A Linux box the maintainer runs docs/BENCH.md's protocol on. Resizes README's scaling paragraph, which since 2026-09-21 states the laptop figure and says no bare-metal run exists. |
 ```
 
 - [ ] **Step 2: The ledger entry**
@@ -676,7 +676,7 @@ Append to `docs/LEDGER.md`:
 ```markdown
 ## <today> — claims audit: the launch documents state what BENCH measured, a census holds it, and F1 is verified closed against its repro
 
-<Two paragraphs on what was asked and Noah's three rulings (rewrite now/run later; charpente
+<Two paragraphs on what was asked and the maintainer's three rulings (rewrite now/run later; charpente
 numbers → BENCH, external → cite; a standing oracle) with the spec path.>
 
 **The census.** <The sweep's table of PERF claims — file:line, claim, provenance — copied from
@@ -721,4 +721,4 @@ git add PLAN.md docs/LEDGER.md
 git commit -m "ledger+plan(claims-audit): the census, the rewrites, the oracle's red-then-green, F1's control and fix counts; PLAN marks M3 sub-project 4 shipped and rewords exit criterion (c)"
 ```
 
-Push is Noah's call.
+Push is the maintainer's call.

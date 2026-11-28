@@ -1,6 +1,6 @@
 # M1 sub-project 5 — migrations: design
 
-Date: 2026-07-16. Noah-approved scope and architecture (this session). Fifth of M1's
+Date: 2026-07-16. Maintainer-approved scope and architecture (this session). Fifth of M1's
 six sub-projects (decomposition in 2026-07-07-wal-segment-management-design.md).
 
 **Revised 2026-07-17** after a four-lens adversarial review of the first implementation
@@ -8,7 +8,7 @@ plan (dossier: .superpowers/sdd/migrations-plan-review.md) confirmed the origina
 architecture had two decode-under-the-wrong-version paths — WAL-tail replay under the
 new binary, and `Writer::replace_row`'s unconditional old-value decode — plus a
 replication hole (gate writes at `Db::open` made fresh followers Hello positioned,
-refused by the diverged machinery). Three Noah rulings resolve them: the **upgrade
+refused by the diverged machinery). Three maintainer rulings resolve them: the **upgrade
 barrier** (refuse-by-name over a foreign tail, never version-aware replay), the
 **role-aware gate** (followers receive migration via shipping, never migrate locally),
 and **adoption-at-first-write** (schema rows piggyback on first data writes, opens write
@@ -50,7 +50,7 @@ because the query is code referencing the field." That sketch covers *app code*
 referencing a dropped field (ordinary Rust field-access compilation — already true,
 nothing to build); it does not cover the risks above, which are this design's subject.
 
-## Scope (Noah rulings, 2026-07-16; revised rulings 2026-07-17)
+## Scope (maintainer rulings, 2026-07-16; revised rulings 2026-07-17)
 
 **In:** safe single-node evolution of `#[table]` row schemas — add a field (with a
 required default), remove a field, retype a field via an explicit conversion. Eager,

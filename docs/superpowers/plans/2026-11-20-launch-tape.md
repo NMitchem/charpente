@@ -8,14 +8,14 @@ small order API, built on sim output that fits one screen (0.6.0), and a README 
 **Architecture:** The demo app, `examples/double-charge/`, ships with the bug. It sits outside the
 workspace and depends on the published crates, and a workspace test patches it to the current
 code and pins its red output. The cleanup changes only `charpente-sim`'s human format; the JSON
-and the six recorded batches don't move. The tape runs the released crates after Noah publishes
+and the six recorded batches don't move. The tape runs the released crates after the maintainer publishes
 0.6.0.
 
 **Tech Stack:** Rust 1.99 (repo pin), charpente-sim's harness, `vhs` 0.x with ffmpeg (both
 installed via Homebrew), and the `charpente` CLI.
 
 **Spec:** [docs/superpowers/specs/2026-11-20-launch-tape-design.md](../specs/2026-11-20-launch-tape-design.md)
-(approved by Noah 2026-11-20, "write it up").
+(approved by the maintainer 2026-11-20, "write it up").
 
 **Workspace:** `.superpowers/sdd/2026-11-20-launch-tape` (`$SDD` below). The builder check is there.
 
@@ -80,10 +80,10 @@ installed via Homebrew), and the `charpente` CLI.
 - [ ] **Step 2:** In PLAN's F1/F2 rows, replace "Fix red-first before the launch demo's public
   attempt (ruling R43)" with a trigger with no date, "the first adopter whose API needs it". The
   launch tape (spec 2026-11-20) replaced the public attempt as the launch's lead. In the launch
-  demo spec's status line, add that its head-to-head no longer leads the launch, per Noah
+  demo spec's status line, add that its head-to-head no longer leads the launch, per the maintainer
   2026-11-20 and the launch tape spec.
 - [ ] **Step 3:** Amend the tape spec with this plan's measured frame. §5 says Menlo 22, and §6
-  says 23 × 103 measured with the 20-row output budget. The renders stay out of git: Noah
+  says 23 × 103 measured with the 20-row output budget. The renders stay out of git: the maintainer
   uploads the MP4, and the GIF and MP4 live in `$SDD`.
 - [ ] **Step 4:** Run `cargo test -p guide-examples --no-fail-fast`: 11 `test result: ok`.
   Commit: `plan: the launch tape; PLAN's F1/F2 lose the public-attempt trigger; the launch demo
@@ -336,10 +336,10 @@ line and a DESIGN link), and "Status" (one line). No slogans, closers, "structur
   crates/charpente-sim/src/harness.rs --re 'human_failure_block|same_failure|write_human'
   --test-package charpente-sim`. No MISSED. A survivor gets a test, shown red by hand.
 - [ ] **Step 4: Final whole-branch review** (opus), then one fix wave and a scoped re-review.
-- [ ] **Step 5:** `cargo publish --workspace --dry-run` exits 0. Ask Noah for the push and
+- [ ] **Step 5:** `cargo publish --workspace --dry-run` exits 0. Ask the maintainer for the push and
   the publish. Both are his; the 0.5.0 authorization doesn't carry over.
 
-### Task 7 (Noah): Push and publish 0.6.0
+### Task 7 (the maintainer): Push and publish 0.6.0
 
 - [ ] `git push origin main`, CI green, then `cargo publish --workspace`.
 
@@ -351,7 +351,7 @@ line and a DESIGN link), and "Status" (one line). No slogans, closers, "structur
   commit the `Cargo.lock`. In a fresh clone, with `charpente-cli` 0.6.0 installed from crates.io,
   `charpente test --sim --master-seed 0x434841524745` prints Task 4's GOLDEN byte for byte.
   A difference stops the tape: find out why first.
-- [ ] **Step 3:** LEDGER entry, commit, push. The push is covered by Noah's Task 7 approval for
+- [ ] **Step 3:** LEDGER entry, commit, push. The push is covered by the maintainer's Task 7 approval for
   this release's records.
 
 ### Task 9: The tape
@@ -373,10 +373,10 @@ line and a DESIGN link), and "Status" (one line). No slogans, closers, "structur
 - [ ] **Step 2:** Render with `vhs`. Extract the frame at the red block's end with ffmpeg and
   read it. The `sim failure in` line and the `sim result:` line are both on screen, and nothing
   is cut. Record the video's length.
-- [ ] **Step 3:** Commit the tape. Give Noah the MP4's path in `$SDD/` to upload.
+- [ ] **Step 3:** Commit the tape. Give the maintainer the MP4's path in `$SDD/` to upload.
 
-### Task 10: The video link (Noah, then controller)
+### Task 10: The video link (the maintainer, then controller)
 
-- [ ] Noah uploads the MP4 through GitHub's web UI and sends the user-attachments URL. The
+- [ ] the maintainer uploads the MP4 through GitHub's web UI and sends the user-attachments URL. The
   controller puts it in README's video line, commits, and pushes. crates.io gets it with the
   next release.

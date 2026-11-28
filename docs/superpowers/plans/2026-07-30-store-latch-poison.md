@@ -575,7 +575,7 @@ For each failure, answer in writing, in the ledger:
 1. Did it fail because the node now stops where it used to continue?
 2. Is the test's *intent* still served by restarting at the new stop point?
 3. If the answer to (2) is no — if it encodes a genuine recovery path worth
-   keeping — **stop. That is a finding against spec ruling 2.** Take it to Noah;
+   keeping — **stop. That is a finding against spec ruling 2.** Take it to the maintainer;
    do not edit the test to match the new behavior.
 
 - [ ] **Step 3: Apply only the adjustments justified in Step 2**

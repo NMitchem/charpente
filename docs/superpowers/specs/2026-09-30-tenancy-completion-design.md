@@ -2,10 +2,10 @@
 
 **Date:** 2026-09-30. **Status:** Implemented 2026-10-04 (commits `3dabf69`..`cb503cd`); plan
 `docs/superpowers/plans/2026-09-30-tenancy-completion.md`.
-**Predecessor:** the job-tenancy record (`docs/LEDGER.md` 2026-09-30, "Decisions for Noah" and
+**Predecessor:** the job-tenancy record (`docs/LEDGER.md` 2026-09-30, "Decisions for the maintainer" and
 "Unfinished work"). This spec is sub-project S1 of the pre-publish follow-ups
 (`.superpowers/sdd/2026-09-30-publish-readiness/`): ledger items **2, 3, 4, 5, 6, 7, 11 and 12**.
-Noah approved the breakdown on 2026-09-30, including widening item 2 from "seal `Tx`-side reads
+The maintainer approved the breakdown on 2026-09-30, including widening item 2 from "seal `Tx`-side reads
 of platform tables" to event tenancy. Every citation was read at `89bd4e6`.
 
 ## Context
@@ -247,7 +247,7 @@ needs one (§11 below).
 - **Item 7, DECISIONS.md:328.** "runs in the tenant its enqueuer opened" becomes "… opened, or
   that its fan-out named". The cross-binary residual is replaced by a reference to §4's name
   mechanism, with a correction note in the §12 style ("*(Corrected <the commit's date>, tenancy-completion spec: …)*"). The
-  decision is unchanged. The LEDGER tells Noah, as the C-2 record did for line 256.
+  decision is unchanged. The LEDGER tells the maintainer, as the C-2 record did for line 256.
 
 ## §8 `describe`
 
@@ -351,7 +351,7 @@ The statuspage and helpdesk experiments live outside the tree and stay as testim
    gate, the mutation run and the guide gates. CI passes on the merged tip.
 5. GUIDE, DESIGN and DECISIONS say what the code does, in the same commits.
 
-## §14 Decisions for Noah
+## §14 Decisions for the maintainer
 
 None contradicts DECISIONS.md, so none needs a ruling (CLAUDE.md). Two things to know:
 - This spec edits DECISIONS.md:328's wording (item 7) without changing the decision.

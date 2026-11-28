@@ -477,7 +477,7 @@ for d in target/compile-bench/*/; do echo "$d -> $(cat "$d/status" 2>/dev/null)"
   `OBS`/`NOOP` line; they are the conditioning that must travel with the number.
 - **Exit 1 after all attempts** → the machine could not produce the reading. This is
   publishable as a finding in its own right (spec §7). Re-arm on another night, or take the
-  refusals to Noah with their load traces. **Do not touch a gate.**
+  refusals to the maintainer with their load traces. **Do not touch a gate.**
 - **Exit 3** → a measurement defect. Stop, and open it as a finding with the refusing
   variant named. Do not re-run hoping for a different answer.
 
@@ -555,7 +555,7 @@ in as many words, so hard rule 6 makes them the same commit."
 **Files:**
 - Modify: `docs/LEDGER.md` (the verdict)
 - Modify: `DECISIONS.md` ONLY if the verdict contradicts an existing entry — in which case
-  stop and take it to Noah with the evidence instead of applying it.
+  stop and take it to the maintainer with the evidence instead of applying it.
 
 - [ ] **Step 1: State the question before looking at the answer**
 

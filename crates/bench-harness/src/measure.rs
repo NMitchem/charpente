@@ -325,7 +325,7 @@ pub fn degenerate_window_reason(name: &str, ops: u64, duration: Duration) -> Opt
 }
 
 /// The minimum window a BATCH-shaped loop must span to publish a rate (T6
-/// review, C-1 / Noah ruling).
+/// review, C-1 / maintainer ruling).
 ///
 /// `degenerate_window_reason` above collapses to an op-count floor because
 /// every duration-bounded loop in this crate is shaped
@@ -375,12 +375,12 @@ pub fn degenerate_batch_reason(name: &str, ops: u64, window: Duration) -> Option
 }
 
 /// How much play a device-ceiling ratio may have above 1.0 before it is
-/// flagged (T5 review, C-1 / Noah ruling #1; moved here from
-/// `core_accounting` at the T6 review's M-5 / Noah ruling, which is what the
+/// flagged (T5 review, C-1 / maintainer ruling #1; moved here from
+/// `core_accounting` at the T6 review's M-5 / maintainer ruling, which is what the
 /// interlude spec anticipated — "the ratio gate moves to `measure.rs` the
 /// moment T6 becomes its second consumer").
 ///
-/// T5 re-review, N-4 / Noah ruling #4: the original 1e-2 was justified as
+/// T5 re-review, N-4 / maintainer ruling #4: the original 1e-2 was justified as
 /// covering "floating-point/timer-resolution noise" — that justification was
 /// wrong by roughly seven orders of magnitude. Over a 1s `Instant`-measured
 /// window, timer resolution contributes ~1e-9 relative error and f64
@@ -604,7 +604,7 @@ mod tests {
         assert!(err.contains("INVALID"), "got: {err}");
     }
 
-    // T5 review C-3 (Noah ruling #2): the shared floor a zero-op window AND
+    // T5 review C-3 (maintainer ruling #2): the shared floor a zero-op window AND
     // a below-floor-but-nonzero window must both hit — "1 op" is the same
     // defect as "0 ops" one step later, a rate that is really just one
     // operation's own latency inverted.

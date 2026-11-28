@@ -1,6 +1,6 @@
 # M0 step 6 — queue + cron + the deterministic edge executor: design
 
-Status: approved (design reviewed with Noah in-session 2026-07-02; the four **[FLAGGED]**
+Status: approved (design reviewed with the maintainer in-session 2026-07-02; the four **[FLAGGED]**
 choices below were presented and stand unless he reopens them). Supersedes the raw
 `(seq, idx)` jobs substrate from step 4.
 
@@ -14,12 +14,12 @@ source next" decision is one piece of code, identical in production and simulati
 
 ## Ruled decisions
 
-1. **Handlers are pure state transitions** (Noah, in-session). A `#[job]` handler is
+1. **Handlers are pure state transitions** (the maintainer, in-session). A `#[job]` handler is
    `fn run(self, tx: &mut Tx) -> Result<(), JobError>` — it *is* a transaction, run
    inline on the kernel thread. Its effects and the job's Done-mark commit atomically in
    one log record: **exactly-once state effects, structurally.** External IO in handlers
    is M1 (with a typed outbound surface); the M0 demo's SendReceipt records state.
-2. **Idempotency keys are external identity only** (Noah, in-session): "the stable
+2. **Idempotency keys are external identity only** (the maintainer, in-session): "the stable
    identity a job presents to the world outside the log. Inside the deterministic
    boundary it should mean nothing, because the structural guarantee already covers
    everything there." So: `tx.enqueue_keyed(key, job)` stores the key on the job row;

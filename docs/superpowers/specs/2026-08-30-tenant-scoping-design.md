@@ -387,7 +387,7 @@ pinned and the seed count stated in the commit.
 - **Platform-derived tenancy.** No `Principal → Org` resolver hook; ruling 3 forbids it.
 - **Retrofitting existing tables.** Scoping is opt-in per table; no migration is forced on
   any app, and none of the fixtures is converted except as an oracle needs one.
-  *Superseded 2026-09-16* (`2026-09-16-default-secure-surfaces-design.md`, Noah's 2026-09-13
+  *Superseded 2026-09-16* (`2026-09-16-default-secure-surfaces-design.md`, the maintainer's 2026-09-13
   ruling): opt-in ended — every table now declares `scoped_by` or `global`. The
   no-forced-migration half stands: `global` is what a bare table always was.
 - **Cross-tenant *writes* in one transaction.** Out of scope for v1; a transaction opens one
@@ -395,11 +395,11 @@ pinned and the seed count stated in the commit.
 - **Tenant-local `Id<T>`.** Ids stay globally unique and app-minted; the key prefix, not id
   re-use, is what separates tenants.
 
-## §9 Rulings owed to Noah
+## §9 Rulings owed to the maintainer
 
 1. **§4's realtime auto-keying** widens the change. Approved in brainstorming, restated here
    because it is the cut most worth reconsidering if the sub-project runs long.
-2. **§3's hard-rule-2 reading.** If Noah rejects it, cross-tenant enumeration becomes
+2. **§3's hard-rule-2 reading.** If the maintainer rejects it, cross-tenant enumeration becomes
    inexpressible and §7's criterion 7 and the `across_tenants` surface are struck.
 3. **The overlay gate in §2** is pre-authorized as written; no further sign-off needed unless
    the fallback also regresses.

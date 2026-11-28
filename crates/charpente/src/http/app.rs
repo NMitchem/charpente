@@ -1153,7 +1153,7 @@ fn plain(handled: Handled) -> Response {
 }
 
 /// Everything `stage_or_subscribe` needs besides the `Db` — the shared half
-/// of `App::begin_group`'s borrow-split (group-commit T5, Noah ruling). Every
+/// of `App::begin_group`'s borrow-split (group-commit T5, maintainer ruling). Every
 /// field here is reached through a `&self` borrow (`Router::find`,
 /// `Entropy::fill`) or is `Copy` (`Option<&OidcVerifier>`), so it can coexist
 /// with the `Group`'s mutable loan on `App::db`.

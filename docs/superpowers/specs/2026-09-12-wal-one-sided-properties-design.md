@@ -1,6 +1,6 @@
 # WAL one-sided properties — design
 
-**Date:** 2026-09-12. **Status:** approved in chat (Noah), spec committed for the plan.
+**Date:** 2026-09-12. **Status:** approved in chat (the maintainer), spec committed for the plan.
 **Predecessors:** the 2026-09-10 mutation sweep (`.superpowers/sdd/2026-09-09-autonomous-run/
 mutation-findings.md`, ledger entry of the same date) named fifteen MISSED mutants in
 `crates/charpente-core/src/log.rs` and fixed nothing by design; `mechanical-fences` (merged

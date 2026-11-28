@@ -4,7 +4,7 @@
 
 **Goal:** Execute a long unattended window of charpente work — land one ruled decision, fix two open defects, collect one stalled experiment's baselines, and run a mutation sweep — with every phase boundary verified by the controller rather than reported by an agent.
 
-**Architecture:** Phase-gated hybrid. Sequential between tasks, parallel within a task where sub-units are genuinely independent. Task 1 commits to `main`. Tasks 2 and 3 each get their own worktree, their own branch and their own `CARGO_TARGET_DIR`, and are left unmerged for Noah. Task 4 collects data only. Task 5 is the graceful tail and may be cut off at any point.
+**Architecture:** Phase-gated hybrid. Sequential between tasks, parallel within a task where sub-units are genuinely independent. Task 1 commits to `main`. Tasks 2 and 3 each get their own worktree, their own branch and their own `CARGO_TARGET_DIR`, and are left unmerged for the maintainer. Task 4 collects data only. Task 5 is the graceful tail and may be cut off at any point.
 
 **Tech Stack:** Rust workspace (`charpente`, `charpente-core`, `charpente-sim`, `charpente-cli`, `guide-examples`), `redb` behind the `Disk` trait, `cargo-mutants` 27.1.0, zsh on macOS.
 
@@ -49,7 +49,7 @@ Every task's requirements implicitly include this section. These are not style n
 
 ### Task 1: Land the dylib decision
 
-Noah ruled 2026-09-09 to **drop** the prebuilt-platform-dylib item rather than re-scope it. Controller runs this directly on `main`; it is doc-only and no Rust source is touched.
+The maintainer ruled 2026-09-09 to **drop** the prebuilt-platform-dylib item rather than re-scope it. Controller runs this directly on `main`; it is doc-only and no Rust source is touched.
 
 **Files:**
 - Modify: `PLAN.md:184` (M2 bullet), `PLAN.md:194` (risk row, Mitigation column)
@@ -111,7 +111,7 @@ no mitigation on its own. The prebuilt-dylib item itself stays open.
 with:
 
 ```markdown
-no mitigation on its own. **The prebuilt-dylib item is dropped (Noah, 2026-09-09).** Its
+no mitigation on its own. **The prebuilt-dylib item is dropped (the maintainer, 2026-09-09).** Its
 stated mechanism — "app iteration recompiles app code only" — is already what cargo does:
 every incremental observation in that run rebuilt exactly one crate, the app's. What a
 dylib could still reach is the clean build, which is a CI-checkout cost rather than the
@@ -122,7 +122,7 @@ typecheck, codegen and link, and show link dominant.
 
 - [ ] **Step 5: Append the LEDGER entry**
 
-Append to `docs/LEDGER.md` a section headed `## 2026-09-09 — the prebuilt dylib is dropped`. It must state: the ruling and that it is Noah's; the two grounds (mechanism already delivered by cargo; residual headroom is the clean build); the size split (the "app code only" half is size-independent because it is cargo fingerprinting, while the 436 ms is size-dependent and grows in the app crate, which a dylib does not compile); the DECISIONS check (no contradiction; §9's "the platform is the app's binary" is an adjacency that a separately-shipped dylib would have weakened, and dropping the item retires that thread); and what the decision does NOT settle (one laptop, one small app, `dev`, n=3, no decomposition).
+Append to `docs/LEDGER.md` a section headed `## 2026-09-09 — the prebuilt dylib is dropped`. It must state: the ruling and that it is the maintainer's; the two grounds (mechanism already delivered by cargo; residual headroom is the clean build); the size split (the "app code only" half is size-independent because it is cargo fingerprinting, while the 436 ms is size-dependent and grows in the app crate, which a dylib does not compile); the DECISIONS check (no contradiction; §9's "the platform is the app's binary" is an adjacency that a separately-shipped dylib would have weakened, and dropping the item retires that thread); and what the decision does NOT settle (one laptop, one small app, `dev`, n=3, no decomposition).
 
 Include the bound, labeled as reasoning rather than measurement:
 
@@ -525,7 +525,7 @@ git log --oneline -1
 
 The message records: the defect and its cost, why `set_hook` around the fence was refused (process-global vs parallel worker threads), the RED observation from Step 3, the mutation proof from Step 9, and the counted results from Step 10.
 
-**Do not push, and do not merge to main.** Noah reviews the branch.
+**Do not push, and do not merge to main.** The maintainer reviews the branch.
 
 ---
 
@@ -794,7 +794,7 @@ cd /Users/noahmitchem/Documents/GitHub/charpente
 git status --porcelain
 ```
 
-`.superpowers/` is untracked and not in `.gitignore`. Do **not** add it to git in this run — that is a repo-shape decision for Noah, and it belongs in `decisions-pending.md`, not in an unattended commit.
+`.superpowers/` is untracked and not in `.gitignore`. Do **not** add it to git in this run — that is a repo-shape decision for the maintainer, and it belongs in `decisions-pending.md`, not in an unattended commit.
 
 ---
 
@@ -852,7 +852,7 @@ For each result record the mutant, its file and line, and its verdict as exactly
 
 - [ ] **Step 6: Report, do not fix**
 
-Write the findings file with a header stating that nothing was fixed and why: a MISSED verdict names a property that is one-sided, and deciding what it should assert is design work that belongs with Noah.
+Write the findings file with a header stating that nothing was fixed and why: a MISSED verdict names a property that is one-sided, and deciding what it should assert is design work that belongs with the maintainer.
 
 ---
 

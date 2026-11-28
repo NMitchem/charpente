@@ -7,8 +7,8 @@
 //! a weaker check. Same discipline as `role.rs`, for the same reason.
 //!
 //! **Two files, not two slots in one file** (M2 sub-project 0b task 1b,
-//! Noah-ruled 2026-07-31; supersedes task 1's single-file shipped format —
-//! see progress.md's NOAH RULING). `Repl::open` reads this set
+//! maintainer-ruled 2026-07-31; supersedes task 1's single-file shipped format —
+//! see progress.md's MAINTAINER RULING). `Repl::open` reads this set
 //! UNCONDITIONALLY, before any role branching, so a single-file design made
 //! an ordinary crash mid-write a node that will not start on ANY role until
 //! an operator deletes a file — measured, not hypothetical (three of the six
@@ -48,7 +48,7 @@
 //! "empty" is exactly the unsafe direction the CRC exists to prevent.
 //!
 //! **The marker line is parsed FIRST, before and independently of the CRC**
-//! (fix round 2, Noah decision C, 2026-08-01). Without it a format bump is
+//! (fix round 2, maintainer decision C, 2026-08-01). Without it a format bump is
 //! indistinguishable from corruption, and composed with the repair below it
 //! becomes silence *plus overwrite*: a pre-marker data dir would read as a
 //! torn slot, resolve to empty, and have its still-plainly-readable addresses
@@ -71,7 +71,7 @@
 //! set over 512 bytes; the establishing writes never are.
 //!
 //! **Both slots are established at `Repl::open`, before any real content is
-//! ever written** (fix round 1, I-3 + Noah ruling 1, 2026-08-01).
+//! ever written** (fix round 1, I-3 + maintainer ruling 1, 2026-08-01).
 //! `open_witnesses` is the startup entry point: it resolves the set and then
 //! stores it until BOTH slots hold a valid copy — on a fresh data dir, two
 //! ~36-byte empty-set writes, once per data-dir lifetime. The invariant that
@@ -123,7 +123,7 @@ pub fn witness_path(slot: u8) -> String {
     format!("witnesses.{slot}")
 }
 
-/// The first line of every slot file (fix round 2, Noah decision C). Bumped
+/// The first line of every slot file (fix round 2, maintainer decision C). Bumped
 /// whenever the on-disk shape changes, so a data dir written by another
 /// format is a named error instead of unreadable bytes indistinguishable from
 /// corruption. Whitespace-free on purpose: the parser's "the only spaces in a
@@ -237,7 +237,7 @@ fn corrupt_witness_error(reason_0: &str, reason_1: &str) -> io::Error {
     )
 }
 
-/// Fix round 1, Noah ruling 3 (2026-08-01): a named hard error, not the
+/// Fix round 1, maintainer ruling 3 (2026-08-01): a named hard error, not the
 /// `assert_ne!` this replaced. Two slots validating at one generation cannot
 /// arise from `store_witnesses` — it always advances past the max valid
 /// generation it observed — so the reachable trigger is disk corruption,
@@ -264,7 +264,7 @@ fn duplicate_generation_error(generation: u64) -> io::Error {
     )
 }
 
-/// Fix round 2 (Noah decision C): a slot whose first line is not this build's
+/// Fix round 2 (maintainer decision C): a slot whose first line is not this build's
 /// format marker. Distinct from `corrupt_witness_error` because the diagnosis
 /// and the first remedy differ — corruption says "these bytes were damaged",
 /// this says "these bytes were written by a different charpente" — and
@@ -311,7 +311,7 @@ fn generation_overflow_error() -> io::Error {
 /// One witness slot's state, read fresh from disk.
 #[derive(Debug)]
 enum SlotState {
-    /// Absent, or present-but-0-byte (fix round 1, Noah's ruling; unchanged
+    /// Absent, or present-but-0-byte (fix round 1, the maintainer's ruling; unchanged
     /// per-file reasoning — see `read_witness_slot`): unambiguously "no
     /// witness here", never a torn set.
     Empty,
@@ -849,7 +849,7 @@ mod tests {
         assert_eq!(load_witnesses(&sim.disk()).unwrap(), Vec::<String>::new());
     }
 
-    // IMPORTANT #1 (fix round 1, Noah's ruling): a 0-byte witness file is
+    // IMPORTANT #1 (fix round 1, the maintainer's ruling): a 0-byte witness file is
     // unambiguous, not a torn set — `disk.open` alone (`store_witnesses`'s
     // first line) creates a fresh, present, 0-length file entry, exactly
     // what a failed FIRST `write_at` (a real IO error, or a crash before
@@ -891,7 +891,7 @@ mod tests {
         assert_eq!(load_witnesses(&disk).unwrap(), Vec::<String>::new());
     }
 
-    // AMENDED 2026-07-31 (Noah's ruling, plan commit 2627fa7): the format
+    // AMENDED 2026-07-31 (the maintainer's ruling, plan commit 2627fa7): the format
     // gained a `<n> <crc32 hex>` trailer (count + crc, space-separated), and
     // `store_witnesses` now rejects empty/whitespace-containing addresses.
     // Together they close a real, constructible attack: an all-CRC-only
@@ -1415,7 +1415,7 @@ mod tests {
         }
     }
 
-    // FIX ROUND 1, Noah ruling 3: the former `assert_ne!` on two slots
+    // FIX ROUND 1, maintainer ruling 3: the former `assert_ne!` on two slots
     // validating at one generation is a NAMED hard error. Its only reachable
     // trigger is disk corruption, which this module expects and exists to
     // detect, and `Repl::open` reads the set before any role branching — so a
@@ -1451,7 +1451,7 @@ mod tests {
         );
     }
 
-    // FIX ROUND 1, §2 (Noah ruling 1): `open_witnesses` establishes two
+    // FIX ROUND 1, §2 (maintainer ruling 1): `open_witnesses` establishes two
     // valid empty-set copies before any content is ever written, so the
     // torn-FIRST-EVER-write residual — which `load_witnesses` alone cannot
     // rescue, having no predecessor to fall back to — is closed.
@@ -1626,7 +1626,7 @@ mod tests {
             .to_string()
     }
 
-    // FIX ROUND 2, §2 (Noah decision C), evidence (a): an unknown marker is a
+    // FIX ROUND 2, §2 (maintainer decision C), evidence (a): an unknown marker is a
     // named hard error EVEN WITH AN ABSENT SIBLING. That is the whole point —
     // `(Torn, Empty)` is the one combination `open_witnesses` is entitled to
     // read as empty, so a wrong-format slot that could fall into it would buy

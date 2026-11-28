@@ -17,7 +17,7 @@
 - The stock-binary edge harness.
 - `cargo-mutants` 27.1.0, run through `scripts/mutants.sh`.
 
-**Spec:** `docs/superpowers/specs/2026-09-24-payload-shapes-design.md` (commit `880bded`, approved by Noah). Read it first; the plan argues from it. Where this plan differs, the difference is listed under "Spec amendments" below, and Task 1 writes those into the spec.
+**Spec:** `docs/superpowers/specs/2026-09-24-payload-shapes-design.md` (commit `880bded`, approved by the maintainer). Read it first; the plan argues from it. Where this plan differs, the difference is listed under "Spec amendments" below, and Task 1 writes those into the spec.
 
 **Working directory for mid-flight state:** `.superpowers/sdd/2026-09-24-payload-shapes/` (gitignored). Put `progress.md` there, one gate log per task (`gate-task-N.log`), mutation outputs, and every reviewer's report. **A reviewer writes its full report to a file there before returning a summary**, because deliveries have been lost in flight before.
 
@@ -3883,4 +3883,4 @@ git status --short   # plus .cargo/mutants.toml and mutants_exclusions.rs only i
 git commit -m "ledger(payload-shapes): C-1 fixed — mutants clean over every new check, N universes over fresh seeds, the workspace gate counted N of N"
 ```
 
-Do not push. Pushing, publishing, and starting C-2 are Noah's calls.
+Do not push. Pushing, publishing, and starting C-2 are the maintainer's calls.

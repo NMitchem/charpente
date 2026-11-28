@@ -1,6 +1,6 @@
 # M2 sub-project 0b — the dual-primary gap
 
-Status: DRAFT, awaiting Noah's sign-off. Ruling (Noah, 2026-07-31): **option (c)** —
+Status: DRAFT, awaiting the maintainer's sign-off. Ruling (the maintainer, 2026-07-31): **option (c)** —
 a resurrected primary serves reads and withholds writes until its witnesses resolve.
 Investigation and the fork's full statement: `.superpowers/sdd/dual-primary-investigation.md`.
 

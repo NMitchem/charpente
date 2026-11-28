@@ -111,7 +111,7 @@ equivalent. That gap is this sub-project's first task.
    handler-body inner loop is already fast, a prebuilt platform dylib is aimed at the phase
    an agent meets least often, and that is a finding worth recording even though it builds
    nothing. The output of this task is a DECISIONS-shaped verdict, and if it contradicts an
-   existing DECISIONS entry it goes to Noah with the evidence rather than being applied.
+   existing DECISIONS entry it goes to the maintainer with the evidence rather than being applied.
 
 ## 4. The integrity rule
 

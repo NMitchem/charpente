@@ -1,6 +1,6 @@
 # M2 sub-project — TS client codegen: design
 
-Date: 2026-08-20. Noah-approved scope and architecture (this session), section by section.
+Date: 2026-08-20. Maintainer-approved scope and architecture (this session), section by section.
 
 ## Context
 
@@ -118,7 +118,7 @@ never an arithmetic value, and giving it a numeric type would invite arithmetic 
 uses `pub id: u64` in every view type and must change. That example is a
 docs-provenance artifact ("agent-built from docs alone"), so the edit is not free —
 but the alternative is shipping a client generator that faithfully reproduces a wire
-bug. Noah accepted this trade when approving §1.
+bug. The maintainer accepted this trade when approving §1.
 
 ## §2 Capture: the derive, the macro, and a second event registry
 

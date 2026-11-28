@@ -701,7 +701,7 @@ impl Archive {
 }
 ```
 
-**`pin_segments` default = 8, justified** (spec §14 item 1 asked the plan to justify rather than invent): `DbConfig::segment_bytes` defaults to 64 MiB, so 8 segments bounds the WAL held above the checkpoint floor at **512 MiB** during an object-store outage. That is small next to any host running a 64 MiB-segment workload, and it is 4× `DbConfig::retain_segments` (default 2) — the same order as the existing floor, not a new magnitude. If Noah wants a different number this is the one line to change.
+**`pin_segments` default = 8, justified** (spec §14 item 1 asked the plan to justify rather than invent): `DbConfig::segment_bytes` defaults to 64 MiB, so 8 segments bounds the WAL held above the checkpoint floor at **512 MiB** during an object-store outage. That is small next to any host running a 64 MiB-segment workload, and it is 4× `DbConfig::retain_segments` (default 2) — the same order as the existing floor, not a new magnitude. If the maintainer wants a different number this is the one line to change.
 
 **Test fixture helpers — define these once, at the top of
 `crates/charpente/tests/archive.rs`. Every later task's tests use them:**
@@ -1502,5 +1502,5 @@ git commit -m "docs: the archive ships — DESIGN §1/§5, README, GUIDE, PLAN"
 
 ## Open items carried from the spec (§14)
 
-1. `archive_pin_segments` default — **this plan proposes 8** (Task 5), justified as 512 MiB of held WAL at the default 64 MiB `segment_bytes`, 4× `retain_segments`. Noah's to override.
+1. `archive_pin_segments` default — **this plan proposes 8** (Task 5), justified as 512 MiB of held WAL at the default 64 MiB `segment_bytes`, 4× `retain_segments`. The maintainer's to override.
 2. Whether the capability-surface decision merits a numbered DECISIONS.md entry. Not written by this plan; DECISIONS.md is shared-spine.

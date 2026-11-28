@@ -1,6 +1,6 @@
 # Default-secure surfaces — design
 
-**Date:** 2026-09-16. **Status:** approved in chat (Noah), spec committed for the plan.
+**Date:** 2026-09-16. **Status:** approved in chat (the maintainer), spec committed for the plan.
 **Predecessor:** the 2026-09-13 roadmap ruling (`c840b41`; docs/LEDGER.md "complete
 defined") that defined M3 — Launch and named this as its second sub-project, "a DESIGN
 §7/§8 change" with its own brainstorm. Sub-project 1 (publish path, `d731fde`) is done;
@@ -25,17 +25,17 @@ changes. What changes is that their absence stops being a default and becomes a 
 
 The tenant-scoping spec (`2026-08-30-tenant-scoping-design.md` §8) listed "scoping is
 opt-in per table; no migration is forced on any app" as a non-goal. This spec supersedes
-that line — Noah's 2026-09-13 ruling — and the mechanism it chooses forces no migration:
+that line — the maintainer's 2026-09-13 ruling — and the mechanism it chooses forces no migration:
 `global` emits exactly what a bare `#[table]` emits today.
 
 ## §1 Decisions already made
 
-- **2026-09-13 (Noah, PLAN.md M3 sub-project 2):** both opt-in guarantees flip to
+- **2026-09-13 (the maintainer, PLAN.md M3 sub-project 2):** both opt-in guarantees flip to
   default-on as compile errors; a route without `auth` or an explicit `public` is a compile
   error naming both; a table that should be scoped and is not is a compile error, with
   "should be" left to this spec. The oracle is the helpdesk at `8913038`, rebased, failing
   to compile at both Critical sites.
-- **2026-09-16 (Noah, this brainstorm):** "should be scoped" is answered by **universal
+- **2026-09-16 (the maintainer, this brainstorm):** "should be scoped" is answered by **universal
   stance** — every table declares, the platform never infers (§4). The word is `global`.
   `public` + `cross_tenant` on one route is allowed (§2). No typed-principal change, no
   field-type rule, no runtime half (§8).

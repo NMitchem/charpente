@@ -1,6 +1,6 @@
 # `Drive::recover` runs the platform checks
 
-Status: built 2026-11-26 (LEDGER 2026-11-26); approved by Noah, 2026-11-26. A small change, so this is the short design. It ships
+Status: built 2026-11-26 (LEDGER 2026-11-26); approved by the maintainer, 2026-11-26. A small change, so this is the short design. It ships
 in 0.7.0, before the publish.
 
 ## Why
@@ -57,7 +57,7 @@ says), `recover` reads one snapshot of the tail kernel's store and runs:
   the remote", <the check's text>)` and returns `Ok(None)`, as it does for its other
   give-ups. Otherwise it returns the check's `Err`. *(Revised while planning: the reason is
   pinned here because the double-charge GOLDEN and README quote it; see Evidence.)*
-- `dead_hooks_succeeded(&snap)` *(call: in; Noah approved)*. A hook that returns `Err`
+- `dead_hooks_succeeded(&snap)` *(call: in; the maintainer approved)*. A hook that returns `Err`
   leaves the job Dead and its compensation undone. An app that means to skip the
   compensation returns `Ok`, so no business outcome becomes unreachable.
 

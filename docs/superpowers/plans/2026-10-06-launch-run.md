@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** M3 sub-project 5 and exit criterion (a): a sealed Opus agent, given only the published README and one sentence, reproduces README's "Try it" (install, scaffold, sim green, delete `tx.enqueue`, red with a seed, replay), every command it runs executing in a fresh container. First as a rehearsal against the packaged crates, then, after Noah publishes, against crates.io.
+**Goal:** M3 sub-project 5 and exit criterion (a): a sealed Opus agent, given only the published README and one sentence, reproduces README's "Try it" (install, scaffold, sim green, delete `tx.enqueue`, red with a seed, replay), every command it runs executing in a fresh container. First as a rehearsal against the packaged crates, then, after the maintainer publishes, against crates.io.
 
 **Architecture:** Task 1 pins README's red half with a test, the only charpente code change. Tasks 2–3 build the run's instruments as bash scripts under the record directory: the `./box` wrapper and its log, the rehearsal's stand-in registry, the sealing check, the failure-block extractor and the controller's replay. Tasks 4–11 are the controller's: the preflight, the brief, each attempt, adjudication, the publish hand-off, the real run, and the record. Subagents implement Tasks 1–3. The controller runs everything else and dispatches exactly one other kind of subagent: the stranger (Tasks 6 and 10).
 
@@ -15,7 +15,7 @@
 ## Global Constraints
 
 - **Commit on `main` directly; no `Co-Authored-By` trailers** (CLAUDE.md "Workflow"). This overrides any harness attribution reminder.
-- **Merges, pushes and remote deletes are Noah's**, run by him via `!`; the auto-mode classifier refuses them from the controller. Hand him the exact command.
+- **Merges, pushes and remote deletes are the maintainer's**, run by him via `!`; the auto-mode classifier refuses them from the controller. Hand him the exact command.
 - **The repo's toolchain is pinned** (`rust-toolchain.toml`, 1.99.0). The box's toolchain is whatever the pinned `rust` image ships. That is the stranger's, and it is never adjusted to match.
 - **The stranger never sees** this plan, the spec, the record directory, `.superpowers/`, the charpente checkout, the box log, or any file outside its run directory. Its run directory holds exactly `BRIEF.md`, `README.md` and `box`.
 - **Nothing is believed from a report.** Every bar item is read from the box log or reproduced by the controller.
@@ -625,7 +625,7 @@ When you're done, say what you did and what you saw.
 
 Run: `shasum -a 256 docs/experiments/2026-10-launch-run/BRIEF.md`, and record the hash.
 
-- [ ] **Step 2: `README.md` skeleton**: a title, one framing paragraph naming the spec, `BRIEF.md`'s sha256, the image digest from Task 4, and an empty attempts table with columns: attempt, phase, sha or version, README sha256, image, network, resume count, (a)–(f), master seed (pristine), master seed (red), failing seed replayed, (c), (d), verdict, Noah's sign-off.
+- [ ] **Step 2: `README.md` skeleton**: a title, one framing paragraph naming the spec, `BRIEF.md`'s sha256, the image digest from Task 4, and an empty attempts table with columns: attempt, phase, sha or version, README sha256, image, network, resume count, (a)–(f), master seed (pristine), master seed (red), failing seed replayed, (c), (d), verdict, the maintainer's sign-off.
 
 - [ ] **Step 3: Commit**
 
@@ -684,7 +684,7 @@ Write the agent's final message verbatim into `$A/report.md`. **Do not** remove 
 
 ---
 
-### Task 7: Adjudicate attempt N (controller), and the verdict to Noah
+### Task 7: Adjudicate attempt N (controller), and the verdict to the maintainer
 
 - [ ] **Step 1: Frame.** `git -C $REPO diff $SHA --stat -- crates Cargo.toml Cargo.lock README.md | wc -l` must be 0. The BRIEF and README hashes and the image digest are as recorded.
 
@@ -717,24 +717,24 @@ Then `bash $REC/tools/block.sh $A/replay/replay.stdout acked_post_implies_the_ec
 
 - [ ] **Step 5: (f) and testimony.** Read `report.md` and the transcript's narrative (`jq -r '(.message // .) | select(.role?=="assistant") | .content[]? | select(.type=="text") | .text' $A/agent.jsonl`). List every place the agent stalled, guessed, re-read or reached outside the README. Check every claim it makes about charpente against the code, and rule right, wrong, or right for the wrong reason, with a `file:line` each.
 
-- [ ] **Step 6: Verdict to Noah: STOP.** PASS or FAIL against (a)–(f), with the seeds, both `cmp` results, the seal ruling and the testimony's top items. Wait for his sign-off.
+- [ ] **Step 6: Verdict to the maintainer: STOP.** PASS or FAIL against (a)–(f), with the seeds, both `cmp` results, the seal ruling and the testimony's top items. Wait for his sign-off.
 
-- [ ] **Step 7: The attempt's record and ledger entry** (spec §8: a ledger entry per attempt). Commit `$A/` (gzip `agent.jsonl` if over 10 MB) together with a ledger entry: attempt, phase, sha or version, verdict, seeds, Noah's sign-off. Then `docker rm -f` both boxes. On a PASS, continue to Task 9 (rehearsal) or Task 11 (real run). On a FAIL, go to Task 8.
+- [ ] **Step 7: The attempt's record and ledger entry** (spec §8: a ledger entry per attempt). Commit `$A/` (gzip `agent.jsonl` if over 10 MB) together with a ledger entry: attempt, phase, sha or version, verdict, seeds, the maintainer's sign-off. Then `docker rm -f` both boxes. On a PASS, continue to Task 9 (rehearsal) or Task 11 (real run). On a FAIL, go to Task 8.
 
 ---
 
 ### Task 8: On a rehearsal FAIL only: fix and re-run (cap: three failed rehearsals)
 
 - [ ] **Step 1:** Name the first failing bar item and the platform or README defect behind it, in progress.md with its citation.
-- [ ] **Step 2:** Fix it on `main` as its own bounded change with a pin: a test, a compile-fail fixture, or a `doc_truth`-pinned block. If it is a code change, run the full three-command gate (`cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --no-fail-fast`), counted by `grep -c '^test result: ok'`. If the fix contradicts a DECISIONS.md entry, Noah signs off first.
+- [ ] **Step 2:** Fix it on `main` as its own bounded change with a pin: a test, a compile-fail fixture, or a `doc_truth`-pinned block. If it is a code change, run the full three-command gate (`cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --no-fail-fast`), counted by `grep -c '^test result: ok'`. If the fix contradicts a DECISIONS.md entry, the maintainer signs off first.
 - [ ] **Step 3:** Write a ledger entry naming the attempt that found it, and commit.
-- [ ] **Step 4:** Task 6 with N+1: fresh agent, fresh box, new sha, the same `BRIEF.md`. After a third failed rehearsal, stop and bring it to Noah.
+- [ ] **Step 4:** Task 6 with N+1: fresh agent, fresh box, new sha, the same `BRIEF.md`. After a third failed rehearsal, stop and bring it to the maintainer.
 
 ---
 
-### Task 9: The publish (Noah) and what the controller checks after it
+### Task 9: The publish (the maintainer) and what the controller checks after it
 
-- [ ] **Step 1: Hand Noah the commands.** Before them: the full gate green on HEAD and CI green on the pushed tip.
+- [ ] **Step 1: Hand the maintainer the commands.** Before them: the full gate green on HEAD and CI green on the pushed tip.
 
 ```
 ! scripts/publish.sh
@@ -751,7 +751,7 @@ cmp /tmp/pub-README.md $REG/README.md && echo "published README = rehearsed READ
 shasum -a 256 /tmp/pub-cli.crate; grep charpente-cli $REG/crates.sha256
 ```
 
-The README `cmp` must be identical; a difference is a finding. The `.crate` hashes are recorded, and a difference between them is explained, not assumed. Commit the publish's ledger entry (version, sha, the date Noah ran it, both README hashes).
+The README `cmp` must be identical; a difference is a finding. The `.crate` hashes are recorded, and a difference between them is explained, not assumed. Commit the publish's ledger entry (version, sha, the date the maintainer ran it, both README hashes).
 
 ---
 
@@ -763,9 +763,9 @@ Task 6, then Task 7, with these differences only:
 - `README.md` comes from the published crate: `cp /tmp/pub-README.md $RUN/README.md`.
 - The image: re-run Task 4 Step 1. If `rust:latest` has moved, use and record the new digest, because the stranger's compiler is today's.
 - `replay.sh` is called without its sixth argument, so the replay box installs from crates.io too.
-- On a FAIL: the fix lands on `main` per Task 8 Steps 1–3, Noah publishes the next patch version (`0.1.1`), Task 9 Step 2 runs against it, and the next attempt installs that. There is no attempt cap. Every verdict goes to Noah.
+- On a FAIL: the fix lands on `main` per Task 8 Steps 1–3, the maintainer publishes the next patch version (`0.1.1`), Task 9 Step 2 runs against it, and the next attempt installs that. There is no attempt cap. Every verdict goes to the maintainer.
 
-A PASS signed by Noah is M3 exit criterion (a).
+A PASS signed by the maintainer is M3 exit criterion (a).
 
 ---
 
@@ -782,11 +782,11 @@ A PASS signed by Noah is M3 exit criterion (a).
   - CLAUDE.md's "Current state" stops calling M3 active.
   - The ledger's final entry says the roadmap is complete and names what is after launch (PLAN's v1.x table). It also records that the passing real run's (a) step is the publish-path spec's §10.2 "post-publish run against the registry".
 - [ ] **Step 3: The full gate**, because `claims_census` reads README.md and `doc_inventory` reads CLAUDE.md. Run all three commands, `--no-fail-fast`, in the background, counted. Every `test result:` line must be `ok`.
-- [ ] **Step 4: Commit, and hand Noah the push**
+- [ ] **Step 4: Commit, and hand the maintainer the push**
 
 ```bash
 git add docs/experiments/2026-10-launch-run PLAN.md README.md CLAUDE.md docs/LEDGER.md
 git commit -m "launch run: PASS (attempt N against crates.io <version>, seeds <…>) — M3 exit criterion (a); M3 shipped"
 ```
 
-Then `! git push origin main` for Noah, and the CI result goes into the ledger as one line.
+Then `! git push origin main` for the maintainer, and the CI result goes into the ledger as one line.

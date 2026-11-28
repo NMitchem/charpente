@@ -71,7 +71,7 @@ unsound by construction under batching, which is why every contended invoicing
 point below was refused rather than published.
 
 **Since 2026-08-19 the derived form is not published either, and this paragraph
-describes the runs below rather than today's harness (T13, Noah ruling (b)).**
+describes the runs below rather than today's harness (T13, maintainer ruling (b)).**
 The gate now runs on a COUNTED sync rate and on nothing else, at unchanged
 strictness — a counted WAL sync rate above the counted WAL ceiling still
 refuses — and a derived rate is WITHDRAWN: `null` in the artifact,
@@ -345,9 +345,9 @@ fourteen trace fields, and "non-idle" as excluding the device-blocked fsync — 
 taken decides *does not fire* by 0.4–1.5 points; the block reading fires by 13.7,
 and the CPU-only reading fires by 28.3–37.1 once `wal_sync_io` leaves the
 comparison. The choice of reading, not the closeness of any measurement, is what
-settles this, and both alternatives are put to Noah in the draft rather than
+settles this, and both alternatives are put to the maintainer in the draft rather than
 settled here.
-`DECISIONS.md` §7 is untouched pending Noah's sign-off,
+`DECISIONS.md` §7 is untouched pending the maintainer's sign-off,
 per CLAUDE.md's reopen-don't-override rule; the draft re-reading is
 `.superpowers/sdd/2026-08-19-phase-attribution/trigger-a-rereading.md`. Nothing
 in the paragraphs above is withdrawn — the core layer really does sit at the
@@ -365,7 +365,7 @@ block level, the store path is 16.2–17.5% against the WAL path's 77.1–78.5%.
 does not fire under any of them. The 0.42× gap the section below set out to attribute has
 its owner: **charpente's call pattern into redb — one write transaction and one read
 transaction per record inside an already-amortized batch — not redb.** `DECISIONS.md` §7
-is still Noah's alone.
+is still the maintainer's alone.
 
 ## Numbers of record — group commit (2026-08-15)
 
@@ -514,7 +514,7 @@ two runs), because a batch of one is where the multiplier still holds. **No
 invoicing speedup is published here.** Its pre-group-commit 1-connection
 baseline row is separately withdrawn — last section.
 
-**What changed on 2026-08-19 (T13, Noah ruling (b)), and why this is not a
+**What changed on 2026-08-19 (T13, maintainer ruling (b)), and why this is not a
 relaxation.** Refusing an unsound number every single time is not a gate: a
 check that must fire teaches a reader to skip refusals, and `invalid: []` had
 become unreachable, so a genuine regression in this matrix would have looked
@@ -1401,7 +1401,7 @@ it concludes on the code path this change deletes. It is left readable as what w
 That reading landed on outcome 2 — present but not the largest — by 0.4–1.5 points at the
 field level, and recorded that two other readings of the criterion's own wording would have
 fired the trigger by 13.7 and 28.3–37.1 points. **It is the size of that disagreement, not
-the closeness of any measurement, that made the choice of reading Noah's.** On these numbers
+the closeness of any measurement, that made the choice of reading the maintainer's.** On these numbers
 the disagreement is gone:
 
 - **Field level, "non-idle" excluding only the window's dead edges.** `wal_sync_io` leads at
@@ -1431,7 +1431,7 @@ batched commit window, and the redb debug-assertions probe above (whose build pr
 unverifiable, as that section states) is untouched by this and still points at a lever nobody
 has priced properly. It does not measure redb in isolation, and it says nothing about a
 workload with larger rows, more secondary indexes, or a different record mix. `DECISIONS.md`
-§7 stays Noah's to edit; nothing here edits it.
+§7 stays the maintainer's to edit; nothing here edits it.
 
 ### What this measurement does not establish
 

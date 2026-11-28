@@ -26,7 +26,7 @@ engine, which was deferred for failing exactly this test, group commit has a ben
 identifying its target as the binding constraint. It is **not** satisfied on the platform:
 see §8.
 
-## Scope (Noah rulings, 2026-08-10)
+## Scope (maintainer rulings, 2026-08-10)
 
 1. **Overlay across the batch**, not eager apply. Apply stays strictly after sync, so every
    acked-durability oracle and the apply-before-sync meta-test remain valid unchanged.
@@ -146,7 +146,7 @@ Note the asymmetry that makes this acceptable: a 500 never promises rejection, o
 absence of confirmation. The reverse error — a 200 for something not durable — remains
 impossible, because the ack still follows the sync.
 
-**Amended 2026-08-12 (T6 review C-1 + I-4, Noah rulings).** Two rows above were wrong as
+**Amended 2026-08-12 (T6 review C-1 + I-4, maintainer rulings).** Two rows above were wrong as
 originally written, and both corrections are behaviour this spec must not claim it has.
 
 **(1) The last row's client column was too narrow, and the narrow reading shipped a dirty
@@ -255,7 +255,7 @@ forever, so this is handled explicitly rather than absorbed.
 
 This is a dedicated task and will not be a quick one.
 
-**Amended 2026-08-14 (Noah rulings 1, 2, 3 and 5, on the Task 9 pre-flight's census —
+**Amended 2026-08-14 (maintainer rulings 1, 2, 3 and 5, on the Task 9 pre-flight's census —
 `.superpowers/sdd/2026-08-10-group-commit/task-9-preflight.md`).** This section shipped
 requiring the revert-guard proof for "**every pinned seed**", with two outcomes: the pin
 reddens, or a replacement is hunted. Measured against the tree at `fceb21d`, that sentence

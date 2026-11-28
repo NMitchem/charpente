@@ -82,7 +82,7 @@ pub struct FaultConfig {
     /// CRC + the recovery-horizon rule) — the domain v0 can honestly
     /// defend; corruption of the table store's own bytes is beneath those
     /// fences and defeats redb's crash consistency independently of
-    /// anything this codebase does (Noah's ruling, 2026-07-07: redb + M1
+    /// anything this codebase does (the maintainer's ruling, 2026-07-07: redb + M1
     /// restore is the v0 answer, M2's own checksummed engine is the fix).
     /// `read_error` and `dir_entry_loss` stay global — they produce
     /// errors, never silent wrongness. Not swarm-sampled (constant
@@ -4328,7 +4328,7 @@ mod tests {
         // Even at probability 1.0, a write outside `corruption_scope`
         // (default "wal/") lands exactly where it was aimed — the axis
         // exists to prove the WAL fences, not to model store-file bitrot
-        // (Noah's ruling, 2026-07-07).
+        // (the maintainer's ruling, 2026-07-07).
         let sim = Sim::with_faults(
             0x0FF_0002,
             FaultConfig {
@@ -4463,7 +4463,7 @@ mod tests {
     #[test]
     fn bit_flip_never_picks_a_file_outside_the_corruption_scope() {
         // A durable out-of-scope file next to an empty scope: nothing to
-        // corrupt, even at probability 1.0 (Noah's ruling, 2026-07-07).
+        // corrupt, even at probability 1.0 (the maintainer's ruling, 2026-07-07).
         let sim = Sim::with_faults(
             0xB17_0003,
             FaultConfig {

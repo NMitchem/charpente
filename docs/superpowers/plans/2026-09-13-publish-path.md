@@ -1582,7 +1582,7 @@ Task 2's dry-run; the serde finding (GUIDE §1 vs §5) and its fix; every templa
 pair from Task 4's first compile; the byte-diff and subset oracles and the subset test's
 hand-watched RED; RED 1 and RED 2 from Step 1 with their seeds and the exact failure
 text; the `--mutants` result or refusal; the counted gate (86 / 0 / dry-run exit 0). End
-with what stays open: the real publish (`scripts/publish.sh --for-real`, Noah's hand),
+with what stays open: the real publish (`scripts/publish.sh --for-real`, the maintainer's hand),
 the post-publish run against the registry that spec §10 item 2 asks for, and the
 `Wire`-derive/serde question refused in spec §9.
 
@@ -1599,5 +1599,5 @@ Write the close-out to
 `/Users/noahmitchem/Documents/GitHub/charpente/.superpowers/sdd/2026-09-13-publish-path/progress.md`:
 the branch tip sha, the gate counts, the two seeds, and the three open items. **Do not
 merge, publish, or push** — merging `publish-path` into `main` and running
-`scripts/publish.sh --for-real` are Noah's calls. Removing the worktree and
+`scripts/publish.sh --for-real` are the maintainer's calls. Removing the worktree and
 `/tmp/charpente-publish-path-target` waits until after the merge.

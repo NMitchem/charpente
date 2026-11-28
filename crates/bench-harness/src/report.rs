@@ -10,7 +10,7 @@ pub struct Report {
     pub filesystem: String,
     pub cores: usize,
     pub sync_semantics: &'static str,
-    // T5 review, M-7 / Noah ruling #3: every number in the review, the
+    // T5 review, M-7 / maintainer ruling #3: every number in the review, the
     // implementer's report and the ledger came from an unoptimized dev
     // build (`cargo run`/`cargo test`, no `--release`) — this barely
     // matters for the fsync-bound write path and matters a great deal for
@@ -38,18 +38,18 @@ pub struct CoreReport {
     // 2026-08-10 group-commit interlude, T1 fix wave, I-4: the device-ratio
     // gate's NUMERATOR, published for the same reason
     // `device_ratio_denominator` below was added for the denominator (T5
-    // review C-1 / Noah ruling #1) — so `device_ratio` is reconstructable
+    // review C-1 / maintainer ruling #1) — so `device_ratio` is reconstructable
     // from the artifact instead of implicit. Today equals
     // `acked_writes_per_sec`/`log_records_per_sec` exactly (one transaction,
     // one fsync, no batching); a group-commit primary path is where the two
     // diverge.
     pub syncs_per_sec: f64,
     pub device_ratio: f64,
-    // T5 review, C-1 / Noah ruling #1: state in the artifact itself which
+    // T5 review, C-1 / maintainer ruling #1: state in the artifact itself which
     // device operand the ratio divides by, rather than leaving it implicit
     // in spec §5's prose.
     pub device_ratio_denominator: &'static str,
-    // T5 review, C-1 / Noah ruling #1: independent device-sync samples
+    // T5 review, C-1 / maintainer ruling #1: independent device-sync samples
     // bracketing the measured write window (before and after), so the
     // ratio's error bar is visible in the artifact instead of invisible —
     // a single sample per operand cannot distinguish a real >1x reading
@@ -120,7 +120,7 @@ pub struct CoreReport {
 pub struct KernelReport {
     pub acked_writes_per_sec: f64,
     pub log_records_per_sec: f64,
-    // T6 review, I-4 / Noah ruling: this layer reads neither --warmup nor
+    // T6 review, I-4 / maintainer ruling: this layer reads neither --warmup nor
     // --duration, so the artifact's methodology header describes a window it
     // never used. Publish the one it did measure.
     pub window_secs: f64,
@@ -198,7 +198,7 @@ pub struct SweepPoint {
     // device-ratio gate's ACTUAL subject. Published so the gate's own
     // numerator is reconstructable from the artifact rather than implicit,
     // mirroring the standing ruling that added `device_ratio_denominator` for
-    // the DENOMINATOR (T5 review C-1 / Noah ruling #1).
+    // the DENOMINATOR (T5 review C-1 / maintainer ruling #1).
     //
     // **2026-08-14: this may now be COUNTED, and the comment that used to say
     // "NOT a counted quantity — a client outside the process cannot see the
@@ -207,7 +207,7 @@ pub struct SweepPoint {
     // moment a target began reporting its own. bench-app now does, over
     // `/__syncs`.
     //
-    // **T13 (Noah ruling (b), 2026-08-19): `None` where the rate would have
+    // **T13 (maintainer ruling (b), 2026-08-19): `None` where the rate would have
     // been DERIVED, and the number is withdrawn rather than published.** The
     // derivation is `Target::syncs_per_request() * throughput`, which assumes
     // one fsync per commit — precisely what group commit removed. A quantity
@@ -229,7 +229,7 @@ pub struct SweepPoint {
     /// questions — this one says whether the harness COULD count, which stays
     /// true of a target even at a point where there is no number to show.
     pub syncs_counted: bool,
-    // T7 rev. 4 (Noah ruling, 2026-08-09), SUPERSEDED at the wire layer by
+    // T7 rev. 4 (maintainer ruling, 2026-08-09), SUPERSEDED at the wire layer by
     // the 2026-08-10 group-commit interlude's T1 fix wave (C-1): this field
     // is still published-but-not-gated-on — it stays the log-record-rate
     // derivation, which is a DIFFERENT quantity from the gate's numerator
@@ -240,7 +240,7 @@ pub struct SweepPoint {
     // the full reasoning and why it is not a regression to the false-alarm
     // behaviour rev. 4 fixed.
     pub device_ratio: f64,
-    // T7 rev. 3 (Noah ruling, 2026-08-09): each point brackets its own
+    // T7 rev. 3 (maintainer ruling, 2026-08-09): each point brackets its own
     // ceiling (before/after, child not running) and both ratios divide by the
     // max — published here, named exactly as CoreReport's equivalents, so the
     // ratio's error bar is visible in the artifact. Bracketing replaced a
@@ -330,7 +330,7 @@ fn esc(s: &str) -> String {
 
 /// NaN/Infinity are not JSON numbers (fix round 1, review I-1): a single non-finite
 /// field would otherwise make the entire artifact unparseable, silently, with
-/// `render_json` still returning `Ok`. Ruled (Noah, 2026-08-07): render the field as
+/// `render_json` still returning `Ok`. Ruled (the maintainer, 2026-08-07): render the field as
 /// `null` and name the reason in `invalid`, rather than refuse — a non-finite number
 /// usually co-occurs with an already-INVALID run, and refusing would destroy the very
 /// artifact carrying the explanation (spec §5).
@@ -930,7 +930,7 @@ pub fn render_human(r: &Report) -> String {
             // the sync half appears on counted points only — see the next
             // paragraph.
             //
-            // T13 (Noah ruling (b)): a point whose rate was WITHDRAWN prints
+            // T13 (maintainer ruling (b)): a point whose rate was WITHDRAWN prints
             // the withdrawal in place of both the number and its ratio, rather
             // than printing a number qualified by a word. "derived" as a tag
             // beside a figure still reads as a measurement to anyone skimming;
@@ -1133,7 +1133,7 @@ mod tests {
         );
     }
 
-    // T5 re-review, N-5 / Noah ruling #5: build_profile's release-mode value
+    // T5 re-review, N-5 / maintainer ruling #5: build_profile's release-mode value
     // now names the workspace's deliberate redb debug-assertions override
     // (bin/bench.rs's build_profile()) — pin that the renderer emits it
     // byte-exact, parens and comma included, through the ordinary `esc` path
@@ -1185,7 +1185,7 @@ mod tests {
         );
     }
 
-    // fix round 1 (review I-1, Noah-ruled 2026-08-07): a non-finite float must not
+    // fix round 1 (review I-1, maintainer-ruled 2026-08-07): a non-finite float must not
     // silently produce an unparseable artifact. It renders as JSON `null` and the
     // reason is named in `invalid`, in both renderers, without making render_json
     // refuse (CEILING_REFUSAL stays the only Err arm).
@@ -1228,7 +1228,7 @@ mod tests {
         assert!(json.contains("\"throughput_per_sec\":1200.00"));
     }
 
-    // T5 review, C-1 / Noah ruling #1: the two new bracket-sample fields
+    // T5 review, C-1 / maintainer ruling #1: the two new bracket-sample fields
     // must be scanned by the SAME central non-finite path as every other
     // float — do not hand-roll a separate check for them (Task 3's
     // standing note to T4-T8).

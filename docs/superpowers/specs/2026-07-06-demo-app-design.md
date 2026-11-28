@@ -1,6 +1,6 @@
 # M0 step 8 — the agent-built demo app: design
 
-Status: approved by Noah 2026-07-06 (all five protocol decisions his calls: guide-first,
+Status: approved by the maintainer 2026-07-06 (all five protocol decisions his calls: guide-first,
 invoicing, in-repo isolation, sonnet fresh-restart protocol, split-transaction bug demo).
 
 ## Goal

@@ -92,7 +92,7 @@ and the oracle is the product.
   a fresh interleaved baseline. Trigger (a) does not fire under any reading of "largest
   single non-idle phase": the field reading leads by 71-73 points, and the two readings
   that would previously have fired now decline. DECISIONS §7 is untouched and still
-  Noah's to sign off. What changed is that the ambiguity that made it a judgment call is
+  the maintainer's to sign off. What changed is that the ambiguity that made it a judgment call is
   gone, so the deferral stands (docs/LEDGER.md carries both the item and the numbers).
 - **Primary-side group commit**: the follow-up the harness above named and sized.
   *Shipped 2026-08-15.* One commit point per kernel loop iteration, down from one per
@@ -270,7 +270,7 @@ Sub-projects, in dependency order:
    red sim with a seed and replays it. That transcript is the launch post. The spec ran
    README's "Try it" in place of DEMO.md, with the stranger given the published README
    and one sentence. A rehearsal against the packaged crates passed first, then the real
-   attempt against crates.io passed, both signed by Noah.
+   attempt against crates.io passed, both signed by the maintainer.
 
 **Exit criteria:** (a) the launch run, recorded with its seeds; (b) the third docs-only
 build passes on the bar in sub-project 3; (c) every number in README.md and MANIFESTO.md
@@ -344,7 +344,7 @@ ordinary 0.x minors, and nothing waits for a 1.0 tag except the tag.
   2026-07-02. One outside agent claims a neighbor has gained a simulation runtime, which
   would flip a row, and README's positioning depends on the answer.
 
-**Stage 2: the baseline** (a few weeks of wall clock, mostly Noah's time). It gets its own
+**Stage 2: the baseline** (a few weeks of wall clock, mostly the maintainer's time). It gets its own
 experiment spec, with its predictions registered before the run, as the rehearsal's were
 (the judge's tag `prereg-rehearsal`). Its shape is fixed:
 
@@ -354,10 +354,10 @@ experiment spec, with its predictions registered before the run, as the rehearsa
 - about 20 increments applied one after another to one growing app: new features, policy
   changes, a provider discrepancy;
 - hidden checks in the judge repo, written outside the builders' sessions and reviewed by
-  Noah. The builders never see them, and the judge drives real binaries over the wire with
+  the maintainer. The builders never see them, and the judge drives real binaries over the wire with
   real faults, as in the rehearsal;
 - measured per increment: escaped violations (a hidden check fails), whether the builder's
-  own checks would have caught each escape, wall time and compute cost, and Noah's
+  own checks would have caught each escape, wall time and compute cost, and the maintainer's
   minutes, including the time spent writing hidden checks;
 - how many builds each arm gets, stated in the experiment spec with how it reads a gap
   between single builds, since the rehearsal's tie was one build per arm.
@@ -434,7 +434,7 @@ experiment.
    appointment slots), both arms, about 50 increments, hidden checks, and, partway through,
    a policy change, a provider discrepancy and a charpente upgrade with work pending. Its
    record is published whatever it shows. 1.0 requires charpente to meet the predictions
-   registered before the run (Noah, 2026-11-26). If it misses, the record is published,
+   registered before the run (the maintainer, 2026-11-26). If it misses, the record is published,
    the work fixes what the record found, and the experiment runs once more. If the rerun
    misses too, the work stops and the goal reopens (DECISIONS §16). 1.0 does not ship on a
    miss, and the experiment does not run a third time.
@@ -468,7 +468,7 @@ Outbound effects shipped on 2026-10-14 (spec
 [docs/superpowers/specs/2026-10-13-outbound-effects-design.md](docs/superpowers/specs/2026-10-13-outbound-effects-design.md),
 plan [docs/superpowers/plans/2026-10-13-outbound-effects.md](docs/superpowers/plans/2026-10-13-outbound-effects.md);
 DECISIONS §14). Its exit criterion 5 (spec §16), the docs-only build, was met on attempt 1,
-signed by Noah 2026-10-14 (record
+signed by the maintainer 2026-10-14 (record
 [docs/experiments/2026-10-outbound/](docs/experiments/2026-10-outbound/);
 [docs/LEDGER.md](docs/LEDGER.md), 2026-10-14, "the outbound docs-only build"). What it
 refused or left unproven became the seven outbound rows that follow the tenancy rows.
@@ -494,7 +494,7 @@ docs-only or stranger build had reported and gave each one a disposition (spec �
 of the ten is a finding still open that no row covered, with the trigger the census wrote.
 None of the fifteen was weighed as the seven that open the table were. A row whose trigger
 the record already meets says so in its trigger cell, with the evidence. That makes it
-eligible, not scheduled: a release names it, as 0.5.0 names the Dead row. Noah decides
+eligible, not scheduled: a release names it, as 0.5.0 names the Dead row. The maintainer decides
 whether a row with a met trigger is scheduled, at the next milestone's planning. The two
 rows after the census's ten came from 0.4.0's docs-only build (2026-11-01, review I4 and
 its fixes' report). That build is also testimony in the Dead, transaction time and
@@ -521,7 +521,7 @@ pulled into 1.0 by its baseline (stage 2). The last two rows come from the road-
 | **Read-only Postgres-wire endpoint** | First BI ask. Compatible with DECISIONS §4, and never the primary interface. |
 | **Own LSM storage engine** | DECISIONS §7's triggers, unchanged. Trigger (c), post-launch adoption, is after M3 by definition, which is why the engine cannot gate it. |
 | **Design C timeline epoch** (DECISIONS §6's sharpening step short of consensus) | The first loss-window finding that the bounded, named window does not cover. |
-| **Bare-metal Linux BENCH run** (owed since 2026-08-15) | A Linux box Noah runs docs/BENCH.md's protocol on. It resizes README's one-primary limit, which since 2026-11-20 points at docs/BENCH.md's laptop figures and says they are all that has been measured. |
+| **Bare-metal Linux BENCH run** (owed since 2026-08-15) | A Linux box the maintainer runs docs/BENCH.md's protocol on. It resizes README's one-primary limit, which since 2026-11-20 points at docs/BENCH.md's laptop figures and says they are all that has been measured. |
 | **Versioned migrations for event and job payloads** (payload-shapes spec §8, approach B) | The first app that needs exact resume, or a Pending job, to survive a shape change it cannot express as a new type. |
 | **A deep fingerprint**: every `Codec` type carries its own shape constant, so a new variant on a nested enum changes the fingerprint of every table and payload that holds it | The first nested-type change that misdecodes in a real app or a docs-only build. Or stage 2 promotes it. |
 | **A derive for an enum's `Codec`** (0.4.0 spec §2). Today GUIDE §2 teaches a hand-written tag table, where a misnumbered tag compiles | The first misnumbered tag found in a docs-only build or a review. A derive that numbers tags by declaration order makes reordering variants a silent format change, which is the deep fingerprint's problem (the row above), so the two are weighed together. |
@@ -569,8 +569,8 @@ pulled into 1.0 by its baseline (stage 2). The last two rows come from the road-
 | **`charpente test --mutants` applies the relative-path dev-dependency rewrite in its own scratch copy instead of refusing** (the outside agents' 0.4.0 retest, agent A). cargo-mutants 27.1.0 rewrites relative paths only in `[dependencies]`, `[replace]` and `[patch]`, so a relative dev-, build- or target-dependency path outside the workspace root fails the copied baseline. Since 0.4.0 the verb refuses that layout before the install check, naming the manifest, the table, the dependency and the fix (an absolute path, or `[patch.crates-io]`). Agent A found that it names the fix but leaves applying it to the app | An adopter's own layout hits the refusal. An eval checkout that path-depends on a local charpente does not count, however many of its builds hand-edit a manifest to run the verb: with registry dependencies the verb runs as-is (agent A's 0.7.0 follow-up, 2026-11-28, on its pharmacy-pickup build: no refusal, 26 caught and 7 missed). |
 | **A hand driver's settle check judged at the kernel's held wall** (0.5.0's reviews) | The first hand-driven app whose tail opens over a store recorded ahead of its clock. A hand driver passes the clock's wall as `at`, which leaves a window of at most 60 s in which a lost attempt-0 row passes the settle check. `Drive` judges "due" at the kernel's held wall, so only a hand driver is open. |
 | **A bound on steps per virtual instant** (0.5.0's reviews) | The first app or sim run seen spinning at one instant. A zero-backoff job under an outage whose `on_dead` re-enqueues at once never lets virtual time advance. It is the class of a job that re-enqueues itself immediately, which predates 0.5.0. |
-| **A `#[route]` that answers a status other than 200** (the launch demo's rehearsal, review F1). `#[route]`'s glue answers 200 on `Ok` (GUIDE §5), and `ApiError` maps to 400, 401, 404 and 500 only. The task's brief asks for a 201 on a create and a 409 on a conflicting key or transition, so the charpente arm hand-built all seven routes as `Route` structs GUIDE never documents, each parsing its own body: `describe` reports a `Null` response for every one, and the typed surface, the oracle for the HTTP layer, is gone | **In 1.0, stage 1.** The first adopter whose API needs it. Until 2026-11-20 this read "fix red-first before the launch demo's public attempt" (ruling R43), because the rehearsal's brief asks for a 201 and a 409; the launch tape (spec 2026-11-20) replaced that attempt as the launch's lead (Noah, 2026-11-20). A declared success status and a typed conflict on `#[route]` are public API and get their own spec. |
-| **A `#[route]` that reads a request header** (the launch demo's rehearsal, review F2). A `Request` carries its headers, but neither a `#[route]` handler nor a hand-built `Glue` can reach them. The brief mandates an `Idempotency-Key` header, so the charpente arm ran a second hyper server in front of the kernel (`edge.rs`, 179 lines, the fence lifted for the module) that lifts the header into the body. It sits in the binary crate, outside every sim oracle, and its `SystemTime::now()` was the second clock behind review F3 | The first adopter whose API needs it. Until 2026-11-20 this read "fix red-first before the launch demo's public attempt" (ruling R43), because the rehearsal's brief sends its key as a header; the launch tape (spec 2026-11-20) replaced that attempt as the launch's lead (Noah, 2026-11-20). Since 0.7.0 the platform reads a write's `Idempotency-Key` itself, and `intent = header("…")` lets a webhook route name its sender's id header, so neither the tape's `Idempotency-Key` version of the double charge nor the id of a webhook that sends it in a header waits on this row; a handler that reads any other header still does. So does a verified Stripe webhook: Stripe signs in `Stripe-Signature` and puts its event id in the body (its docs, checked 2026-11-27), and stage 2's billing brief is likely to need one. One shape is a declared header argument typed like a path param, listed by the `describe` contract and drawn by the sim. Or stage 2 promotes it. |
+| **A `#[route]` that answers a status other than 200** (the launch demo's rehearsal, review F1). `#[route]`'s glue answers 200 on `Ok` (GUIDE §5), and `ApiError` maps to 400, 401, 404 and 500 only. The task's brief asks for a 201 on a create and a 409 on a conflicting key or transition, so the charpente arm hand-built all seven routes as `Route` structs GUIDE never documents, each parsing its own body: `describe` reports a `Null` response for every one, and the typed surface, the oracle for the HTTP layer, is gone | **In 1.0, stage 1.** The first adopter whose API needs it. Until 2026-11-20 this read "fix red-first before the launch demo's public attempt" (ruling R43), because the rehearsal's brief asks for a 201 and a 409; the launch tape (spec 2026-11-20) replaced that attempt as the launch's lead (the maintainer, 2026-11-20). A declared success status and a typed conflict on `#[route]` are public API and get their own spec. |
+| **A `#[route]` that reads a request header** (the launch demo's rehearsal, review F2). A `Request` carries its headers, but neither a `#[route]` handler nor a hand-built `Glue` can reach them. The brief mandates an `Idempotency-Key` header, so the charpente arm ran a second hyper server in front of the kernel (`edge.rs`, 179 lines, the fence lifted for the module) that lifts the header into the body. It sits in the binary crate, outside every sim oracle, and its `SystemTime::now()` was the second clock behind review F3 | The first adopter whose API needs it. Until 2026-11-20 this read "fix red-first before the launch demo's public attempt" (ruling R43), because the rehearsal's brief sends its key as a header; the launch tape (spec 2026-11-20) replaced that attempt as the launch's lead (the maintainer, 2026-11-20). Since 0.7.0 the platform reads a write's `Idempotency-Key` itself, and `intent = header("…")` lets a webhook route name its sender's id header, so neither the tape's `Idempotency-Key` version of the double charge nor the id of a webhook that sends it in a header waits on this row; a handler that reads any other header still does. So does a verified Stripe webhook: Stripe signs in `Stripe-Signature` and puts its event id in the body (its docs, checked 2026-11-27), and stage 2's billing brief is likely to need one. One shape is a declared header argument typed like a path param, listed by the `describe` contract and drawn by the sim. Or stage 2 promotes it. |
 | **`charpente test --mutants` derives its `--timeout` from the `--file`'s package as well as the test set** (0.5.0's mutation run, its instrument finding; ruling R-22). cargo-mutants 27.1.0 bounds its unmutated baseline by the `--timeout` a pass gives it and runs that baseline over the mutated file's own package, while the verb derives the timeout as 5x its timed `cargo test` over the test set. On `kernel/mod.rs` under `--test-package charpente-sim` that was 69 s against a 101 s `charpente` baseline, which read Timeout. Since 0.5.0 the refusal names the timeout and the fix (a larger `--timeout`, or a test set that includes the file's package); the verb does not yet time the file's package and derive from the larger | The first cross-package run that pays a baseline timeout. The scaffold's advertised run (one package, the file's) derives no timeout, so it cannot meet it. |
 | **An outage a sim can place** (0.5.0's docs-only build, finding 10): the outage opens at a drawn k-th outbound call to its host, k drawn, instead of at a drawn instant in the first 2 s, so every app with a host composes "a call landed, then the host went away" at its own time scale, in the tail and in whole-day obligations too. The alternative is a start drawn over the run's span. It stays drawn: an app-settable window is refused, because a drawn fault the app cannot steer is what keeps the oracle honest, and a window the app sets is one it can choose to avoid. Today `charpente test --sim` draws the start uniform in the first 2 s of virtual time and the length at most 4 h (GUIDE §8), so work due after 2 s + 4 h never meets an outage, and a call lands before the window opens only when it is made in the run's first two seconds | **In 1.0, stage 3.** **Trigger met** (the 0.5.0 docs-only build, 2026-11-19): renewly's planted per-job-key double charge was met in 1 of 1953 tested runs, and its builder added a product field (`startedSecsAgo`, a subscription imported part-way through its period) to reach the window. It needs a spec, because it moves every outage-drawing recorded batch. It is the next oracle-density item. |
 | **Refuse a GET handler that writes** (the retry-safe-writes spec, §2). A write route's copy is answered once from the intents record, but a GET route never reads an `Idempotency-Key`, so a GET handler that writes runs again on every copy, and GUIDE §5 says so. One shape: `stage_or_subscribe` refuses a GET whose transaction has effects, by name, and drops them, with the same `Tx::has_effects` the record asks. It is a breaking change for any app whose GET writes, so it waits for evidence that one does | The first adopter, build or sim run found writing from a GET handler, or a write a re-sent GET applied twice. |
@@ -607,5 +607,5 @@ optional-determinism escape hatches or feature flags on guarantees.
 Crate `charpente`: verified available on crates.io 2026-07-01 (along with the rejected
 alternates; `socle`, `massif`, `menhir`, `chassis`, `armature` are taken). Reserve the
 crate name early with an empty publish. Publishable at 0.1.0 since the 2026-09-13
-publish-path sub-project. The real publish is Noah's, recorded in the ledger when it
+publish-path sub-project. The real publish is the maintainer's, recorded in the ledger when it
 happens.

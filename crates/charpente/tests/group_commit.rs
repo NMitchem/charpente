@@ -738,7 +738,7 @@ fn no_response_is_sent_before_the_group_syncs() {
     );
 }
 
-/// Group-commit T6 review C-1 (Critical, Noah ruling 2026-08-12): a read
+/// Group-commit T6 review C-1 (Critical, maintainer ruling 2026-08-12): a read
 /// batched behind a write whose commit fails must NOT be acked with that
 /// write's data.
 ///

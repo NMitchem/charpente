@@ -22,7 +22,7 @@
 
 ## Global Constraints
 
-- **Repo.** A new repository at `~/Documents/GitHub/judge`. **`judge` is a working name until Noah picks one** (spec §10), so keep the name in `Cargo.toml` `name`, the binary name and README only, so a rename stays a find-and-replace. Creating the GitHub remote and pushing are Noah's steps.
+- **Repo.** A new repository at `~/Documents/GitHub/judge`. **`judge` is a working name until the maintainer picks one** (spec §10), so keep the name in `Cargo.toml` `name`, the binary name and README only, so a rename stays a find-and-replace. Creating the GitHub remote and pushing are the maintainer's steps.
 - **No dependency on the charpente workspace.** Code may be copied from it; when copying, note the source path in a comment. The judge does not run or link charpente.
 - **License** `MIT OR Apache-2.0` (two license files), as charpente's. Any contact address is `noah@noahmitchem.com`. No employer, past or present, is named or alluded to anywhere.
 - **Fault classes, fixed before the rehearsal:**
@@ -290,7 +290,7 @@ judge/
 - **`EffectNotOwed`:**
   - Any effect for an `owed == No` obligation.
   - Any effect whose `(org_id, booking_id)` names no booking in `final_state`.
-  - This widens the spec's "effect after cancel" with the ghost email (an effect for a booking that never committed), the dual-write symptom README's guarantee 2 names. It is flagged for Noah.
+  - This widens the spec's "effect after cancel" with the ghost email (an effect for a booking that never committed), the dual-write symptom README's guarantee 2 names. It is flagged for the maintainer.
 - **`DuplicateEffect`:** a `(org_id, booking_id, template)` whose effects carry more than one distinct `idem_key`. One violation, with `effect_keys` listing them.
 - **`CrossTenant`:**
   - Any event with `auth == OtherOrg` answered 2xx.

@@ -1,6 +1,6 @@
 # M1 sub-project 1 — WAL segment management: design
 
-Status: approved by Noah 2026-07-07 (M1 decomposition + both guarantee calls — automatic
+Status: approved by the maintainer 2026-07-07 (M1 decomposition + both guarantee calls — automatic
 checkpoint-anchored GC, and GC-on-by-default with a hard restore-naming error — his).
 
 ## M1 decomposition (context)
@@ -55,7 +55,7 @@ metadata file.
 shaped callback). GC never deletes a segment containing seqs ≥ the pin. Sub-project 2
 wires the log shipper into it; this sub-project ships it exercised only by tests.
 
-**The rebuild rule (Noah's call).** `Db::open` with an unopenable store (torn
+**The rebuild rule (the maintainer's call).** `Db::open` with an unopenable store (torn
 creation, redb open-assert state) today discards and rebuilds by replaying from
 seq 0. With GC: if the store cannot open AND `base_seq > 0`, `Db::open` fails with a
 contract-grade error naming the state (store unrecoverable, log compacted to
@@ -127,7 +127,7 @@ the horizon must fail; misdirected writes: a store layer that never re-reads wha
 wrote must fail; latent reads: a recovery that treats read errors as clean EOF must
 fail).
 
-**Ruling (Noah, 2026-07-07): the durable-corruption axes are scoped to WAL files.**
+**Ruling (the maintainer, 2026-07-07): the durable-corruption axes are scoped to WAL files.**
 T5's landing found that `bit_flip`/`misdirected_write` reaching the table store's own
 file defeats redb's crash consistency independently of anything this codebase does
 (internal redb panics, or a silent fallback to an older still-consistent root that
@@ -139,7 +139,7 @@ restore-from-replica is the v0 answer; M2's own storage engine owns page checksu
 `read_error` and `dir_entry_loss` stay global — they produce errors, never silent
 wrongness.
 
-**Fix-wave finding (same date, evidence from the scoped re-run; signed off by Noah
+**Fix-wave finding (same date, evidence from the scoped re-run; signed off by the maintainer
 2026-07-07 — the recorded truth, the checker mechanism, and the invoicing test edit
 all approved): the horizon fence only defends checkpointed data.** With the axes scoped to `wal/`, a second, distinct
 silent-loss mode remained: corruption of an acked frame ABOVE the store's checkpoint

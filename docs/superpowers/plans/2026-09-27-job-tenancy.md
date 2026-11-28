@@ -21,7 +21,7 @@
 - trybuild compile-fail pins; `guide-examples`' doc gates (`doc_truth`, `describe_contract`, the compiled GUIDE blocks).
 - `cargo-mutants` 27.1.0 through `scripts/mutants.sh`.
 
-**Spec:** `docs/superpowers/specs/2026-09-27-job-tenancy-design.md` (commit `94c64b6`, approved by Noah on 2026-09-27, including §14's DECISIONS §12 prose correction). Read it first; the plan argues from it. Where this plan differs, the difference is listed under "Spec amendments" below, and Task 1 writes those into the spec.
+**Spec:** `docs/superpowers/specs/2026-09-27-job-tenancy-design.md` (commit `94c64b6`, approved by the maintainer on 2026-09-27, including §14's DECISIONS §12 prose correction). Read it first; the plan argues from it. Where this plan differs, the difference is listed under "Spec amendments" below, and Task 1 writes those into the spec.
 
 **Base:** `main` at `d363baf`, which contains the 2026-09-27 pre-publish follow-ups (spec §1 "Sequencing").
 
@@ -517,7 +517,7 @@ In the prose after the block, change "`max`/`backoff` written twice" to "`global
 
 Append this plan's "Spec amendments" section to `docs/superpowers/specs/2026-09-27-job-tenancy-design.md`, verbatim, under a new `## Amendments (implementation plan)` heading. Also change its **Status** line to:
 
-> approach D approved in chat (Noah, 2026-09-27); the written spec, §14 included, approved 2026-09-27; spec of record for the plan `docs/superpowers/plans/2026-09-27-job-tenancy.md`.
+> approach D approved in chat (the maintainer, 2026-09-27); the written spec, §14 included, approved 2026-09-27; spec of record for the plan `docs/superpowers/plans/2026-09-27-job-tenancy.md`.
 
 - [ ] **Step 8: Gate and commit**
 
@@ -6907,7 +6907,7 @@ Expected: the two counts are equal and both 87, and 0 FAILED. A `grep -c` that f
 - the statuspage's rebuilt error list, pass by pass;
 - the gate counted (`87 of 87`).
 
-Update memory `charpente-m1-progress.md`: C-2 is fixed, so both of the 0.1.0 publish's platform blockers are closed. Pushing and publishing are Noah's calls.
+Update memory `charpente-m1-progress.md`: C-2 is fixed, so both of the 0.1.0 publish's platform blockers are closed. Pushing and publishing are the maintainer's calls.
 
 - [ ] **Step 7: Commit**
 
@@ -6919,5 +6919,5 @@ git commit -m "ledger(job-tenancy): C-2 fixed — mutants clean over every new f
 
 If Step 1 added killer tests, they were committed with their own messages before this one. `git status --short` must show only the three files above.
 
-Do not push. Pushing and publishing are Noah's calls.
+Do not push. Pushing and publishing are the maintainer's calls.
 

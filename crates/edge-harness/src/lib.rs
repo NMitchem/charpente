@@ -51,7 +51,7 @@
 //! fails when `patches/wrong-ack-before-commit.patch` stops applying — is
 //! NOT ignored: those cost microseconds and guard the code every scenario
 //! above them depends on, so a regression there must fail the ordinary sweep
-//! rather than wait for someone to run the matrix by hand (Noah's ruling,
+//! rather than wait for someone to run the matrix by hand (the maintainer's ruling,
 //! 2026-07-25, narrowing plan ruling 4's blanket wording). `cargo test -p
 //! edge-harness` prints the current split; this doc deliberately states the
 //! criterion rather than a count, which every later task invalidates.

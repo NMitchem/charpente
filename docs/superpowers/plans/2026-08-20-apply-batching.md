@@ -22,7 +22,7 @@
 - **Verification bar:** for core changes the bar is "sim suite green over N fresh seeds," not "unit tests pass." State N in the commit message.
 - **Commits:** directly to `main`, **no `Co-Authored-By` trailers**.
 - **Only `docs/BENCH.md` may carry quotable performance numbers.** A figure anywhere else is an observation, not provenance.
-- **`DECISIONS.md` is edited by Noah only.** Never by an implementer.
+- **`DECISIONS.md` is edited by the maintainer only.** Never by an implementer.
 - **zsh, not bash:** `PIPESTATUS` is empty in every case. Use `${pipestatus[1]}` or `set -o pipefail`. Pipe cargo through `tee`, never `tail` (`tail` eats the aggregate counts).
 - **Never share `CARGO_TARGET_DIR` across worktrees.** Revert proofs run in an isolated worktree with its own target dir.
 - **Full check, the same three commands as CI:** `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`.
@@ -1000,7 +1000,7 @@ Record each outcome in `seed-gate.md`: seed, the fix deleted, RED or GREEN with 
 
 If a pin stays green with its fix deleted, hunt a replacement seed that reddens for that reason on the new code, following the `0xe653f43924f17fe8` precedent: keep both lines, comment why, and add the replacement to `ci.yml`.
 
-**If a replacement cannot be found: STOP.** Spec §4 makes an unrecoverable pin a merge blocker, retired only by Noah's explicit sign-off — never absorbed silently. Report the vacuum, what was tried, and hand it back.
+**If a replacement cannot be found: STOP.** Spec §4 makes an unrecoverable pin a merge blocker, retired only by the maintainer's explicit sign-off — never absorbed silently. Report the vacuum, what was tried, and hand it back.
 
 - [ ] **Step 4: Clean up the worktree**
 
@@ -1042,7 +1042,7 @@ This change **moves published numbers**, which was forbidden during phase attrib
 
 Add a header to `.superpowers/sdd/2026-08-19-phase-attribution/trigger-a-rereading.md` pointing at this plan and the new BENCH numbers: it concludes on a code path this change deletes. **Superseded with a pointer, not amended** — the original reading stays readable as what was true then.
 
-Do not edit `DECISIONS.md`. Report to Noah that a fresh trigger-(a) reading is available and that on the new numbers redb's share is negligible under either reading of "non-idle", which dissolves the ambiguity that made it his call.
+Do not edit `DECISIONS.md`. Report to the maintainer that a fresh trigger-(a) reading is available and that on the new numbers redb's share is negligible under either reading of "non-idle", which dissolves the ambiguity that made it his call.
 
 - [ ] **Step 5: Commit**
 
@@ -1060,7 +1060,7 @@ under 5% of the kernel window, device_ratio above 0.7, n >= 3.
 
 The trigger-(a) re-reading is marked superseded with a pointer rather than
 amended — it concludes on a code path this change deletes, and it should stay
-readable as what was true then. DECISIONS.md untouched: Noah's to edit.
+readable as what was true then. DECISIONS.md untouched: the maintainer's to edit.
 EOF
 ```
 

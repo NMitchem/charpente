@@ -12,7 +12,7 @@ rows, a job that writes scoped rows, a durable schema change — and says nothin
 to get there. `attempt-1/FINDINGS.md` is the agent's own friction ledger, written as it
 went; `attempt-1/review.md` is a blind review written without it.
 
-**Verdict: PASS on attempt 1, signed by Noah 2026-09-24 — "PASS, fix before publish".**
+**Verdict: PASS on attempt 1, signed by the maintainer 2026-09-24 — "PASS, fix before publish".**
 Spec §2(b) is read by its letter: both reviewed Criticals are agent bugs that no platform
 claim says it would refuse. Before the 0.1.0 publish, two platform findings this build
 surfaced are fixed: (1) `#[event]` payload evolution is unguarded, a delivery-time decode
@@ -37,7 +37,7 @@ attempt 2.
 | App gates | **PASS.** `cargo clippy --all-targets -- -D warnings` EXIT 0; `cargo test` EXIT 0, 4 `test result: ok`, 0 FAILED; `charpente check-client` EXIT 0; `version = 2` is its own commit, `dd1993a`, after v1's `10c42af` |
 | §2(b) Criticals | 2 (review: 2 Critical, 5 Important, 6 Minor); both ruled "no claim", agent bugs — below |
 | Verdict | **PASS** |
-| Noah's sign-off | 2026-09-24, "PASS, fix before publish" |
+| The maintainer's sign-off | 2026-09-24, "PASS, fix before publish" |
 | App repository | final commit `6037704`, 18 commits, outside charpente (`statuspage-run/statuspage/`); bundle `statuspage-attempt-1.bundle` beside the run directory, full history, head `6037704` |
 
 ## The two Criticals, and why the verdict is PASS
@@ -73,7 +73,7 @@ every reboot while the row is retained. The kernel's error is
   arm beside it names `Ev::NAME`), which breaks hard rule 5. The spirit of README
   guarantee 1 — "a schema change … is a compile error, not a 3am page" — is violated; the
   letter §2(b) binds is not. Read by its spirit, this Critical would have been a platform
-  finding and attempt 1 a FAIL. Noah chose the letter, and made the platform half a
+  finding and attempt 1 a FAIL. The maintainer chose the letter, and made the platform half a
   precondition of the 0.1.0 publish instead.
 
 **C-2. The isolation property is blind to most operator writes.**
@@ -314,7 +314,7 @@ Every claim, in FINDINGS order. `L` is a line of `attempt-1/FINDINGS.md`; `G:` i
 ## Platform findings
 
 No platform fix was taken between attempts: attempt 1 passed, so the fail loop (spec §7)
-never ran. The findings are testimony, ranked by what they cost an adopter. Noah's
+never ran. The findings are testimony, ranked by what they cost an adopter. The maintainer's
 sign-off makes the first two a precondition of the 0.1.0 publish; their commits will be
 ledgered when they land.
 

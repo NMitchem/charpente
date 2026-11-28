@@ -2,7 +2,7 @@
 
 ## Context
 
-Noah wants a long unattended window in which subagents implement, review and verify
+The maintainer wants a long unattended window in which subagents implement, review and verify
 charpente work with no human in the loop, designed once up front and then left to run.
 This document is that design. It is a *process* spec, not a subsystem spec — the
 precedent for one living here is `2026-08-14-agent-skills-design.md`.
@@ -17,7 +17,7 @@ The starting state: main is clean and 9 commits ahead of `origin/main`; one work
 (the main dir); nothing in `.superpowers/sdd/` mid-flight except the stalled
 agent-skills sub-project, which §2 removes from scope.
 
-## §1 Rulings (Noah, 2026-09-09)
+## §1 Rulings (the maintainer, 2026-09-09)
 
 1. **Harness-first was proposed and then withdrawn.** The original plan opened by
    building `.claude/agents/` personas and a dispatch skill. That was withdrawn on
@@ -26,7 +26,7 @@ agent-skills sub-project, which §2 removes from scope.
    written, and that personas ship only after beating a `general-purpose` control at the
    same model with the same preloaded skills.
 2. **Work splits by trust boundary.** Decided doc changes commit to main. Code changes
-   happen in an isolated worktree on a branch, reviewed by Noah on return.
+   happen in an isolated worktree on a branch, reviewed by the maintainer on return.
 3. **Blocked work proceeds under a logged assumption**, recorded with its reasoning and
    what would falsify it. The single exception: anything contradicting DECISIONS.md stops
    that task dead, per CLAUDE.md's workflow rule.
@@ -34,7 +34,7 @@ agent-skills sub-project, which §2 removes from scope.
    phase where tasks are genuinely independent, with a controller-verified commit at every
    phase boundary.
 5. **The agent-skills sub-project is out of scope except for its mechanical half.** T3's
-   baseline *collection* runs unattended; T3's *scoring* waits for Noah.
+   baseline *collection* runs unattended; T3's *scoring* waits for the maintainer.
 
 ## §2 Why the agent-skills sub-project is out of scope
 
@@ -68,7 +68,7 @@ Ordering is forced by real dependencies and by machine contention, not by prefer
 
 ### Phase 0 — Land the dylib decision (controller, main, ~30 min)
 
-Noah ruled on 2026-09-09 to **drop** the prebuilt-platform-dylib item rather than re-scope
+The maintainer ruled on 2026-09-09 to **drop** the prebuilt-platform-dylib item rather than re-scope
 it. The evidence: its stated mechanism ("app iteration recompiles app code only") is
 already delivered by cargo — 9 of 9 incremental observations printed exactly one
 `Compiling` line and every one was `invoicing` — and its residual headroom is the
@@ -110,8 +110,8 @@ than reading the implementer's report.
   `scan_raw_shape_error`. It wants its own failing test rather than being folded in behind
   the other's green.
 
-Neither branch is pushed; GHA minutes are limited and Noah reviews both on return. The
-branches are left unmerged — merging them is Noah's call, and a merge inside an unattended
+Neither branch is pushed; GHA minutes are limited and the maintainer reviews both on return. The
+branches are left unmerged — merging them is the maintainer's call, and a merge inside an unattended
 run would put unreviewed code on main.
 
 ### Phase 2 — T3 adversarial-review baseline collection (mechanical only)
@@ -137,7 +137,7 @@ exit code — the raw tool exits 0 when a filter matches nothing, and a failed b
 leaves every counter reading zero.
 
 Findings are appended to a file as they are found, so whatever the window allows is useful
-and the phase can be cut off the moment Noah returns. Fixes are **not** applied here;
+and the phase can be cut off the moment the maintainer returns. Fixes are **not** applied here;
 a MISSED finding is a report, because fixing a one-sided property is design work.
 
 ## §4 The phase-boundary gate

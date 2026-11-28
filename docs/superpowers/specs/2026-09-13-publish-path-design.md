@@ -1,6 +1,6 @@
 # Publish path and `charpente new` — design
 
-**Date:** 2026-09-13. **Status:** approved in chat (Noah), spec committed for the plan.
+**Date:** 2026-09-13. **Status:** approved in chat (the maintainer), spec committed for the plan.
 **Predecessor:** the same day's roadmap ruling (`c840b41`; docs/LEDGER.md "complete
 defined"), which closed M2 and defined M3 — Launch. This is M3's first sub-project, and
 the one every later one stands on: sub-project 3's third docs-only build and sub-project
@@ -25,7 +25,7 @@ different things. Corrected in place below; this paragraph is the record of why.
 
 M3's goal is that a stranger reproduces the wager in one sitting. Today they cannot start:
 the six crates sit at `0.0.0` behind name reservations (five reserved 2026-07-01, confirmed
-by Noah 2026-09-13; `charpente-tsgen` is not reserved and is `publish = false`), GUIDE §1's
+by the maintainer 2026-09-13; `charpente-tsgen` is not reserved and is `publish = false`), GUIDE §1's
 `charpente = "0.0.0"` dependency line resolves to a reservation stub, and there is no
 scaffold — the shortest path to a first app is copying `crates/sim-fixture` and hand-editing
 its workspace-shaped `Cargo.toml`.
@@ -45,7 +45,7 @@ compiles in `crates/guide-examples` only because that crate depends on `serde` d
 `::serde::` paths and needs the crate in the extern prelude. A one-dependency app cannot
 write the §5 idiom.
 
-## §1 Decisions already made (Noah, 2026-09-13)
+## §1 Decisions already made (the maintainer, 2026-09-13)
 
 1. **Launch path is crates.io plus a scaffold**, not clone-and-go. Agents `cargo add` things.
 2. **The scaffold is the thesis demo**: table, route, job, event, `launch` main, honest sim

@@ -10,7 +10,7 @@ use charpente::prod::ProdDisk;
 use std::io;
 use std::time::{Duration, Instant};
 
-// T5 review, C-1 / Noah ruling #1: exposed to `core_bench` so its device-
+// T5 review, C-1 / maintainer ruling #1: exposed to `core_bench` so its device-
 // ceiling bracket samples reuse this loop rather than hand-rolling a second
 // one.
 pub(crate) fn timed_loop(
@@ -30,7 +30,7 @@ pub(crate) fn timed_loop(
         op()?;
         ops += 1;
     }
-    // T4 review, I-2 (the zero-op case) + T5 review C-3 / Noah ruling #2 (the
+    // T4 review, I-2 (the zero-op case) + T5 review C-3 / maintainer ruling #2 (the
     // general floor, spec §5 amended in the same commit): `ops == 0` divides
     // into a FINITE `0.0`, not NaN/Infinity — `report::collect_non_finite`
     // cannot catch it — and a small nonzero count is the same defect one
@@ -106,7 +106,7 @@ pub fn run(dir: &str, warmup: Duration, duration: Duration) -> io::Result<Device
     })
 }
 
-// T5 review, C-1 / Noah ruling #1: a short, independent device-sync sample on
+// T5 review, C-1 / maintainer ruling #1: a short, independent device-sync sample on
 // the caller's own directory, for bracketing a measured window elsewhere in
 // this crate. Reuses `timed_loop` rather than hand-rolling a second sync
 // loop. Fixed (not user-configurable) duration: this is a bracket around a
@@ -129,7 +129,7 @@ pub(crate) fn device_bracket_sample(dir: &str) -> io::Result<f64> {
     let disk = ProdDisk::new(dir)?;
     let n = BRACKET_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let file = disk.open(&format!("bench-bracket-{n}.dat"))?;
-    // Interlude spec §4.1 / Noah ruling 2026-08-10: this is a sequential
+    // Interlude spec §4.1 / maintainer ruling 2026-08-10: this is a sequential
     // append + sync, NOT the `write_at(0, &[1u8])` rewrite it was through T8.
     // The bracket's job is to bound a WAL append, and on apfs the two shapes
     // do not cost the same: measured over 15 paired `bench device` runs the
@@ -192,7 +192,7 @@ mod tests {
         );
     }
 
-    // T5 review, C-3 / Noah ruling #2: a window that completed a SMALL
+    // T5 review, C-3 / maintainer ruling #2: a window that completed a SMALL
     // NONZERO op count is the same defect as zero ops, one step later — the
     // review reproduced this through the shipped CLI (`--duration 0.004`,
     // one op, ratios up to 1.543). Force a small nonzero count deterministically

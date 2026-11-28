@@ -37,7 +37,7 @@ it is where the bar should be highest rather than lowest.
 ## The finding that makes this cheap, and why the recorded cost was wrong
 
 The Task 12.5 re-review recorded this axis as "owed at the next seed-map break", and the
-controller reported to Noah that adding it would re-roll every pinned universe and invalidate
+controller reported to the maintainer that adding it would re-roll every pinned universe and invalidate
 the three floors and both recorded seeds. **Both statements name the wrong obstacle.**
 
 - It is **not** the seed -> config mapping. `sample_extended_fields`
@@ -196,7 +196,7 @@ archive spec §3) that today prints nothing and has no oracle.
 
 1. **`Rng::chance` draws at `p == 0.0`.** Out of scope here and harmless once streams are
    split, but it means any FUTURE axis added to an EXISTING shared stream re-rolls that
-   stream's universes. Worth a numbered DECISIONS entry or a comment at `rng.rs:53`; Noah's.
+   stream's universes. Worth a numbered DECISIONS entry or a comment at `rng.rs:53`; the maintainer's.
 2. **Whether `delete` should stay idempotent in `ObjectStore`'s contract.** `FsObjectStore`
    maps `NotFound` to `Ok`, which is what made the Task 12.5 delete loop silent. Not reopened
    by this plan; named because the axis will make its consequences observable for the first

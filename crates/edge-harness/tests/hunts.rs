@@ -42,7 +42,7 @@
 //!      latched store handle in EITHER shape.
 //!
 //! The gap itself is characterized in the sim, where it belongs, and the fix
-//! proposal is DEFERRED TO M2 by ruling (Noah, 2026-07-26) — that is the
+//! proposal is DEFERRED TO M2 by ruling (the maintainer, 2026-07-26) — that is the
 //! proposal's final state, not a pending one, so nothing here is waiting on a
 //! decision. The proposal, its recommendation and the policy fork it leaves
 //! open are in task-13-report.md and in CLAUDE.md's M2 follow-up entry.
@@ -1126,7 +1126,7 @@ fn hunt3_switchover_refuses_a_wrong_secret_then_hands_off_with_the_right_one() {
 // (house rule, `failover.rs`): a verdict is what a failure hands the operator,
 // so it must not be assembled inline in an IO path where nothing checks its
 // wording. These tests touch no process, socket, or file and are therefore
-// NOT `#[ignore]`d (Noah's ruling, 2026-07-25).
+// NOT `#[ignore]`d (the maintainer's ruling, 2026-07-25).
 
 #[test]
 fn expected_413_body_names_the_cap_and_the_fix() {

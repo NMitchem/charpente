@@ -1,6 +1,6 @@
 # M1 sub-project 3 — realtime SSE with exact resume: design
 
-Date: 2026-07-14. Noah-approved scope and architecture (this session). Third of M1's
+Date: 2026-07-14. Maintainer-approved scope and architecture (this session). Third of M1's
 six sub-projects (decomposition in 2026-07-07-wal-segment-management-design.md).
 
 ## Context

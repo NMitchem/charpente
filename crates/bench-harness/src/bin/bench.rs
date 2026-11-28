@@ -269,7 +269,7 @@ fn filesystem(dir: &str) -> String {
     .unwrap_or_else(|| "unknown".to_string())
 }
 
-/// spec §5's RAM-backed filesystem guard (T4 review, I-1 / Noah ruling #2):
+/// spec §5's RAM-backed filesystem guard (T4 review, I-1 / maintainer ruling #2):
 /// `fsync` is close to free on `tmpfs`/`ramfs`, so a device ceiling measured
 /// there is a plausible-looking number that means nothing.
 fn is_ram_backed(fs: &str) -> bool {
@@ -296,7 +296,7 @@ fn ram_backed_reason(dir: &str, fs: &str) -> Option<String> {
 /// spaces, a directory that vanished mid-run), and `is_ram_backed("unknown")`
 /// is false — so a degraded probe published an unguarded run at exit 0, which
 /// is I-1's failure mode surviving in a narrower case (T4 re-review, M-B).
-/// Noah ruling 2026-08-07: mark INVALID by name, still render — an
+/// Maintainer ruling 2026-08-07: mark INVALID by name, still render — an
 /// unverifiable substrate cannot back a hardware-ceiling claim.
 fn unknown_filesystem_reason(dir: &str, fs: &str) -> Option<String> {
     (fs == "unknown").then(|| {
@@ -317,14 +317,14 @@ fn sync_semantics() -> &'static str {
     }
 }
 
-/// T5 review, M-7 / Noah ruling #3: every number in the T5 review, the
+/// T5 review, M-7 / maintainer ruling #3: every number in the T5 review, the
 /// implementer's report and the ledger came from an unoptimized dev build
 /// (`cargo run`/`cargo test`, no `--release`). Barely matters for the
 /// fsync-bound write path; matters a great deal for `reads_per_sec` and the
 /// kernel/wire layers. Stated in the artifact so a reader never has to
 /// guess which build produced a number.
 ///
-/// T5 re-review, N-5 / Noah ruling #5: `cfg!(debug_assertions)` alone names
+/// T5 re-review, N-5 / maintainer ruling #5: `cfg!(debug_assertions)` alone names
 /// the right MECHANISM but is silent about a workspace-specific fact —
 /// `[profile.release.package.redb] debug-assertions = true`
 /// (Cargo.toml:38-39, kept deliberately for the debug/release replay
@@ -897,7 +897,7 @@ mod tests {
         v.to_string()
     }
 
-    // T5 re-review, N-5 / Noah ruling #5: this workspace carries
+    // T5 re-review, N-5 / maintainer ruling #5: this workspace carries
     // `[profile.release.package.redb] debug-assertions = true`
     // (Cargo.toml:38-39, the 2026-07-15 mode-skew fix), so a --release bench
     // run measures a redb compiled with its debug assertions LIVE — exactly
@@ -1069,7 +1069,7 @@ mod tests {
         assert!(ram_backed_reason("/data/x", "apfs").is_none());
     }
 
-    // T4 re-review, M-B (Noah ruling 2026-08-07: mark INVALID by name, still
+    // T4 re-review, M-B (maintainer ruling 2026-08-07: mark INVALID by name, still
     // render). `filesystem()` degrades to "unknown" on any probe failure and
     // `is_ram_backed("unknown")` is false, so a degraded probe published an
     // unguarded run at exit 0 — I-1's failure mode surviving in a narrower

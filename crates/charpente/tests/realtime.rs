@@ -4100,7 +4100,7 @@ fn open_rt_kernel(
         // is the fix. Counted separately from the generic inconclusive
         // bucket ("repl:witness-file-inconclusive") so this residual,
         // newly-introduced permanent-unavailability path stays measurable,
-        // not invisible (fix round 1, Noah's ruling — a genuinely torn
+        // not invisible (fix round 1, the maintainer's ruling — a genuinely torn
         // NON-empty witness file is a real design fork, escalated
         // separately, not fixed here). (This comment is kept byte-identical
         // at every copy of this arm — replication.rs's two sites, auth.rs,
@@ -4702,7 +4702,7 @@ fn drive_client_to_settled(
                     return Err(format!("{INCONCLUSIVE}: target has no kernel"));
                 };
                 // A latched store makes this read fail (M2 sub-project 0a).
-                // FIX ROUND 2, I-1 (Noah decision B): RECOVER the node and
+                // FIX ROUND 2, I-1 (maintainer decision B): RECOVER the node and
                 // keep the verdict. Returning an inconclusive here would
                 // propagate through this function's callers into
                 // `finish_rt_universe`, which converts it to `Ok(())` — so

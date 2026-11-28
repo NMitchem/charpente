@@ -6631,14 +6631,14 @@ What stays open, deliberately: spec §15's v1.x rows. "Next: the docs-only build
 
 Every number is copied from a file under `$SDD`, never from memory. Run `git show <sha> --stat` before writing any sha.
 
-- [ ] **Step 7: Commit; push on Noah's word; CI**
+- [ ] **Step 7: Commit; push on the maintainer's word; CI**
 
 ```bash
 git add docs/LEDGER.md
 git commit -m "ledger: outbound effects — 10,240 platform universes over 40 fresh bases, 10,000 fixture universes from 0x…, oracle 3 unchanged, mutation N/N"
 ```
 
-Ask Noah before pushing: CI minutes are limited, and `main` is ahead of `origin` by every commit in this plan. After his go-ahead, `git push` and watch the run: `gh run watch` on `ci.yml`, and the next scheduled `edge-harness.yml` for oracle 7. Record both run ids in the ledger entry with a one-line follow-up commit.
+Ask the maintainer before pushing: CI minutes are limited, and `main` is ahead of `origin` by every commit in this plan. After his go-ahead, `git push` and watch the run: `gh run watch` on `ci.yml`, and the next scheduled `edge-harness.yml` for oracle 7. Record both run ids in the ledger entry with a one-line follow-up commit.
 
 ---
 
@@ -6966,22 +6966,22 @@ lines: counts per severity, each Critical in one line with its citation.
 
 Verify that `review.md` exists. Resolve every Critical's citation yourself against the file it names: `grep -n` the sentence in GUIDE, and open the macro's string in `crates/charpente-macros/src/`. A citation that does not resolve is corrected in progress.md.
 
-- [ ] **Step 6: Adjudicate and put the verdict to Noah**
+- [ ] **Step 6: Adjudicate and put the verdict to the maintainer**
 
 - Rule on each Critical in progress.md: `Ruling <n> (attempt N, Critical <k>): <defect>. Claim: <citation or "no claim">. Holds? <why>. → PLATFORM FINDING | AGENT BUG`. A Critical fails the bar only when the cited claim holds.
 - Read FINDINGS.md as testimony. Classify each sentence about charpente as right, wrong (with the refuting file:line), or right about a symptom for the wrong reason.
 - Write `verdict.md`: PASS or FAIL, the gates, the keyless check, each ruling, the testimony list and the resume count.
-- Present it to Noah and record `Ruling: verdict attempt N signed <PASS/FAIL> by Noah <date>`.
+- Present it to the maintainer and record `Ruling: verdict attempt N signed <PASS/FAIL> by the maintainer <date>`.
 
 The ledger and PLAN wait for that line.
 
 - [ ] **Step 7: On a FAIL — fix the platform, re-run the same brief**
 
-The first platform finding gets `superpowers:brainstorming`: bounded means a chat design and Noah's yes, architectural means its own spec. Its pin is written red-first against the pinned sha. It lands green with the three-command gate counted and docs in the same commit, with a ledger entry naming the attempt that found it. Then repeat Steps 1–6 as attempt N+1: a new `$RUN`, a new sha, the docs re-copied, and `BRIEF.md` byte-identical by hash. Every attempt's directory is kept.
+The first platform finding gets `superpowers:brainstorming`: bounded means a chat design and the maintainer's yes, architectural means its own spec. Its pin is written red-first against the pinned sha. It lands green with the three-command gate counted and docs in the same commit, with a ledger entry naming the attempt that found it. Then repeat Steps 1–6 as attempt N+1: a new `$RUN`, a new sha, the docs re-copied, and `BRIEF.md` byte-identical by hash. Every attempt's directory is kept.
 
 - [ ] **Step 8: The record**
 
-Copy each attempt's `FINDINGS.md` (byte for byte: it is testimony) and `review.md` into `docs/experiments/2026-10-outbound/attempt-N/`. Write the README in the helpdesk/statuspage form. It has a table per attempt: pinned sha, dependency form, resumes, master seed, replay, controller's mutants counts, the keyless check's seed, app-gate exits, verdict, and Noah's sign-off date. It records the testimony rulings with their file:lines, the platform findings and their commits, and where the bundle is. Every number is copied from a file in `attempt-N/`. Then:
+Copy each attempt's `FINDINGS.md` (byte for byte: it is testimony) and `review.md` into `docs/experiments/2026-10-outbound/attempt-N/`. Write the README in the helpdesk/statuspage form. It has a table per attempt: pinned sha, dependency form, resumes, master seed, replay, controller's mutants counts, the keyless check's seed, app-gate exits, verdict, and the maintainer's sign-off date. It records the testimony rulings with their file:lines, the platform findings and their commits, and where the bundle is. Every number is copied from a file in `attempt-N/`. Then:
 - `docs/LEDGER.md` gains `## <date> — the outbound docs-only build: a triage service, <N> attempt(s), <verdict>`, in the third build's entry form.
 - PLAN.md's outbound row records exit criterion 5 met, or the attempt count and the open finding.
 
@@ -6992,4 +6992,4 @@ git add docs/experiments/2026-10-outbound docs/LEDGER.md PLAN.md
 git commit -m "experiment(outbound): the outbound docs-only build — <N> attempt(s), <verdict>; exit criterion 5"
 ```
 
-Push is Noah's call.
+Push is the maintainer's call.

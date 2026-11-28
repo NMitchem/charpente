@@ -47,8 +47,8 @@ of SQL tooling against the primary API, and ad-hoc analytics deferred to the rea
 Postgres-wire endpoint (M2). Reopen if: typed combinators prove insufficient for real app
 query patterns by mid-M1.
 
-**Trigger read 2026-09-02; it does not fire, and the deferral stands.** (Recorded at Noah's
-direction; a status-quo reading, not Noah's own hand, revisable.) `examples/invoicing` is
+**Trigger read 2026-09-02; it does not fire, and the deferral stands.** (Recorded at the maintainer's
+direction; a status-quo reading, not the maintainer's own hand, revisable.) `examples/invoicing` is
 still the only app in the tree, and `examples/invoicing/src` has three `scan::<T>()` call
 sites. Two are legitimate list-all routes: `list_customers` and `list_invoices` in
 `routes.rs` (lines 91, 224). The third, the overdue sweep in `jobs.rs` (line 121), is a
@@ -85,8 +85,8 @@ component-model toolchain ever gives zero-copy, compile-time-checked host/guest 
   first. Consensus can be added behind the same log format later, and shipping M0 cannot
   wait on it. Reopen at M1 exit criteria.
 
-**Trigger read 2026-09-02; it does not fire, and the deferral stands.** (Recorded at Noah's
-direction; a status-quo reading, not Noah's own hand, revisable.) M1's exit criterion, "a
+**Trigger read 2026-09-02; it does not fire, and the deferral stands.** (Recorded at the maintainer's
+direction; a status-quo reading, not the maintainer's own hand, revisable.) M1's exit criterion, "a
 follower promoted mid-write-load loses nothing and serves reads throughout", was discharged
 2026-07-27 with an oracle at two layers: an in-sim property plus an edge-harness wire oracle
 (PLAN.md M1 exit criteria). The non-converged tail is the §6 loss window, and it is reported
@@ -110,7 +110,7 @@ is the safety equipment, and it doesn't exist yet. redb behind the `Disk` trait 
 shipped and still exercises crash/torn-write recovery of our WAL and snapshot layer. Reopen
 (on schedule): M2.
 
-**Reopened on schedule 2026-08-06; re-closed: deferred behind measurement** (Noah-ruled,
+**Reopened on schedule 2026-08-06; re-closed: deferred behind measurement** (maintainer-ruled,
 premise re-examination at M2 start). The harness precondition is met, but the case for
 urgency is gone. redb coupling is confined to `table.rs`: one file, 170 call sites (the
 measure behind that number is recorded at the end of this entry), and deferral does not
@@ -145,7 +145,7 @@ per-phase profiling the instrument does not do. The follow-up this opens is grou
 not an engine swap.
 
 **Trigger (a) re-read 2026-08-20 after group commit and per-batch apply; it still does not
-fire.** (Recorded at Noah's direction, on 2026-09-02; a status-quo reading, not Noah's own
+fire.** (Recorded at the maintainer's direction, on 2026-09-02; a status-quo reading, not the maintainer's own
 hand, revisable.) The 2026-08-10 reading above pre-dates group commit (shipped 2026-08-15)
 and per-batch apply (shipped 2026-08-20). Those two remove the one-fsync-per-transaction
 ceiling the first reading rested on, so the trigger was owed a re-read (PLAN.md, M2 "Honest
@@ -158,12 +158,12 @@ bullet). Numbers and method are in [docs/BENCH.md](docs/BENCH.md)
 corresponding entry is docs/LEDGER.md's
 "2026-08-20 — M2 sub-project: per-batch apply (store commit point), COMPLETE" section, along
 with the per-phase attribution sub-project entry immediately above it, also dated
-2026-08-20. This §7 remains untouched and Noah's to sign off. The re-read removed the
+2026-08-20. This §7 remains untouched and the maintainer's to sign off. The re-read removed the
 ambiguity that made it a judgment call, so the deferral stands. Triggers (b) and (c) are
 untouched by this re-read.
 
 **Trigger (b) read 2026-09-30; it does not fire, and the deferral stands.** (Recorded by
-the controller while landing the upgrade; a status-quo reading, not Noah's own hand,
+the controller while landing the upgrade; a status-quo reading, not the maintainer's own hand,
 revisable.) The upgrade from redb 4.1.0 to 4.3.0 (docs/LEDGER.md, "2026-09-30 — redb 4.3.0")
 is this trigger's first test. The fence cost nothing to maintain, because it no longer
 exists: 4.3.0 returns `StorageError::Corrupted` for both torn-open states 4.1.0 asserted on,
@@ -214,7 +214,7 @@ rests on the build triggers and not on the call count.
 
 ## 8. Name
 
-`charpente` (French: the load-bearing timber frame of a building). Noah chose it after
+`charpente` (French: the load-bearing timber frame of a building). The maintainer chose it after
 `socle` (first pick) proved taken on crates.io, ironically by an axum/telemetry
 server-bootstrap crate, active June 2026. Availability snapshot 2026-07-01: taken = socle,
 massif, menhir, chassis, armature; free = charpente, monolithe, granit, batisse, ossature,
@@ -249,8 +249,8 @@ Costs accepted: concurrency at the edges needs its own deterministic executor wh
 HTTP/queue land (M0 steps 5-6), and tokio-flavored async stays outside the deterministic
 boundary. Reopen if: the edge executor proves the core traits must be awaitable.
 
-**Trigger read 2026-09-02; it does not fire. Closed.** (Recorded at Noah's direction; a
-status-quo reading, not Noah's own hand, revisable.) The edge executor landed and is
+**Trigger read 2026-09-02; it does not fire. Closed.** (Recorded at the maintainer's direction; a
+status-quo reading, not the maintainer's own hand, revisable.) The edge executor landed and is
 poll-shaped, which is the evidence this trigger asked for. `Kernel::step`
 (`crates/charpente/src/kernel/mod.rs:305`) services exactly one ready source per call and
 never blocks, reporting a deadline for its caller to park on (`Step::Worked`/`Step::Idle`,
@@ -436,7 +436,7 @@ request/response.
 
 ## 15. charpente's own APIs and formats change in place (2026-10-22)
 
-Noah, 2026-10-22: "Nothing needs to be backwards compatible. The goal for charpente is the
+The maintainer, 2026-10-22: "Nothing needs to be backwards compatible. The goal for charpente is the
 manifesto, not backwards compatibility." So when charpente's own API, output, JSON, on-disk
 format or wire protocol changes, it changes in place and the minor version bumps. The break
 arrives as a compile error that names the fix, or as a named refusal (hard rule 5): a node
@@ -456,9 +456,9 @@ platform state between releases**, because each one is a code path that runs onc
 adopter, under no oracle the sim exercises daily. Reopen if: an adopter's data cannot be
 re-created from its own source of truth and must cross a charpente minor.
 
-**Reopened 2026-11-26 (Noah): from 1.0.0, data and unfinished work are carried.** (Noah's
+**Reopened 2026-11-26 (the maintainer): from 1.0.0, data and unfinished work are carried.** (the maintainer's
 decision: the road-to-1.0 spec, `docs/superpowers/specs/2026-11-26-road-to-1-0-design.md`,
-§7 D1 and §12.) The condition above waits for an adopter, and charpente has none, so Noah's
+§7 D1 and §12.) The condition above waits for an adopter, and charpente has none, so the maintainer's
 decision meets it instead: §16 puts data that survives every upgrade into 1.0's goal. Until
 1.0.0, nothing in this entry changes. From 1.0.0, data that release or any later one wrote
 crosses every later charpente release, along with the app's unfinished work. That covers
@@ -474,7 +474,7 @@ work (§16), and neither is built yet.
 
 ## 16. 1.0 is accepting an agent's change without reading it (2026-11-26)
 
-1.0 is defined by one goal, decided by Noah on 2026-11-26 in the road-to-1.0 spec
+1.0 is defined by one goal, decided by the maintainer on 2026-11-26 in the road-to-1.0 spec
 (`docs/superpowers/specs/2026-11-26-road-to-1-0-design.md`):
 
 > An outside team can hand one consequential workflow to agents, let them change it many
@@ -497,7 +497,7 @@ R4). The launch demo's rehearsal tied a conventional TypeScript and Postgres sta
 (docs/LEDGER.md, 2026-11-19). The agent writes both the code and the checks that judge it,
 and nothing outside the agent says what was never checked. charpente closes that loop for
 the platform, through compile errors and `charpente_sim::checks`, and 1.0 is the milestone
-that closes it for an app's business logic. Noah's call is that the frontier has moved and
+that closes it for an app's business logic. The maintainer's call is that the frontier has moved and
 charpente buys in, so decisions made for the earlier frontier change where they stand in
 the way, as §15 does.
 
@@ -526,7 +526,7 @@ the 1.0 pieces, so it may only repeat the rehearsal's tie. The four stages and t
 criteria are in PLAN.md's 1.0 section.
 
 1.0 requires charpente to meet the predictions it registered before the full experiment ran
-(Noah, 2026-11-26). That experiment covers two domains (billing, and one that allocates
+(the maintainer, 2026-11-26). That experiment covers two domains (billing, and one that allocates
 something scarce, such as appointment slots), both arms (charpente and a conventional
 stack), hidden checks the builders never see, and, partway through, a policy change, a
 provider discrepancy and a charpente upgrade with work pending (spec §6, stage 4). Its
@@ -548,10 +548,10 @@ place (§15 and its annotation).
 
 Reopen if:
 - the full experiment misses its registered predictions twice. This reopens the goal in
-  spec §2, and the condition is Noah's (2026-11-26).
+  spec §2, and the condition is the maintainer's (2026-11-26).
 - the baseline (stage 2) or the full experiment (stage 4) finds a class of promise that
   teams need checked and that lacks one of the two properties. This reopens the definition
-  in spec §3 (proposed, not Noah's own hand).
+  in spec §3 (proposed, not the maintainer's own hand).
 - the baseline (stage 2) can't be run for its stated cost, for example because hidden
-  checks can't be written in a sensible amount of Noah's time. This reopens order C (spec
-  §5): the work falls back to A, and the gate stays (proposed, not Noah's own hand).
+  checks can't be written in a sensible amount of the maintainer's time. This reopens order C (spec
+  §5): the work falls back to A, and the gate stays (proposed, not the maintainer's own hand).

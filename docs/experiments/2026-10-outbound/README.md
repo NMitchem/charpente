@@ -16,7 +16,7 @@ written without it. `attempt-1/gates.md`, `attempt-1/keyless-check.md` and
 `attempt-1/testimony.md` are the controller's records of the mechanical gates, the
 ambiguous-call check and the testimony census.
 
-**Verdict: PASS on attempt 1, signed by Noah 2026-10-14.** Spec §16(5) passes an attempt
+**Verdict: PASS on attempt 1, signed by the maintainer 2026-10-14.** Spec §16(5) passes an attempt
 with zero Criticals the platform should have caught, and asks that removing the
 idempotency key turn the agent's own properties red. The blind review found no Critical
 at all, so there was nothing to rule on, and the keyless copy went red on the agent's own
@@ -40,7 +40,7 @@ this plan. There is no attempt 2.
 | App gates | **PASS.** `cargo clippy --all-targets -- -D warnings` EXIT 0; `cargo test --no-fail-fast` EXIT 0, 3 `test result: ok`, 0 FAILED, 0 `error: test failed` (`gates.md:9-10`; the sim target is `harness = false` and prints no `test result:` line). The app tree was clean after every gate (`gates.md:15`) |
 | Criticals | 0 (review: 0 Critical, 5 Important, 11 Minor; `review.md:17`) |
 | Verdict | **PASS** |
-| Noah's sign-off | 2026-10-14 |
+| The maintainer's sign-off | 2026-10-14 |
 | App repository | final code commit `fe71ad6`, 10 commits, head `bbecb23` (FINDINGS commits after the code), outside charpente (`triage-run/triage/`); bundle `triage-attempt-1.bundle` beside the run directory, full history, head `bbecb23` |
 
 `$RUN` in `attempt-1/keyless-check.md` is the run directory, `triage-run/`; the keyless

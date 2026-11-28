@@ -1,6 +1,6 @@
 # M2 sub-project 1 interlude — separating the accounting from the measuring
 
-Spec for the bench-harness refactor ruled by Noah on 2026-08-08, mid-plan, between Task 5
+Spec for the bench-harness refactor ruled by the maintainer on 2026-08-08, mid-plan, between Task 5
 and Task 6. Parent spec: `docs/superpowers/specs/2026-08-06-benchmark-harness-design.md`.
 Parent plan: `docs/superpowers/plans/2026-08-06-benchmark-harness.md`.
 

@@ -1,6 +1,6 @@
 # M0 step-8 pre-work — macro-path unification: design
 
-Status: approved by Noah 2026-07-06 (direction and emit-path shape both his call).
+Status: approved by the maintainer 2026-07-06 (direction and emit-path shape both his call).
 
 ## Goal
 

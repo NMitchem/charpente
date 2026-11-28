@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Close the four items the payload-shapes close-out left on "Noah's list" that the
+**Goal:** Close the four items the payload-shapes close-out left on "the maintainer's list" that the
 north-star documents already decide, plus run the six guard-deletion hand mutations that
 were never attempted, so that the only remaining pre-publish platform work is C-2.
 
@@ -583,7 +583,7 @@ git commit -m "ci: run the two process-level launch-exit guards — --exact --ig
 ### Task 5: The six guard-deletion hand mutations (controller only)
 
 **Runs in:** a detached worktree at the post-Task-4 HEAD, with its own `CARGO_TARGET_DIR`.
-Never the main checkout, never a shared target dir. Needs Noah's permission: the
+Never the main checkout, never a shared target dir. Needs the maintainer's permission: the
 tool-permission classifier refused this class of edit on 2026-09-25.
 
 | # | From | Mutation | Must go red |

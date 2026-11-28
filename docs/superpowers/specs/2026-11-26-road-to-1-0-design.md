@@ -1,10 +1,10 @@
 # The road to 1.0
 
-**Status:** approved by Noah, 2026-11-26. Nothing here is built.
+**Status:** approved by the maintainer, 2026-11-26. Nothing here is built.
 
-**Where it came from:** two outside agents reviewed charpente against Noah's essay ("Nobody
+**Where it came from:** two outside agents reviewed charpente against the maintainer's essay ("Nobody
 Has Actually Built a Software Factory", noahmitchem.com/notes) and the "2027 bets" artifact.
-Claude checked their claims against the repo, and Noah made the calls in §2, §3 and §5 in
+Claude checked their claims against the repo, and the maintainer made the calls in §2, §3 and §5 in
 the same conversation. The evidence they rest on is in §10.
 
 This document does two things. It defines 1.0, with the work that leads to it in four
@@ -26,11 +26,11 @@ an agent's backend trustworthy. The record since then shows where that bet stops
 
 So the gap is not that agents write wrong code charpente can't catch. The agent writes both
 the code and the checks that judge it, and nothing outside the agent says what was never
-checked. Noah's essay names the condition for a closed loop: the agent "can read the score
+checked. The maintainer's essay names the condition for a closed loop: the agent "can read the score
 without being able to change it". charpente meets that condition for the platform, through
 compile errors and `charpente_sim::checks`. It does not meet it for an app's business logic.
 
-Noah's call (2026-11-26): the frontier has moved, so charpente buys in. 1.0 becomes the
+The maintainer's call (2026-11-26): the frontier has moved, so charpente buys in. 1.0 becomes the
 milestone that closes this gap, and decisions made for the earlier frontier change where
 they stand in the way.
 
@@ -108,7 +108,7 @@ DECISIONS §16. Where no row exists today, this pass adds one (my call):
   charpente that has none of the 1.0 pieces, so it may only repeat the tie.
 - **C. A small baseline early, the full experiment as the gate.** Build the cheap verdict
   pieces and F1, run a small baseline experiment, build the rest in an order the baseline
-  can change, then run the full experiment as 1.0's exit. **Chosen by Noah, 2026-11-26.**
+  can change, then run the full experiment as 1.0's exit. **Chosen by the maintainer, 2026-11-26.**
   It costs a second experiment run. Agent compute is cheap at Renewly's rate, and the hidden
   checks written for the baseline are reused. It keeps the buy-in honest: three models
   agreeing is not evidence, and a measured baseline is.
@@ -152,7 +152,7 @@ Each stage ships as ordinary 0.x minors. Nothing waits for a 1.0 tag except the 
    2026-07-02. One outside agent claims a neighbor has gained a simulation runtime, which
    would flip a row. The positioning in §8's README edit depends on the answer.
 
-### Stage 2: the baseline (a few weeks of wall clock, mostly Noah's time)
+### Stage 2: the baseline (a few weeks of wall clock, mostly the maintainer's time)
 
 This stage gets its own experiment spec, with the predictions registered before the run, as
 the rehearsal did (`prereg-rehearsal`). It is fixed to this shape:
@@ -162,13 +162,13 @@ the rehearsal did (`prereg-rehearsal`). It is fixed to this shape:
 - **About 20 increments** applied one after another to one growing app: new features,
   policy changes, a provider discrepancy.
 - **Hidden checks** in the judge repo (`~/Documents/GitHub/judge`), written outside the
-  builders' sessions and reviewed by Noah. The builders never see them. The judge drives
+  builders' sessions and reviewed by the maintainer. The builders never see them. The judge drives
   real binaries over the wire with real faults, as in the rehearsal.
 - **Measured per increment:**
   - escaped violations (a hidden check fails);
   - whether the builder's own checks would have caught each escape;
   - wall time and compute cost;
-  - Noah's minutes, including the time spent writing hidden checks.
+  - The maintainer's minutes, including the time spent writing hidden checks.
 
 The output is a ranked list of escape classes. That list sets stage 3's order and can
 promote a candidate into it.
@@ -200,7 +200,7 @@ Default order:
    the hand-written platform tables" (0.3.0 R6), and "A clean stop for a launch or serve
    node, or an upgrade-barrier text" (trigger met). This item's spec decides whether a
    replicated pair upgrades one node at a time (`PROTO_VERSION` across 1.x), and weighs the
-   deep-fingerprint and commit-time shape-lock rows. The promise starts at 1.0.0 (Noah,
+   deep-fingerprint and commit-time shape-lock rows. The promise starts at 1.0.0 (the maintainer,
    2026-11-26). My call: the path is rehearsed between two release candidates before 1.0.0
    ships, so the first release that makes the promise has already carried data across a
    release once. Data written by a release candidate is not promised.
@@ -230,7 +230,7 @@ Candidates the baseline can promote into this stage:
    appointment slots), both arms, about 50 increments, hidden checks, and, partway through,
    a policy change, a provider discrepancy and a charpente upgrade with work pending. Its
    record is published whatever it shows. **1.0 requires charpente to meet the predictions
-   it registered before the run** (Noah, 2026-11-26). If it misses, the record is
+   it registered before the run** (the maintainer, 2026-11-26). If it misses, the record is
    published, the work fixes what the record found, and the experiment runs once more. If
    the rerun misses too, the work stops and §2 reopens. 1.0 does not ship on a miss, and the
    experiment does not run a third time.
@@ -239,7 +239,7 @@ Candidates the baseline can promote into this stage:
 
 - **D1. DECISIONS §15 (formats change in place).**
   - Until 1.0.0, stored formats keep changing in place, as now. Data written by any 0.x
-    release or release candidate does not reach 1.0.0 (Noah, 2026-11-26).
+    release or release candidate does not reach 1.0.0 (the maintainer, 2026-11-26).
   - From 1.0.0, data that release or any later one wrote crosses every later charpente
     release, along with the app's unfinished work. That covers
     every platform table (sessions, keys, cron rows, jobs, events, intents, schema versions),
@@ -247,7 +247,7 @@ Candidates the baseline can promote into this stage:
   - §15's reason for refusing platform migrations was "a code path that runs once per
     adopter, under no oracle the sim exercises daily". Snapshot rehearsal answers it, because
     the upgrade path then runs in the sim before every release.
-  - Its reopen condition is met by decision rather than by an adopter. Noah signed it,
+  - Its reopen condition is met by decision rather than by an adopter. The maintainer signed it,
     2026-11-26.
   - Downgrades stay unsupported and refused by name.
 - **D2. MANIFESTO §8 ("A compatibility layer").**
@@ -258,7 +258,7 @@ Candidates the baseline can promote into this stage:
   - The data promise doesn't depend on the version number.
   - How API breaks are numbered after 1.0 is left out of this pass on purpose. §15's rule
     ("the minor version bumps") stands through 0.x. 1.0's release decides the numbering, by
-    whatever aids development without adding bloat (Noah, 2026-11-26: nobody depends on it
+    whatever aids development without adding bloat (the maintainer, 2026-11-26: nobody depends on it
     yet). Neither MANIFESTO nor DECISIONS gains versioning text now.
 - **D3. MANIFESTO §6 ("The framework is the reviewer").**
   - The compile-time bullet says the type system is "the oracle for … business logic". It
@@ -273,15 +273,15 @@ Candidates the baseline can promote into this stage:
   promises the builder could not edit, and adds what nothing judged to what the seed proves.
 - **D5. New DECISIONS §16: 1.0 is accepting a change without reading it (2026-11-26).** It
   records §2, §3, §5, the non-goals in §4, and what reopens each. It is the reference the
-  other entries point to. The §2 condition is Noah's (2026-11-26). The other two are mine,
-  and land in §16 marked "proposed, not Noah's own hand" until he rules on them, the way the
+  other entries point to. The §2 condition is the maintainer's (2026-11-26). The other two are mine,
+  and land in §16 marked "proposed, not the maintainer's own hand" until he rules on them, the way the
   2026-09-02 annotations were marked:
   - **§2, the goal:** the full experiment misses its registered predictions twice (stage 4,
     criterion 5).
   - **§3, the definition:** stage 2 or 4 finds a class of promise that teams need checked
     and that lacks one of the two properties.
   - **§5, order C:** stage 2 can't be run for its stated cost, for example because hidden
-    checks can't be written in a sensible amount of Noah's time. Then the work falls back
+    checks can't be written in a sensible amount of the maintainer's time. Then the work falls back
     to A, and the gate stays.
 - **D6. PLAN's stance after launch.** Items outside 1.0 still wait for their triggers. The
   1.0 work is scheduled by the thesis, the way M0–M3 were, because the triggers it would
@@ -295,7 +295,7 @@ Candidates the baseline can promote into this stage:
 All of these are edits to documents, landed as one coherent pass.
 - **MANIFESTO.md:** D2, D3 and D4. Keep the claims census green (below).
 - **DECISIONS.md:**
-  - annotate §15 with D1: dated, Noah-signed, with the evidence;
+  - annotate §15 with D1: dated, maintainer-signed, with the evidence;
   - add §16 (D5).
 - **PLAN.md:**
   - add a "1.0" milestone section after M3, with the goal, the four stages and the exit
@@ -374,7 +374,7 @@ item, `docs/LEDGER.md:10007`), and any code.
 - **The corruption excuse** misused in three apps (PLAN row, trigger met).
 - **The kernel loop** at about 1.3% of the commit window, and the WAL sync at about 40%
   (docs/BENCH.md, the group-commit attribution).
-- **Agents grading their own work:** Noah's essay. Waterloo's verification of the Alpöge
+- **Agents grading their own work:** the maintainer's essay. Waterloo's verification of the Alpöge
   proof, its acceptance through a fixed statement and independent kernels, and the
   76,000-line rewrite with identical statements (checked 2026-11-26) motivate the verdict
   and the promise pack. They are not evidence about charpente.
@@ -386,7 +386,7 @@ item, `docs/LEDGER.md:10007`), and any code.
 - Whether PLAN's trigger-gated table is retitled, and to what.
 - Where in README the "Where it's going" section sits.
 
-## 12. Settled by Noah after the builder check (2026-11-26)
+## 12. Settled by the maintainer after the builder check (2026-11-26)
 
 - **Does 1.0 require winning the experiment?** Yes. It is gated on the predictions
   registered before the run, with one rerun allowed, and §2 reopens on a second miss

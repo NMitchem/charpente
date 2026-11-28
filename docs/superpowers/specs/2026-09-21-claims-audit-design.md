@@ -1,6 +1,6 @@
 # Claims audit — design
 
-**Date:** 2026-09-21. **Status:** approved in chat (Noah), spec committed for the plan.
+**Date:** 2026-09-21. **Status:** approved in chat (the maintainer), spec committed for the plan.
 **Predecessor:** the 2026-09-13 roadmap ruling (docs/LEDGER.md "complete defined") that
 defined M3 — Launch and named this as its fourth sub-project, and exit criterion (c):
 "every number in README.md and MANIFESTO.md is in docs/BENCH.md or absent." Runs beside
@@ -28,7 +28,7 @@ redb panic trace printed on a green run, which "demonstrably destroyed a compete
 work" — is to be verified closed against the helpdesk repro, not assumed closed because a
 panic hook now exists (`566c7df`, merged 2026-09-10; one installer, pinned by `hook_census`).
 
-## §1 Decisions already made (Noah, 2026-09-21)
+## §1 Decisions already made (the maintainer, 2026-09-21)
 
 1. **Rewrite now, run later.** The README scaling paragraph and MANIFESTO §7 are
    rewritten to what BENCH.md measured. The bare-metal Linux run owed since 2026-08-15 is
@@ -43,7 +43,7 @@ panic hook now exists (`566c7df`, merged 2026-09-10; one installer, pinned by `h
    `mutants_exclusions.rs` holds the equivalent-mutant list: an explicit table, an
    exemption list with one rationale per entry and a pinned count, and an error that names
    the three ways to fix a new number.
-4. **MANIFESTO §1's compiler statistic: Noah's citation, or no figures.** No source was
+4. **MANIFESTO §1's compiler statistic: the maintainer's citation, or no figures.** No source was
    supplied with the approval. The plan's rewrite task carries both branches and records
    which one ran; if a citation arrives before that task, the sentence keeps its figures
    with the source inline.
@@ -177,7 +177,7 @@ is closed only if the control reproduces.
 
 - PLAN.md: sub-project 4 `[shipped <date>]`; exit criterion (c) reworded per §1.2; the
   "After launch" table gains a row — **Bare-metal Linux BENCH run** | trigger: a Linux box
-  Noah runs docs/BENCH.md's protocol on; resizes the README scaling paragraph when it
+  the maintainer runs docs/BENCH.md's protocol on; resizes the README scaling paragraph when it
   lands.
 - CLAUDE.md: `claims_census` in the guide-examples test list.
 - docs/LEDGER.md: one entry — the census table, the rewrites, which §1.4 branch ran, the
@@ -186,7 +186,7 @@ is closed only if the control reproduces.
 
 ## §6 Refused, so the plan does not grow them
 
-- **Running the Linux BENCH inside this sub-project.** Noah's call: rewrite now, run later.
+- **Running the Linux BENCH inside this sub-project.** The maintainer's call: rewrite now, run later.
 - **Fuzzy quantity matching in the oracle** (deciding by itself that README's `215` and
   BENCH's `215` are the same measurement). An explicit `CLAIMS` row is the claim; the test
   checks that the claim is made, not whether it is plausible.

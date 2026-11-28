@@ -3525,7 +3525,7 @@ fn kernel_stops_on_a_latched_store() {
     // latch, which now poisons the Db, so the kernel stops — that is the
     // `expect_err` above and it is unchanged.
     //
-    // UPDATED at group-commit T6 (Noah ruling 2026-08-12), and this test is
+    // UPDATED at group-commit T6 (maintainer ruling 2026-08-12), and this test is
     // now the one that pins the ruling. The write and the two scripted reads
     // are drained into ONE batch, so all three are answered before the stop.
     // All three are 200s, and that is the honest answer, not a regression:
@@ -3610,7 +3610,7 @@ fn kernel_stops_on_a_latched_store() {
     );
 }
 
-/// Group-commit T7 fix round, I-2 (Noah ruling 2026-08-13): `Dispatcher::
+/// Group-commit T7 fix round, I-2 (maintainer ruling 2026-08-13): `Dispatcher::
 /// run_due`'s wrapper must key its commit-failure policy on
 /// `CommitFailure::invalidates` — the same rule `Db::transact` uses
 /// (`db.rs:1438-1445`) — not an unconditional restore. Reuses

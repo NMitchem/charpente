@@ -1,7 +1,7 @@
 # Payload shapes — design
 
-**Date:** 2026-09-24. **Status:** approved in chat (Noah), spec committed for the plan.
-**Predecessor:** M3 sub-project 3's verdict (attempt 1, signed PASS by Noah 2026-09-24,
+**Date:** 2026-09-24. **Status:** approved in chat (the maintainer), spec committed for the plan.
+**Predecessor:** M3 sub-project 3's verdict (attempt 1, signed PASS by the maintainer 2026-09-24,
 option "PASS, fix before publish"; record `d2c3806`,
 `docs/experiments/2026-09-statuspage/attempt-1/`). Of the two platform fixes the 0.1.0
 publish now waits on, this is the first: review Critical **C-1**. The second (a job cannot
@@ -52,10 +52,10 @@ new path is executed under fault with a seed (§9).
 
 ## §1 Decisions already made
 
-- **2026-09-24 (Noah, verdict ruling):** before the 0.1.0 publish, fix C-1: "#[event]
+- **2026-09-24 (the maintainer, verdict ruling):** before the 0.1.0 publish, fix C-1: "#[event]
   evolution unguarded + delivery decode whole-node-fatal + an error naming neither event
   nor fix". No attempt 2.
-- **2026-09-24 (Noah, this brainstorm):**
+- **2026-09-24 (the maintainer, this brainstorm):**
   - **Scope is the class, not the instance:** events *and* jobs.
   - **Approach A, tag and refuse:** every payload records its shape, and nothing decodes a
     payload whose recorded shape is not the running type's. Chosen over (B) table-parity

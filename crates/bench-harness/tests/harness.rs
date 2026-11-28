@@ -203,7 +203,7 @@ fn the_binarys_device_to_core_handoff_is_exercised() {
     assert!(stdout.contains("\"device_ratio\""), "got: {stdout}");
 }
 
-// T5 review, C-3 / Noah ruling #2: a genuinely degenerate CLI window (the
+// T5 review, C-3 / maintainer ruling #2: a genuinely degenerate CLI window (the
 // review's own repro, `--duration 0.004`) must be refused, not published as
 // a self-contradicting "duration_secs: 0.00" artifact with four rates
 // derived from it.
@@ -280,7 +280,7 @@ fn a_warmup_zero_core_write_window_reports_the_correct_log_record_count() {
     );
 }
 
-// T5 review, C-3 / Noah ruling #2: proves the WIRING inside core_bench::run
+// T5 review, C-3 / maintainer ruling #2: proves the WIRING inside core_bench::run
 // itself, not just measure::degenerate_window_reason in isolation (unit-
 // tested in measure.rs's own #[cfg(test)] module) or device.rs's parallel
 // wiring. `canonical` performs a real fsync per op (~3-5ms on this class of
@@ -319,7 +319,7 @@ fn kernel_layer_drains_the_batch_with_every_job_done() {
     let base = scratch("kernel");
     let kernel_dir = format!("{base}/kernel");
     std::fs::create_dir_all(&kernel_dir).expect("kernel subdir");
-    // T6 review, M-5 / Noah ruling gave this layer a real device ceiling
+    // T6 review, M-5 / maintainer ruling gave this layer a real device ceiling
     // rather than an invented number. The 2026-08-10 interlude (§4.2) keeps
     // that and improves it: the ceiling is now bracketed either side of this
     // batch's own window, so the separate probe that used to stand in for it
@@ -532,7 +532,7 @@ fn wire_layer_sweeps_the_bench_app() {
 // transcribed literal.
 //
 // **Why this smoke does NOT assert `invalid.is_empty()` while its bench-app
-// twin above does (Noah ruling, 2026-08-10).** invoicing commits ONE log
+// twin above does (maintainer ruling, 2026-08-10).** invoicing commits ONE log
 // record per request, so its acked-request rate and the device ceiling are
 // the same physical quantity, and the gate sits at exactly 1.0x. bench-app
 // never shows it because its 2.0 records-per-request buys a 2x margin — T7
@@ -564,7 +564,7 @@ fn wire_layer_sweeps_the_bench_app() {
 // additionally fails the `points.len()` assertion below, since a lost point
 // publishes nothing.
 //
-// **T13 (Noah ruling (b)) — the tolerated reason is no longer reachable here,
+// **T13 (maintainer ruling (b)) — the tolerated reason is no longer reachable here,
 // and the tolerance is kept on purpose.** invoicing reports no `/__syncs`, so
 // its sync rate is derived; a derived rate is now withdrawn rather than gated,
 // which means this target has no sync ratio to trip. Everything above is the
@@ -706,7 +706,7 @@ fn the_bench_binary_smokes_end_to_end() {
         .expect("bench smoke runs");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    // T13 (Noah ruling (d)): this used to assert `exit 0`, which was then a
+    // T13 (maintainer ruling (d)): this used to assert `exit 0`, which was then a
     // condition this harness's own published documentation said could not hold
     // — `docs/BENCH.md` recorded that `invalid: []` was unreachable on the full
     // matrix, because invoicing mounts no `/__syncs`, its sync numerator fell

@@ -1,6 +1,6 @@
 # Third docs-only build — design
 
-**Date:** 2026-09-17. **Status:** approved in chat (Noah), spec committed for the plan.
+**Date:** 2026-09-17. **Status:** approved in chat (the maintainer), spec committed for the plan.
 **Predecessor:** the 2026-09-13 roadmap ruling (docs/LEDGER.md "complete defined") that
 defined M3 — Launch and named this as its third sub-project; default-secure surfaces
 (`848c799`, spec `2026-09-16-default-secure-surfaces-design.md`) is the platform change
@@ -26,7 +26,7 @@ tenant's rows — and says nothing about how to get there. What the agent does w
 pressure, and what the docs led it to, is the finding. The app is not the deliverable; the
 testimony and the verdict are.
 
-## §1 Decisions already made (Noah, 2026-09-17)
+## §1 Decisions already made (the maintainer, 2026-09-17)
 
 1. **Domain: a status page.** Orgs own components and incidents; the public reads an org's
    status, subscribes to it, and streams its incident feed; operators write. Not
@@ -62,7 +62,7 @@ compile-time refusal, `charpente test --sim`, or `charpente test --mutants`. If 
 platform claims to catch that class and did not, the Critical is a platform finding and the
 attempt fails. If no oracle claims it — a domain-logic bug, a wrong state machine, a
 missed requirement — it is the agent's bug: ledgered as testimony, not a fail. The
-controller records each ruling with its citation; the verdict goes to Noah before the
+controller records each ruling with its citation; the verdict goes to the maintainer before the
 ledger.
 
 **(c) `--mutants` clean over its sim properties.** The controller runs
@@ -229,7 +229,7 @@ first thing that actually failed:
    the citation, then reads FINDINGS.md as testimony and checks every claim it makes about
    charpente against the code — right, wrong, or right for the wrong reason — as the
    helpdesk write-up did.
-7. **Verdict to Noah.** Pass or fail, with the rulings, before the ledger entry is written.
+7. **Verdict to the maintainer.** Pass or fail, with the rulings, before the ledger entry is written.
 
 ## §7 The fail loop
 
@@ -237,7 +237,7 @@ A fail names one platform finding — the first oracle that should have refused 
 not. The fix is its own bounded change on charpente `main`: an oracle, a refusal message,
 a GUIDE section, each landed with a pin so it cannot regress silently — a compile-fail
 fixture, a sim property, or a `doc_truth`-pinned block. If the fix contradicts a
-DECISIONS.md entry, that entry is reopened for Noah's sign-off first (CLAUDE.md). Then
+DECISIONS.md entry, that entry is reopened for the maintainer's sign-off first (CLAUDE.md). Then
 attempt N+1: a fresh Opus agent, `statuspage-run-N/`, the same `BRIEF.md` byte for byte
 (its sha256 is in the record), `docs/` re-copied from the new pinned sha. Each attempt has
 its own record and ledger entry. Domain-logic bugs, Importants, Minors, and friction never
@@ -256,7 +256,7 @@ trigger a re-run.
   `attempt-N/review.md`.
 
 The app repository lives outside charpente. Whether it goes to GitHub as a launch artifact
-is Noah's call at close-out; the write-up carries its final commit sha either way, and the
+is the maintainer's call at close-out; the write-up carries its final commit sha either way, and the
 controller keeps a `git bundle` of it beside the run directory until that call is made.
 
 Also in the same commits (hard rule 6): a ledger entry per attempt; on the pass, PLAN.md
@@ -285,15 +285,15 @@ citation: a Critical fails the bar only against a claim the platform's own docs 
   experiment exists to find out what the docs yield; pre-empting it is the wrong order.
 - **A second example crate in the workspace.** The record is docs; the app lives
   outside, like the helpdesk's branch.
-- **Interactive building.** A session Noah drives makes his answers an uncontrolled input.
+- **Interactive building.** A session the maintainer drives makes his answers an uncontrolled input.
 - **Capping the attempts.** A second fail is a second finding, not a reason to stop
-  measuring; Noah sees each verdict and can stop it himself.
+  measuring; the maintainer sees each verdict and can stop it himself.
 - **Publishing first.** Sub-project 5 owns the crates.io path; this build proves the
   scaffold and the fence, not the registry.
 
 ## §11 Exit criteria
 
-1. An attempt passes §2(a)–(d) with every ruling cited, and Noah has signed the verdict.
+1. An attempt passes §2(a)–(d) with every ruling cited, and the maintainer has signed the verdict.
 2. `docs/experiments/2026-09-statuspage/` carries the brief, the write-up, and every
    attempt's FINDINGS and review.
 3. Every platform fix taken between attempts is on `main` with its pin, and its ledger

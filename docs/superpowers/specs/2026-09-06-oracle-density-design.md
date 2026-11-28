@@ -113,7 +113,7 @@ inventory.
 The notch that would have caught it is an **app-level default declared at the mount site** —
 the shape §11 already names — where an app opts into "auth required unless a route says
 `public`", leaving existing apps untouched. **That is new public API and new product
-surface, so this sub-project does not build it.** It is written up here, flagged for Noah's
+surface, so this sub-project does not build it.** It is written up here, flagged for the maintainer's
 ruling, and left out of scope. What ships instead is the genuinely missing inventory
 (`TableInfo.scoped`) and a mechanical oracle for the describe surface that has none.
 *Cost if wrong:* the auth notch waits for a decision that could have been made now.
@@ -126,7 +126,7 @@ defect class this sub-project exists to close, and hard rule 6 makes it ours the
 add a field to that output. *Cost if wrong:* a small amount of work spent on docs
 machinery rather than core.
 
-**R3 — this sub-project does not merge itself.** Merge to `main` is Noah's call, as it was
+**R3 — this sub-project does not merge itself.** Merge to `main` is the maintainer's call, as it was
 for tenant-scoping. The branch ships complete and reviewed; it stops there.
 
 ## 4. Non-goals

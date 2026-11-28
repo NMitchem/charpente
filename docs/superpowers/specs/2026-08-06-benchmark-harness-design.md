@@ -31,7 +31,7 @@ headline throughput claim" is answerable only when the bottleneck's layer is
 measurable — a sync-bound commit path indicts the log discipline, not redb, and
 no LSM would change it.
 
-## Scope (Noah rulings, 2026-08-06)
+## Scope (maintainer rulings, 2026-08-06)
 
 1. **The LSM premise re-examination resolved: defer, benchmark first.** Recorded
    in DECISIONS §7 (reopened on schedule, re-closed with three named triggers).
@@ -150,13 +150,13 @@ point, detected by comparing client-side busy time against wall time).
 Every report — JSON and human — embeds, not as prose elsewhere but as fields in
 the artifact: hardware model and core count, OS and filesystem, sync semantics
 (`F_FULLFSYNC` named on macOS), the build profile (`dev`/`release`, from
-`cfg!(debug_assertions)` — *added at Task 5's review, 2026-08-08, Noah ruling
+`cfg!(debug_assertions)` — *added at Task 5's review, 2026-08-08, maintainer ruling
 #3: every number in that review, the implementer's report and the ledger came
 from an unoptimized dev build; this barely matters for the fsync-bound write
 path and matters a great deal for `reads_per_sec` and the kernel/wire layers.
 `scripts/bench.sh`, not yet created as of this amendment, must force
 `--release` when it lands.* *Amended at Task 5 fix round 2's re-review
-(2026-08-08, N-5 / Noah ruling #5): `cfg!(debug_assertions)` names the right
+(2026-08-08, N-5 / maintainer ruling #5): `cfg!(debug_assertions)` names the right
 mechanism but was silent about a workspace-specific fact —
 `[profile.release.package.redb] debug-assertions = true` (the 2026-07-15
 mode-skew fix, kept deliberately for the CI replay guarantee it holds) means
@@ -210,7 +210,7 @@ Run-validity rules, mechanical:
   path; the run is marked INVALID in the artifact and still rendered (same
   pattern as a non-finite float, not a refusal — an invalid run's own
   artifact is where its explanation lives). *Amended at Task 4's re-review
-  (2026-08-07, Noah ruling): this guard has a precondition — it can only
+  (2026-08-07, maintainer ruling): this guard has a precondition — it can only
   classify a filesystem it could identify. When the probe degrades (a `df`
   that rejects its flags, a device name containing spaces, an unreadable
   directory) the label falls back to `unknown`, which is not RAM-backed and
@@ -225,7 +225,7 @@ Run-validity rules, mechanical:
   an INVALID artifact, because there is no measurement to render. Likewise a
   core-count probe reporting `0` (the one value no real system reports) marks
   the run INVALID rather than publishing a lie-shaped number silently.
-  *Amended at Task 5's review (2026-08-08, C-3 / Noah ruling #2): "zero ops"
+  *Amended at Task 5's review (2026-08-08, C-3 / maintainer ruling #2): "zero ops"
   was not a strict enough floor. A window completing exactly one op is the
   same defect one step later — a rate that is really just that one
   operation's own latency inverted (reproduced through the shipped CLI at
@@ -240,7 +240,7 @@ Run-validity rules, mechanical:
   (`measure::MIN_MEASURED_OPS`, currently 5), applied uniformly by
   `measure::degenerate_window_reason` to `device::timed_loop` and to both of
   `core_bench::run`'s write and read loops.*
-  *Amended again at Task 6's review (2026-08-09, C-1 / Noah ruling): the
+  *Amended again at Task 6's review (2026-08-09, C-1 / maintainer ruling): the
   sentence "every measurement loop in this crate is shaped `while
   Instant::now() < end { op() }`" was true when it was written and Task 6
   made it false. The kernel layer is BATCH-shaped: the operator sets
@@ -259,7 +259,7 @@ Run-validity rules, mechanical:
   byte-identical refusal. Any future layer that is not `while now < end` uses
   the batch floor or states why neither applies.*
 - **The device-ceiling ratio must be physically plausible** (added at Task
-  5's review, 2026-08-08, C-1 / Noah ruling #1): `Engine::submit` performs
+  5's review, 2026-08-08, C-1 / maintainer ruling #1): `Engine::submit` performs
   exactly one `wal.sync()` per transaction with no group commit, so the
   commit path cannot durably ack faster than the device's own sync rate in
   fact — a measured `device_ratio` above `1.0` (plus a small slack covering
@@ -276,7 +276,7 @@ Run-validity rules, mechanical:
   either side (before and after), reported in the artifact as
   `device_syncs_per_sec_before`/`_after` — visible dispersion in place of a
   single distant sample from a separate `bench device` invocation.
-  *Amended at Task 5 fix round 2's re-review (2026-08-08, N-4 / Noah ruling
+  *Amended at Task 5 fix round 2's re-review (2026-08-08, N-4 / maintainer ruling
   #4): the shipped slack's stated justification — "floating-point/timer-
   resolution noise" — was wrong by roughly seven orders of magnitude. Over a
   1 s `Instant`-measured window, timer resolution contributes ~1e-9 relative
@@ -289,7 +289,7 @@ Run-validity rules, mechanical:
   slop, the only cause the constant is meant to excuse. Accepted cost: more
   short/noisy runs now correctly exit 1; the bracket samples above are what
   tell the reader why, not a wider slack that hides the same fact.*
-  *Amended at Task 6's review (2026-08-09, M-5 / Noah ruling): this rule was
+  *Amended at Task 6's review (2026-08-09, M-5 / maintainer ruling): this rule was
   scoped to the core layer and the kernel layer shipped without it, which the
   interlude spec had already anticipated ("the ratio gate moves to
   `measure.rs` the moment T6 becomes its second consumer"). It now has two

@@ -1,9 +1,9 @@
 # The launch run — design
 
-**Date:** 2026-10-06. **Status:** approved in chat (Noah), spec committed for review.
+**Date:** 2026-10-06. **Status:** approved in chat (the maintainer), spec committed for review.
 **Predecessor:** PLAN.md M3 sub-project 5 and exit criterion (a). Sub-projects 1–4 have
 shipped; S1 (tenancy completion) merged at `befcbde`, and CI is green on `11e550a` under the
-pinned 1.99.0 toolchain. The real publish (`scripts/publish.sh --for-real`) is Noah's and
+pinned 1.99.0 toolchain. The real publish (`scripts/publish.sh --for-real`) is the maintainer's and
 sits between this spec's two phases.
 
 ## Context
@@ -24,10 +24,10 @@ framework (`Ctx::enqueue_in_a_second_transaction`), and 0.1.0 ships no such hatc
 status paragraph already describes M3's finish line in exactly its shape. This run is
 "Try it".
 
-## §1 Decisions already made (Noah, 2026-10-06)
+## §1 Decisions already made (the maintainer, 2026-10-06)
 
 1. **The run is README's "Try it"**, not invoicing's DEMO.md by its letter (Context).
-2. **The post is both** a verbatim transcript page and Noah's essay built on it. So the
+2. **The post is both** a verbatim transcript page and the maintainer's essay built on it. So the
    run is captured raw and complete, and presentation is decided after the run is seen.
 3. **The stranger gets the published README and one sentence.** No GUIDE, no repo, no
    hint of which line to delete. If the README alone does not get there, that is the
@@ -63,7 +63,7 @@ An attempt passes when all six hold, each checked by the controller from the box
   the record.
 
 Friction that leaves (a)–(f) standing is testimony, recorded in the write-up as the
-statuspage findings were; it never fails an attempt. Noah signs every verdict.
+statuspage findings were; it never fails an attempt. The maintainer signs every verdict.
 
 ## §3 The brief
 
@@ -132,8 +132,8 @@ compared when both exist.
   own change with a pin (a test, a compile-fail fixture, or a `doc_truth`-pinned block),
   the gate is run, and attempt N+1 starts with a fresh agent and a fresh box at the new
   sha, `BRIEF.md` byte-identical. **Three failed rehearsals stop the loop**, and it comes
-  back to Noah.
-- **Pass.** The verdict goes to Noah with any fix-before-publish findings named. The
+  back to the maintainer.
+- **Pass.** The verdict goes to the maintainer with any fix-before-publish findings named. The
   publish follows on his call.
 
 ## §6 Phase 2: the real run, after the publish
@@ -144,8 +144,8 @@ exit criterion (a). Its green-first step (a) also discharges the publish-path sp
 §10.2, "the ledger records one post-publish run against the registry".
 
 A failed bar here follows §5's fail loop, except that a fix ships only as a new version:
-Noah publishes 0.1.1 and the next attempt installs that. There is no attempt cap in this
-phase. Every verdict goes to Noah, and he can stop it.
+the maintainer publishes 0.1.1 and the next attempt installs that. There is no attempt cap in this
+phase. Every verdict goes to the maintainer, and he can stop it.
 
 ## §7 Adjudication
 
@@ -159,7 +159,7 @@ In this order, so a fail is attributed to the first thing that failed:
 5. **Testimony.** The agent's closing report and every place it stalled, guessed or
    re-read, each claim about charpente checked against the code, as the statuspage census
    did.
-6. **Verdict to Noah**, before the ledger entry is written.
+6. **Verdict to the maintainer**, before the ledger entry is written.
 
 ## §8 The record
 
@@ -168,7 +168,7 @@ In this order, so a fail is attributed to the first thing that failed:
 - `BRIEF.md`, byte-identical to what every attempt received.
 - `README.md`, the write-up. A table per attempt with phase, pinned sha or version, image
   digest, egress mode, resume count, (a)–(f), the master seed of each batch, the failing
-  seed, the replay results, and the verdict with Noah's sign-off. Then the testimony.
+  seed, the replay results, and the verdict with the maintainer's sign-off. Then the testimony.
 - `attempt-N/box.jsonl` (the box log), `attempt-N/agent.jsonl` (the agent's transcript)
   and `attempt-N/report.md` (its closing message), unedited. If a transcript is too large
   to commit, it is compressed rather than trimmed.
@@ -197,17 +197,17 @@ contradicted by this sub-project; a fix taken from a fail is checked on its own.
 - **Curating the capture.** Nothing is trimmed or edited before it enters the record.
   The post is made from the record afterwards, as separate work.
 - **A real run before a rehearsal passes.**
-- **Interactive runs.** A session Noah drives makes his answers an uncontrolled input.
+- **Interactive runs.** A session the maintainer drives makes his answers an uncontrolled input.
 - **Writing the launch post here.** This sub-project ends at a signed verdict and a
-  record. The post is Noah's, built on it.
+  record. The post is the maintainer's, built on it.
 
 ## §11 Exit criteria
 
 1. The red-half test is on `main`, mutation-proved by its inversion; a rehearsal attempt
-   passes §2 and Noah has signed it.
-2. Noah has published 0.1.0, or the version the fail loop reached.
+   passes §2 and the maintainer has signed it.
+2. The maintainer has published 0.1.0, or the version the fail loop reached.
 3. A real-run attempt against crates.io passes §2 with its seeds recorded and the
-   controller's replay byte-identical, and Noah has signed it. This is M3 exit criterion
+   controller's replay byte-identical, and the maintainer has signed it. This is M3 exit criterion
    (a).
 4. `docs/experiments/2026-10-launch-run/` carries the brief, the write-up and every
    attempt's unedited capture. PLAN.md marks sub-project 5 and M3 shipped, README's

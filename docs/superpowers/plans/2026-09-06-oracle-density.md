@@ -686,7 +686,7 @@ ticked one is evidence of finished work.
 - [x] New test files appear in CLAUDE.md's inventory — `doc_inventory` passes, which is the
       mechanical form of this check rather than a read-through.
 - [ ] **DEVIATION — The branch was never merged to `main` (spec R3).** It was merged, on
-      Noah's explicit instruction ("Ok great let's merge and keep going"). R3 was a constraint
+      the maintainer's explicit instruction ("Ok great let's merge and keep going"). R3 was a constraint
       on the agent's own initiative, and an instruction from the repo's owner overrides it; the
       deviation is recorded because the checklist item is factually false as written, not
       because the merge was wrong.

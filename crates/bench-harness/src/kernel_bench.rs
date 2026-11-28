@@ -198,7 +198,7 @@ pub fn run(dir: &str, requests: u64) -> io::Result<(KernelReport, Vec<String>)> 
     Ok((report, invalid))
 }
 
-/// Interlude spec §4.2 (Noah ruling, 2026-08-10): this no longer takes layer
+/// Interlude spec §4.2 (maintainer ruling, 2026-08-10): this no longer takes layer
 /// 1's `device.syncs_per_sec`. It brackets its own batch window instead, which
 /// is the gap the shipped refusal message named in so many words — "this layer
 /// takes no bracket samples of its own to show the spread".

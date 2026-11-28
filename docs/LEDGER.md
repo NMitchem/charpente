@@ -197,7 +197,7 @@ every figure below that way. `.github/workflows/ci.yml` now names the consuming 
   cut; vanished prefix base > horizon+1 rejected at `Db::open`; `Engine::recover`
   re-anchored, gaplessness triple-guarded); fault-matrix extensions `bit_flip`/
   `misdirected_write`/`read_error` via field-keyed sub-streams (frozen legacy sampling
-  untouched, pinned by test) with meta-tests catching three naive victims. Two Noah
+  untouched, pinned by test) with meta-tests catching three naive victims. Two maintainer
   rulings (spec §4): durable-corruption axes scoped to `"wal/"` (store bitrot is
   v0 truth — redb + M1 restore; M2 engine owns page checksums; the redb COW-fallback-
   defeat finding joins the upstream report), and the above-horizon truth (acked-but-
@@ -274,11 +274,11 @@ every figure below that way. `.github/workflows/ci.yml` now names the consuming 
   meta-test proven RED against the old oracle), off-by-one + skip discriminating twins,
   full-trace determinism, follower tails + failover resume/divergence multi-node
   property (bounded loss by construction, foreign cursor refused by name). Mid-plan
-  interlude (Noah-ruled): T2's GC perturbation exposed a pre-existing replication hole —
+  interlude (maintainer-ruled): T2's GC perturbation exposed a pre-existing replication hole —
   a freshly-seeded follower Hello'd `position: None` and a lossy post-cut primary
   silently re-seeded the SURVIVOR (seed 0xd4d9c59769a6738c); fixed in 0ef5fef
   (SnapshotStart carries the seed frontier CRC, durable meta fallback, diverged-ahead
-  refusal holds; adversarially reviewed). Also found (Noah-ruled follow-up, NOT yet
+  refusal holds; adversarially reviewed). Also found (maintainer-ruled follow-up, NOT yet
   investigated): debug/release universe replay divergence, seed 0xff159ed76d2806e4 —
   the seed promise is per-build-mode today. Evidence: 14-stage sweep green (realtime ×2,
   replication ×2, core4 ×2, sim ×2, pinned 0x8bee1752811ae873 + 0x348270b38f166529
@@ -298,7 +298,7 @@ every figure below that way. `.github/workflows/ci.yml` now names the consuming 
   one layout, plus a CI tripwire that replays the divergence seed and the crash-recovery
   pin in `--release` on every push. The seed promise is build-mode-independent again.
 - **M1 sub-project 4 done — auth (2026-07-16, spec docs/superpowers/specs/
-  2026-07-15-auth-design.md, 9-task plan + 2 Noah-ruled interludes, commits
+  2026-07-15-auth-design.md, 9-task plan + 2 maintainer-ruled interludes, commits
   6ab45ba..3080e83).** Shipped: SHA-256 `hash_token` + branch-free `ct_eq_hex` (T1);
   hashed-at-rest session tokens + lazy expiry as the correctness path (T2); API keys
   (`ck_` + 64 hex, id from the token's first 16 hex chars, revoke-as-delete) (T3); the
@@ -341,7 +341,7 @@ every figure below that way. `.github/workflows/ci.yml` now names the consuming 
   laggard, promote-the-follower if the primary forked) instead of answering Snapshot —
   a primary that recovered behind a converged follower, kept serving, and GC'd its only
   witness can no longer silently rewind the last surviving copy of acked records.
-  Noah-ruled Design B: refuse not demote (the primary can't know it's the loser),
+  Maintainer-ruled Design B: refuse not demote (the primary can't know it's the loser),
   wire-free; Design C (durable timeline epoch at fork points, restores positioned
   auto-heal) ledgered as follow-up. None-position fresh followers still auto-seed
   (late-follower test unchanged). RED-first per hard rule 3: 0x2EB1_0014 (forked-behind
@@ -365,7 +365,7 @@ every figure below that way. `.github/workflows/ci.yml` now names the consuming 
   first implementation plan was REJECTED by a 4-agent adversarial review (dossier
   .superpowers/sdd/migrations-plan-review.md — replay-decode brick, replace_row
   old-value decode, fresh-follower breakage, T7 harness defect) and redesigned around
-  three Noah rulings before the rev. 2 plan landed. Shipped: `RowShape` + compile-time
+  three maintainer rulings before the rev. 2 plan landed. Shipped: `RowShape` + compile-time
   version chains (`TableMigration`), `#[table(version = N)]`/`#[row_shape(version =
   N)]` (macro-emitted assert-impl const forcing the migration impl to exist, plus a
   structural fingerprint catching a forgotten version bump); the **upgrade barrier**
@@ -382,7 +382,7 @@ every figure below that way. `.github/workflows/ci.yml` now names the consuming 
   `Hello.schema_digest` on the replication wire, appended without a proto bump,
   refusing a schema-mismatched peer by name. The error surface: all SEVEN named
   migration errors are test-pinned (the seventh — the in-flight-target-fingerprint
-  refusal — was added mid-plan by Noah ruling after a T9 interlude found a foreign v2
+  refusal — was added mid-plan by maintainer ruling after a T9 interlude found a foreign v2
   shape could silently resume another binary's migration), plus separately the
   no-adoption-row corruption-class refusal pinned full-string in `fc3854f`.
   Interludes: the T5/T6 boundary deviation (T5's gate and T6's first-write adoption
@@ -396,7 +396,7 @@ every figure below that way. `.github/workflows/ci.yml` now names the consuming 
   horizon anchor and lets a corrupted first WAL frame silently truncate a whole log
   to an empty store) — pre-existing since sub-project 1, not migrations-specific,
   ledgered as the headline follow-up (dossier
-  .superpowers/sdd/horizon-collapse-investigation.md, Noah-ruled 2026-07-19: Design
+  .superpowers/sdd/horizon-collapse-investigation.md, maintainer-ruled 2026-07-19: Design
   A, a durable horizon breadcrumb, scheduled after T11). T10 proved
   replicated-migration properties (seeds `0x2EB8_0002`..`0004`): a fresh v2 follower
   seeds across the gate, a converged v1 follower catches up via shipped MigratePuts
@@ -451,7 +451,7 @@ every figure below that way. `.github/workflows/ci.yml` now names the consuming 
   here would be false.
 - **M1 sub-project 6 done — introspection polish + the edge harness (2026-07-27, spec
   docs/superpowers/specs/2026-07-23-introspection-edge-harness-design.md (1f76801) + 3
-  Noah-ruled pre-flight amendments (ea7fe4c), 14-task plan
+  maintainer-ruled pre-flight amendments (ea7fe4c), 14-task plan
   docs/superpowers/plans/2026-07-24-introspection-edge-harness.md (8032611) +
   adversarial-review amendments (66b3673), commits 66b3673..6822554 in three phases plus
   this close-out commit; the authoritative task-by-task record is the ledger
@@ -503,13 +503,13 @@ every figure below that way. `.github/workflows/ci.yml` now names the consuming 
   `charpente switchover` end-to-end including the `CtrlSwitchover` secret arm (closing that
   ledgered item), and the `Db::poisoned()` hunt, whose brief-predicted mechanism was
   **disproven by measurement** and the disproof itself pinned. **Two gaps found,
-  characterized, and ruled DEFERRED TO M2 (Noah, 2026-07-26) rather than fixed in a
+  characterized, and ruled DEFERRED TO M2 (the maintainer, 2026-07-26) rather than fixed in a
   close-out task** — both carried in the M2 backlog below, each behind a test that turns
   red the day a fix lands. Kill -9 honesty is stated everywhere it matters (crate doc,
   DESIGN §7, GUIDE §8): process death does not drop the OS page cache, so the rig proves
   ack *ordering* plus end-to-end crash recovery through real hyper/TCP, and power-loss /
   torn-write durability stays the simulator's claim alone.
-  Two commits in the range are not plan tasks: `f5cfc98` + `516a83d`, the Noah-approved
+  Two commits in the range are not plan tasks: `f5cfc98` + `516a83d`, the maintainer-approved
   `sim-disk-fastpath` performance work (~2.6x on the sim suite), cherry-picked onto main
   with replay identity independently proven twice.
   Final whole-branch opus review (`final-review.md`, dc87dec..6822554 — 35 commits, 72
@@ -693,7 +693,7 @@ every figure below that way. `.github/workflows/ci.yml` now names the consuming 
   is exactly what the 2026-07-16 diverged-BEHIND interlude ruled against. The probe sends
   `Hello`, classifies the first response, tears the connection down, and never applies a frame
   or opens a seed.
-  **Ruling (Noah, 2026-07-31): option (c)** — after `WITNESS_DEADLINE_NANOS` with witnesses
+  **Ruling (the maintainer, 2026-07-31): option (c)** — after `WITNESS_DEADLINE_NANOS` with witnesses
   still unreachable, serve reads, withhold writes, keep probing, and emit one loud notice
   naming the unreached witnesses and the remedy. The notice is not a substitute for the gate;
   it is how the operator learns why writes are refused. `ReplConfig::strict_witnesses`
@@ -761,7 +761,7 @@ every figure below that way. `.github/workflows/ci.yml` now names the consuming 
   that propagated through `Repl::step` and out of `Kernel::run` — anything holding a
   witness's address (a half-open port, a wrong-protocol service, a corrupted reply) could
   take a resurrected primary down with eight bytes of garbage, reported as a decode fault
-  rather than as the thing an operator must act on. **Noah-ruled 2026-08-06:** classify it
+  rather than as the thing an operator must act on. **Maintainer-ruled 2026-08-06:** classify it
   `Inconclusive` rather than name-and-stay-fatal. Undecodable is not a verdict, it is the
   absence of one, and spec §2's trichotomy files "unknown" with unreachable — back off and
   ask again. This extends ruling (c) to an epistemically identical case rather than
@@ -828,7 +828,7 @@ every figure below that way. `.github/workflows/ci.yml` now names the consuming 
   retrying peer's pin window "permanent"; the implementer's diagnostic trace disproved it
   (`0 → 0 → 0 → MAX → MAX`, ended by `Repl::step`'s pre-existing top-of-step reap every
   round) and the spec was corrected in place before landing: delayed GC, never wrong GC, at
-  most one checkpoint's GC per occurrence. **Ruling (Noah, 2026-08-06):** the seed refusal
+  most one checkpoint's GC per occurrence. **Ruling (the maintainer, 2026-08-06):** the seed refusal
   **never lapses** while the witness gate is shut — not at `WITNESS_DEADLINE_NANOS`, not on a
   timer, chosen over lapse-at-deadline and seed-but-propagate-the-gate (the latter needs a
   wire field and new durable state on the newcomer; ledgered, not built).
@@ -1029,7 +1029,7 @@ every figure below that way. `.github/workflows/ci.yml` now names the consuming 
   docs/superpowers/plans/2026-08-10-group-commit.md (`bc03e63`), ledger
   .superpowers/sdd/2026-08-10-group-commit/progress.md, commits `017a81c`..`b9c2a5c` —
   **42** by `git rev-list --count 017a81c^..b9c2a5c` — plus this commit, the one that
-  withdraws the CI step on Noah's ruling, for **43** through HEAD; four of the 43 belong to
+  withdraws the CI step on the maintainer's ruling, for **43** through HEAD; four of the 43 belong to
   the concurrent skills/personas and ledger-restructure work). Both endpoints are named SHAs
   and the increment is spelled out rather than left as "this commit": the entry has now been
   amended four times and the count moved 38 → 42 → 43, twice underneath wording that never
@@ -1041,7 +1041,7 @@ every figure below that way. `.github/workflows/ci.yml` now names the consuming 
   next drift reds the ordinary sweep instead of going a week unseen. Read that precisely:
   the *fixture* gate is closed and the teeth are proven, but the script itself is **not**
   reliably green — T12 measured 4 red in 8 runs, all of them the pre-existing failover
-  witness-gate race, none of them this sub-project's code — and on that evidence Noah ruled
+  witness-gate race, none of them this sub-project's code — and on that evidence the maintainer ruled
   the script must **not** become a CI step. **Five items stay OPEN and are carried forward
   here rather than closed with the sub-project**: request-vs-tail contention is unmeasured,
   DECISIONS §7 trigger (a) is owed a re-read, `scripts/bench.sh --smoke` is still deferred,
@@ -1175,7 +1175,7 @@ every figure below that way. `.github/workflows/ci.yml` now names the consuming 
   **A second fix was built, measured, and deliberately WITHHELD — `scripts/edge-harness.sh`
   is NOT in CI, and the reasoning is the record.** T12 wrote the CI step, ran it, and found
   the script red in 4 of 8 runs (below) — never on its own account, always on the
-  pre-existing failover witness-gate race. **Noah's ruling, 2026-08-19: do not land it.** The
+  pre-existing failover witness-gate race. **The maintainer's ruling, 2026-08-19: do not land it.** The
   guard above already runs inside `cargo test --workspace`, which IS in CI, so the defect
   class that caused this task — a fixture that silently stops applying — is now caught
   deterministically on every push, in microseconds. The script would have added only the
@@ -1192,11 +1192,11 @@ every figure below that way. `.github/workflows/ci.yml` now names the consuming 
   **Deferred, not skipped: `scripts/bench.sh --smoke`.** It needs a settled box and its
   output would feed the one doc CLAUDE.md sanctions for numbers. At dispatch the machine
   carried load average 4.47 with a VM at 42% CPU and Docker running; the smoke run is
-  Noah's to hold. Nothing in BENCH.md was published from an unrun gate. **Still deferred and
+  the maintainer's to hold. Nothing in BENCH.md was published from an unrun gate. **Still deferred and
   still owed at close (2026-08-19).** T12 did not run it either — the box carried Spotlight
   at ~300% CPU, and the whole point of the gate is that a number born on a box like that
   must not reach BENCH.md. The sub-project closes with this gate explicitly outstanding,
-  not quietly dropped; the decision sits with Noah.
+  not quietly dropped; the decision sits with the maintainer.
   **Evidence — T11's close-out sweep** (tree at `b13fcc3`; every command piped through
   `tee`, exit status read as `${pipestatus[1]}` — zsh does not populate bash's
   `PIPESTATUS`, and the idiom was proved
@@ -1332,7 +1332,7 @@ every figure below that way. `.github/workflows/ci.yml` now names the consuming 
   this entry. It now says an uncontended commit costs one durable fsync which group commit
   amortizes across a batch once requests queue, and that two M2 sub-projects have shipped
   with the amortization half of the gap closed and the device-speed half not.
-  **The wire layer stops gating a DERIVED sync rate, and stops publishing one — Noah's
+  **The wire layer stops gating a DERIVED sync rate, and stops publishing one — the maintainer's
   ruling, signed off 2026-08-19 (T13, ruling (b); ruling (d) landed first in the preceding
   commit).** The trigger was the first `scripts/bench.sh --smoke` run since batching landed:
   11 passed, 1 failed, and after the kernel arm's request count was resized the one remaining
@@ -1391,7 +1391,7 @@ every figure below that way. `.github/workflows/ci.yml` now names the consuming 
   layer premise has. Whether redb becomes the binding constraint once the fsync ceiling is
   amortized is a live question this measurement raises and does **not** answer — settling it
   needs the per-phase attribution inside the commit path that this instrument explicitly does
-  not do. Recorded for Noah's sign-off per CLAUDE.md's workflow rule ("don't silently
+  not do. Recorded for the maintainer's sign-off per CLAUDE.md's workflow rule ("don't silently
   override it — reopen the entry with the new evidence"), deliberately not settled here.
   `PLAN.md` carried a copy of the same sentence, and it is scoped to its 2026-08-10
   measurement in the same fix round that added this paragraph — not in `b13fcc3`, whose
@@ -1399,7 +1399,7 @@ every figure below that way. `.github/workflows/ci.yml` now names the consuming 
   pending the re-read.
   **ANSWERED 2026-08-20 by the per-phase attribution sub-project (entry below).** The
   re-read exists, it does **not** fire, and `DECISIONS.md` §7 is still untouched — now
-  pending Noah's sign-off on a draft rather than pending a measurement that did not exist.
+  pending the maintainer's sign-off on a draft rather than pending a measurement that did not exist.
 
 - **M2 sub-project — per-phase commit attribution, DONE (2026-08-20, plan
   docs/superpowers/plans/2026-08-19-phase-attribution.md, spec + ledger + raw observations
@@ -1457,10 +1457,10 @@ every figure below that way. `.github/workflows/ci.yml` now names the consuming 
   after the overhead-concentration correction); reading "phase" as a block fires by 13.7; and
   reading "non-idle" as excluding the device-blocked fsync fires by **28.3–37.1**. The choice
   of reading, not the closeness of the data, settles this — which is precisely why the choice
-  is Noah's and is recorded as an overrule if he takes it.
+  is the maintainer's and is recorded as an overrule if he takes it.
   The draft re-reading is
   `.superpowers/sdd/2026-08-19-phase-attribution/trigger-a-rereading.md`; **`DECISIONS.md` is
-  deliberately untouched pending Noah's sign-off**, per CLAUDE.md's reopen-don't-override
+  deliberately untouched pending the maintainer's sign-off**, per CLAUDE.md's reopen-don't-override
   rule. It puts three options to him — record not-fired on fresh evidence; record not-fired
   with a re-read owed on the first bare-metal Linux box (a faster fsync is the likeliest
   thing to invert a 0.4-point margin); or overrule the criterion's reading as block-level
@@ -1535,7 +1535,7 @@ every figure below that way. `.github/workflows/ci.yml` now names the consuming 
   bracket used the **wrong op shape** (offset-0 rewrite of a one-byte file vs the sequential
   WAL append it bounds — ~4.2% systematic, n=15 paired, sign test p≈0.035, with the loop-order
   confound ruled out by an order-alternating probe at 1.0433 vs 1.0411), and the estimator's
-  own per-point spread ran 10–31%. **Three Noah rulings (2026-08-10):** shape fix + noise-aware
+  own per-point spread ran 10–31%. **Three maintainer rulings (2026-08-10):** shape fix + noise-aware
   tolerance (over tolerance-only or a flat wider slack); land it as its own interlude; cut
   across all three layers uniformly. Shipped: `device_bracket_sample` appends to a fresh
   growing file; core and kernel divide by brackets around their own windows (finishing T7
@@ -1558,7 +1558,7 @@ every figure below that way. `.github/workflows/ci.yml` now names the consuming 
   3/6 → **6/6** (ratios 0.858–0.989, none above 1.0). Second-order effect worth knowing: the
   append-shaped bracket is not merely ~4% higher but far more STABLE (spreads 0–7% vs up to
   31.6%), so the shape fix did most of the work and the tolerance is margin — the option
-  analysis put to Noah predicted the reverse balance and was wrong in its mechanism, right in
+  analysis put to the maintainer predicted the reverse balance and was wrong in its mechanism, right in
   its conclusion (the tolerance is still needed; core run 1 landed at 1.01 and kernel run 2 at
   1.022, both of which the old gate refuses). **Teeth: an 8-mutation table, 8/8 RED, restores
   sha256-identical — and it caught three of this interlude's OWN tests that could not fail for
@@ -1610,7 +1610,7 @@ every figure below that way. `.github/workflows/ci.yml` now names the consuming 
   *refusable*: a CPU-time heartbeat sleep-guard spanning every measured window, totals two
   ways, client-saturation marking (`SATURATION_FRACTION` 0.9 — a point where the client is
   >90% busy measures the client), window and op floors, and the device-ratio gate.
-  Two Noah-ruled mid-plan interludes: the **accounting/measuring split** (2026-08-08) making
+  Two maintainer-ruled mid-plan interludes: the **accounting/measuring split** (2026-08-08) making
   every guard, delta and INVALID decision a deterministic unit test rather than something
   only a real benchmark run can reach — adopted from inception by T6–T8 rather than copied as
   an untested pattern; and the **device-ratio gate** (2026-08-10), which found `bench`
@@ -1772,7 +1772,7 @@ every figure below that way. `.github/workflows/ci.yml` now names the consuming 
   assertion work, exactly what hard rule 4's "assertions stay on in release builds" clause is
   about, not a live bug. Recommended fix, one line:
   `a.checked_sub(b).unwrap_or_else(|| panic!("last_applied went backwards: {b} -> {a}"))`.
-  **Why it is here and not already done** (Noah-ruled 2026-08-08): turning a release-mode wrap
+  **Why it is here and not already done** (maintainer-ruled 2026-08-08): turning a release-mode wrap
   into a panic *is* a behaviour change in release, and it was found inside an interlude whose
   spec §3 opens "This is a refactor" and whose banner is zero behaviour change; under that
   spec §7 it also owes a mutation-proven test of its own. Both the T2 review and the fix-round
@@ -1881,7 +1881,7 @@ kernel run before this had a single certified IO phase.
 broke DESIGN §1's claim that followers arrive at *byte-identical* state. Batch boundaries are
 a scheduling artifact (the primary's kernel ready-set vs the follower's ship payload), not
 part of the log, so byte-identity was never structural once batching landed — it had been an
-artifact of the old one-record-per-transaction shape. **Noah's ruling: demote to logical
+artifact of the old one-record-per-transaction shape. **The maintainer's ruling: demote to logical
 convergence**, keep the byte-fingerprint oracle only where grouping provably matches, gated
 on an observed fact rather than the old `universe_is_quiet` proxy. Byte-oracle coverage fell
 from an implied 55/256 universes to **17/256**, which is the demotion's true cost, now
@@ -1907,7 +1907,7 @@ classifier widened to make a red suite green is a loosened oracle until proven o
 and the justification comment is not the proof.*
 
 **Net new public API: zero.** `Db::store_applied_seq()` was added for a test oracle and then
-removed on Noah's ruling — `Snapshot::applied_seq()` was already public and already used in
+removed on the maintainer's ruling — `Snapshot::applied_seq()` was already public and already used in
 the same file, so it did not clear the bar that T4's `Store.schedule` digest cleared on
 evidence (no alternative existed there; one existed here). `git diff 55f15ec..6c0bd11 --
 crates/charpente-core/src/db.rs` is empty. The store-boundary assertion itself was kept but
@@ -1927,13 +1927,13 @@ the new numbers no reading of "largest single non-idle phase" fires it. Field: `
 led by 0.4-1.5 points before, now leads by 72.13/71.27/73.15. CPU-only: led by 28.3-37.1
 points and *would have fired*, now 1.24-1.38% of all-gap time and not even the largest
 residual. Block: led by 13.7 points and *would have fired*, now dominated 4.4-4.8x. The
-asymmetry that made this Noah's call is gone. Two caveats stay attached: "negligible" is
+asymmetry that made this the maintainer's call is gone. Two caveats stay attached: "negligible" is
 exact at the field level (0.23-0.26%) while the store *block* at 16.2-17.5% is dominated
 rather than negligible; and the remaining 0.42x gap has a named owner — **charpente's call
 pattern into redb, not redb** (12.1 of every 13.4 Disk ops were per-record transaction
 machinery). `.superpowers/sdd/2026-08-19-phase-attribution/trigger-a-rereading.md` is
 superseded by prepended banner, not amended. **`DECISIONS.md` is untouched and remains
-Noah's to edit.**
+the maintainer's to edit.**
 
 **Open, and NOT introduced here.** `0xff159ed76d2806e4` (the redb `debug-assertions`
 cross-build-mode pin) is **vacuous and has been since at least 2026-08-15**: the replay stays
@@ -1942,7 +1942,7 @@ green with the override reverted, and a 10,000-universe hunt found no replacemen
 reverted profile by an identical follower fingerprint). The structural reason is that the
 property is robust to the skew — a diverged universe still converges — so a wider hunt is
 unlikely to help, though non-existence is not proven. Spec §4 makes an unrecoverable pin a
-merge blocker retired only by Noah's explicit sign-off; **it is recorded, not absorbed.**
+merge blocker retired only by the maintainer's explicit sign-off; **it is recorded, not absorbed.**
 `ci.yml:24` is also the only pin comment in that file with no paragraph saying what it
 guards, and as written it misleads a reader into thinking the line protects the override; the
 guard that would actually catch the override's deletion is a cross-mode fingerprint
@@ -1983,7 +1983,7 @@ naming the constraint rather than passing vacuously. The gate paid for itself wi
 `archive` merge's CLAUDE.md conflict was resolved toward the superset list because taking the
 other side would have reddened it (`4af81a5`).
 
-**Owed to Noah — agents must not self-approve these.** DECISIONS triggers that passed their
+**Owed to the maintainer — agents must not self-approve these.** DECISIONS triggers that passed their
 dates unread: **§4** (typed indexes, due mid-M1) — censused: of the four `scan::<T>()` sites in
 app code, three are legitimate list-all routes and only `examples/invoicing/src/jobs.rs`'s
 overdue sweep is a workaround for a missing range index, so the trigger does *not* fire; but
@@ -1999,7 +1999,7 @@ code: group commit's checkpoint arm gets zero fault coverage (`checkpoint_every`
 most a few dozen records per universe); `gc_events` writes outside apply and skips
 `mix_schedule`, invisible to the fingerprint oracle; `overflow-checks` is unset (the
 `applied_delta` interlude above already paid for that once); CI's `crash_recovery` pin has no
-`--exact`; `env::var` is unfenced. README's staleness Noah declared acceptable on purpose — not
+`--exact`; `env::var` is unfenced. README's staleness the maintainer declared acceptable on purpose — not
 a fix target.
 
 ## 2026-08-29 — M2 sub-project: object-storage archive, COMPLETE
@@ -2021,7 +2021,7 @@ than interleaving generations ("detection, not prevention," spec §4). The pin i
 `Archive::open` registers its floor through `Db::add_retention_pin`, composing with
 replication's pin via `retention_floor()`'s `min()` (pre-flight finding 1); past `pin_segments`
 sealed segments the archive yields rather than stalling the primary (spec pre-flight ruling 3,
-Noah's). `serve::archive(app, store, cfg)` is the archive-only edge; `charpente restore --from
+the maintainer's). `serve::archive(app, store, cfg)` is the archive-only edge; `charpente restore --from
 BUCKET --prefix PREFIX` rebuilds a data directory to the newest recoverable point and refuses
 three cases by name — diverged, ahead, unrelated — with `--force` naming what it destroys
 first. A rolled generation reclaims its predecessor's objects **by name**, out of the manifest
@@ -2130,7 +2130,7 @@ measured 1,365 (ruling 34); Task 10's crashed-restore cuts, planned `[3, 11, 29]
 brief named "four" `FsObjectStore` contract tests, the re-run covering all six of Task 1's
 (`f64fb78`). The sibling delete-axis plan calls its own later miscount "the fourth wrong
 enumeration" in its own numbering — that tally belongs to that section. Separately, the spec's
-four pre-flight rulings (2026-08-20, Noah) fixed the shape (a new trait, not `Disk`/`Net`
+four pre-flight rulings (2026-08-20, the maintainer) fixed the shape (a new trait, not `Disk`/`Net`
 reuse; restore to the newest recoverable point only; the archive yields on outage; v1 ships no
 S3 client); the plan's own pre-flight findings ruled, among other things, that Task 12's
 convergence property move to a new `crates/charpente/tests/archive_property.rs` since
@@ -2174,15 +2174,15 @@ bases succeeded, and the central safety claim ("correct and still advancing when
 fails forever") rested on two hand-driven modes in one unit test. The Task 12.5 re-review
 routed it as "owed at the next seed-map break" — a requirement conditioned on an event nobody
 had scheduled, owned by nobody, the same routing gap that task had already had to fix once —
-and the controller raised it to Noah as hard-rule-3 debt against MANIFESTO §9's wager ("every
+and the controller raised it to the maintainer as hard-rule-3 debt against MANIFESTO §9's wager ("every
 path … executed, under fault, thousands of times, and here is the seed") rather than as a
-comment-sized one. Noah ruled it its own plan
+comment-sized one. The maintainer ruled it its own plan
 (`docs/superpowers/plans/2026-08-29-object-delete-fault-axis.md`), sequenced after the
 `archive` merge so it would not widen a divergence that was already the branch's largest risk;
 it landed the same afternoon as `b36dc30` (Task 1) and `5241838` (Tasks 2-3).
 
 **Both recorded cost estimates named the wrong obstacle, and the fix was an idiom already in
-the file.** Round 1 told Noah the axis would break the frozen seed -> config map. Wrong:
+the file.** Round 1 told the maintainer the axis would break the frozen seed -> config map. Wrong:
 `sample_extended_fields` draws each axis from its own `keyed_stream(seed, name)`, so a new
 field survives it untouched. The re-review (N4) then blamed `Rng::chance` consuming a draw
 before comparing (`rng.rs:59`) even at `p == 0.0`. Closer, but only because of the real
@@ -2258,7 +2258,7 @@ after Tasks 2-3. Merged to `main` at `8acab0f`: the two sides touched disjoint f
 the textual merge was clean by construction, and the message says why that does not make it
 semantically clean and that the gate on the merged tree is what does.
 
-**Open, Noah's.** (1) `Rng::chance` draws at `p == 0.0`: harmless once streams are split, but
+**Open, the maintainer's.** (1) `Rng::chance` draws at `p == 0.0`: harmless once streams are split, but
 any FUTURE axis added to an EXISTING shared stream re-rolls that stream's universes; worth a
 numbered DECISIONS entry or a comment at `rng.rs:53`. (2) Whether `delete` should stay
 idempotent in `ObjectStore`'s contract — `FsObjectStore` maps `NotFound` to `Ok`, which is what
@@ -2664,7 +2664,7 @@ tests are not run by CI". What is new is the consequence: **M1's exit criteria w
 with "an oracle at two layers — an in-sim property plus a wire oracle", and the second layer
 has never run automatically.** It is a local-only gate. Task 12 has now put tenancy's wire
 oracle in the same position, which is correct convention and still means the guarantee is
-guarded by a human remembering to run it. Deciding this is Noah's; the honest options are a CI
+guarded by a human remembering to run it. Deciding this is the maintainer's; the honest options are a CI
 job that runs edge-harness with `--include-ignored` (cost: real process spawns and TCP on a
 metered runner) or an explicit written statement that the wire layer is a local gate, so the
 exit-criteria claim stops implying otherwise.
@@ -2691,7 +2691,7 @@ capability carrying the tenant in its result type — not an escape hatch. §12 
 **DRAFT explicitly marked "Status: not ratified"**, stating the R48/R49 boundary (the tenancy
 guarantee covers the typed surface handed to handlers and jobs; a `Db` holder is the operator)
 together with its evidence and the open question, because CLAUDE.md sends a decision of that
-shape to Noah rather than letting a task write it in as settled. It is now load-bearing in two
+shape to the maintainer rather than letting a task write it in as settled. It is now load-bearing in two
 places, not one: `CrossTenant`'s only constructor is `Group::cross_tenant_cap`, and
 `begin_group` lives in `impl Db`.
 
@@ -2729,13 +2729,13 @@ unratified.
 
 **Plan complete: 13 of 13.** `f453a95` (8), `65821f0` (10), `2270c11` (11), `3b2457f` (the R56
 fault sibling), `fef12f6` (12), `1673bfb` (13), on top of Tasks 1-7/6b/6c/9. **Merge to main is
-Noah's call and has not been made.** Owed before it: the full workspace suite (only scoped
+the maintainer's call and has not been made.** Owed before it: the full workspace suite (only scoped
 per-package runs were made), and the two decisions above — DECISIONS §12's ratification, and
 whether the edge-harness wire layer should enter CI.
 
 ## 2026-09-05 — both owed decisions close, and the doc set is what closed them
 
-Noah took the two decisions the tenant-scoping plan left owed. What is worth recording is not
+The maintainer took the two decisions the tenant-scoping plan left owed. What is worth recording is not
 the outcomes but the method: **both were answered by reading the existing doc set rather than
 by fresh argument**, and in one case the doc set had already decided it and nobody had looked.
 That is the second time this repo has produced an "open choice" the spec had settled (see the
@@ -2794,7 +2794,7 @@ fires, which `ci.yml:73` already says for the passthrough guard.
 The edits themselves touch no Rust: `doc_inventory` reads only `CLAUDE.md`, and nothing in the
 workspace opens `DECISIONS.md`, `DESIGN.md` or `PLAN.md`, so the suite in flight is blind to
 them. The new workflow YAML parses (`yaml.safe_load`, jobs `['edge-harness']`, triggers
-`['schedule', 'workflow_dispatch']`). **Merge to main remains Noah's call**; of the three things
+`['schedule', 'workflow_dispatch']`). **Merge to main remains the maintainer's call**; of the three things
 owed before it, the two decisions are now closed and the full workspace suite is outstanding.
 
 ## 2026-09-05 — the pre-merge sweep: the suite was red, and so was a tenant
@@ -3643,7 +3643,7 @@ because the cut returned the log to the same position and the replacement record
 seq. A client resuming at cursor `(0, 1)` would pass that validation and silently misattribute.
 Whether that is in scope (the passage's stated case is failover, where replication's
 diverged-`Hello` refusal is the primary defense) or a real gap in the single-node cut path is a
-DECISIONS-level question, and it wants Noah rather than a unilateral answer. Recorded with the
+DECISIONS-level question, and it wants the maintainer rather than a unilateral answer. Recorded with the
 seed so it can be reopened with evidence.
 
 **Not fixed here, deliberately.** Finding A's fix changes what the oracle asserts, and doing
@@ -3653,7 +3653,7 @@ that while Finding B is unresolved risks weakening the property to match the bug
 ## 2026-09-07 — root cause 2 fixed, and a correction to how I escalated it
 
 **CORRECTION to the two entries above.** Both ended by calling Finding B "a DECISIONS-level
-question" that "wants Noah rather than a unilateral answer". That was wrong, and it is the
+question" that "wants the maintainer rather than a unilateral answer". That was wrong, and it is the
 mistake this repo's own north-star rule exists to prevent: the spec had already decided it.
 DECISIONS §6's trigger read names **Design C (a durable timeline epoch on `Hello`)** as the
 ledgered sharpening step, and the 2026-08-06 verifying-peer close-out records it as "stays
@@ -3725,7 +3725,7 @@ unfloored coverage key"); these are three more members of it.
 
 **CLAUDE.md's documented full check inherits the same blind spot.** `cargo test --workspace`
 stops at the first failing PACKAGE for the same reason. Left as a note rather than a silent
-edit, because the fix is a one-word change to a documented command and belongs with Noah's eye
+edit, because the fix is a one-word change to a documented command and belongs with the maintainer's eye
 on it: `--no-fail-fast` on both the workspace and per-package forms, and a habit of reading a
 POSITIVE count (`grep -c "^test result: ok"`) rather than the absence of failure lines. Note
 the second half matters independently — `... | grep -E "FAILED"` exiting 1 because it matched
@@ -3755,7 +3755,7 @@ decision point is the first stream-shifting change that actually makes it flap �
 between re-measuring it here and giving it the same 2-SE headroom, with the new number in hand
 rather than in advance." That change has now happened and the number is in hand: 166 of 256.
 
-**Only the re-measure half is taken. The headroom half is Noah's** and is left explicitly open:
+**Only the re-measure half is taken. The headroom half is the maintainer's** and is left explicitly open:
 at n=256, p=0.648, SE=7.64, so the siblings' 2-SE convention would put this floor near **151**.
 The case FOR headroom is today's evidence — a single correctness fix forced three separate
 pinned-base floor re-measures (`archive.rs` twice, `realtime.rs`, and here), so stream-shifting
@@ -3823,18 +3823,18 @@ undelivered one. Every one was an oracle claiming more than the platform promise
 genuine platform bug found this session remains the acked-write durability hole in
 `Wal::open_with_horizon`.
 
-## 2026-09-07 — CORRECTION: neither "open decision" was Noah's, and the docs said so
+## 2026-09-07 — CORRECTION: neither "open decision" was the maintainer's, and the docs said so
 
-I closed the realtime work by handing Noah two decisions: whether `CONVERGED_FLOOR` should
+I closed the realtime work by handing the maintainer two decisions: whether `CONVERGED_FLOOR` should
 keep its sharp pin or take the siblings' 2-SE headroom, and how CLAUDE.md's check command
 should be worded. He asked one question back — *"Based on our northstar documents, are the
 decisions mine?"* — and the answer, checked rather than asserted, is **no, to both.**
 
 **The rule I invoked does not apply.** CLAUDE.md's trigger for sign-off is specific: *"When a
 decision contradicts DECISIONS.md, don't silently override it — reopen the entry with the new
-evidence and get Noah's sign-off."* DECISIONS.md carries twelve entries; none covers coverage
+evidence and get the maintainer's sign-off."* DECISIONS.md carries twelve entries; none covers coverage
 floors or check commands. Neither item met the trigger. This is the second time in one day I
-have promoted a question to Noah that the documents had already answered (the first was Design
+have promoted a question to the maintainer that the documents had already answered (the first was Design
 C's scope, which DECISIONS §6 had named), and the shape is identical: reaching for "this is the
 owner's call" at precisely the moment the work gets harder to finish.
 
@@ -3852,7 +3852,7 @@ from it — `disk_op`, then `chance(sync_error)` (`lib.rs:1044-1047`). Moving on
 `Wal::open` therefore re-rolled all 256 universes, which is why a single correctness fix forced
 pinned-base re-measures in three separate files. So the floor stays sharp at 166 on doctrine
 rather than on a pending ruling, and the constant's doc comment has been rewritten to say that
-instead of "Noah's to settle."
+instead of "the maintainer's to settle."
 
 **The standing fix, with its cost stated honestly.** Key the directory barrier onto its own
 stream, as the object store's delete arm is. This is *not* free the way that one was:
@@ -4355,7 +4355,7 @@ the verdict over-reaches:
 **not aimed at the phase that hurts**, and its stated mechanism is already provided by
 cargo. It should be re-scoped as a *clean-build and CI-checkout* optimisation, judged
 against the 37.63 s figure, or dropped — not carried forward as a dev-loop mitigation. It
-is **not** promoted to a decision here: re-scoping a PLAN item is Noah's call rather than
+is **not** promoted to a decision here: re-scoping a PLAN item is the maintainer's call rather than
 a reading's. The item stays open in DESIGN §9.5 and this entry is the evidence under it.
 
 **The DECISIONS check was run, and it found no contradiction but one adjacency.** Three
@@ -4391,7 +4391,7 @@ work these figures suggest are separate sub-projects that this one's output auth
 
 ## 2026-09-09 — the prebuilt dylib is dropped
 
-Noah ruled: the prebuilt-platform-dylib item in PLAN's M2 list and DESIGN §9.5 is
+The maintainer ruled: the prebuilt-platform-dylib item in PLAN's M2 list and DESIGN §9.5 is
 **dropped**, not re-scoped, closing the question the entry above left open on the same
 day. Landed in `PLAN.md` (the M2 bullet and the compile-latency risk row's Mitigation
 column) and `DESIGN.md` §9.5 in the same commit as this entry.
@@ -4444,7 +4444,7 @@ Recorded 2026-09-12, two days after the merges; the plan is
 briefs, reviews and the sweep's full findings are in the plan's SDD workspace. Five tasks: the
 dylib drop (entry above, `b15cdc7`, pushed), two defect fixes on separate branches off that
 commit, a baseline collection for the agent-skills sub-project, and a mutation sweep over the
-merged result. `main` carried the merges unpushed until this entry — Noah's word was "merge
+merged result. `main` carried the merges unpushed until this entry — the maintainer's word was "merge
 locally", and Task 1's push consent was read as not extending to the defect branches.
 
 **F1 — the redb open-fence printed a false alarm, and the fix was nearly one notch too wide.**
@@ -4573,7 +4573,7 @@ properties.
 **Task 4's baselines, and a void call that was wrong on the facts.** Three uncontaminated
 baselines (C, D, E) of the agent-skills Task-3 scenario were collected at `ee17b8c` and
 archived beside that sub-project's criteria. D was declared void by the controller after 90
-minutes with no live cargo and an applied mutation left in the tree; Noah pushed back that a
+minutes with no live cargo and an applied mutation left in the tree; the maintainer pushed back that a
 stalled baseline gets re-run, not written off, and a fresh worktree was dispatched. D was
 never stalled. It ran 7h15m, wrote a 210-line review and restored the production file
 byte-for-byte. Nothing in the signals the controller read separated a stalled agent from a
@@ -4905,7 +4905,7 @@ wave, or nothing.
 
 ## 2026-09-13 — "complete" defined: M2 closed, M3 is launch, five items reclassified to after it
 
-Noah asked what "complete" means for this project before it goes public, and whether the
+The maintainer asked what "complete" means for this project before it goes public, and whether the
 own-LSM engine and the blob store are high-value adds toward it. Neither the question nor
 the answer was in any doc: PLAN.md stopped at M2, M2 had no exit criterion — it was a list
 of thirteen bullets, six shipped, one dropped, five untouched, one conditional on a
@@ -4952,7 +4952,7 @@ exist; both have to be remembered. For a framework whose thesis is *the framewor
 reviewer*, that is the gap, and it is the opposite of an LSM engine: cheap, and exactly what
 the next adopter hits.
 
-**Two decisions, Noah's, 2026-09-13.** (1) The launch path is crates.io plus a
+**Two decisions, the maintainer's, 2026-09-13.** (1) The launch path is crates.io plus a
 `charpente new` scaffold, not clone-and-go: GUIDE §1's `charpente = "0.0.0"` line must
 become true, because agents `cargo add` things. (2) The two opt-in guarantees flip to
 default-on as an M3 sub-project with its own brainstorm and spec — a route without `auth` or
@@ -5158,7 +5158,7 @@ throughout this task, is admitted and still leaves this hazard. The fix — clea
 mutated package(s) on exit, or widen the refusal to cover this configuration too — belongs
 to the instrument, open, not fixed here.
 
-**What stays open.** The real publish (`scripts/publish.sh --for-real`) is Noah's hand,
+**What stays open.** The real publish (`scripts/publish.sh --for-real`) is the maintainer's hand,
 not run here. The post-publish run against the live registry that spec §10 item 2 asks
 for waits on that publish. The `Wire`-derive/serde question spec §9 refused — absorbing
 serde into `#[derive(Wire)]` so a route body needs no second import — stays refused;
@@ -5266,7 +5266,7 @@ verification that the fix silenced the actual repro rather than some other case.
 obligation this sub-project adds: every number in README.md and MANIFESTO.md that claims
 something about charpente needed a permanent, mechanical check, not a one-time sweep.
 
-Noah ruled three things before any file moved (spec §1). **Rewrite now, run later:** the
+The maintainer ruled three things before any file moved (spec §1). **Rewrite now, run later:** the
 README scaling paragraph and MANIFESTO §7 are rewritten to what docs/BENCH.md already
 measures; the Linux run itself is not a gate — it moves to PLAN's "After launch" table
 with the trigger that reopens it. **charpente numbers → BENCH.md, external → cite:** a
@@ -5403,7 +5403,7 @@ unchanged through `48e6420`. Dependency form `[patch.crates-io]`. One attempt, o
 commit is `6037704`, 18 commits, kept as `statuspage-attempt-1.bundle` beside the run
 directory.
 
-**Verdict: PASS, signed by Noah 2026-09-24 — "PASS, fix before publish".** Every mechanical
+**Verdict: PASS, signed by the maintainer 2026-09-24 — "PASS, fix before publish".** Every mechanical
 clause passed (below). The blind review found 2 Critical, 5 Important and 6 Minor, both
 Criticals demonstrated by running code and both re-run by the controller:
 
@@ -5421,7 +5421,7 @@ Criticals demonstrated by running code and both re-run by the controller:
   delivery is whole-node-fatal (`crates/charpente/src/kernel/tail.rs:99-104`), which makes
   an anonymous cursor a node-kill switch; and the decode error names neither the event nor
   a fix, against hard rule 5. Read by the spirit of guarantee 1 — "a schema change … is a
-  compile error, not a 3am page" — it would have been a platform finding and a FAIL. Noah
+  compile error, not a 3am page" — it would have been a platform finding and a FAIL. The maintainer
   chose the letter plus a pre-publish fix.
 - **C-2: the isolation property is blind to most operator writes.**
   `no_org_observes_another_org` never drives `create_operator`, and drives two of the
@@ -5452,7 +5452,7 @@ neither the operation nor whether the caller is a route or a job. For jobs, §16
 
 **Platform findings, all found by attempt 1.** None was fixed between attempts: attempt 1
 passed, so the fail loop (spec §7) never ran and no platform commit belongs to this
-sub-project. Noah's ruling makes two of them preconditions of the 0.1.0 publish: (1)
+sub-project. The maintainer's ruling makes two of them preconditions of the 0.1.0 publish: (1)
 `#[event]` payload evolution is unguarded, delivery-time decode failure is
 whole-node-fatal, and the decode error names neither the event nor a fix (C-1); (2) a job
 cannot open a tenant scope the way GUIDE §16 documents (`docs/GUIDE.md:5322`,
@@ -5507,7 +5507,7 @@ on `d2c3806`: fmt clean, clippy clean, `cargo test --workspace --no-fail-fast` 8
 
 **Open, deliberately.** The two pre-publish platform fixes above. The other ten findings
 are testimony with no schedule. Whether the app repository goes to GitHub as a launch
-artifact is Noah's call; the bundle stays beside the run directory until then.
+artifact is the maintainer's call; the bundle stays beside the run directory until then.
 Next are the two pre-publish platform fixes named above, then the real publish, then M3
 sub-project 5, the launch run.
 
@@ -5515,7 +5515,7 @@ sub-project 5, the launch run.
 
 **Why.** The third docs-only build (2026-09-24 entry) found C-1: `#[event]` payload
 evolution was unguarded, a delivery-time decode failure was whole-node-fatal, and the
-error named neither the event nor a fix. Noah made it a precondition of the 0.1.0 publish.
+error named neither the event nor a fix. The maintainer made it a precondition of the 0.1.0 publish.
 Spec `docs/superpowers/specs/2026-09-24-payload-shapes-design.md` (880bded, amendments
 through A14), plan `docs/superpowers/plans/2026-09-24-payload-shapes.md` (dda95dd).
 
@@ -5578,11 +5578,11 @@ caught by `a_refusal_with_exactly_five_ids_lists_all_of_them`). Hand mutations (
 2/3/5/6): T2 mutations 1-3 red; T3 M-6 red; T6 mutation 3 (the tempting target-side
 `accept_handoff` check) red; NOT run — the guard-deleting hand mutations of T4 Step 3 and
 T6 Step 6 (1, 2, 4, 5), because the tool-permission classifier refused that class of edit
-("Security Test Removal"); they await Noah. Proven-equivalent survivor, NOT excluded:
+("Security Test Removal"); they await the maintainer. Proven-equivalent survivor, NOT excluded:
 `dispatch.rs:269` `JobShapeRefusal::of(&e).is_some()` → `true` — `Group::stage`'s only
 `TxError::Io` exit always carries a `JobShapeRefusal`, the guard is defensive (a future
 Refusal on this path must stop the kernel); `.cargo/mutants.toml` is unchanged, still 2
-entries — a third exclusion is Noah's call (below), not an automatic add. Caveat: the
+entries — a third exclusion is the maintainer's call (below), not an automatic add. Caveat: the
 scoped runs above are raw cargo-mutants per test binary, not the `charpente test
 --mutants` verb, and the two hand guard-deletion classes were not run at all, for the
 reason given.
@@ -5625,7 +5625,7 @@ mutant ran charpente's, so the baseline never proved the judging suite green (se
 gate-opening job refusals is fault-free-seeds-only today; a kernel-level switchover test
 landed in fa89d20. (8) The event-side analogue of the enqueue refusal (emit of a same-name
 event of another shape) was judged acceptable: graceful and named, and `mount_events`
-already refuses a mounted pair. Noah's calls: (a) allow the guard-deletion hand mutations,
+already refuses a mounted pair. The maintainer's calls: (a) allow the guard-deletion hand mutations,
 or accept the tool runs as the evidence; (b) the `dispatch.rs:269` survivor — a third
 exclusion or a restructure; (c) whether fingerprint canonicalization — the token string
 `quote!(#ty).to_string()` depends on how a type is spelled, so `Vec<u8>` vs
@@ -5635,11 +5635,11 @@ publish, then M3 sub-project 5.
 
 ## 2026-09-27 — pre-publish follow-ups: N-1, a compiler-independent fingerprint, the dispatch invariant, the launch guards in CI, and the six hand mutations
 
-**Why.** The payload-shapes close-out (2026-09-25 entry) left five items on Noah's list.
+**Why.** The payload-shapes close-out (2026-09-25 entry) left five items on the maintainer's list.
 Read against MANIFESTO, DESIGN, DECISIONS and CLAUDE.md, four were already decided and
 were unfinished work, not open calls: none touches a DECISIONS entry. The fifth, running
 the guard-deleting hand mutations the tool-permission classifier had refused, needed
-Noah's permission, and he gave it. Plan `docs/superpowers/plans/2026-09-27-prepublish-followups.md`
+the maintainer's permission, and he gave it. Plan `docs/superpowers/plans/2026-09-27-prepublish-followups.md`
 (a90a406).
 
 **Shipped.**
@@ -5709,7 +5709,7 @@ Noah's permission, and he gave it. Plan `docs/superpowers/plans/2026-09-27-prepu
   5. `do_promote`'s check moved after `store_role`: "and still a follower on disk".
   6. The dispatch `assert_eq!`: "test did not panic as expected".
 
-**Noah's calls from 2026-09-25, closed.**
+**The maintainer's calls from 2026-09-25, closed.**
 - (a) The guard-deletion hand mutations: run, all red.
 - (b) `dispatch.rs:269`: restructured, no exclusion added.
 - (c) Fingerprint canonicalization: done before 0.1.0. Type spelling still matters, now as
@@ -5744,14 +5744,14 @@ Noah's permission, and he gave it. Plan `docs/superpowers/plans/2026-09-27-prepu
 4. The `ctl.rs` TOCTOU (second sighting).
 
 **Next.** C-2, the job-tenancy spec `docs/superpowers/specs/2026-09-27-job-tenancy-design.md`
-(94c64b6, approach D approved in chat), awaits Noah's review of the written spec. Then its
+(94c64b6, approach D approved in chat), awaits the maintainer's review of the written spec. Then its
 plan, then the publish, then M3 sub-project 5.
 
 ## 2026-09-30 — job tenancy: a job declares its tenant and runs in it, authorize is asked about principals only, and a route's stance says who reaches a tenant
 
 **Why.** The third docs-only build (2026-09-24 entry) found that a job cannot open a tenant
 scope the way GUIDE §16 documents, and that `authorize` sees neither the operation nor the
-caller kind. Noah's 2026-09-24 ruling made it a precondition of the 0.1.0 publish, beside
+caller kind. The maintainer's 2026-09-24 ruling made it a precondition of the 0.1.0 publish, beside
 C-1 (fixed 2026-09-25). Spec `docs/superpowers/specs/2026-09-27-job-tenancy-design.md`
 (94c64b6; approach D approved in chat, and the written spec, §14 included, approved
 2026-09-27; amendments A1–A13), plan `docs/superpowers/plans/2026-09-27-job-tenancy.md`
@@ -6085,19 +6085,19 @@ ephemeral-port TOCTOU, in its third sighting; it passed 5 of 5 alone. Plus the d
 check of this record commit: `cargo build -p guide-examples` clean; `cargo test -p
 guide-examples --no-fail-fast` 8 of 8 `test result: ok`, 0 FAILED.
 
-**Follow-ups.** DECISIONS.md was edited twice in this work, and Noah is told here: §12's
+**Follow-ups.** DECISIONS.md was edited twice in this work, and the maintainer is told here: §12's
 remedy clause became spec §14's text, approved with the spec (`c1d24cf`), and line 256's
 `#[job(cross_tenant)]` became `#[job(…, cross_tenant)]`, a syntax fix that leaves the
 decision unchanged (`8d220fc`, FR-D256).
 
-*Decisions for Noah:*
+*Decisions for the maintainer:*
 1. **The final-loop budget:** keep 8 reopens; raise it (64 rescued 45 `kernel_workload` and 37 oracle-4 universes, all passing); or guard the adjudicated count, which needs a key credited once per adjudicated universe or a ceiling the runner lacks (`floor:` is a lower bound, and `universe:gave-up` counts give-ups).
 2. **Seal `Tx`-side reads of platform tables** (FR-I1): jobs and events are readable across tenants, as GUIDE §16 and DESIGN §8 now say, and sessions, API keys and schema versions are unaudited (FR-C2c); the pre-C-2 `EventRow`/`Tx::emit_keyed` write class goes with it. A public-API change.
 3. **Record a scoped job's tenant type, not only its id** (FR-P3), by a record-format change or a startup check against a stored type name: closes P2 (rows from a binary that never mounted the job; such a row dead-letters after about 7.5 minutes if that binary runs a kernel) and P3 (a re-pointed `scoped_by` path with jobs Pending).
 4. **A hand-built `JobDef`** can misroute a job (P4) or invert the scope-type check through `scope_type` (P5); FR-P45 put it in the operator tier, and a ~5-line assert in `JobScope::open` would close both.
 5. **`Principal: Clone`** (M7) lets a real principal outlive its request; removing it is a public-API change to a type spec R2 shaped. `TenantAdmission: Clone + 'static` (deferred item 93) is the same property.
 6. **Scope-type rendering** (FR-NB1): the scope-type refusal renders same-last-segment types identically and a generic one as `` `B>` ``, and blames a stand-in when a hand-built `JobDef` is the cause; spec R8's last-segment choice governs `describe` and the 401 the same way.
-7. **DECISIONS.md:328** ("runs in the tenant its enqueuer opened") omits fan-out, "or its fan-out named", and the cross-binary residual (FR-C2c); the text is Noah's.
+7. **DECISIONS.md:328** ("runs in the tenant its enqueuer opened") omits fan-out, "or its fan-out named", and the cross-binary residual (FR-C2c); the text is the maintainer's.
 
 *Unfinished work the docs already settle:*
 8. **redb 4.1.0 → 4.3.0, dropping the open fence** (DESIGN §4: "drop the fence when redb returns `Err` for this state"): 4.3.0 does for the torn-extension `:257` state, the `:231` header state is unchecked, and that commit updates the two store-bricked pins.
@@ -6122,7 +6122,7 @@ restore), T8's oracle-4 strengthenings M-2, M-3 and M-7, and the cosmetic deferr
 the final review triaged them (CAN WAIT); and Mn3 (rustc's sealed-trait help lists
 `PlatformOwned` in two pinned `.stderr` files), which FR-N1 deferred.
 
-**Next.** The 0.1.0 publish, which is Noah's call, then M3 sub-project 5, the launch run.
+**Next.** The 0.1.0 publish, which is the maintainer's call, then M3 sub-project 5, the launch run.
 
 ## 2026-09-30 — redb 4.3.0: the open fence and its panic hook are gone, the crash countdowns are re-sized to the new IO shape, and every pin is re-found by its reason
 
@@ -6227,7 +6227,7 @@ fix commits above; M3 is DECISIONS.md, below.
 - On main at dfa9c40, the merge, the controller's counted gate: fmt and clippy clean, 86 of
   86 `test result: ok`, 0 FAILED, 1,542 tests (`main-dfa9c40-gate.log`).
 
-**Noah, read this: DECISIONS §7 trigger (b) was read, and the controller recorded it as not
+**For the maintainer: DECISIONS §7 trigger (b) was read, and the controller recorded it as not
 firing.** The upgrade was the trigger's test case. The fence cost nothing to maintain,
 because it is gone, and the latch census worked as designed. The real cost was re-tuning the
 fault model to a new IO shape, which any change to the storage IO path pays, our own engine's
@@ -6246,7 +6246,7 @@ included. The paragraph is marked as a status-quo reading, revisable. §7's two 
     - Pre-existing. Hard rule 5 and "let errors bubble" settle the direction: only bytes
       redb rejects (`Corrupted`, magic mismatch) are unopenable, and everything else
       bubbles.
-    - Proposed as S5, before S1; the bounded design was put to Noah 2026-09-30.
+    - Proposed as S5, before S1; the bounded design was put to the maintainer 2026-09-30.
 22. **Realtime flagship Finding D**, `CHARPENTE_SEED=0xfddd6c7112629074` (base `0x5E1F0002`,
     u70). "client never caught up": the one clean settle attempt was stall-dropped by an
     injected subscriber stall. It is 1 in 8,192 at a fresh base and unreachable at the pinned
@@ -6259,7 +6259,7 @@ noticed that a sim failure's repro line prints a seed unpadded (`0xf34c969dfd340
 block, and no change is owed.
 
 **Next.** S2 and S3 merge on top of this. Then S5 (follow-up 21), then S1 (plan f54bd4a,
-awaiting Noah's review). S1 re-rolls the same pinned batches, so it re-measures the floors
+awaiting the maintainer's review). S1 re-rolls the same pinned batches, so it re-measures the floors
 set here.
 
 ## 2026-10-01 — error text and schema safety: a write the Schema disagrees with about its table is refused before the record exists, through its registered Rust type
@@ -6500,7 +6500,7 @@ Main at 125226d: fmt and clippy clean, 86/86 `test result: ok`, 1,640 passed, 0 
 **Follow-ups.**
 - **S3b, first:** eight "restore … from a replica or backup" texts lack the follower-config step
   (db.rs ×6, log.rs, role.rs's torn-role text, which in-model appears only after a role flip).
-- **For Noah (design):** an interrupted re-seed now refuses by name instead of panicking, and the
+- **For the maintainer (design):** an interrupted re-seed now refuses by name instead of panicking, and the
   operator re-seeds it by hand; self-healing would need a durable seeding-intent marker (a re-key of
   every seeding universe). And protection from a second primary after a wipe rests on the operator's
   config; DESIGN acknowledges the witness gate is bounded — a structural fence is a design change.
@@ -6863,7 +6863,7 @@ only additions.
   session, records an earlier session shipped, and refusing that would stall a real drain.
 - **The re-sync remedy text (~240 characters) is repeated by hand at every site.** Each site is
   pinned exactly, so drift fails a test; one shared constant would make it one place to change.
-- **For Noah (API): the runtime could hold the frames itself.** If `onOpen` may return a Promise
+- **For the maintainer (API): the runtime could hold the frames itself.** If `onOpen` may return a Promise
   and the TS runtime buffers frames until it settles, no client hand-rolls the hold-and-apply
   order. Additive: an `onOpen` that returns nothing keeps today's behaviour.
 
@@ -6989,7 +6989,7 @@ by convention (a feed with no `.key(…)` received every tenant's events, and `.
 string), the platform's own tables were readable from every transaction and `EventRow` and
 `SchemaVersion` writable, a tenant type had no identity of its own, and the operator's standing
 (`CrossTenant`, `TenantAdmission`) could be cloned into a `static`. Spec
-`docs/superpowers/specs/2026-09-30-tenancy-completion-design.md` (e749823, approved by Noah
+`docs/superpowers/specs/2026-09-30-tenancy-completion-design.md` (e749823, approved by the maintainer
 2026-09-30; amendments A1–A19), plan `docs/superpowers/plans/2026-09-30-tenancy-completion.md`
 (f54bd4a, amended at 34c3f8b, approved 2026-10-03), fourteen tasks, executed in the order 1, 2, 4,
 3, 5–14 (A6). Branch `s1-tenancy` in the worktree `../charpente-s1` (ruling 1, below). Workspace
@@ -7061,7 +7061,7 @@ fix wave (`gate-base.done`, `gate-task*.done`, `gate-finalfix.done`), and again 
 - **T14 killer test** `cb503cd`: `a_read_refusal_prints_its_text_under_debug` kills
   `db.rs:393:9` (Mutants, below).
 
-**Noah, read this.**
+**For the maintainer.**
 - **DECISIONS.md §12 was edited, wording only; the decision is unchanged** (`747680f`). The
   remedy sentence at DECISIONS.md:350 now reads: "A job declares `#[job(scoped_by = Org)]` and
   runs in the tenant its enqueuer opened, or that its fan-out named. Which tenant *type* that is
@@ -7157,7 +7157,7 @@ census found every other door closed and pinned.
   N2 (M10's parenthetical held only at the default) were fixed in `4c58e2d`, with the optional
   DESIGN §3 line; N3 is the record correction below.
 
-**CI (exit criterion 4).** CI runs on the merged tip only after Noah pushes, so that run is
+**CI (exit criterion 4).** CI runs on the merged tip only after the maintainer pushes, so that run is
 pending on the push. Its result gets a one-line follow-up here when it lands.
 
 **Seeds and universes.**
@@ -7179,7 +7179,7 @@ pending on the push. Its result gets a one-line follow-up here when it lands.
   durable refusals and 14 universes that adjudicated nothing under `write_error` saturation
   (`t13-giveup-reasons-tenancy.log`). The flagship it is modelled on gives up 18.9% over the same
   ten bases (242 of 1,280) against 13.5% here, and no calibrated countdown cleared 10% (best
-  12.7%). The budget lever was answered by Noah on 2026-09-07 ("raise nothing, the give-ups are
+  12.7%). The budget lever was answered by the maintainer on 2026-09-07 ("raise nothing, the give-ups are
   the fault rate").
 - **The crash countdown (Step 4b),** five candidates over the ten fresh bases
   `0x5C0B_CA01`…`CA0A` plus the flagship, 60 batches, all passing (`t13-cal-choice.log`):
@@ -7493,11 +7493,11 @@ guards (2) passed. The TS gate: `npm ci`, `check-client` exit 0 (not stale), sam
 its 8 suites inside the workspace run. The edge-harness wire suite, `--ignored` (final review
 I1): 7 of 7 files `test result: ok` — smoke 3, tenant_wire 3, realtime_resume 1, failover 3, hunts
 5, acked_durable 2 — and `unopenable_store`'s one test is not ignored, so it runs in the gate. CI
-on the merged tip is pending Noah's push. This record commit is docs only, and no test reads
+on the merged tip is pending the maintainer's push. This record commit is docs only, and no test reads
 PLAN.md, this file or the spec.
 
 **Controller rulings,** every `Ruling` line in `progress.md`, in order. That file is gitignored
-local state, so this list is the permanent record of what was decided on Noah's behalf. Each line
+local state, so this list is the permanent record of what was decided on the maintainer's behalf. Each line
 gives the decision, then its cost if wrong ("not stated" where the ruling gave none).
 1. Execute in the worktree `../charpente-s1` on `s1-tenancy` and merge `--no-ff` after the final
    review and counted gate, not commit on `main` as the plan said. Cost: one merge commit in place
@@ -7563,11 +7563,11 @@ gives the decision, then its cost if wrong ("not stated" where the ruling gave n
 30. Task 14 runs in phases, with the final whole-branch review inside it, so Steps 3–6 measure the
     tree after the review's fixes. Cost: none beyond ordering.
 31. Task 13 I1 is fixed in its module only; the flagship keeps the same weakness, recorded for
-    Noah. Cost: one fix round.
+    the maintainer. Cost: one fix round.
 32. Task 13 R1 is fixed the same way: a silent tail drop fails by name. Cost: one more fix round on
     a test module.
 33. C1 is fixed by removing `Clone` from `Principal`, red first, with spec A19; it overrides spec
-    §12's refusal, so it heads the list for Noah. Cost: re-add one derive; an app that wanted a
+    §12's refusal, so it heads the list for the maintainer. Cost: re-add one derive; an app that wanted a
     principal past its request stores `principal.subject()`.
 34. Final review I1: Task 14 runs edge-harness `--ignored`, counted; M9: A3's assert gets a hand
     inversion row. Cost: not stated.
@@ -7593,7 +7593,7 @@ gives the decision, then its cost if wrong ("not stated" where the ruling gave n
 **Process findings.**
 - **The disk filled mid-gate.** Task 10's first gate failed with "No space left on device" at 239
   MiB free (`gate-task10-diskfull.log`), an infrastructure failure, not code. The worktree's
-  incremental cache (4.7 GB) was removed, `gate.sh` now exports `CARGO_INCREMENTAL=0`, and Noah
+  incremental cache (4.7 GB) was removed, `gate.sh` now exports `CARGO_INCREMENTAL=0`, and the maintainer
   freed the volume to 20 GiB.
 - **A filtered trybuild run uses `cargo check`.** trybuild 1.0.118 builds only when the filtered
   set holds a `compile_pass` case, and `cargo check` never reports a post-monomorphization E0080.
@@ -7620,7 +7620,7 @@ gives the decision, then its cost if wrong ("not stated" where the ruling gave n
    tenant's own jobs and events read through `ScopedTx` (spec §12).
 2. **Task 10's sibling property** `a_reconnecting_tenant_subscriber_misses_nothing_and_leaks_nothing`
    may now be redundant with `tenancy_feeds::every_feed_receives_exactly_its_own_scope_under_the_fault_matrix`.
-   Noah's call; not acted on.
+   The maintainer's call; not acted on.
 3. **The flagship** (`reconnecting_client_misses_nothing_under_the_fault_matrix`, realtime.rs
    ~1958) and every property sharing its bare-resubscribe floor rule carry the per-universe
    liveness vacuity that Task 13 fixed only in `tenancy_feeds` (I1), and the flagship's `absorb`
@@ -7641,8 +7641,8 @@ gives the decision, then its cost if wrong ("not stated" where the ruling gave n
 10. **CI on the merged tip:** red on `befcbde` (run 37559784616) from toolchain drift, not S1;
     pinned in `11e550a`, green there (run 37561067446); the 2026-10-06 entry below.
 
-**Next.** The merge of `s1-tenancy` into `main` (`--no-ff`, ruling 1), then Noah's push and its CI
-run. The 0.1.0 publish is Noah's call.
+**Next.** The merge of `s1-tenancy` into `main` (`--no-ff`, ruling 1), then the maintainer's push and its CI
+run. The 0.1.0 publish is the maintainer's call.
 
 ## 2026-10-06 — S1 merged and pushed; CI went red on a compiler release, and the toolchain is now pinned
 
@@ -7652,7 +7652,7 @@ cb503cd's count. Pushed `57e804d..befcbde`, 209 commits. The worktree `../charpe
 branch are gone; the record's `.superpowers/sdd/2026-09-30-tenancy-completion/` was always in
 main's tree, and the worktree held only a symlink to it.
 
-**C1 stands.** Noah kept `Principal` without `Clone` on 2026-10-06, accepting the keep
+**C1 stands.** The maintainer kept `Principal` without `Clone` on 2026-10-06, accepting the keep
 recommendation with the other open items, so spec A19 and the §12 amendment are final.
 
 **CI on `befcbde` was red (run 37559784616), and S1 is not why.** The check job installed a
@@ -7709,7 +7709,7 @@ stranger, headless, 19 turns, 0 resumes, no human input. Every number below is r
   charpente's source. All 27 box calls are the agent's, reconciled call by call.
 - (f) frame diff 0 lines: no framework patch.
 
-**Noah signed off 2026-10-10.**
+**The maintainer signed off 2026-10-10.**
 
 **Testimony that bears on the real run.** `charpente --version` prints the usage text, because
 there is no version flag (`charpente-cli/src/main.rs:31`). README's clippy step cannot run in the official `rust`
@@ -7721,7 +7721,7 @@ until it is public. The stranger read the gave-up counts as "only 181 of 512 run
 anything".
 
 **The record.** `attempt-1/` is committed except `agent.session.jsonl` (sha256 `67a2783b…1427`),
-Claude Code's own session file for the stranger, whose harness context carries Noah's email
+Claude Code's own session file for the stranger, whose harness context carries the maintainer's email
 address. Spec §8's record is `box.jsonl` and `agent.jsonl`, and neither carries it; the record's
 `.gitignore` keeps that file out of git for every attempt, and it stays beside the record on this
 machine.
@@ -7740,7 +7740,7 @@ public commit.
 
 ## 2026-10-10 — 0.1.0 published to crates.io
 
-Noah ran `scripts/publish.sh --for-real` on 2026-10-10 at `a8e9ec9`, after the full gate on
+The maintainer ran `scripts/publish.sh --for-real` on 2026-10-10 at `a8e9ec9`, after the full gate on
 that commit (fmt 0, clippy 0, 86 of 86 `test result: ok`, 1,817 passed) and CI run
 38068872503 on it (both jobs green; the workspace step 86 of 86, 1,817 passed, rustc 1.99.0).
 All six crates went up at 0.1.0. A first attempt failed with 403 on the July token before
@@ -7809,7 +7809,7 @@ box call, and cross-checked against the container's own files:
 The stranger's scaffold from crates.io is byte-identical to the rehearsal's (`src/lib.rs`
 sha256 `624eb197…`).
 
-**Noah signed off 2026-10-10** ("Ok let's do the original plan", after the PASS was put to
+**The maintainer signed off 2026-10-10** ("Ok let's do the original plan", after the PASS was put to
 him). This is M3 exit criterion (a).
 
 **Testimony.** Two of two strangers read the give-up counts as overstating coverage. This
@@ -7827,7 +7827,7 @@ both go red. The census is in the record's README.
 ## 2026-10-10 — M3 shipped; the roadmap is complete
 
 The launch run passed on its real attempt against crates.io (the entry above; record
-`docs/experiments/2026-10-launch-run/`), signed by Noah. That is M3 exit criterion (a), and
+`docs/experiments/2026-10-launch-run/`), signed by the maintainer. That is M3 exit criterion (a), and
 with (b), the third docs-only build of 2026-09-24, and (c), held by `claims_census`, M3 is
 shipped. PLAN.md marks sub-projects 1 and 5 and M3 shipped, README's status paragraph says
 so and links the record, and CLAUDE.md's "Current state" no longer calls M3 active. M0
@@ -7871,7 +7871,7 @@ commit; the preflight installed the CLI from `0506e22c`, and `crates/`, `Cargo.t
 attempt, no resumes. The app's final code commit is `fe71ad6`, head `bbecb23`, 10 commits,
 kept as `triage-attempt-1.bundle` beside the run directory.
 
-**Verdict: PASS, signed by Noah 2026-10-14.** Every mechanical gate passed (below). The
+**Verdict: PASS, signed by the maintainer 2026-10-14.** Every mechanical gate passed (below). The
 blind review found 0 Critical, 5 Important and 11 Minor, so spec §16(5)'s "zero Criticals
 the platform should have caught" holds with nothing to rule on. The review confirmed the
 four points it was told to watch: the key goes on the deduplicating mailer only; the label
@@ -8146,7 +8146,7 @@ change no code but version strings.
    in all: Stats { requests: {"<none>": 2}, applied: {"<none>": 2} }"); `0e5e806f`, which holds
    a keyless request's first application too, is what made that reachable. `edge-harness.yml`
    runs the six nightly with the rest.
-5. **Docs-only build: met,** signed PASS by Noah 2026-10-14; the entry above holds the verdict,
+5. **Docs-only build: met,** signed PASS by the maintainer 2026-10-14; the entry above holds the verdict,
    the ambiguous-call check and the build's platform findings. Task 20a then closed the GUIDE
    gaps its testimony ranked, and gave PLAN's v1.x table five rows: three gaps its review found
    in the outbound oracles (I3, I4, I1) and two credential facts (the id, I5's revocation). Its
@@ -8199,7 +8199,7 @@ change no code but version strings.
   hard rule 1 says to enforce mechanically, and clippy.toml's own rule is that its entries land
   with the dependency. Spec §9's "the deny-list is unchanged" is read as nothing loosened, so
   the tightening contradicts no DECISIONS entry.
-- **No `#[non_exhaustive]` on `JobOutcome` or `KernelStats`,** decided under Noah's 2026-10-14
+- **No `#[non_exhaustive]` on `JobOutcome` or `KernelStats`,** decided under the maintainer's 2026-10-14
   delegation ("As long as everything is aligned with our MANIFESTO and design docs I am OK"):
   "the framework is the reviewer" makes an exhaustive match an oracle, so a new outcome is a
   compile error the app must handle, never a silent wildcard arm. The price is that each new
@@ -8214,7 +8214,7 @@ change no code but version strings.
   phases are not quotable either. Criterion 7's BENCH half is recorded as unmet rather than met
   by the reroll §4 forbids.
 - **0.2.0, unreleased** (`37616d8f`): `JobOutcome::Calling` is a source break against 0.1.0,
-  and Noah chose the version on 2026-10-14. CHANGELOG.md is new (`70564d88`) and lists the
+  and the maintainer chose the version on 2026-10-14. CHANGELOG.md is new (`70564d88`) and lists the
   break list, each line checked against the code. 0.1.0 stays the release on crates.io, and
   nothing is pushed or published.
 
@@ -8239,9 +8239,9 @@ two-node switchover under outbound load; `OutboundOptions` on `serve_replicated`
 each with its trigger. Outside oracle 6's scope: the outbound-touched files named in criterion
 3, and the two `mod.rs:699` mutants.
 
-**Next.** Noah's push, then `ci.yml` on the pushed tip (criterion 6's CI half) and the next
+**Next.** The maintainer's push, then `ci.yml` on the pushed tip (criterion 6's CI half) and the next
 nightly `edge-harness.yml` run (criterion 4's), each recorded here in a one-line follow-up with
-its run id. Push and the 0.2.0 publish go to Noah together: GUIDE §1 already reads
+its run id. Push and the 0.2.0 publish go to the maintainer together: GUIDE §1 already reads
 `charpente = "0.2"`, which crates.io cannot resolve until 0.2.0 is published, and publishing is
 his hand. The repository is public, and `crates/outbound-fixture/tls` commits two test-only
 PEM private keys; secret scanning and push protection are disabled on it (checked
@@ -8249,11 +8249,11 @@ PEM private keys; secret scanning and push protection are disabled on it (checke
 CA's name constraint admits only `pay.fixture` and its subdomains. Then PLAN's v1.x rows,
 each on its trigger.
 
-**Follow-up (2026-10-22): 0.2.0's close-out.** Published 2026-10-17 (Noah, `scripts/publish.sh --for-real` from f6eb65b6; each crate's index cksum equals its packaged `.crate` sha256), with a registry smoke from crates.io (install, new, clippy, 256-universe sim) green. Criterion 6's CI half: run 39048921595 on f6eb65b6, green, workspace step 92/92. Criterion 4's nightly half: edge-harness run 39125650197 at f6eb65b6 (2026-10-18), green, and green on every night since through 39782557724 (2026-10-22). CHANGELOG's 0.2.0 heading now carries its date.
+**Follow-up (2026-10-22): 0.2.0's close-out.** Published 2026-10-17 (the maintainer, `scripts/publish.sh --for-real` from f6eb65b6; each crate's index cksum equals its packaged `.crate` sha256), with a registry smoke from crates.io (install, new, clippy, 256-universe sim) green. Criterion 6's CI half: run 39048921595 on f6eb65b6, green, workspace step 92/92. Criterion 4's nightly half: edge-harness run 39125650197 at f6eb65b6 (2026-10-18), green, and green on every night since through 39782557724 (2026-10-22). CHANGELOG's 0.2.0 heading now carries its date.
 
 ## 2026-10-27 — 0.3.0 built: wall time that survives a restart, drawn inputs that shrink, a sim report that reads cold, GUIDE and examples inside the crate
 
-**Why.** Two outside agents built apps on 0.2.0 and reported back (relayed by Noah,
+**Why.** Two outside agents built apps on 0.2.0 and reported back (relayed by the maintainer,
 2026-10-22), and spec §1 checked each claim against the code. Production time was process
 uptime: `ProdClock` counted from its own construction and `serve` built one per process, so
 after a restart a cron schedule stayed silent until the new process's uptime passed the old
@@ -8267,15 +8267,15 @@ scripted arrival order made the latest event the largest. Deleting the scaffold'
 stayed green for the same reason. GUIDE shipped in none of the 0.2.0 crates, so the second
 agent read the platform's tests instead ("your tests are your documentation whether you meant
 it or not"). And 0.2.1's readable sim output had never shipped. 0.3.0 fixes all of it in one
-release, under the two principles Noah wrote down on 2026-10-22: charpente's own APIs and
+release, under the two principles the maintainer wrote down on 2026-10-22: charpente's own APIs and
 formats change in place, and nothing migrates between minors.
 
-Spec `docs/superpowers/specs/2026-10-22-0.3.0-design.md` (`28f3e9c3`, approved by Noah
+Spec `docs/superpowers/specs/2026-10-22-0.3.0-design.md` (`28f3e9c3`, approved by the maintainer
 2026-10-22; the builder check's answers folded in the same day as controller calls,
 `e0c8d8c5`), plan `docs/superpowers/plans/2026-10-22-0.3.0.md` (`cff0917d`), Tasks 0–23,
 executed subagent-driven. The spec supersedes the 0.2.1 spec and plan (`d972ef9d`,
-`342cfb58`, "readable sim output"): Noah decided to fold 0.2.1 into 0.3.0, `28f3e9c3` deletes
-both, and Tasks 15 and 16 took their binding copy from them. Noah's instruction for the run
+`342cfb58`, "readable sim output"): the maintainer decided to fold 0.2.1 into 0.3.0, `28f3e9c3` deletes
+both, and Tasks 15 and 16 took their binding copy from them. The maintainer's instruction for the run
 (progress.md's header): "you are in charge. Abide by the design and manifest documents", "i
 will have zero input from here on out so do not ask any questions". Task 14 ran on the branch
 `t14-scaffold` in a scratch worktree, and Task 20's mutation fixes on `t20-mutants` and
@@ -8829,11 +8829,11 @@ those runs are named below where they moved something.
    result line read `Runs tested per check, in the order above: 192, 204, 207, 214, 201 of
    256.`, the builder's counts. T22 is not re-run (progress.md's sequence after R48): its bar
    is met, and these are the fixes its findings called for.
-9. **After the publish: Noah's.** Task 23, then the registry smoke: install, `--version`,
+9. **After the publish: the maintainer's.** Task 23, then the registry smoke: install, `--version`,
    `new`, clippy, sim.
 
 **Rulings.** `progress.md` holds every one; these are the ones a later reader needs. The spec
-is the record of what Noah approved and is not edited, so its deltas come first.
+is the record of what the maintainer approved and is not edited, so its deltas come first.
 - **Spec delta: the across-restart bound (R3).** Spec §5 B: "across a restart or failover, a
   session that expired just before it can resolve again for at most the tolerance". Shipped:
   for at most the time since the store's latest recorded time plus `CLOCK_TOLERANCE`. The
@@ -8850,7 +8850,7 @@ is the record of what Noah approved and is not edited, so its deltas come first.
   name ("clock stalled: this node's wall clock has not advanced past {held}, the latest time
   it already used, for {d} of elapsed time — more than the 60s charpente tolerates") once
   that has lasted more than `CLOCK_TOLERANCE` of monotonic time, so each freeze is bounded by
-  the tolerance, with no false stop from rate drift. R13: the spec's sentence stays as Noah
+  the tolerance, with no false stop from rate drift. R13: the spec's sentence stays as the maintainer
   approved it, and GUIDE §7, DESIGN §1 and the `WallHold` doc carry the precise statement.
   What stays undetected is a clock that runs slow, and sub-tolerance steps accumulating
   relative to other clocks (OIDC and IdP time, sessions minted on another node); "at most the
@@ -8883,7 +8883,7 @@ is the record of what Noah approved and is not edited, so its deltas come first.
   not wait for a quiet round" carries its trigger. From R39 on, further shrink-heuristic
   trade-offs are ledgered as owed, not given another round, while correctness defects (a
   panic, a wrong repro, nondeterminism) are still fixed.
-- **Spec delta: the batch's shape (R42, R43).** Spec §5 D carries the shape Noah approved on
+- **Spec delta: the batch's shape (R42, R43).** Spec §5 D carries the shape the maintainer approved on
   2026-10-17: the check lines, then the skipped-runs block, then a result line ending `178 of
   512 runs tested a check.` Spec §6.7's own rule changed it twice: "A miss is a finding about
   the output: fix it and run a new attempt, recording both. It is never argued away." R42
@@ -8931,7 +8931,7 @@ is the record of what Noah approved and is not edited, so its deltas come first.
   overstated, as distinct raw `u64` sequences. They were not: `CheckExtras.distinct_inputs`
   already counted distinct `drawn` lists (`babae9d1` harness.rs:779-814), and no count moved
   (`t20s5`: the same distinct counts at all ten merge bases). The controller had repeated
-  the claim to Noah ("the distinct-input counts are overstated") and later corrected it. R34
+  the claim to the maintainer ("the distinct-input counts are overstated") and later corrected it. R34
   stands on its other grounds: a draw records its reduced choice, one to one with its value,
   so a search toward zero lowers the value and equal values under equal bounds are equal
   choices for R28's pass, with the same values and stream consumption, so no run moved. It
@@ -9012,13 +9012,13 @@ is the record of what Noah approved and is not edited, so its deltas come first.
   (`ce42034e`), because GUIDE's one instruction for a skipped run's detail, `--seed`, had no
   seed to act on: hard rule 5's one-command repro, applied to the skip GUIDE tells a reader to
   inspect.
-- **Docs, and a design question left for Noah (R48).** GUIDE §8 gives an app's mutation
+- **Docs, and a design question left for the maintainer (R48).** GUIDE §8 gives an app's mutation
   invocation, `charpente test --mutants --file src/… --test-package <app>`, and says
   `scripts/mutants.sh` is this repository's own wrapper and does not ship; it also says a
   kernel whose `run` returned `Err` is restarted and rebuilt (`2129ce0b`). A worked
   first-credential example, and a way for deploy configuration to reach a handler, are a
   design question (is a set-once static sanctioned? the fence cannot see one), which "zero
-  input" does not answer: a PLAN v1.x row, ledgered as testimony, for Noah.
+  input" does not answer: a PLAN v1.x row, ledgered as testimony, for the maintainer.
 - **The rounds 8–9 review's findings (R49),** all five and three of its notes, in four
   commits, each red first. The controller re-verified the four by reading and proved I1's red
   itself, without another full review, because each finding was pinned and the reviewer's
@@ -9109,7 +9109,7 @@ two-sided property in `tests/clock.rs` is the refusal oracle); Task 7's M3, M5, 
 Task 5's duplicated `KNode` literal and the stop's "runs again after", a sufficient condition
 only; Task 13's tainted lab, which stops being checked for its earlier acked bids; Task 3's
 untested `clock_node` defaults; and Task 1's note that DECISIONS §15's "under no oracle the
-sim exercises daily" slightly overclaims. For Noah, from the final review: a recorded time
+sim exercises daily" slightly overclaims. For the maintainer, from the final review: a recorded time
 far ahead of real time keeps a node closed until real time catches up, with no override,
 which is spec §5 B's explicit design (hard rule 2). Out of scope, from the re-review: ambient
 master seeds come from `SystemTime` nanos, so parallel launches can repeat one
@@ -9121,7 +9121,7 @@ clippy on the docs-only app (R30). `t14-scaffold`, `t20-mutants` and `t20-mutant
 `main` by cherry-pick, and progress.md's reboot line owes `t14-scaffold` a prune at the
 finish.
 
-**Next.** Noah's push and Task 23, which is Noah's: `scripts/publish.sh`'s full-verify dry
+**Next.** The maintainer's push and Task 23, which is the maintainer's: `scripts/publish.sh`'s full-verify dry
 run at the signed head, `--for-real`, the registry smoke and CHANGELOG's date, with
 README:133's sentence updated for the publish. GUIDE §1 already reads `charpente = "0.3"`,
 which crates.io cannot resolve until 0.3.0 is published. Then `ci.yml` on the pushed tip and
@@ -9130,7 +9130,7 @@ one-line follow-up with its run id.
 
 ## 2026-11-01 — 0.4.0 built: a spent App that does not compile, an untested check that fails, one recovery helper, typed event reads, item-shaped shrinking, a mutation run that fits a session, the API on one page
 
-**Why.** Three outside agents built on 0.3.0 and reported back (relayed by Noah, 2026-10-28
+**Why.** Three outside agents built on 0.3.0 and reported back (relayed by the maintainer, 2026-10-28
 and 2026-10-29): a commitment ledger (A), a newswire merge rebuilt on drawn inputs (B), and
 an agent runtime with tenants and outbound model calls (C). No guarantee broke. Deleting
 `tx.enqueue` or `tx.emit` went red, B's latest-wins mutant failed 230 of 994 drawn runs, and
@@ -9144,13 +9144,13 @@ every printed repro replayed. What hurt was writing the checks, not the app:
 - a record of several draws shrank one draw at a time and stopped above its minimum;
 - a mutation run did not fit a working session.
 
-Noah's framing: agents are the main users of this product, so what they hit outranks anyone's
+The maintainer's framing: agents are the main users of this product, so what they hit outranks anyone's
 list of big items. 0.4.0's theme is the oracle as hard to get wrong as the app.
 
 Spec `docs/superpowers/specs/2026-10-28-0.4.0-design.md` (`437f1e76`), amended once in
 execution (`064a0794`: a quick pass is the exit-code rule's second exception, as §4 E already
 described). Plan `docs/superpowers/plans/2026-10-28-0.4.0.md` (`49bc5eea`): Tasks 0–19,
-executed subagent-driven, under Noah's "We can skip the questions. You know exactly what the
+executed subagent-driven, under the maintainer's "We can skip the questions. You know exactly what the
 users of the product said". Tasks 7–8 and 11–13 ran as two lanes, the second in the worktree
 `../charpente-laneb`, and Tasks 16 and 14 also ran there. The Task 17 mutation work and the
 final fix wave ran in `../charpente-mut`. Each lane was cherry-picked or fast-forwarded onto
@@ -9227,7 +9227,7 @@ none is pushed. Each task closed on an approving review after at most one fix ro
 - **Final fix wave** `deb31714`, `29b900bd`, `9942c68d`, `cc86c70a`, `8f2d209f`, `9b0fd673`, `800f1170`, `8511ca04`: the final review's I1 and M1–M6 (below), `Kernel::step`'s doc on the between-run drain, and a GUIDE reflow.
 - **The clock helper** `3ef9fdb1`: `checks::wait_out_clock_refusal` fails a third clock
   refusal as a platform clock defect instead of giving the run up. outbound-fixture's own
-  tail loop now does the same, and `Drive::recover` drops its workaround. Noah asked whether
+  tail loop now does the same, and `Drive::recover` drops its workaround. The maintainer asked whether
   any ruling went against DESIGN or MANIFESTO, and the one parking this did. DESIGN excuses
   a refusal only where an injected fault explains it, "otherwise it fails as the platform
   durability bug it would be" (DESIGN.md:1494-1499). The helper's own doc says one wait
@@ -9358,7 +9358,7 @@ changes `charpente-sim`, a fixture's sim test, a CLI test and the docs.
    - **The scope gap.** The final review ran `Shrinker::delete_items`, the item pass the plan's scope missed: 9 of 9 caught.
    - **No exclusions.** `.cargo/mutants.toml` is unchanged, and `mutants_exclusions` still pins 2.
    - **The fix wave's code was not put through the instrument again.** That is `recover`'s new arm, the horizon assert, the route visibility arm and the template. Each landed red-first under its own test instead.
-7. **The gate: met locally; CI and the nightly are Noah's.**
+7. **The gate: met locally; CI and the nightly are the maintainer's.**
    - **The workspace gate** ran at `8511ca04` in the main tree, with HEAD unchanged and the tree clean across the run (`logs/gate-final.*`):
      - fmt 0;
      - clippy with the deny-list 0;
@@ -9401,7 +9401,7 @@ changes `charpente-sim`, a fixture's sim test, a CLI test and the docs.
    - **The shrinker's stall on a count-prefixed loop** (64 draws kept where 28 fail) is a GUIDE note and a PLAN row, not a shrinker change: (e)'s bar holds.
    - **Every finding has a disposition** in the record's README.
    - **The builder put the operator's account email in its box's git config**, and the committed transcripts carry `<operator-email>` in its place.
-9. **After the publish: Noah's.** Install, `--version`, `new`, clippy, sim.
+9. **After the publish: the maintainer's.** Install, `--version`, `new`, clippy, sim.
 
 **Rulings.** `progress.md` holds every one, 60-odd, each with its reason and its cost if wrong. These are the ones a later reader needs, spec deltas first.
 - **The quick pass is the exit-code rule's second exception** (`064a0794`). A first-runs pass judges failed runs only, and `require` and the untested rule are judged at the full count. This amends spec §3 in execution, as §4 E already described.
@@ -9410,7 +9410,7 @@ changes `charpente-sim`, a fixture's sim test, a CLI test and the docs.
 - **An exit-code change and a changed output shape go under `### Breaking changes`**, overriding the plan's `### Changed` (T6). The spec says CHANGELOG "lists every break".
 - **Task 2's refusal scans every workspace member's manifest**, not only the test packages. Step 0 measured that a non-test member's outside relative dev-dependency also breaks cargo-mutants' copied baseline.
 - **R-T12: the quick pass does not turn shrinking off itself**, since the verb already sets `CHARPENTE_SIM_NO_SHRINK` for every process it starts. **R-T13: the verb runs one full-count `cargo test` before pass 1**, and a red one is exit 2 naming the untested check, so pass 2's baseline is judged even when pass 1 leaves it nothing.
-- **R-PACE and R-LANES** (2026-10-31, after Noah asked why the run was so slow).
+- **R-PACE and R-LANES** (2026-10-31, after the maintainer asked why the run was so slow).
   - Verification is scoped to each task's packages, with workspace gates at checkpoints and small same-shape work batched.
   - After Task 6, two code lanes ran in separate worktrees with their own target dirs. They shared no code path, only GUIDE, CHANGELOG and CLAUDE.md text, which the controller merged.
 - **The tail's re-send is ratified, with retry guards** (T10). Re-sending what went unanswered found a real double charge (22 of 242 runs red with the guard deleted) and an exactly-once failure (5 of 256). So a re-sent route refuses a reused id with another body by name. GUIDE's `hit` route takes the re-send by design: it counts landings, and its invariants are over jobs.
@@ -9549,7 +9549,7 @@ deletion (SP-23), replay checker's fresh worlds (HD-3), id-counter side channel 
 | LR-3 | README:88-91, :141-142; census #5, #17 | README's clippy step assumes the clippy component, and the box image has none. | FIXED `3b17dde3` (README:173: "no clippy? rustup component add clippy") | The offline residue is environment, as every report says itself. See the process note. | **RECURS**: launch ×2; 0.3.0 stranger ×3 (reports 28, 30, 30); pricewatch FINDINGS:73-76 and report:3 |
 | LR-4 | README:143-144; census #29 | "The second property" should name the property it means. | FIXED `3b17dde3` | HEAD README:177 names `acked_post_implies_the_echo_after_recovery`. | |
 | LR-5 | README:94-96; census #10 | README's doc links were dead (the repository was private). | FIXED (no commit: the repository was made public before attempt 2) | README:94-96. | |
-| LR-6 | census #11 | No bare-metal Linux benchmark exists. | ROW-EXISTING: PLAN.md:320, "Bare-metal Linux BENCH run". Trigger: "A Linux box Noah runs docs/BENCH.md's protocol on." | | |
+| LR-6 | census #11 | No bare-metal Linux benchmark exists. | ROW-EXISTING: PLAN.md:320, "Bare-metal Linux BENCH run". Trigger: "A Linux box the maintainer runs docs/BENCH.md's protocol on." | | |
 | LR-7 | census #1-#3, #7-#9, #12-#16, #18-#25, #31 | Confirmed observations (the scaffold, the red batch, replay, refusals by name, the rehearsal registry, the harness's sleep block, the BENCH machine). | N/A (bundle, 22 claims) | Rulings at README:100-131. | |
 
 **docs/experiments/2026-10-outbound (2026-10-14)**
@@ -9681,15 +9681,15 @@ tallied from these tables.
   - the small-API-gaps row (P9), whose trigger `TxError: Display` now meets;
   - Dead reachable, which is 0.5.0's scope.
 
-  These are scheduling, and Noah's.
+  These are scheduling, and the maintainer's.
 - **The fix wave's code and the clock helper's fix were not put through the mutation instrument again.** Each change landed red-first under its own test instead.
 
 **Next.**
 - **Task 18 is done** (criterion 8 above).
   - The last full gate was at `ac360050`: fmt and clippy clean, 104/104 `test result: ok`, 2220 passed, 0 failed, 64 ignored, and the six recorded batches equal to baseline.
   - `0f27e0f2` (tests, diagnostic text, CHANGELOG) was judged by `charpente-macros` 3/3, `guide-examples` 11/11, fmt and workspace clippy. `6b5df554` and `47fae2e3` are docs.
-- **The push**, Noah's: this entry and the commits above.
-- **Task 19, the publish**, Noah's:
+- **The push**, the maintainer's: this entry and the commits above.
+- **Task 19, the publish**, the maintainer's:
   - run `scripts/publish.sh`'s full-verify dry run at the signed head;
   - run `--for-real`;
   - do the registry smoke: install, `--version`, `new`, clippy, sim;
@@ -9699,7 +9699,7 @@ tallied from these tables.
 
 ## 2026-11-01 — 0.4.0 published to crates.io
 
-- **The publish.** Noah ran `scripts/publish.sh --for-real` at `535bcbb9`, the pushed tip (`7113e8f3..535bcbb9`, 73 commits). Its full-verify packaging built all six crates, and `charpente-core`, `charpente-macros`, `charpente`, `charpente-sim`, `charpente-tsgen` and `charpente-cli` 0.4.0 are on crates.io.
+- **The publish.** The maintainer ran `scripts/publish.sh --for-real` at `535bcbb9`, the pushed tip (`7113e8f3..535bcbb9`, 73 commits). Its full-verify packaging built all six crates, and `charpente-core`, `charpente-macros`, `charpente`, `charpente-sim`, `charpente-tsgen` and `charpente-cli` 0.4.0 are on crates.io.
 - **The registry smoke (exit criterion 9).** It ran with rustc 1.99.0, in an empty directory with no cargo config, so every crate came from crates.io (`Cargo.lock`: `registry+https://github.com/rust-lang/crates.io-index` throughout).
   - `cargo install charpente-cli --version 0.4.0 --locked` exits 0.
   - `charpente --version` prints `charpente 0.4.0`.
@@ -9760,15 +9760,15 @@ tallied from these tables.
 - **Platform findings** (charpente arm review, F1–F13; dispositions in the SDD ledger).
   - Covered by 0.5.0: F3, two clocks (`tx.now()`); F4, hand-built timed never-abandoned delivery (`enqueue_at`, `on_dead`, the re-issue key, `tx.now()`); F11, a new job per unconfirmed send (`on_dead` with `reissue_after`).
   - Fixed with 0.5.0: F5, `--mutants` was named on no first path. `ab9628ce` names it in the scaffold's next steps, the README and GUIDE §2. `ea92356e` gives the template a fourth property, so the advertised run on a fresh scaffold reports 0 missed where it had reported 1.
-  - New PLAN rows, triggered "fix red-first before the launch demo's public attempt" (ruling R43): F1, `#[route]` answers only 200; F2, no route reads a request header. They are outside 0.5.0's approved scope, and Noah can overrule that.
+  - New PLAN rows, triggered "fix red-first before the launch demo's public attempt" (ruling R43): F1, `#[route]` answers only 200; F2, no route reads a request header. They are outside 0.5.0's approved scope, and the maintainer can overrule that.
   - Refused with reasons: F8, `Drive` takes a fixed script (GUIDE §8's hand driver is the documented path; a second build that hits it opens a row); F9, a credential on a public route is refused (the documented ladder).
   - App findings, with no platform disposition: F6, F7, F10, F12, F13.
 - **Owed before the public attempt:** speed is unmeasured, and the F1 and F2 rows.
-- **Noah's:** the go/no-go, and the judge repo's name, remote and push.
+- **The maintainer's:** the go/no-go, and the judge repo's name, remote and push.
 
 ## 2026-11-19 — 0.5.0 built: a transaction's own time, timed enqueue, a required Dead stance with a hook in the mark's commit, re-issue under the same key, and provider outages a sim can outlast
 
-**Why.** The agents' builds on 0.3.0 and 0.4.0 kept hand-writing three things the platform did not give them: a clock (two of three agents built one), work due later (a hand scheduler), and what a job's death means (a Dead row nobody acts on). The rehearsal's charpente arm (entry above) built all three by hand again. The PLAN rows named for 0.5.0 are shipped. Spec `docs/superpowers/specs/2026-11-18-0.5.0-design.md`, plan `docs/superpowers/plans/2026-11-19-0.5.0.md`, both approved by Noah 2026-11-19.
+**Why.** The agents' builds on 0.3.0 and 0.4.0 kept hand-writing three things the platform did not give them: a clock (two of three agents built one), work due later (a hand scheduler), and what a job's death means (a Dead row nobody acts on). The rehearsal's charpente arm (entry above) built all three by hand again. The PLAN rows named for 0.5.0 are shipped. Spec `docs/superpowers/specs/2026-11-18-0.5.0-design.md`, plan `docs/superpowers/plans/2026-11-19-0.5.0.md`, both approved by the maintainer 2026-11-19.
 
 - **What shipped** (CHANGELOG `## 0.5.0`):
   - `tx.now()`: one held wall time per kernel step, no log record. A transaction with no time source (`Db::transact`, `App::handle`) refuses by name.
@@ -9801,7 +9801,7 @@ tallied from these tables.
 - **Reviews.** Every task was reviewed clean. The final whole-branch review (`6d259a6c..89e4c9d7`) found 0 Critical and 1 Important:
   - The Important finding: `App::handle` handed `tx.now()` the Unix epoch, where the spec says a transaction with no time source is refused by name. The fix is red-first, `246a8b78`.
   - It also found 9 Minor. One fix wave and a scoped re-review addressed them all.
-  - DECISIONS §14's "no other path copies one" stays as written; it is false for operator code and is Noah's to reword.
+  - DECISIONS §14's "no other path copies one" stays as written; it is false for operator code and is the maintainer's to reword.
 - **Recorded batches.** Only the named steps moved them:
   - S-a/S-b/S-c: the outage axis, `FAULT_AXES` 27, the JSON config;
   - S-d: `describe`'s `dead`;
@@ -9809,12 +9809,12 @@ tallied from these tables.
   - S-f: outbound-fixture's `SendReceipt`, and the scaffold's fourth check.
 
   Every other step ran the six-batch oracle at exit 0.
-- **Still owed before release:** the docs-only build (Task 15, attempt 1 launched 2026-11-19 at `9f779c4c`), then the push. The crates.io publish, the CHANGELOG date and the post-publish smoke are Noah's.
+- **Still owed before release:** the docs-only build (Task 15, attempt 1 launched 2026-11-19 at `9f779c4c`), then the push. The crates.io publish, the CHANGELOG date and the post-publish smoke are the maintainer's.
 
 ## 2026-11-20 — 0.5.0 published to crates.io
 
 - **The push.** `392b03ca..0127f59e`, 46 commits: the docs-only build's record (`e0a8795b`, `b5177b3c`), GUIDE's answers to its questions (`14322ecd`), and the scaffold's and `modelled_remote`'s one-line `retain_dead` reasons (`0127f59e`). Every commit is authored by the GitHub noreply address and carries no trailer; the pushed diff holds no private address. `ci.yml` run `44647412380` on `0127f59e`: success (`check`, `ts-client`).
-- **The publish.** Noah ran `cargo publish --workspace` at `0127f59e`. Its verify step built all six packaged crates, and `charpente-core`, `charpente-macros`, `charpente`, `charpente-sim`, `charpente-tsgen` and `charpente-cli` 0.5.0 are on crates.io. A `--dry-run` at the same commit had exited 0 first.
+- **The publish.** The maintainer ran `cargo publish --workspace` at `0127f59e`. Its verify step built all six packaged crates, and `charpente-core`, `charpente-macros`, `charpente`, `charpente-sim`, `charpente-tsgen` and `charpente-cli` 0.5.0 are on crates.io. A `--dry-run` at the same commit had exited 0 first.
 - **The registry smoke** (spec §7 item 8). It ran in an empty directory outside any repo, with no cargo config and `CARGO_TARGET_DIR` unset, so every crate came from crates.io (`Cargo.lock`: 101 `source` lines, all `registry+https://github.com/rust-lang/crates.io-index`).
   - The first attempt ran under rustup's default here, `stable` at 1.95.0, and `cargo install` refused by name: `charpente-cli 0.5.0` requires rustc 1.99 or newer. That is the declared `rust-version`, the same floor 0.4.0 shipped with, so it is the machine's stale channel and not a release defect. The smoke reran with `RUSTUP_TOOLCHAIN=1.99.0`.
   - `cargo install charpente-cli --version 0.5.0 --locked` exits 0.
@@ -9827,11 +9827,11 @@ tallied from these tables.
   - CHANGELOG's heading is dated `0.5.0 (2026-11-20)`.
   - PLAN reads "Shipped 2026-11-20: 0.5.0".
   - README names `0.5.0` as the newest dated section.
-  - The GitHub release `v0.5.0` is a draft; publishing it, which creates the tag, is Noah's.
+  - The GitHub release `v0.5.0` is a draft; publishing it, which creates the tag, is the maintainer's.
 
 ## 2026-11-20 — the launch tape, built
 
-**Why.** The launch demo's rehearsal scored both stacks 0 violations, so it can't lead an announcement. retrace's launch led with one real bug on a terminal tape, and Noah pointed at it as the model. Spec `docs/superpowers/specs/2026-11-20-launch-tape-design.md` (approved by Noah 2026-11-20), plan `docs/superpowers/plans/2026-11-20-launch-tape.md`. Tasks 0–5 are built; the publish and the tape are not.
+**Why.** The launch demo's rehearsal scored both stacks 0 violations, so it can't lead an announcement. retrace's launch led with one real bug on a terminal tape, and the maintainer pointed at it as the model. Spec `docs/superpowers/specs/2026-11-20-launch-tape-design.md` (approved by the maintainer 2026-11-20), plan `docs/superpowers/plans/2026-11-20-launch-tape.md`. Tasks 0–5 are built; the publish and the tape are not.
 
 - **Commits** (`347f5311..431ccbf0`, then this entry):
   - Task 0, the decision's records: `427029e3` (PLAN's F1/F2 rows lose the public-attempt trigger; the launch demo spec says the tape leads; the tape spec carries the measured frame).
@@ -9860,14 +9860,14 @@ tallied from these tables.
 - **README** (Task 5). It opens with what charpente is in two sentences. The example follows: the route without its guard, a table of what says no to it (build, clippy and `cargo test --test once` pass; the sim names the double charge with the seed and the fix), both outputs verbatim, and why the bug needs an upsert followed by an unconditional enqueue. Then Install, Use, How it works and Limits, and the docs table. Limits says the HTTP server never runs in the sim (the rehearsal's testimony census). The opening says the sim runs "your routes, jobs and data", not "the whole app", which is the phrase the census found wrong. README quotes no performance number, so `claims_census.rs`'s `CLAIMS` is empty. The new demo test holds Install to the demo's `rust-version` (1.99) and the example to the release it pins.
 - **Still owed:**
   - Task 6, the controller's evidence: the workspace gate, fresh seeds, mutation over the harness's format functions, the final review and the `cargo publish --dry-run`.
-  - Task 7, Noah's: the push and the publish.
+  - Task 7, the maintainer's: the push and the publish.
   - Task 8: the registry smoke, the demo's `Cargo.lock`, and GOLDEN byte for byte from a fresh clone with the published CLI.
   - Task 9: the tape.
   - Task 10: the video link in README.
 
 ## 2026-11-21 — the launch tape's evidence, final review and fix wave
 
-**Why.** Plan Task 6: before Noah pushes and publishes 0.6.0, the release candidate gets the workspace gate, fresh seeds, mutation over the format functions, a whole-branch review on the strongest model, and one fix wave. Its README freezes on crates.io and its red output goes on camera, so the review read both as a stranger would.
+**Why.** Plan Task 6: before the maintainer pushes and publishes 0.6.0, the release candidate gets the workspace gate, fresh seeds, mutation over the format functions, a whole-branch review on the strongest model, and one fix wave. Its README freezes on crates.io and its red output goes on camera, so the review read both as a stranger would.
 
 - **Final whole-branch review** (`347f5311..4f284a26`): ready with fixes; nothing Critical, four Important. All four are fixed in `52840853`:
   - The shrink line counted named inputs, so the demo printed `shrunk: 1 input to 1` above a repro that carries `--inputs 00`: the input's value had shrunk. The line now names what shrank (`shrunk: orders 71 to 48, 6 faults off, in 13 replays`). It drops a part when nothing in it changed, and says `replay` at one.
@@ -9882,23 +9882,23 @@ tallied from these tables.
   - Mutation over `human_failure_block|same_failure|write_human` (`--test-package charpente-sim`): 62 mutants, 62 caught.
   - `cargo publish --workspace --dry-run` exits 0 with all six crates verified at 0.6.0.
   - The same runs before the fix wave, at `4f284a26` (fresh master seed `0xf3231dbd98819380`), were green too, except that mutation left 1 of 56 MISSED: the equivalent mutant above.
-- **Calls the controller made** (Noah may rework them):
+- **Calls the controller made** (the maintainer may rework them):
   - The startup line keeps the zero-padded master seed. The codebase displays seeds with 16 hex digits and writes them unpadded in commands.
   - "Lost reply" stays where it describes the bug class, since a lost reply is one way to charge twice. Only the per-failure message changed.
   - The shipped examples' give-up reasons keep plain "durable corruption fired". Only the scaffold a new user runs changed.
-- **Noah's:**
+- **The maintainer's:**
   - MANIFESTO §6 says "the entire application runs inside a simulator", but README's Limits says, correctly, that the HTTP server never runs in it.
   - claims_census's exemption for MANIFESTO's "per night" rests on one 10,000-run batch, and no nightly sim job exists.
 - **Still owed:**
-  - Task 7, Noah's: push, CI, `cargo publish --workspace`.
+  - Task 7, the maintainer's: push, CI, `cargo publish --workspace`.
   - Task 8: registry smoke, dates, the demo's lock, GOLDEN from a fresh clone.
   - Task 9: the tape.
   - Task 10: the video link.
 
 ## 2026-11-21 — 0.6.0 published to crates.io
 
-- **The push.** Noah pushed `e750a520..a1772343`, 16 commits. CI run 44922602445 passed (`check`, `ts-client`).
-- **The publish.** Noah ran `cargo publish --workspace` at `a1772343`. Its verify step built all six packaged crates, and `charpente-core`, `charpente-macros`, `charpente`, `charpente-sim`, `charpente-tsgen` and `charpente-cli` 0.6.0 are on crates.io.
+- **The push.** The maintainer pushed `e750a520..a1772343`, 16 commits. CI run 44922602445 passed (`check`, `ts-client`).
+- **The publish.** The maintainer ran `cargo publish --workspace` at `a1772343`. Its verify step built all six packaged crates, and `charpente-core`, `charpente-macros`, `charpente`, `charpente-sim`, `charpente-tsgen` and `charpente-cli` 0.6.0 are on crates.io.
 - **The registry smoke.** It ran in an empty directory outside any repo, with no cargo config and `CARGO_TARGET_DIR` unset, so every crate came from crates.io (the scaffold's `Cargo.lock`: 101 `source` lines, all `registry+https://github.com/rust-lang/crates.io-index`). These steps exit 0 on rustc 1.99.0, installing to a scratch root, and on rustup's `stable`, rustc 1.100.0:
   - `cargo install charpente-cli --version 0.6.0 --locked`.
   - `charpente --version`, which prints `charpente 0.6.0`.
@@ -9910,15 +9910,15 @@ tallied from these tables.
   - `charpente test --sim --master-seed 0x434841524745` exits 1. Its stderr plus stdout is byte-identical to README's first quoted block, 1212 bytes. demo.rs holds that block to GOLDEN and to the stderr startup line.
   - The printed `repro:` line exits 1. Its output is byte-identical to README's second block, 878 bytes, with nothing on stderr.
 - **Records.** CHANGELOG's heading is dated `0.6.0 (2026-11-21)`. README no longer names a newest dated section (the final fix wave dropped that line), and 0.6.0 ships no PLAN row, so nothing else needed a date.
-- **Still owed:** the tape (`docs/demo/double-charge.tape`), and the video link in README once Noah uploads the render.
+- **Still owed:** the tape (`docs/demo/double-charge.tape`), and the video link in README once the maintainer uploads the render.
 
 ## 2026-11-21 — after the 0.6.0 publish: the tape, the nightly sim, an outside stress test
 
 - **The tape.**
-  - v1 (`7dd1a4ea`) ran the batch and its replay, and Noah found it hard to follow: an endpoint failed, then it was replayed. Nothing on screen said what was at stake, and neither the code nor its passing test appeared. The replay only impresses a viewer who already knows the faults are random.
+  - v1 (`7dd1a4ea`) ran the batch and its replay, and the maintainer found it hard to follow: an endpoint failed, then it was replayed. Nothing on screen said what was at stake, and neither the code nor its passing test appeared. The replay only impresses a viewer who already knows the faults are random.
   - v2 (`eaae7ec6`, 42.7 s) tells it as a story. A caption states the stakes. Then come the six-line route, `cargo test --test once` passing, the simulator under the same rule going red, a caption saying what happened, `git diff -U1` with the three-line fix, and the same run green.
   - The master seed is set off camera, so the visible command is the bare `charpente test --sim`. Every master seed demo.rs measured fails the same check, and the output prints the seed.
-  - Noah uploaded it, and README carries it (`d3f6a27e`).
+  - The maintainer uploaded it, and README carries it (`d3f6a27e`).
 - **claims_census blanks URLs.** The video URL's hex digits read as figures. A URL is an address, not a claim, so the census now blanks it as structure, while a link's text is still scanned. With the blanking disabled, both the unit test and the README scan go red.
 - **DECISIONS §14** (`c3ec62f2`). "No other path copies one" now reads "no other path in app code", and names the operator exception §12 already grants and GUIDE §6 already states. It is a precision edit, not a reversal.
 - **The nightly sim** (`.github/workflows/sim-nightly.yml`). MANIFESTO §6 says fault injection "runs thousands of seeded universes per night", but no nightly sim job existed. 37 of the workspace's 45 property sites pass an explicit base (36 `run_universes_swarm_with!`, 1 `run_universes_from!`) and replay the same universes on every push. The other 8, and the app harnesses under `cargo test`, draw an ambient base each run. The job runs every night with fresh seeds:
@@ -9954,7 +9954,7 @@ The tags are annotated (`charpente <version>`). `v0.6.0` carries the GitHub rele
 
 ## 2026-11-25 — retry-safe writes (0.7.0, unreleased), built
 
-**Why.** Noah chose the contract on 2026-11-22: every write carries an intent id, and charpente throws away repeats. That is step 1 of the fault-free twin (`docs/superpowers/specs/2026-11-22-fault-free-twin-design.md`), which stays paused until a re-spike on top of this step. Spec: `docs/superpowers/specs/2026-11-22-retry-safe-writes-design.md` (revision 3). Plan: `docs/superpowers/plans/2026-11-22-retry-safe-writes.md`, nine tasks run subagent-driven in the worktree `charpente-rsw`, branch `retry-safe-writes`, `f2f8a7d1..0883dcdb`, plus the commit that adds this entry.
+**Why.** The maintainer chose the contract on 2026-11-22: every write carries an intent id, and charpente throws away repeats. That is step 1 of the fault-free twin (`docs/superpowers/specs/2026-11-22-fault-free-twin-design.md`), which stays paused until a re-spike on top of this step. Spec: `docs/superpowers/specs/2026-11-22-retry-safe-writes-design.md` (revision 3). Plan: `docs/superpowers/plans/2026-11-22-retry-safe-writes.md`, nine tasks run subagent-driven in the worktree `charpente-rsw`, branch `retry-safe-writes`, `f2f8a7d1..0883dcdb`, plus the commit that adds this entry.
 
 - **What landed.**
   - A write route (POST, PUT, PATCH or DELETE, not SSE) reads an intent id from `Idempotency-Key`, or from the header a webhook route names with `#[route(..., intent = header("X-Event-Id"))]`. The kernel looks the id up in the request's own staged transaction, after auth. A repeat is answered from the stored reply, marked `idempotent-replayed: true`, and the handler does not run. A fresh write's reply is recorded in the same transaction when the write had effects.
@@ -9988,7 +9988,7 @@ The tags are annotated (`charpente <version>`). `v0.6.0` carries the GitHub rele
   - ts-fixture: `npm ci`, the type check and 26 of 26 tests pass, and `check-client` reports no drift.
   - Mutation over `crates/charpente/src/http/intent.rs` (`--test-package charpente`, master seed `0x3d9b03b88202defb`) catches 26 of 26 viable mutants, with 9 unviable. The verb reported 25 of 25: a cargo-mutants worker died with "No space left on device" and `is_write -> bool with true` was never judged. That mutant was then proved by hand, red in six tests including `serve::tests::a_wire_get_needs_no_key`. `row_id` and `malformed` have no viable mutant. Their unit tests pin them directly.
 - **Found: the mutation instrument reports a short run as green.** When a cargo-mutants worker dies mid-run, `outcomes.json` records `total_mutants` as the number it judged (34), not the number it found (35). `charpente test --mutants` reads that file and checks the disk only in the baseline's log, so it printed `34 total — 25 caught, 0 missed` and exited 0 with a mutant never judged. It should compare the count `cargo mutants --list` gives with the count judged, and exit 2 naming each lost mutant. Not fixed here: it is outside this step.
-- **Calls the controller made** (Noah may rework them). Each says what it costs if wrong.
+- **Calls the controller made** (the maintainer may rework them). Each says what it costs if wrong.
   - Implementers ran per-package suites in the foreground, and the controller ran the workspace suite. Cost if wrong: one extra run per task.
   - Spec §3 now says exactly what a 0.6.0 binary refuses: a log that still holds an intent record. No detector was built for a checkpointed directory, because DECISIONS §15 owes no downgrade.
   - The sweep's schedule:
@@ -10003,7 +10003,7 @@ The tags are annotated (`charpente <version>`). `v0.6.0` carries the GitHub rele
     - M3: a kept reply can push a transaction already near `MAX_RECORD_BYTES` over the limit. It belongs to the existing near-cap class.
     - M9: a wall-clock jump from suspend and resume is not treated as an open, so records can age out early for a client that slept through it.
   - Main pins `=0.7.0` before the publish, as `6b8c5166` did for 0.6.0. Cost if wrong: a stranger who clones main before the publish cannot build the double-charge example.
-- **Noah's:**
+- **The maintainer's:**
   - README's lead and video show the 0.6.0 bug that 0.7.0 makes impossible. Only the caption changed, to say the video is 0.6.0's run. Whether to reframe the lead, the video and `docs/demo/double-charge.tape` is open. The tape's header is now partly false.
   - docs/BENCH.md's wire numbers predate intent rows. Each keyed write now writes a record and an index entry, so the wire write path and the sweep over a large table need measuring before any 0.7.0 figure is quoted.
   - The publish. The double-charge example's `Cargo.lock` needs refreshing from the published crates, as 0.6.0's Task 8 did.
@@ -10012,7 +10012,7 @@ The tags are annotated (`charpente <version>`). `v0.6.0` carries the GitHub rele
 ## 2026-11-26 — Drive::recover runs the platform checks (0.7.0, unreleased), built
 
 Spec: `docs/superpowers/specs/2026-11-26-drive-runs-platform-checks-design.md`, approved by
-Noah the same day. Plan commit `0fa8aa90`.
+the maintainer the same day. Plan commit `0fa8aa90`.
 
 - **Why:** the 2026-11-26 twin review parked the fault-free twin and named this as the
   cheaper step that comes first. Before it, `examples/double-charge/tests/sim.rs` spent
@@ -10077,7 +10077,7 @@ Noah the same day. Plan commit `0fa8aa90`.
     lines. It sat inside this checkout's tree, so cargo took it for a workspace member and
     refused (exit 2, nothing ran); an empty `[workspace]` table in the scratch manifest fixed
     that, and the batch above is the rerun. CI builds it outside the tree and needs neither.
-- **Calls the controller made** (Noah may rework them). Each says what it costs if wrong.
+- **Calls the controller made** (the maintainer may rework them). Each says what it costs if wrong.
   - R1: Task 1 also updated DESIGN.md, the `calls_have_durable_jobs` rustdoc and GUIDE's
     `recovered.wall` sentence, since hard rule 6 wants docs in the behaviour's commit. Cost:
     three extra doc lines a reviewer may call scope creep.
@@ -10143,7 +10143,7 @@ Noah the same day. Plan commit `0fa8aa90`.
 A docs-only pass. Spec: `docs/superpowers/specs/2026-11-26-road-to-1-0-design.md` (`b2c48266`),
 plan `565aacab`. No product code changed.
 
-- **What Noah decided.**
+- **What the maintainer decided.**
   - The goal: an outside team can hand one consequential workflow to agents, let them change
     it many times, and accept each change without reading the code. charpente gives them a
     verdict anyone can re-check, saying which promises were checked, how strongly, and what
@@ -10160,7 +10160,7 @@ plan `565aacab`. No product code changed.
     does not reach 1.0.0, and downgrades stay unsupported. APIs still change in place.
   - How API breaks are numbered after 1.0 is left out. No document says.
 - **Where it came from.**
-  - Two outside agents reviewed charpente against Noah's essay and the "2027 bets"
+  - Two outside agents reviewed charpente against the maintainer's essay and the "2027 bets"
     artifact.
   - Claude checked their repo claims, and two were wrong. One agent reversed the order of
     Renewly's planted double charge: 1 of 1953 tested runs before the builder's workload
@@ -10193,7 +10193,7 @@ plan `565aacab`. No product code changed.
 
 ## 2026-11-27 — 0.7.0 published to crates.io
 
-- **The push.** Noah pushed `b2c48266..770d95dd`, 16 commits: the four doc fixes left open by
+- **The push.** The maintainer pushed `b2c48266..770d95dd`, 16 commits: the four doc fixes left open by
   the `Drive::recover` entry above (`4754fe9c`) and the road-to-1.0 document pass. CI run
   46017263610 passed (`check`, `ts-client`). Before the push, at `38806d27`, fmt and clippy
   `-D warnings` were clean, `cargo test --workspace --no-fail-fast` passed 109 of 109 binaries
@@ -10202,7 +10202,7 @@ plan `565aacab`. No product code changed.
   so only the tests that read them were rerun at `770d95dd`: `guide-examples` (its
   `claims_census` reads README and MANIFESTO, `doc_inventory` reads CLAUDE.md) 11 of 11
   binaries, and `charpente-cli --test demo` (README's quoted runs) 10 passed.
-- **The publish.** Noah ran `cargo publish --workspace` at `770d95dd`. Its verify step built all
+- **The publish.** The maintainer ran `cargo publish --workspace` at `770d95dd`. Its verify step built all
   six packaged crates, and `charpente-core`, `charpente-macros`, `charpente`, `charpente-sim`,
   `charpente-tsgen` and `charpente-cli` 0.7.0 are on crates.io. Each crate's
   `.cargo_vcs_info.json` names `770d95dd`, and none is marked dirty.
@@ -10226,7 +10226,7 @@ plan `565aacab`. No product code changed.
   bytes, is byte-identical to README's 0.7.0 block. The run left the clone's tree clean.
 - **Records.** CHANGELOG's heading is dated `0.7.0 (2026-11-27)` (`2f78a896`).
 - **Still owed:** the tag `v0.7.0` at `770d95dd` and its GitHub release, carrying CHANGELOG's
-  0.7.0 section, both Noah's to push. docs/BENCH.md's wire numbers predate intent rows, so no
+  0.7.0 section, both the maintainer's to push. docs/BENCH.md's wire numbers predate intent rows, so no
   0.7.0 figure is quoted until they are measured again.
 
 ## 2026-11-27 — `intent` and a webhook whose id is in the body

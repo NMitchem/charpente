@@ -8,13 +8,13 @@
 
 **Tech Stack:** Rust 2024, no new dependencies. `crates/bench-harness` only.
 
-**Spec:** `docs/superpowers/specs/2026-08-08-bench-accounting-split-design.md` (Noah-ruled 2026-08-08, mid-plan between Task 5 and Task 6).
+**Spec:** `docs/superpowers/specs/2026-08-08-bench-accounting-split-design.md` (maintainer-ruled 2026-08-08, mid-plan between Task 5 and Task 6).
 **Parent spec:** `docs/superpowers/specs/2026-08-06-benchmark-harness-design.md`.
 **Parent plan:** `docs/superpowers/plans/2026-08-06-benchmark-harness.md`.
 
 **Plan revision 2 (2026-08-08).** Rev. 1 was reviewed by two adversarial opus reviewers before any execution — `.superpowers/sdd/2026-08-06-benchmark-harness/interlude-plan-review-spec-fidelity.md` and `…-execution.md`. Both returned READY WITH FIXES; every Critical and Important is applied here. Three of their findings changed the shape of the work rather than its wording, and are called out at the sites they affect:
 
-1. **The observations seam is nested, not flat** (spec review I-4, Noah-ruled 2026-08-08). `CoreObservations` holds `write: WriteObs` and `read: ReadObs`, and each accounting function takes only its own half — spec §1's "or the relevant subset", made structural. The write accounting therefore **cannot** read a read field, today or after T6 adds one. Rev. 1 kept a flat struct and pinned the property with a test; the reviewer's objection was that the test perturbs only today's four read fields, so it could not catch the failure mode its own doc comment claimed it prevented. A compile-time guarantee needs no test, so rev. 1's `the_write_accounting_ignores_the_read_half` is **deleted rather than reworded** — do not re-add it.
+1. **The observations seam is nested, not flat** (spec review I-4, maintainer-ruled 2026-08-08). `CoreObservations` holds `write: WriteObs` and `read: ReadObs`, and each accounting function takes only its own half — spec §1's "or the relevant subset", made structural. The write accounting therefore **cannot** read a read field, today or after T6 adds one. Rev. 1 kept a flat struct and pinned the property with a test; the reviewer's objection was that the test perturbs only today's four read fields, so it could not catch the failure mode its own doc comment claimed it prevented. A compile-time guarantee needs no test, so rev. 1's `the_write_accounting_ignores_the_read_half` is **deleted rather than reworded** — do not re-add it.
 2. **The new module carries no `#![allow(clippy::disallowed_methods, clippy::disallowed_types)]`** (execution review M-1). Every other module in this crate needs that allow because it genuinely calls `Instant::now`/`std::fs`/`std::thread`; this one is *defined by not doing that*. The workspace deny-list already covers `Instant::now`, `SystemTime`, `std::fs::File` and `std::thread::Builder` (verified in `clippy.toml`), and nothing the accounting does touches it (`Duration`, `String`, `Vec`, `f64`, `Option` are all absent). Omitting the allow upgrades spec §9.1 from a grep into a compiler gate.
 3. **The mutation loop restores from a pristine copy, not `git checkout --`** (execution review C-1). At Task 2 Step 3 the new tests are written and *not yet committed*, so `git checkout --` would revert to Task 1's state and delete all 12 of them — after which the remaining mutation rounds run against a file that no longer contains the tests being tested.
 
@@ -79,7 +79,7 @@ Expected: the lib target reports **30 passed**, the `bench` bin **15 passed**, `
 
 - [ ] **Step 2: Create `crates/bench-harness/src/core_accounting.rs`**
 
-The two moved items (`DEVICE_RATIO_SLACK`, `device_ratio_reason`) are reproduced **verbatim** below, doc comments included — do not reword them; their text is the record of two Noah rulings. **There is deliberately no `#![allow(clippy::disallowed_methods, clippy::disallowed_types)]` in this file** (see plan revision note 2) — if you find yourself needing one, you have put something impure in the pure layer.
+The two moved items (`DEVICE_RATIO_SLACK`, `device_ratio_reason`) are reproduced **verbatim** below, doc comments included — do not reword them; their text is the record of two maintainer rulings. **There is deliberately no `#![allow(clippy::disallowed_methods, clippy::disallowed_types)]` in this file** (see plan revision note 2) — if you find yourself needing one, you have put something impure in the pure layer.
 
 ```rust
 //! The accounting half of layer 2 (interlude spec
@@ -189,13 +189,13 @@ pub struct ReadAccounting {
 }
 
 /// How much play `device_ratio` may have above 1.0 before it is flagged (T5
-/// review, C-1 / Noah ruling #1). `Engine::submit` performs exactly one
+/// review, C-1 / maintainer ruling #1). `Engine::submit` performs exactly one
 /// `wal.sync()` per transaction with no group commit, so the commit path
 /// cannot durably ack faster than the device's own sync rate in fact — a
 /// ratio above 1.0 is IMPOSSIBLE, not merely unlikely, so anything above it
 /// is a measurement artifact worth flagging, not a real durability finding.
 ///
-/// T5 re-review, N-4 / Noah ruling #4 (fixed here): the original 1e-2 was
+/// T5 re-review, N-4 / maintainer ruling #4 (fixed here): the original 1e-2 was
 /// justified as covering "floating-point/timer-resolution noise" — that
 /// justification was wrong by roughly seven orders of magnitude. Over a
 /// 1s `Instant`-measured window, timer resolution contributes ~1e-9 relative
@@ -276,7 +276,7 @@ pub fn write_accounting(duration: Duration, w: &WriteObs) -> Result<WriteAccount
     }
     // Refuse a degenerate write window by name — parity with
     // `device::timed_loop` — before anything downstream treats the op count as
-    // a real measurement (T5 review, C-3 / Noah ruling #2). The caller stops
+    // a real measurement (T5 review, C-3 / maintainer ruling #2). The caller stops
     // its heartbeat before calling in, so this early return leaks no thread.
     if let Some(reason) = degenerate_window_reason("core write", w.ops, duration) {
         return Err(reason);
@@ -371,7 +371,7 @@ pub fn read_accounting(duration: Duration, r: &ReadObs) -> Result<ReadAccounting
 mod tests {
     use super::*;
 
-    // T5 review, C-1 / Noah ruling #1: a physically-impossible ratio must be
+    // T5 review, C-1 / maintainer ruling #1: a physically-impossible ratio must be
     // named, not silently published. Pure function — no hardware timing
     // dependency — so this asserts the gate itself, independent of whether
     // a real run happens to reproduce a >1.0 ratio (the review saw it 2 of
@@ -508,7 +508,7 @@ pub fn run(
         i += 1;
     }
 
-    // T5 review, C-1 / Noah ruling #1: bracket the measured write window
+    // T5 review, C-1 / maintainer ruling #1: bracket the measured write window
     // with an independent device-sync sample on either side.
     //
     // T5 re-review, N-2 (Important): the bracket samples are PUBLISHED

@@ -1374,7 +1374,7 @@ impl Repl {
 
     /// Clears a stale witness set on the way UP to `Primary` — before the
     /// durable role flip, at every site that performs one (`do_promote`,
-    /// `accept_handoff`). Noah ruling 2 (task 1b): `clear_witnesses` on the
+    /// `accept_handoff`). Maintainer ruling 2 (task 1b): `clear_witnesses` on the
     /// two demote paths is a plain durable write, and a crash can tear it —
     /// after which nothing ever re-attempts it, so the node carries a stale
     /// set into a life where the set is load-bearing again and (under ruled

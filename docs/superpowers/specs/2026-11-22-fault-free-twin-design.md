@@ -6,7 +6,7 @@ what was tried.
 
 ## The 2026-11-26 review
 
-Noah asked for the approach to be checked from the top, because each review round had
+The maintainer asked for the approach to be checked from the top, because each review round had
 added an excuse, and hard rule 2 names that pattern. Three findings came out of it.
 
 **1. Revision 2 compares against the wrong run.** It switches every fault off, outbound
@@ -47,7 +47,7 @@ If it is revived:
 
 ## Revision 2 (2026-11-22)
 
-Status then: **paused**, 2026-11-22, revision 2. Noah chose the direction and handed the rest
+Status then: **paused**, 2026-11-22, revision 2. The maintainer chose the direction and handed the rest
 over ("you have autonomy"). The choices marked *(call)* are the designer's. This is step 2
 of two. It builds on step 1, retry-safe writes (`2026-11-22-retry-safe-writes-design.md`),
 whose intent records tell the twin which requests committed.

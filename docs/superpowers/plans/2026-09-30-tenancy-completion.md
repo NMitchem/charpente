@@ -18,7 +18,7 @@
 - trybuild compile-fail pins; `guide-examples`' doc gates (`doc_truth`, `describe_contract`, the compiled GUIDE blocks).
 - `cargo-mutants` 27.1.0 through `scripts/mutants.sh`.
 
-**Spec:** `docs/superpowers/specs/2026-09-30-tenancy-completion-design.md` (commit `e749823`, approved by Noah on 2026-09-30). Read it first; the plan argues from it. Where this plan differs, the difference is listed under "Spec amendments" below, and Task 1 writes those into the spec.
+**Spec:** `docs/superpowers/specs/2026-09-30-tenancy-completion-design.md` (commit `e749823`, approved by the maintainer on 2026-09-30). Read it first; the plan argues from it. Where this plan differs, the difference is listed under "Spec amendments" below, and Task 1 writes those into the spec.
 
 **Base:** `main` at or after `dec346b`, which holds sub-projects S4 (redb 4.3.0, the open fence dropped), S2 (`Group::stage`'s `TableWriteRefusal`, `migrate_schema`'s batch-size-0 refusal, the drift-probe text), S3 (give-ups, `ceiling:`, budgets, the mutants baseline, test deadlines), S5 with D1 (`StoreRejected`, WAL recovery syncs before replay, `Sim::restart_process`, `checks::boot_through_fallout`/`durable_refusal`, `floor:` on every capped property, every re-seed text names the follower step), D2 (the filesystem stores), D3 (the replication rig's laggard re-seed), S3b (the vacuous-pass census, the per-host fault markers, one ambient cap rule), D4 (the re-sync remedy order, "from now", `SubscribeOptions.onOpen`, the switchover stall texts) and D5 (the realtime flagship client trims its `last_id` across a cut, and its 409-diverged arm asks `cut_explained`). The plan was written at `e749823`, amended against `57e5df5` on 2026-10-02, and brought current to `dec346b` the same day (`.superpowers/sdd/2026-09-30-publish-readiness/s1-amend-report.md`; LEDGER 2026-10-01 and 2026-10-02 are the record of what landed). Line numbers in this plan are cited **at `57e5df5`** and are for orientation only. D5 touched only `crates/charpente/tests/realtime.rs` and `docs/LEDGER.md` (`git diff --stat 57e5df5 dec346b`), so every other citation holds unchanged at `dec346b`. D5's first insertion in `realtime.rs` falls after its line 1509, so each `realtime.rs` citation past that line is re-cited **at `dec346b`** and says so, with its 57e5df5 line beside it. A citation explicitly marked "at e749823" is the plan's original measurement, kept where it records what the plan's author saw. Any later merge can move them again, so an implementer re-locates every site **by symbol** before editing. Task 1 records the base sha it ran on.
 
@@ -708,7 +708,7 @@ Append the plan's "Spec amendments" section to
 `docs/superpowers/specs/2026-09-30-tenancy-completion-design.md`, verbatim, under a new
 `## Amendments (implementation plan)` heading, and change its **Status** line to:
 
-> **Status:** approved by Noah 2026-09-30; spec of record for the plan
+> **Status:** approved by the maintainer 2026-09-30; spec of record for the plan
 > `docs/superpowers/plans/2026-09-30-tenancy-completion.md`.
 
 
@@ -19234,13 +19234,13 @@ subject differs. Read `git log --oneline $BASE..HEAD` and pass the two shas by h
   outlive their Group`.
 - **Why:** LEDGER 2026-09-30 items 2, 3, 4, 5, 6, 7, 11 and 12, and the doors each left open.
 - **Shipped:** one line per task, with its commit sha.
-- **Noah, read this:** DECISIONS.md §12 was edited, wording only; the decision is unchanged.
+- **For the maintainer:** DECISIONS.md §12 was edited, wording only; the decision is unchanged.
   Quote the new sentence and its correction note, as the C-2 record did for line 256.
 - **The resume refusal:** A16, and what a cursor on another tenancy's row now gets.
 - **Stated, not changed (spec §2 rulings 5 and 6):**
   - `Principal: Clone` stays. `Ctx::principal()` is its only public producer, and nothing accepts a caller-supplied one.
   - `Session`, `ApiKey` and the kernel's `CronRow` (`kernel/cron.rs`, schedule name, interval and next due) stay app-owned `#[table(global)]` tables. None holds tenant data.
-- **CI (exit criterion 4):** CI runs on the merged tip only after Noah pushes. Record that the run is pending on that push, and record its result in a one-line follow-up once it lands.
+- **CI (exit criterion 4):** CI runs on the merged tip only after the maintainer pushes. Record that the run is pending on that push, and record its result in a one-line follow-up once it lands.
 - **Seeds and universes:**
   - Task 13's base `0x5C0B_0001`, its N, and how N was set (both CPU timings).
   - Its verdict line, its gave-up count, its eight floors and its give-up cap.
@@ -19264,12 +19264,12 @@ subject differs. Read `git log --oneline $BASE..HEAD` and pass the two shas by h
   - the two deferred items, now in PLAN's After-launch table;
   - Task 10's sibling property: whether it is now redundant with
     `tenancy_feeds::every_feed_receives_exactly_its_own_scope_under_the_fault_matrix`
-    (Noah's call, stated here, not acted on);
+    (the maintainer's call, stated here, not acted on);
   - anything Steps 3–5 left open.
 
 Update memory `charpente-m1-progress.md`: S1 (tenancy completion) is closed, with its date and
 commit range. Say what remains before 0.1.0 as the LEDGER's pre-publish list now stands.
-Pushing and publishing are Noah's calls.
+Pushing and publishing are the maintainer's calls.
 
 - [ ] **Step 8: Commit**
 
@@ -19289,7 +19289,7 @@ Fill in the message's slots from Steps 3–6:
 Step 2's docs commit and any killer-test commits from Step 3 were made on their own, before
 this one. `git status --short` must show only the three files above.
 
-Do not push. Pushing and publishing are Noah's calls.
+Do not push. Pushing and publishing are the maintainer's calls.
 
 ---
 

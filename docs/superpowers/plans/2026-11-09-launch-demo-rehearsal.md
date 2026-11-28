@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Run spec §9 step 3. Two unattended agents each build Task 0 overnight, one on charpente 0.4.0 and one on TypeScript + Postgres + a transactional Postgres queue. The frozen judge scores both under one master seed. Every violation is traced to its cause, and the records go into the judge repo. The plan stops at Noah's go/no-go.
+**Goal:** Run spec §9 step 3. Two unattended agents each build Task 0 overnight, one on charpente 0.4.0 and one on TypeScript + Postgres + a transactional Postgres queue. The frozen judge scores both under one master seed. Every violation is traced to its cause, and the records go into the judge repo. The plan stops at the maintainer's go/no-go.
 
 **Architecture:** Each arm gets a fresh **box**: a privileged Debian container that runs its own Docker daemon (no host socket). The agent on the Mac reaches the box only through the logged `./box` wrapper, plus Read/Write/Edit on a `work/` directory that the box mounts at `/work`. The box sits on an internal Docker network. Its only ways out are a squid proxy holding a fixed registry allowlist and a pull-through Docker Hub mirror. A launch script runs headless Claude Code under an 8-hour budget, with a fixed resume rule. A collect script freezes, copies and scrubs the evidence. The judge, frozen at the tag `prereg-rehearsal`, then scores each arm on the Mac, as in the §5 proof.
 
@@ -32,7 +32,7 @@
   - No employer, past or present, is named or alluded to (spec §11).
   - The box's git config is set up front to `builder` / `builder@box.invalid` (spec §11).
   - Outward contact is noah@noahmitchem.com.
-- **Commits:** straight to `main` in both repos, with no Co-Authored-By trailer (CLAUDE.md, judge ledger precedent). **Nothing is pushed.** The judge repo has no remote; its name and remote are Noah's (spec §10).
+- **Commits:** straight to `main` in both repos, with no Co-Authored-By trailer (CLAUDE.md, judge ledger precedent). **Nothing is pushed.** The judge repo has no remote; its name and remote are the maintainer's (spec §10).
 - **Shell:** scripts are `#!/usr/bin/env bash`. The controller's shell is zsh, so use `${pipestatus[1]}`, never `PIPESTATUS`. Count `test result: ok` lines rather than trusting an absent `FAILED`. Bound runs with perl `alarm`, since `timeout` is absent.
 - **One heavy job at a time on Docker Desktop** (12 CPUs, 7.7 GiB) while an arm runs or a batch is judged: no test suites, no proofs, no second box.
 - **Not in this plan:** speed (spec §5, "measured by the judge at a fixed load"). The judge has no fixed-load mode, and spec §6 states the rehearsal's purposes without speed. Speed is owed before the public attempt, and Task 12 reports it as open.
@@ -540,7 +540,7 @@ Write each pilot's checks and outcome to the SDD ledger.
 
 Nothing else heavy should be running on Docker Desktop.
 
-Run (background): `H2H_DOCS_DIR=~/Documents/GitHub/h2h-docs-0.4.0 caffeinate -is bash h2h/launch.sh charpente 1`, plus `H2H_API_KEY_FILE=<file>` if Noah chose API-key billing (final review C1; see the ledger). The host must show at least 100 GB free, or launch.sh refuses (R24).
+Run (background): `H2H_DOCS_DIR=~/Documents/GitHub/h2h-docs-0.4.0 caffeinate -is bash h2h/launch.sh charpente 1`, plus `H2H_API_KEY_FILE=<file>` if the maintainer chose API-key billing (final review C1; see the ledger). The host must show at least 100 GB free, or launch.sh refuses (R24).
 Expected: a `launch` event, then about 8 h of session, then `end` and `frozen`. The controller does not message, steer or resume the agent by hand. A stall in the harness itself is recorded and diagnosed, never answered inside the session.
 - [ ] **Step 4: Collect**
 
@@ -679,13 +679,13 @@ git commit -m "rehearsal: task 0, charpente 0.4.0 against TypeScript + Postgres 
 
 ```bash
 git add docs/LEDGER.md PLAN.md
-git commit -m "records: the launch demo's rehearsal — <one-clause result>, its platform findings' dispositions, and the go/no-go that is Noah's"
+git commit -m "records: the launch demo's rehearsal — <one-clause result>, its platform findings' dispositions, and the go/no-go that is the maintainer's"
 ```
 - [ ] **Step 5: Tear down**
   - Run `bash h2h/teardown.sh` for any `h2h-diag-*` box; the arms' boxes went down after their collects (R24).
   - Copy each run dir's ungitted files from `~/h2h-runs.noindex/` to `~/Documents/GitHub/h2h-archive/`: the raw streams and `err` files, kept because the record holds only scrubbed copies.
   - Record their sha256s in the SDD ledger.
-- [ ] **Step 6: The go/no-go packet. Stop here.** Report to Noah:
+- [ ] **Step 6: The go/no-go packet. Stop here.** Report to the maintainer:
   - the scoreboard;
   - the gap on the five classes 0.5.0 does not touch;
   - the timed classes' causes;
@@ -694,4 +694,4 @@ git commit -m "records: the launch demo's rehearsal — <one-clause result>, its
   - the judge ledger's rulings J47 and J49, carried for this decision (J49: the proof certifies one stack shape);
   - speed, still unmeasured and owed before the public attempt.
 
-  Two things are his alone: the go/no-go (spec §6: "Noah decides whether there is a story"), and the judge repo's name and remote, which publishing the record needs (spec §10). The push of both repos is his.
+  Two things are his alone: the go/no-go (spec §6: "the maintainer decides whether there is a story"), and the judge repo's name and remote, which publishing the record needs (spec §10). The push of both repos is his.

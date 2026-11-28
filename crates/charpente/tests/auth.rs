@@ -179,7 +179,7 @@ fn open_auth_kernel(
         // is the fix. Counted separately from the generic inconclusive
         // bucket ("repl:witness-file-inconclusive") so this residual,
         // newly-introduced permanent-unavailability path stays measurable,
-        // not invisible (fix round 1, Noah's ruling — a genuinely torn
+        // not invisible (fix round 1, the maintainer's ruling — a genuinely torn
         // NON-empty witness file is a real design fork, escalated
         // separately, not fixed here). (This comment is kept byte-identical
         // at every copy of this arm — replication.rs's two sites, auth.rs,

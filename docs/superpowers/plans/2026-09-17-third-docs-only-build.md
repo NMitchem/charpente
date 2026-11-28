@@ -474,7 +474,7 @@ chosen for public reads.
 
 ---
 
-### Task 6: Adjudication, testimony, and the verdict to Noah
+### Task 6: Adjudication, testimony, and the verdict to the maintainer
 
 **Files:**
 - Modify: `.superpowers/sdd/2026-09-17-third-docs-only-build/progress.md` (rulings)
@@ -482,7 +482,7 @@ chosen for public reads.
 
 **Interfaces:**
 - Consumes: `gates.md`, `review.md`, `$APP/FINDINGS.md`.
-- Produces: `verdict.md` — PASS or FAIL with every ruling cited — and Noah's sign-off recorded in progress.md.
+- Produces: `verdict.md` — PASS or FAIL with every ruling cited — and the maintainer's sign-off recorded in progress.md.
 
 - [ ] **Step 1: Rule on each Critical**
 
@@ -499,9 +499,9 @@ A Critical fails the bar only when the cited claim holds — the platform's own 
 
 For every sentence in FINDINGS.md that asserts something about charpente (a missing section, an error that was wrong, a checker that did not do what its docs say), check it against the code and the docs at the pinned sha, and classify it as the helpdesk write-up did: **right**, **wrong** (with the file:line that refutes it), or **right about a symptom for the wrong reason** (with the mechanism). List every "right" as a platform finding in verdict.md — they do not fail the bar, but they are what sub-project 3 is for.
 
-- [ ] **Step 3: Write verdict.md and put it to Noah**
+- [ ] **Step 3: Write verdict.md and put it to the maintainer**
 
-`verdict.md`: `PASS` or `FAIL`; the gates table from Task 4; each Critical with its ruling; the public-read shape the app chose and whether GUIDE §16 led it there; the testimony list; the resume count; the mutants counts. Then present it to Noah — the verdict is his to sign — and record his answer in progress.md as `Ruling: verdict attempt N signed <PASS/FAIL> by Noah <date>`. **Do not write the ledger or PLAN before this ruling exists.**
+`verdict.md`: `PASS` or `FAIL`; the gates table from Task 4; each Critical with its ruling; the public-read shape the app chose and whether GUIDE §16 led it there; the testimony list; the resume count; the mutants counts. Then present it to the maintainer — the verdict is his to sign — and record his answer in progress.md as `Ruling: verdict attempt N signed <PASS/FAIL> by the maintainer <date>`. **Do not write the ledger or PLAN before this ruling exists.**
 
 ---
 
@@ -517,7 +517,7 @@ For every sentence in FINDINGS.md that asserts something about charpente (a miss
 
 - [ ] **Step 1: Classify the fix and brainstorm it**
 
-Invoke `superpowers:brainstorming` on the finding. Bounded (a refusal message, a GUIDE section, a checker's documented behaviour) → short design in chat and Noah's yes. Architectural (a new capability, a change to what `authorize` receives, anything touching DESIGN §7/§8) → its own spec. If the fix contradicts a DECISIONS.md entry, that entry is reopened for Noah's sign-off before any code.
+Invoke `superpowers:brainstorming` on the finding. Bounded (a refusal message, a GUIDE section, a checker's documented behaviour) → short design in chat and the maintainer's yes. Architectural (a new capability, a change to what `authorize` receives, anything touching DESIGN §7/§8) → its own spec. If the fix contradicts a DECISIONS.md entry, that entry is reopened for the maintainer's sign-off before any code.
 
 - [ ] **Step 2: Land it with its pin, green**
 
@@ -538,7 +538,7 @@ New `$RUN` (`statuspage-run-<N+1>`), new pinned sha, `docs/` re-copied (GUIDE ma
 - Modify: `PLAN.md:219` (sub-project 3's status bracket)
 
 **Interfaces:**
-- Consumes: every `attempt-N/` directory, `verdict.md`s, Noah's signed ruling, the bundle paths.
+- Consumes: every `attempt-N/` directory, `verdict.md`s, the maintainer's signed ruling, the bundle paths.
 - Produces: the committed record; PLAN says shipped.
 
 - [ ] **Step 1: Copy the testimony and the reviews into the record**
@@ -557,7 +557,7 @@ FINDINGS.md is copied byte for byte — it is testimony, and editing it would ma
 
 - [ ] **Step 2: Write the README.md write-up**
 
-Replace the skeleton with, in the shape of `docs/experiments/2026-09-helpdesk/README.md`: the framing paragraph; a table per attempt (pinned sha, dependency form, resume count, master seed, replay result, controller's mutants counts, app-gate exits, verdict, Noah's sign-off date); "Read FINDINGS.md as testimony" with every right/wrong/wrong-reason ruling and its file:line; the public-read shape the app chose and what GUIDE §16 led it to; the platform findings taken and their commits (Task 7); the app repository's final commit sha and where the bundle is; and one paragraph on what the brief asked for that the app did not deliver, if anything. Every hash and count in this file is copied from a file in `attempt-N/`, never from memory — `git show <sha> --numstat` before any commit hash is written.
+Replace the skeleton with, in the shape of `docs/experiments/2026-09-helpdesk/README.md`: the framing paragraph; a table per attempt (pinned sha, dependency form, resume count, master seed, replay result, controller's mutants counts, app-gate exits, verdict, the maintainer's sign-off date); "Read FINDINGS.md as testimony" with every right/wrong/wrong-reason ruling and its file:line; the public-read shape the app chose and what GUIDE §16 led it to; the platform findings taken and their commits (Task 7); the app repository's final commit sha and where the bundle is; and one paragraph on what the brief asked for that the app did not deliver, if anything. Every hash and count in this file is copied from a file in `attempt-N/`, never from memory — `git show <sha> --numstat` before any commit hash is written.
 
 - [ ] **Step 3: Ledger and PLAN**
 
@@ -595,4 +595,4 @@ git add docs/experiments/2026-09-statuspage docs/LEDGER.md PLAN.md
 git commit -m "experiment(statuspage): the third docs-only build — <N> attempt(s), <verdict>; PLAN marks M3 sub-project 3 shipped"
 ```
 
-Push is Noah's call.
+Push is the maintainer's call.

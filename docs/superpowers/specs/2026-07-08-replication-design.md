@@ -1,6 +1,6 @@
 # M1 sub-project 2 — replication: design
 
-Status: approved by Noah 2026-07-08 (scope and all four rulings his: backup as a
+Status: approved by the maintainer 2026-07-08 (scope and all four rulings his: backup as a
 Disk-target follower, zero-loss switchover / bounded-loss failover, follower reads via
 normal routes with effects rejected at commit, startup role + admin verbs over the
 replication port). One precision landed after section approval: the backup process is a

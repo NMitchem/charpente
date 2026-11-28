@@ -37,11 +37,11 @@ restore-from-archive becomes an *additional* remedy they may name.
 | whole-segment deletion with a retention floor | `Wal::gc` (log.rs:384) |
 
 **Naming.** `archive`, not `backup` — `serve::backup` is the promotable hot standby and
-keeps that meaning. Ruled 2026-08-20 (Noah).
+keeps that meaning. Ruled 2026-08-20 (the maintainer).
 
 ## Scope
 
-Four rulings fix the shape (2026-08-20, Noah):
+Four rulings fix the shape (2026-08-20, the maintainer):
 
 1. **IO boundary:** a new `ObjectStore` capability trait in `charpente-core::io`, sim impl
    in `charpente-sim`, filesystem-backed prod impl in `charpente/src/prod.rs`. Not `Disk`
@@ -449,7 +449,7 @@ replication owns it (`Repl::open`). The archive needs a second floor, so the pin
 The archive's pin is **bounded** (ruling 3): it holds at the base_seq of the lowest
 un-uploaded sealed segment — never below its generation's chain start, since everything under
 that is the snapshot's (§2) — but never further back than `archive_pin_segments` (config,
-default deliberately unset here — §14 records it as Noah's to rule, and the plan must justify a number rather than invent one). Past the bound
+default deliberately unset here — §14 records it as the maintainer's to rule, and the plan must justify a number rather than invent one). Past the bound
 the archive releases, `Wal::gc` proceeds, the primary keeps serving writes, and the
 generation closes with a named gap.
 
@@ -804,14 +804,14 @@ Hard rule 6 — same commit as the code:
 
 - **CLAUDE.md hard rule 1** names four of `io.rs`'s seven traits. Per §1 above it is shorthand
   rather than an exhaustive contract, and it was already incomplete before this design — so
-  updating it is optional tidying, not a correctness obligation. Noah approved an update; if it
+  updating it is optional tidying, not a correctness obligation. The maintainer approved an update; if it
   happens it belongs in the commit where the trait exists, not in a spec — a rule naming a trait
   that does not exist yet is worse than a shorthand one.
-- **DECISIONS.md** — §7 (redb vs LSM) is pending Noah's own edit for the 2026-08-20
+- **DECISIONS.md** — §7 (redb vs LSM) is pending the maintainer's own edit for the 2026-08-20
   trigger-(a) re-read and is untouched here. Whether this design warrants its own numbered
   entry is §14 item 3.
 
-## §14 Open items for Noah
+## §14 Open items for the maintainer
 
 1. `archive_pin_segments` default — **RE-DERIVED 2026-08-26, and the answer is a rule plus a
    measurement that does not exist yet, not a new number.** The old justification is not
@@ -826,14 +826,14 @@ Hard rule 6 — same commit as the code:
    across the fault matrix — one counter, on runs that task performs anyway, turning the default
    from a guess into a distribution. If a healthy generation routinely exceeds 8, that is a real
    finding: healthy boxes gap routinely, which is Task 7.5's startup-gap failure reappearing at
-   steady state. The number remains Noah's.
+   steady state. The number remains the maintainer's.
    Prior wording, retained for the record: the plan proposes a number with reasoning; this spec
    deliberately does not invent one. **Ruling 53 moves this item.** The plan's default of 8
    was justified as "512 MiB of held WAL at the default 64 MiB `segment_bytes`", and that
    arithmetic was computed against the pre-ruling-53 held quantity — a chain that started at
    the log's base. Now that a generation holds only what seals above its own snapshot, the
    quantity the bound measures has changed and the default should be re-derived against it.
-   Recorded rather than re-picked: the default is explicitly Noah's.
+   Recorded rather than re-picked: the default is explicitly the maintainer's.
 2. **RULED 2026-08-26, DELIVERED 2026-08-27 — bucket reclamation.** Recorded here because it was
    carried as an open item: nothing ever issued an `ObjectOp::Delete`, so superseded objects and
    orphaned partial uploads accumulated forever (findings R-3 and F-C, which are one gap seen
@@ -847,7 +847,7 @@ Hard rule 6 — same commit as the code:
    readable: what was open, what was ruled, and what shipped.
 3. Whether the capability-surface decision warrants a numbered DECISIONS.md entry at all.
    §1's correction lowers the stakes — this is an application of §1, not an amendment to it —
-   so an entry may be over-ceremony. Noah's call, and DECISIONS.md is a shared-spine file with
+   so an entry may be over-ceremony. The maintainer's call, and DECISIONS.md is a shared-spine file with
    concurrent sessions live.
 
 **Resolved and recorded rather than carried**, both by inspection after first being raised

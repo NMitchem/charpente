@@ -1,6 +1,6 @@
 # Sim harness: swarm-sampled FaultConfig + sometimes-coverage — design
 
-Status: approved (Noah approved the sequencing 2026-07-02; design decisions flagged
+Status: approved (the maintainer approved the sequencing 2026-07-02; design decisions flagged
 below were taken conservatively and are noted for review). Lands **before** M0 step 6 so
 the deterministic edge executor is born under the better harness.
 

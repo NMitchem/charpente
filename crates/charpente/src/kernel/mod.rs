@@ -1068,7 +1068,7 @@ impl Kernel {
             Ready::Cron => {
                 // Identical shape to the Job arm above, for the identical
                 // reason (`CronScheduler::tick_into`'s `io::Result` is the
-                // same fallible-per-item hazard C-1 names). Ruled (Noah,
+                // same fallible-per-item hazard C-1 names). Ruled (the maintainer,
                 // 2026-08-12): drain it for uniformity, not throughput — the
                 // EXPECTED WIN HERE IS ZERO. `tick_into` services one entry
                 // per call and pushes its `next_due` past `now`, so the max

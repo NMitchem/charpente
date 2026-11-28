@@ -1,7 +1,7 @@
 # The launch demo: an open judge for agent-built backends
 
-Status: approved by Noah 2026-11-08. Brainstormed in conversation 2026-11-06. The judge
-repo's name and the launch signals (§10, §12) are still his to set. On 2026-11-20 Noah chose
+Status: approved by the maintainer 2026-11-08. Brainstormed in conversation 2026-11-06. The judge
+repo's name and the launch signals (§10, §12) are still his to set. On 2026-11-20 the maintainer chose
 the launch tape ([2026-11-20-launch-tape-design.md](2026-11-20-launch-tape-design.md)) to lead the launch in
 place of this spec's head-to-head, after the rehearsal scored both stacks 0 violations.
 
@@ -12,7 +12,7 @@ star, and the crates' download counts are mostly mirrors and our own smoke runs.
 project is the announcement, and it doubles as the first test of the thesis that has a
 control arm.
 
-The sentence Noah wants a reader to come away with: **"wow, the new era of software
+The sentence the maintainer wants a reader to come away with: **"wow, the new era of software
 engineering is here."** The idea to show is the passage from his essay
 [Nobody Has Actually Built a Software Factory](https://noahmitchem.com/notes/nobody-built-a-software-factory):
 
@@ -22,12 +22,12 @@ engineering is here."** The idea to show is the passage from his essay
 > none needs to, because the simulator explores more states overnight than a reviewer will
 > consider in a career. Only the agent can say no.
 
-**Unread code is not the news** (Noah, in conversation): nobody reads agent code any more,
+**Unread code is not the news** (the maintainer, in conversation): nobody reads agent code any more,
 on any stack. The news is that on charpente something can still say no. The essay ends
 on "Ask which number the agent is allowed to fail, and who owns it", and this project
 builds that number for application code and makes it public.
 
-The claims to show (Noah's): charpente apps are **fast, durable, and have no bugs**, and
+The claims to show (the maintainer's): charpente apps are **fast, durable, and have no bugs**, and
 **any bug or design fault is fixed once, and its maintenance cost is zero**.
 
 ## 2. What gets built
@@ -42,7 +42,7 @@ Four parts. Each one depends on the parts before it.
    first, then a public attempt on a fresh task.
 3. **The open challenge ("bring your stack"):** the task briefs, the judge and a
    leaderboard, so any developer can pit their stack and agent against charpente's entry.
-   Noah's framing: developers pitting their stack against charpente. (Labs training agents
+   The maintainer's framing: developers pitting their stack against charpente. (Labs training agents
    against the judge is a possible later audience. It is not this project.)
 4. **The writeup:** a long-form interactive post in the format of Cursor's
    [Git at any scale](https://cursor.com/blog/git-at-any-scale), written after the public
@@ -269,7 +269,7 @@ launch, and the post may cite them. A rehearsal failure that 0.5.0 then makes im
 is the post's best "fixed once" material. Published records also rule out a charge that
 the rehearsal was the real attempt 1, re-rolled.
 
-Afterwards Noah decides whether there is a story. If the gap isn't there, that's a finding
+Afterwards the maintainer decides whether there is a story. If the gap isn't there, that's a finding
 about the thesis, and nothing gets written.
 
 **Public attempt.** Task 1, after 0.5.0 ships. Before either arm starts, one commit in the
@@ -296,7 +296,7 @@ that commit's hash, and the post cites it. Attempt 1 is published whatever it sh
 - **Where:** a note on noahmitchem.com. The site is Vite + React and already renders React
   figures inside notes (for example `InvestigationFigure.jsx`), so each interactive piece
   is a component there.
-- **Voice:** Noah's, per his blog style guide (the "essay machine"). Cursor's post supplies
+- **Voice:** the maintainer's, per his blog style guide (the "essay machine"). Cursor's post supplies
   the format: about 4,000 words, plain section headings, a table of contents, and each
   interactive piece right after the paragraph that sets it up.
 - **Angle:** what replaces reading. Lead with the judge and the result, with charpente as
@@ -338,7 +338,7 @@ that commit's hash, and the post cites it. Attempt 1 is published whatever it sh
      check.
 2. **The judge:** core, task 0 oracles, victims and the reference app, passing the §5
    proof.
-3. **The rehearsal**, then Noah's go/no-go.
+3. **The rehearsal**, then the maintainer's go/no-go.
 4. **0.5.0 ships:** `tx.now()`, the Dead hook, and the re-issue key. A task with timed
    emails needs both time and a visible Dead. holdqueue's notification went Dead during an
    outage and nobody was told. 0.5.0 is a dependency with its own spec and plan, as every
@@ -357,7 +357,7 @@ that commit's hash, and the post cites it. Attempt 1 is published whatever it sh
   the grace windows, and the fixed load for speed.
 - The clock-step mechanism, or the documented decision to ship v1 without it (§5).
 - How the leaderboard page is generated and hosted.
-- The judge repo's name. Noah picks it; it is not a builder call.
+- The judge repo's name. The maintainer picks it; it is not a builder call.
 
 ## 11. Constraints
 
@@ -390,6 +390,6 @@ that commit's hash, and the post cites it. Attempt 1 is published whatever it sh
   `judge check` smoke command. We write no durability settings for either arm.
 - The rehearsal's records are committed publicly when it finishes but not announced.
 
-**For Noah to set before launch:** the signals that count as the thesis landing. For
+**For the maintainer to set before launch:** the signals that count as the thesis landing. For
 example, a number of submissions from strangers, issues from strangers, or apps built on
 charpente by strangers within some window. Stars measure the post, not the thesis.

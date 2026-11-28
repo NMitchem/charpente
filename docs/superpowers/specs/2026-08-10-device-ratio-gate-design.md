@@ -1,8 +1,8 @@
 # The device-ratio gate — design (2026-08-10)
 
-A Noah-ruled interlude inside the benchmark-harness sub-project (spec
+A maintainer-ruled interlude inside the benchmark-harness sub-project (spec
 `2026-08-06-benchmark-harness-design.md`), opened by Task 8's §6 "What is NOT met".
-It changes a gate that already carries two of Noah's rulings, so §7 records what
+It changes a gate that already carries two of the maintainer's rulings, so §7 records what
 is being reopened and on what evidence.
 
 ## 1. The defect
@@ -90,7 +90,7 @@ and replaced with per-point brackets **for the wire layer only**.
 
 ## 4. The fix
 
-Three parts. Ruled by Noah 2026-08-10, applied uniformly to all three gating
+Three parts. Ruled by the maintainer 2026-08-10, applied uniformly to all three gating
 layers.
 
 ### 4.1 The bracket measures the shape it bounds

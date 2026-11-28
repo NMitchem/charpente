@@ -1,6 +1,6 @@
 # M1 sub-project 4 — auth: design
 
-Date: 2026-07-15. Noah-approved scope and architecture (this session). Fourth of M1's
+Date: 2026-07-15. Maintainer-approved scope and architecture (this session). Fourth of M1's
 six sub-projects (decomposition in 2026-07-07-wal-segment-management-design.md).
 
 ## Context
@@ -15,7 +15,7 @@ point. Separately, the replication and realtime reviews accumulated a pile of
 pre-auth-hardening notes whose real answer is this sub-project: the replication port
 accepts any TCP peer.
 
-## Scope (Noah rulings, 2026-07-15)
+## Scope (maintainer rulings, 2026-07-15)
 
 In: hashed session tokens + expiry + sweep; API keys; replication-port peer auth;
 OIDC in static-JWKS form. Crypto via RustCrypto (`sha2`, `rsa`, `base64ct` for

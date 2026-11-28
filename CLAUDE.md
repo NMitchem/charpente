@@ -245,12 +245,12 @@ rows marked "In 1.0" are 1.0 work.
 
 ## Workflow
 
-- This is a personal project of Noah's; commit directly to `main` until told otherwise.
+- This is a single-maintainer project; commit directly to `main` until told otherwise.
   No Co-Authored-By trailers on commits.
 - Verification before completion: for any core change, the evidence bar is "sim suite
   green over N fresh seeds," not "unit tests pass." State the seed count in the PR/commit.
 - When a decision contradicts DECISIONS.md, don't silently override it — reopen the entry
-  with the new evidence and get Noah's sign-off.
+  with the new evidence and get the maintainer's sign-off.
 
 ## Current state
 

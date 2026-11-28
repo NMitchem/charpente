@@ -459,7 +459,7 @@ fn wal_survives_read_error() {
 //
 // Path convention: the bit_flip/misdirected_write victims live under "wal/"
 // because those two axes are scoped to `FaultConfig::corruption_scope`
-// (default "wal/" — Noah's ruling, 2026-07-07); the read_error victim
+// (default "wal/" — the maintainer's ruling, 2026-07-07); the read_error victim
 // deliberately lives under "toy/" because read errors are global, and its
 // staying caught there is itself evidence of that.
 

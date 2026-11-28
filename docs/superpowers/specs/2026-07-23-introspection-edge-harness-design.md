@@ -1,6 +1,6 @@
 # M1 sub-project 6 — introspection polish + the Vörtex-style edge harness: design
 
-Status: APPROVED — Noah ruled 2026-07-24: all eight §6 rulings adopted as recommended
+Status: APPROVED — the maintainer ruled 2026-07-24: all eight §6 rulings adopted as recommended
 (runtime registry walk; dev HTTP route deferred; classifier typing + pinning in scope,
 wire-protocol typed errors deferred; new dev-only `crates/edge-harness` with on-demand
 CI; introspection phase first; v0 minimal events enumeration; ephemeral describe disk;
@@ -147,7 +147,7 @@ it) requires either a new `events![]` registry or a macro change to stamp `E::NA
 the `Route` — see ruling 6. TS codegen, which would consume the full catalog, stays a
 non-goal (§7).
 
-**Amended 2026-07-24 (plan pre-flight, Noah-ruled):** exploration proved event NAMEs are
+**Amended 2026-07-24 (plan pre-flight, maintainer-ruled):** exploration proved event NAMEs are
 unreachable even for an SSE route without a macro change — `Subscription::of::<Ev>()`
 captures names only when the handler *runs*, inside a live transaction; the "distinct set
 of event NAMEs reachable through those routes" wording above was unbuildable as written.
@@ -268,7 +268,7 @@ sim — it does not replace it.
 - **Target: the stock invoicing release binary** (built via `cargo build --release`,
   unmodified — the same artifact `charpente serve`/`serve_replicated` produces). Real
   process, real hyper edge, real TCP.
-  **Amended 2026-07-24 (plan pre-flight, Noah-ruled):** invoicing's default `main`
+  **Amended 2026-07-24 (plan pre-flight, maintainer-ruled):** invoicing's default `main`
   hardcodes its addr/data-dir and never calls `serve_replicated`, so the rig's vehicle
   is a second **committed** invoicing binary — `examples/invoicing/src/bin/node.rs`,
   taking `--addr/--data-dir/--repl-listen/--role/--primary/--secret` over the same
@@ -373,7 +373,7 @@ Every named follow-up from the research (item 8), sorted. No silent drops.
 - *ctl connect-refusal + malformed-reply tests* → §4.5 (edge harness drives them end-to-
   end); the cheap deterministic cases can also land as `charpente-cli` unit tests in §3.
 - *`CtrlSwitchover` secret arm untested end-to-end* → §4.5 (edge harness). *`Some("")`
-  peer secret* — **amended 2026-07-24 (Noah-ruled):** exploration disproved the ledgered
+  peer secret* — **amended 2026-07-24 (maintainer-ruled):** exploration disproved the ledgered
   "behaves as `None`" claim: `Some("")` takes the configured branch and admits any peer
   presenting no proof (near-None inbound, while the operator believes auth is on). Lands
   here as a **named config error** — an empty-string `peer_secret` is refused loudly
@@ -409,7 +409,7 @@ Every named follow-up from the research (item 8), sorted. No silent drops.
   suite maintenance, neither introspection nor edge. Deferred to a dedicated replication
   cleanup pass; listed here so they are not lost at M1 close.
 
-## 6. Proposed rulings (Noah)
+## 6. Proposed rulings (the maintainer)
 
 1. **Describe extraction mechanism.** Recommend: **runtime registry walk** (`App::describe`
    run via the app binary through `charpente::launch`, execed by the CLI verb — §1.1).

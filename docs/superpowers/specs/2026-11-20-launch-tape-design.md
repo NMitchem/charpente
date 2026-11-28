@@ -1,9 +1,9 @@
 # The launch tape: one double charge, caught in a second
 
-Status: approved by Noah 2026-11-20 ("write it up"), with his answers folded in (§9). Plan:
+Status: approved by the maintainer 2026-11-20 ("write it up"), with his answers folded in (§9). Plan:
 [docs/superpowers/plans/2026-11-20-launch-tape.md](../plans/2026-11-20-launch-tape.md). Drafted after
 the launch demo's rehearsal came out 0 against 0
-(`.superpowers/sdd/2026-11-09-launch-demo-rehearsal/go-no-go.md`), with Noah's pointer to
+(`.superpowers/sdd/2026-11-09-launch-demo-rehearsal/go-no-go.md`), with the maintainer's pointer to
 retrace's demo as the model.
 
 ## 1. Intent
@@ -82,7 +82,7 @@ Goals:
 
 Non-goals:
 - New platform features. The tape uses what 0.5 ships.
-- Deciding the head-to-head's fate (§9, Noah's).
+- Deciding the head-to-head's fate (§9, the maintainer's).
 - A website, a launch post, or the leaderboard. Those are the launch demo spec's §8.
 
 Anti-goals (each would make this a failure even if it worked):
@@ -132,7 +132,7 @@ from MANIFESTO, 2026-11-20.
 ## 5. The tape
 
 A `vhs` tape, `docs/demo/double-charge.tape`. Its GIF and MP4 renders stay out of git (amended
-2026-11-20): Noah uploads the MP4, as retrace's were. It follows retrace's
+2026-11-20): the maintainer uploads the MP4, as retrace's were. It follows retrace's
 `.superpowers/sdd/2026-11-17-hnprep/visits.tape` (in `~/Documents/GitHub/retrace`): 1600×900,
 Menlo 22 (retrace uses 26; see §6), 35 ms typing, narration typed as `#` comments, and setup done off camera
 (clone, warm build) behind `Hide`. The tape's header says every line is real output from the
@@ -159,7 +159,7 @@ replay is the command the red output prints, typed verbatim: the shrunk run's re
 the batch's rerun line, whichever is shorter on screen. README quotes the same seed.
 
 The video is uploaded through GitHub's web UI as a user attachment, as retrace's README does
-(`1ff15919`). Noah does that by hand.
+(`1ff15919`). The maintainer does that by hand.
 
 ## 6. The output cleanup
 
@@ -250,9 +250,9 @@ These go or move to their own docs: the etymology, "The three guarantees", "Why 
    `charpente` and `charpente-cli` (`readme = "../../README.md"`). Its quoted output is
    generated at the release commit, which is the same code crates.io will get, and the
    post-publish smoke checks it against the installed crates.
-5. 0.6.0 on crates.io. The publish is Noah's.
+5. 0.6.0 on crates.io. The publish is the maintainer's.
 6. The tape, recorded against the installed 0.6.0.
-7. Noah uploads the video, and the link goes into README on GitHub. crates.io doesn't render
+7. The maintainer uploads the video, and the link goes into README on GitHub. crates.io doesn't render
    the video and gets the link with the next release.
 
 "An outage a sim can place" (PLAN's next oracle-density row) comes after this project, not
@@ -261,7 +261,7 @@ cause. The demo's exact pin keeps its seed replaying when that row lands (my cal
 
 ## 9. Decided
 
-1. **The tape replaces the head-to-head as the launch's lead** (Noah, 2026-11-20). As a
+1. **The tape replaces the head-to-head as the launch's lead** (the maintainer, 2026-11-20). As a
    result:
    - PLAN's F1/F2 rows lose their "before the launch demo's public attempt" trigger and go
      back to ordinary v1.x rows.
@@ -269,7 +269,7 @@ cause. The demo's exact pin keeps its seed replaying when that row lands (my cal
    - README carries no rehearsal paragraph. Its 0-against-0 result is material for a later
      post (my call).
 2. **The table compares what says no, not stacks** (§4, settled from MANIFESTO §3, §6 and §8).
-3. **The look:** the tape reuses retrace's theme, so Noah's projects share one look (my call).
+3. **The look:** the tape reuses retrace's theme, so the maintainer's projects share one look (my call).
 
 ## 10. Left to the builder
 

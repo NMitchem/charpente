@@ -46,8 +46,8 @@ no declared way to write.
 
 ## §1 Decisions already made
 
-- **2026-09-24 (Noah, verdict ruling):** fix C-2 before the 0.1.0 publish.
-- **2026-09-27 (Noah): approach D.** `authorize` is only ever asked about a real,
+- **2026-09-24 (the maintainer, verdict ruling):** fix C-2 before the 0.1.0 publish.
+- **2026-09-27 (the maintainer): approach D.** `authorize` is only ever asked about a real,
   unforgeable principal. Every other way into a tenant is a declaration on the entry point,
   which `describe` lists. A scoped job carries the tenant it was enqueued from.
 - **Sequencing.** The plan starts from a `main` that contains the 2026-09-27 pre-publish
@@ -511,7 +511,7 @@ together, because the signature change is compile-forced. Then scoped jobs, then
 8. §10 lands in the same commits as the code it describes, and `charpente new` still
    compiles and matches GUIDE §1.
 
-## §14 Decisions for Noah
+## §14 Decisions for the maintainer
 
 One item touches DECISIONS.md text.
 

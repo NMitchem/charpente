@@ -2773,7 +2773,7 @@ fn fresh_store_creation_crash_is_discarded_and_rebuilt() {
 /// of an already-acked, already-checkpointed WAL frame was silently CUT
 /// instead of raising the named corruption-of-acknowledged-records hard
 /// error — the store resurrected EMPTY, with no error at all. Design A
-/// (Noah-ruled, progress.md line 252): a durable horizon breadcrumb outside
+/// (maintainer-ruled, progress.md line 252): a durable horizon breadcrumb outside
 /// the store survives the discard and restores the witness. The control
 /// assertion (store intact) passes on both fixed and unfixed code; only the
 /// discard branch is the regression this test pins.
@@ -3460,7 +3460,7 @@ fn forbidden_writes_fail_with_not_primary_and_reads_still_work() {
 /// the gate check sits after `transact`'s `tx.effects.is_empty()` early
 /// return, so an effect-free transaction never reaches it. Getting the
 /// placement wrong (checking the gate before running `f`) would silently
-/// invert the "serves reads" half of Noah's ruling while every write-side
+/// invert the "serves reads" half of the maintainer's ruling while every write-side
 /// test still passed — this test is what pins that placement.
 #[test]
 fn witness_verification_gates_writes_but_reads_still_work() {

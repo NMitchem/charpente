@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust, `charpente-core` `Disk`/`Net`/`Conn` traits (poll-shaped, non-blocking), `charpente-sim` for fault-injected properties.
 
-**Spec:** `docs/superpowers/specs/2026-08-06-verifying-peer-policy-design.md`. Ruling (Noah, 2026-08-06): the refusal **never lapses** while the gate is shut.
+**Spec:** `docs/superpowers/specs/2026-08-06-verifying-peer-policy-design.md`. Ruling (the maintainer, 2026-08-06): the refusal **never lapses** while the gate is shut.
 **Prior art — read before Task 3:** `.superpowers/sdd/2026-07-31-dual-primary/PARKED-minor5-seed-refusal.diff` (the reverted first attempt) and `review-t5-fixes-report.md` C-1 (why it was reverted). This plan is not that diff with fixes; §2 of the spec relocates the check.
 
 ## Global Constraints

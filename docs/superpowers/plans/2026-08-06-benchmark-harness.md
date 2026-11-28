@@ -1886,7 +1886,7 @@ arithmetic decision of its own).
 
 Four changes beyond relocation:
 
-1. **The device-ceiling gate reaches the headline layer (Noah ruling, 2026-08-09).**
+1. **The device-ceiling gate reaches the headline layer (maintainer ruling, 2026-08-09).**
    Rev. 1 had no ceiling and no gate — the wire layer, whose number *is* what the README
    claim is about, was the only one of the three with no implausibility check. The
    commit path takes one `sync()` per transaction with no group commit anywhere
@@ -1953,7 +1953,7 @@ ceiling measured in a different window. This is the class interlude §6 named as
 by pure-function testing and findable only by running the binary; it was found by running
 the binary.
 
-**Noah ruling (2026-08-09): bracket the ceiling.** Each sweep point takes its own device
+**Maintainer ruling (2026-08-09): bracket the ceiling.** Each sweep point takes its own device
 sample before spawning its child and after killing it, and the gate divides by
 `max(before, after)`. Both samples are published so the ratio carries a visible error bar.
 
@@ -2038,7 +2038,7 @@ firing.
 by.** That is the general lesson, and it is why rev. 3 was the wrong fix rather than an
 insufficient one.
 
-**Noah ruling (2026-08-09): gate on the acked-request rate; publish the record rate.**
+**Maintainer ruling (2026-08-09): gate on the acked-request rate; publish the record rate.**
 
 - The gate is `ack_ratio = throughput_per_sec / max(before, after)`. `throughput_per_sec`
   is **counted**, and every acked request commits at least its own effects record and pays
@@ -3018,7 +3018,7 @@ evidence the handoff was taken.
 Also note `session_setup`'s parameter is named `_conn` as T7 ships it (the `BenchApp` arm
 does not use it); Step 1 below renames it to `conn`.
 
-**Ruling (Noah, 2026-08-10) — T7 rev. 4's ack-rate gate has no margin for a
+**Ruling (the maintainer, 2026-08-10) — T7 rev. 4's ack-rate gate has no margin for a
 one-record-per-request target, and the smoke tolerates it rather than the gate being
 weakened.** T8's first green run exposed what rev. 4 could not have seen with only one
 target: invoicing commits ONE log record per request, so its acked-request rate and the

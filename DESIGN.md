@@ -758,7 +758,7 @@ node's durable set: any manual file-level restore of `store` + `wal/` must copy 
 it alongside them. A leftover sidecar from the node's prior life would over-claim and refuse
 a legitimate torn tail above the restored horizon (by name, never silently). The residual
 window above the last breadcrumbed checkpoint stays as unprotected as ordinary above-horizon
-recovery always has been. Noah's ruling: normal-recovery parity, not fail-closed.
+recovery always has been. The maintainer's ruling: normal-recovery parity, not fail-closed.
 
 (2) *Held.* `File::sync` does not persist a file's directory entry, so a freshly rotated-in
 segment's name (or a store file's, at creation) could vanish on power loss, taking
@@ -1884,7 +1884,7 @@ move the 2026-07-16 diverged-BEHIND ruling rejected. When every witness answers 
 primary", the gate opens. One answering as a primary refuses this node by name, naming both
 remedies and demoting nothing. Unreachable or inconclusive witnesses keep the gate shut, and
 the node serves reads throughout and produces one operator notice after
-`WITNESS_DEADLINE_NANOS`. That is Noah's ruled option (c), which accepts the availability
+`WITNESS_DEADLINE_NANOS`. That is the maintainer's ruled option (c), which accepts the availability
 cost because the alternative is silent acked-write loss.
 
 `ReplConfig::strict_witnesses` (default `false`) overrides that last arm alone: past the
@@ -1943,7 +1943,7 @@ and either misclassification would be wrong: `NotPrimary` would let a probing pe
 own gate on no evidence, and `IsPrimary` would refuse a healthy node over a phantom
 split-brain. In practice a probe rarely reaches this. It Hellos with its own real position
 rather than a synthetic `None`, so on any node that has ever applied a record it lands in
-the positioned ladder, never this arm. Per Noah's ruling (2026-08-06), the refusal never
+the positioned ladder, never this arm. Per the maintainer's ruling (2026-08-06), the refusal never
 lapses while the gate is shut. Admitting a newcomer on a timer would make the guarantee
 time-dependent instead of evidence-dependent, and the availability cost is near zero
 regardless: a gated node already refuses writes, so the only use for a newly seeded follower
@@ -2620,7 +2620,7 @@ hand-rolled, and it lives in `charpente`, never inside the deterministic `charpe
    and 515 ms for a schema edit, only 1.18x apart. One reading on one laptop with one small
    app at n=3 is not a cross-platform claim. It also does not decompose those 436 ms into
    macro expansion, typecheck, codegen and link, so on its own it sizes no mitigation. The
-   prebuilt-dylib item is dropped (Noah, 2026-09-09). Its stated mechanism, "app iteration
+   prebuilt-dylib item is dropped (the maintainer, 2026-09-09). Its stated mechanism, "app iteration
    recompiles app code only", is already what cargo does: every incremental observation in
    that run rebuilt exactly one crate, the app's. A dylib could still reach the clean build,
    but that is a CI-checkout cost, not the dev-loop risk this item was opened against.

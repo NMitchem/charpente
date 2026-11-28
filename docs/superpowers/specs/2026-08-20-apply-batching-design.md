@@ -218,14 +218,14 @@ Corrected 2026-08-20 after this plan's T6 reproduced the same result:
 |---|---|
 | `0x8bee1752811ae873` | `charpente-sim/src/harness.rs`, `ci.yml` |
 | `0x348270b38f166529` | `group_commit.rs`, `kernel.rs`, `ci.yml` |
-| `0xff159ed76d2806e4` | `ci.yml` only — **VACUOUS, pre-existing** (T9 2026-08-15, reconfirmed T6 2026-08-20; no replacement in 10,000 universes). Awaiting Noah's ruling; NOT a blocker introduced by this sub-project. |
+| `0xff159ed76d2806e4` | `ci.yml` only — **VACUOUS, pre-existing** (T9 2026-08-15, reconfirmed T6 2026-08-20; no replacement in 10,000 universes). Awaiting the maintainer's ruling; NOT a blocker introduced by this sub-project. |
 | `0x1f733f8d9eebf822` | `charpente-core/src/db.rs`, `transactions.rs` |
 
 **This is a gate, not a cost line.** For each of the four: revert-prove on the *new* code —
 delete the fix it guards, confirm it still reddens for its original reason, in an isolated
 worktree with its own `CARGO_TARGET_DIR`. A pin that goes vacuous gets a replacement hunted
 and both recorded. **A pin that cannot be re-derived blocks the merge** and is retired only
-by explicit sign-off from Noah — never absorbed silently. MANIFESTO §9 makes the seed the
+by explicit sign-off from the maintainer — never absorbed silently. MANIFESTO §9 makes the seed the
 product (*"here is the seed to prove it"*); a silently green pin spends that to buy
 throughput, which is the trade this project exists to refuse.
 
@@ -285,8 +285,8 @@ is done first, this change and every successor becomes substantially cheaper.
    (`.superpowers/sdd/2026-08-19-phase-attribution/trigger-a-rereading.md`) marked
    **superseded** with a pointer — it concludes on a code path this change deletes — and a
    fresh reading taken. On the spike's evidence redb's share becomes negligible under either
-   reading of §7's *"non-idle"*, dissolving the ambiguity that made it Noah's call.
-8. `DECISIONS.md` edited by Noah, never by an agent.
+   reading of §7's *"non-idle"*, dissolving the ambiguity that made it the maintainer's call.
+8. `DECISIONS.md` edited by the maintainer, never by an agent.
 
 ## §8 Non-goals
 

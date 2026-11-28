@@ -26,7 +26,7 @@ plan: [`docs/superpowers/plans/2026-10-06-launch-run.md`](../../superpowers/plan
   `make-registry.sh` (the rehearsal's stand-in registry), `seal-check.sh`, `block.sh`,
   `replay.sh`, each with a selftest.
 
-**Verdict: PASS on the first real attempt (`attempt-2/`), signed by Noah 2026-10-10.** A
+**Verdict: PASS on the first real attempt (`attempt-2/`), signed by the maintainer 2026-10-10.** A
 stranger with only the published README installed `charpente-cli` 0.1.0 from crates.io and
 scaffolded an app. It went green, deleted `tx.enqueue`, went red with a seed, and replayed
 the seed byte for byte. The controller's replay of that seed in a second fresh box, which
@@ -38,7 +38,7 @@ publish-path spec's §10.2 "post-publish run against the registry". The rehearsa
 
 ## Attempts
 
-| Attempt | Phase | Sha / version | README sha256 | Image | Network | Resumes | (a) | (b) | (c) | (d) | (e) | (f) | Master seed (pristine) | Master seed (red) | Seed replayed | Verdict | Noah's sign-off |
+| Attempt | Phase | Sha / version | README sha256 | Image | Network | Resumes | (a) | (b) | (c) | (d) | (e) | (f) | Master seed (pristine) | Master seed (red) | Seed replayed | Verdict | The maintainer's sign-off |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | [1](attempt-1/) | rehearsal | `e3f7f0c`; charpente-cli 0.1.0 packaged from it | `affa4644…5e96` | `6ff07edc…a181` | none | 0 | PASS | PASS | PASS | PASS | PASS | PASS | `0x15a02a91b60257df` | `0x7f63491f307a3a76` | `0x37a242310fbecbfe` | PASS | 2026-10-10 |
 | [2](attempt-2/) | real | 0.1.0 from crates.io (repo `0db7e7e`) | `affa4644…5e96` | `6ff07edc…a181` | bridge | 0 | PASS | PASS | PASS | PASS | PASS | PASS | `0x912313adf8115ad0` | `0x7894bb0aadb2ce8b` | `0xd04099cad12ff0d2` | PASS | 2026-10-10 |

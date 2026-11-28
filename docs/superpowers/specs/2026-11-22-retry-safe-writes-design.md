@@ -1,6 +1,6 @@
 # Retry-safe writes
 
-Status: built 2026-11-25 (LEDGER 2026-11-25); designed 2026-11-22, revision 3. Noah chose the contract ("every write carries an
+Status: built 2026-11-25 (LEDGER 2026-11-25); designed 2026-11-22, revision 3. The maintainer chose the contract ("every write carries an
 order number, and charpente throws away repeats", option 1 of the 2026-11-22 twin
 discussion) and handed the rest over ("you have autonomy"). The choices marked *(call)* are
 the designer's. This is step 1 of two. Step 2, the fault-free twin
@@ -34,7 +34,7 @@ Revision 3 records the calls made while planning (`docs/superpowers/plans/2026-1
 - **The scaffold keeps its guard.** Its first branch was retry safety, which the platform now
   provides, and its second is write-once, which is app semantics.
 - **README keeps 0.6.0's red runs** as labelled history and adds 0.7.0's green run, pinned.
-  Reframing the lead stays Noah's call.
+  Reframing the lead stays the maintainer's call.
 
 ## 1. Why
 
@@ -210,7 +210,7 @@ Each write route's entry gains `intent`: `"Idempotency-Key"`, or the declared he
     keeps its two 0.6.0 runs as labelled, unpinned history and adds the 0.7.0 run, pinned
     (revision 3).
   - README's launch video stays, captioned as 0.6.0.
-- **Flag for Noah.** README's lead now tells a story about a bug 0.7.0 makes impossible.
+- **Flag for the maintainer.** README's lead now tells a story about a bug 0.7.0 makes impossible.
   The factual update above keeps README true. Whether the lead should change is his call.
 
 ## 6. Order of work

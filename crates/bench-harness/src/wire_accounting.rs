@@ -74,7 +74,7 @@
 //! group-commit primary path makes it cost less" — now applies to the derived
 //! case only.
 //!
-//! **T13 (Noah ruling (b), 2026-08-19) — the derived case is no longer gated,
+//! **T13 (maintainer ruling (b), 2026-08-19) — the derived case is no longer gated,
 //! and no longer published.** Everything above about deriving-then-gating
 //! describes the state between the T1 fix wave and this ruling. `invoicing`'s
 //! derived rate ran 2.06x-30.49x the ceiling and was refused every time, which
@@ -112,7 +112,7 @@
 //! worse of the two, so both ratios stay conservative rather than merely
 //! less noisy.
 //!
-//! **2026-08-10 interlude (Noah ruling).** This paragraph used to continue
+//! **2026-08-10 interlude (maintainer ruling).** This paragraph used to continue
 //! "unlike the core layer, which publishes its own brackets as prose evidence
 //! but still gates on a threaded-in ceiling". That is no longer true and the
 //! difference it described was itself the bug: core and kernel now bracket
@@ -210,7 +210,7 @@ pub struct WireObs {
     /// Whether `syncs` above is a real server-reported count or the fallback
     /// derivation.
     ///
-    /// **T13 (Noah ruling (b)): this flag now DECIDES, and the doc that used to
+    /// **T13 (maintainer ruling (b)): this flag now DECIDES, and the doc that used to
     /// say "Provenance, not arithmetic — nothing in this module branches on it
     /// … this flag cannot alter a verdict" is superseded.** `point_accounting`
     /// branches on it twice: the device-ratio gate runs on a counted rate only,
@@ -307,7 +307,7 @@ pub fn point_accounting(w: &WireObs) -> Result<WireAccounting, String> {
     // that a short window has not reached, exactly the second cause rev. 3's
     // own refusal prose named.
     //
-    // 2026-08-10 interlude §4.3 (Noah ruling): the comparison is against this
+    // 2026-08-10 interlude §4.3 (maintainer ruling): the comparison is against this
     // point's OWN measurement error, not `1.0 + 1e-6`. invoicing commits
     // exactly one record per request, so its true ratio is exactly 1.0 and the
     // sign of a zero-tolerance comparison was decided entirely by noise — the
@@ -337,7 +337,7 @@ pub fn point_accounting(w: &WireObs) -> Result<WireAccounting, String> {
              WireObs::syncs"
         )));
     }
-    // **T13, Noah ruling (b): the gate runs on a COUNTED rate and on nothing
+    // **T13, maintainer ruling (b): the gate runs on a COUNTED rate and on nothing
     // else, and a derived rate is not published at all.**
     //
     // A physical-plausibility gate is a claim about the SYSTEM. Applied to
@@ -688,7 +688,7 @@ mod tests {
         );
     }
 
-    /// T13 (Noah ruling (b)), and the oracle for it. RED-first per hard rule 3:
+    /// T13 (maintainer ruling (b)), and the oracle for it. RED-first per hard rule 3:
     /// against the pre-ruling code the first assertion fails (the rate is
     /// published) and the second fails too (the gate refuses at 5x).
     ///

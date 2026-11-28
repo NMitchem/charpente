@@ -1,7 +1,7 @@
 # Outbound effects — design
 
 **Date:** 2026-10-13. **Status:** Design approved section by section in session 2026-10-13;
-written spec awaiting Noah's review. No plan yet.
+written spec awaiting the maintainer's review. No plan yet.
 **Predecessor:** none in PLAN.md, which is the finding. The surface was first promised by
 the M0 step-6 spec (`2026-07-02-queue-cron-design.md:20-21`: "External IO in handlers is M1
 (with a typed outbound surface)") and never scheduled. Every citation below was verified
@@ -40,15 +40,15 @@ faults injected by the platform.
 
 ## §1 Decisions already made
 
-- **2026-10-13 (Noah): approach A** — a two-phase outbound job, `call` then `settle`, with the
+- **2026-10-13 (the maintainer): approach A** — a two-phase outbound job, `call` then `settle`, with the
   kernel owning the call. Approaches B and C are refused (§2 R1, R2).
-- **2026-10-13 (Noah): one surface for both targets.** Payment-shaped calls (idempotency, a
+- **2026-10-13 (the maintainer): one surface for both targets.** Payment-shaped calls (idempotency, a
   reply lost after the remote applied the call) and LLM-shaped calls (slow, large replies,
   many in flight) are the same HTTP request/response surface; they differ only in limits.
-- **2026-10-13 (Noah): done means oracles plus a docs-only build** (§16). Sim properties, an
+- **2026-10-13 (the maintainer): done means oracles plus a docs-only build** (§16). Sim properties, an
   edge-harness wire scenario, and a fresh docs-only agent build reviewed as helpdesk and
   statuspage were.
-- **2026-10-13 (Noah): §§3-14 below** were presented and approved section by section in
+- **2026-10-13 (the maintainer): §§3-14 below** were presented and approved section by section in
   session (kernel and IO trait; job surface; failure semantics; simulation; production
   edge; testing, exit and docs). This document is their written form plus the precision the
   session left implicit (R6-R10).
@@ -528,7 +528,7 @@ same commit.
 7. **Docs.** §13 lands in the same commits as the code it describes, and BENCH.md carries
    the compile-time reading.
 
-## §17 Decisions for Noah
+## §17 Decisions for the maintainer
 
 1. **DECISIONS §14, new.** Proposed text:
 

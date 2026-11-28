@@ -54,7 +54,7 @@ the only exit from poison is restart-and-recover." The store latch is exactly an
 un-retryable IO failure; redb says so in its own error text. The gap is that the
 rule was never wired to the store boundary.
 
-## Scope (Noah rulings, 2026-07-30)
+## Scope (maintainer rulings, 2026-07-30)
 
 1. **Two specs, latch first.** This gap and the dual-primary gap are independent
    in code, risk, and size. The dual-primary gap gets its own spec → plan →
@@ -206,7 +206,7 @@ These tests encode today's behavior, so they are expected to change. They must b
 restart, which is the remedy this fix makes structural, so the likely outcome is
 that they survive largely intact. If either turns out to encode a genuine
 recovery path worth keeping, that is a finding against ruling 2 and must come
-back to Noah rather than be edited to match the new behavior.
+back to the maintainer rather than be edited to match the new behavior.
 
 ## 5. Error surface (named, pinned verbatim — hard rule 5)
 

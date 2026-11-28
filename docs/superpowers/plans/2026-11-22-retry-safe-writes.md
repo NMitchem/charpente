@@ -477,7 +477,7 @@ that pins the old behaviour moves in this commit.
     `place_order` again, and the same route with no guard passes.
   - Follow it with the pinned green block, under the command typed.
   - Rewrite `examples/double-charge/README.md`'s three lines to tell the same story.
-  - Do NOT reframe the README lead or the video. That is Noah's call (spec §5).
+  - Do NOT reframe the README lead or the video. That is the maintainer's call (spec §5).
 - [ ] **Step 9: Run the workspace suite again.** Expected: green, counted.
 - [ ] **Step 10: Run `charpente test --sim --master-seed 0x1`** on sim-fixture
   (`--dir crates/sim-fixture`). Expected: exit 0. Record the count.
@@ -750,9 +750,9 @@ that pins the old behaviour moves in this commit.
 - [ ] **Step 4: Run `edge-harness` and the `ts-fixture` npm checks** once more on the final
   tree.
 - [ ] **Step 5: Write the records.** The ledger entry names the counts, the master seeds,
-  the mutation result and the two items left for Noah:
+  the mutation result and the two items left for the maintainer:
   - whether README's lead should change;
   - the demo's `Cargo.lock` refresh at the publish.
 - [ ] **Step 6: Commit the records.** Then fast-forward `main` with
   `git merge --ff-only retry-safe-writes`. If the auto-mode classifier refuses the merge,
-  hand Noah the `!` command.
+  hand the maintainer the `!` command.

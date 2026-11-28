@@ -373,7 +373,7 @@ mod tests {
         }
     }
 
-    /// Fix round I-3 (ruled, Noah 2026-08-13): nothing in the repo drove
+    /// Fix round I-3 (ruled, the maintainer 2026-08-13): nothing in the repo drove
     /// `tick_into`'s SECOND drain-loop iteration before this, and the cron
     /// arm is the only place a batch performs an `#[index]`-backed read
     /// through the group overlay across siblings (`CronRow::by_name` ->

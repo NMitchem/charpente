@@ -333,7 +333,7 @@ the group-commit property tests have to keep true."
 this task and becomes `Some` in Task 4 — introducing the field now keeps Task 4's diff to
 behaviour only.
 
-- [ ] **Step 1: (amended 2026-08-11 — Noah ruling) There is no white-box test here.**
+- [ ] **Step 1: (amended 2026-08-11 — maintainer ruling) There is no white-box test here.**
 
 The original Step 1 constructed two `Tx::over(&snap)` values directly and asserted they are
 isolated. That test cannot exist as written, for a reason that is structural rather than
@@ -341,7 +341,7 @@ fixable by tidying it (pre-flight findings 2–4 in the amendment block below): 
 `Db`, `charpente-core`'s `--lib` target cannot build one, and the integration target that can
 cannot reach a `pub(crate)` constructor.
 
-**Ruled (Noah, 2026-08-11): defer the assertion to Task 4, keep `Tx::over` `pub(crate)`.**
+**Ruled (the maintainer, 2026-08-11): defer the assertion to Task 4, keep `Tx::over` `pub(crate)`.**
 The rejected alternative was making `over` `pub` so the test could reach it — which would let
 any app holding a `&Db` mint a free-floating `Tx` from `Db::snapshot()`, write into it, and
 drop it, losing writes silently with no error. That is precisely the bug class the M0 demo
@@ -507,7 +507,7 @@ fn a_staged_transaction_sees_an_earlier_one_in_the_same_group() {
 }
 ```
 
-**Plus the assertion deferred from Task 3** (Noah ruling, 2026-08-11): isolation is what makes
+**Plus the assertion deferred from Task 3** (maintainer ruling, 2026-08-11): isolation is what makes
 panic-safety structural per spec §2, and `stage` is where it first becomes publicly
 observable. A staged transaction that returns `Err` must leave the group untouched — its
 overlay discarded, nothing queued — so a later `stage` cannot see its writes:
@@ -659,7 +659,7 @@ counts once per batch."
 - Modify: `crates/charpente/src/http/mod.rs` (the `handle_or_subscribe` site)
 - Modify: `crates/charpente/src/lib.rs` if `App`'s surface changes
 
-**Interfaces (REVISED 2026-08-12 by pre-flight finding G + Noah ruling — the original
+**Interfaces (REVISED 2026-08-12 by pre-flight finding G + maintainer ruling — the original
 signature could not compile):**
 
 The plan originally specified `App::stage_or_subscribe(&mut self, group: &mut Group, request:
@@ -671,7 +671,7 @@ opaque to the borrow checker, so the `Group<'_>` built from it holds a loan agai
 and that is the only way a `Group` is ever constructed here, there is **no** call site at which
 the original shape works, and T6's kernel drain loop would hit the identical wall.
 
-**Ruled (Noah, 2026-08-12): the StagedDispatch borrow-split.** Everything the dispatch path needs
+**Ruled (the maintainer, 2026-08-12): the StagedDispatch borrow-split.** Everything the dispatch path needs
 besides the `Db` requires only a *shared* borrow — `Router::find` is `&self`
 (`http/router.rs:125`), `Entropy::fill` is `&self` (`charpente-core/src/io.rs:72`),
 `config.body_cap`/`session_ttl` are field reads, and `oidc` is an `Arc` clone. So one `&mut self`
@@ -996,7 +996,7 @@ batch: check once after `commit`, and if poisoned, send the tail's 500s and stop
 the store-latch-first ordering and both pinned message strings verbatim — `checks::classify`
 matches on them.
 
-**Amended 2026-08-12 (T4 review Important 1 + Noah ruling). "The tail" is now a counted
+**Amended 2026-08-12 (T4 review Important 1 + maintainer ruling). "The tail" is now a counted
 quantity, and this step is the reason it had to be.** As originally drafted, this step was
 unsatisfiable: `commit` returned `Result<(), TxError<Infallible>>`, which tells a caller *that*
 the batch failed and never *where*, so the only thing this arm could actually do was 500 the
@@ -1216,7 +1216,7 @@ git commit -m "test: group-commit property suite — six properties, twins for t
 ### Task 9: Re-verify every pinned seed
 
 > **SUPERSEDED 2026-08-14 by `.superpowers/sdd/2026-08-10-group-commit/task-9-brief.md`** (five
-> Noah rulings on the Task 9 pre-flight's census; spec §7 amended the same day). The steps below
+> Maintainer rulings on the Task 9 pre-flight's census; spec §7 amended the same day). The steps below
 > are retained as history and **must not be executed as written** — three of them are measured
 > wrong. Step 1's glob misses 101 literals under `crates/*/src/` including `0x60C0_0011`, a seed
 > *this plan's own allocation table assigns*, and cannot find either seed `ci.yml` actually
@@ -1358,7 +1358,7 @@ deep it recovers Nx"* — never as *"charpente is Nx faster"*. Bare metal stays 
 - [ ] **Step 2: DESIGN.md** — the staged commit path, the two-level overlay, `submit_all`,
 and the batch cap constant with its rationale.
 
-  **Plus the job-arm fairness change (Noah ruling 4, 2026-08-14 — T8b's product finding, owed
+  **Plus the job-arm fairness change (maintainer ruling 4, 2026-08-14 — T8b's product finding, owed
   here).** Record it as an **observed property, not a promise**, and in the sharp measured form
   rather than "the fairness profile changed": batching moved job-arm service from *certain* to
   *probabilistic in the queue depth*. State it as a **bound**, because the mechanism is known
@@ -1465,7 +1465,7 @@ re-litigated:**
 
 **Resolved during T3's pre-flight (2026-08-11), recorded so the reasoning is not
 re-litigated.** Four defects, each verified against the code rather than inferred, and one
-Noah ruling. They are the same class as the three the 2026-08-10 pre-flight caught: the plan's
+maintainer ruling. They are the same class as the three the 2026-08-10 pre-flight caught: the plan's
 test snippets name things that do not exist.
 
 - **`GroupOverlay` was referenced by T3 and T4 and defined nowhere** — not in this plan, not
@@ -1491,7 +1491,7 @@ test snippets name things that do not exist.
   against and trait impls do not unify across them (documented in `tests/engine.rs`'s header,
   and evidenced by every `Db`-constructing test in this crate already being an integration
   test). Both moved to `crates/charpente-core/tests/group_commit.rs`.
-- **Noah ruling (2026-08-11) on the consequence for T3:** an integration test cannot reach
+- **Maintainer ruling (2026-08-11) on the consequence for T3:** an integration test cannot reach
   `pub(crate) Tx::over`, so T3's white-box isolation test is deferred to T4 rather than
   widening `over` to `pub`. Making it public would let an app holding a `&Db` mint a
   free-floating `Tx` from `Db::snapshot()`, write into it and drop it — writes lost silently,

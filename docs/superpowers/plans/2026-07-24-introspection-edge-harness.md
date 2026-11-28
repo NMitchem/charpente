@@ -59,7 +59,7 @@ Copied from the spec and CLAUDE.md; every task's requirements implicitly include
   process, a socket or the filesystem is `#[ignore]` — the full matrix runs on demand
   (`scripts/edge-harness.sh` + locally before the M1-close claim), never per-push.
   `.github/workflows/ci.yml` is NOT modified by this plan. *(Amended 2026-07-25 by
-  Noah's ruling, which narrowed this bullet's original blanket wording: the crate's
+  the maintainer's ruling, which narrowed this bullet's original blanket wording: the crate's
   zero-syscall tests — parsers, classifiers, verdict-string pins — are NOT ignored and
   do run in the ordinary sweep. The shipped rule is the criterion stated in
   `scripts/edge-harness.sh:3-8` and `crates/edge-harness/src/lib.rs`'s crate doc, not a
@@ -946,7 +946,7 @@ KEEP 500ing while `Db::poisoned()` stays false and the kernel keeps serving (the
 pinned as a characterization test with a comment naming it a KNOWN GAP). THEN STOP —
 the fix (read-side poison → kernel stop/restart semantics) is a product-design
 decision that touches step-7's request-arm ruling; write the characterization + a
-one-paragraph fix proposal in the task report and HALT the task for a controller/Noah
+one-paragraph fix proposal in the task report and HALT the task for a controller/maintainer
 ruling before implementing any fix. (The edge test in hunts.rs is a thin companion:
 persistent-500 visibility at the wire is what the operator sees; it drives GETs only
 and never asserts the fix.)
@@ -1031,7 +1031,7 @@ the handoff completes (write gate flips, old primary 421s naming the new).
    the trybuild set by fact, not choice (T6).
 4. `FaultReason` carries four families + Unrelated (the shipped classifier's four),
    not the spec sketch's three (T7).
-5. The three Noah-ruled pre-flight amendments (events dropped in v0; empty-secret named
+5. The three maintainer-ruled pre-flight amendments (events dropped in v0; empty-secret named
    config error; the committed node bin) are spec text now, commit ea7fe4c.
 6. `CronInfo` gains a `builtin` flag the spec's sketch lacked (T2) — the platform
    session-sweep cron is registered unconditionally, and an agent reading the contract

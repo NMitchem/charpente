@@ -731,7 +731,7 @@ fn finding1_completed_migration_reopens_after_a_store_rebuild() {
 /// FINDING 1, case (b): a store discarded BEFORE any migration ran. The WAL
 /// holds a clean, complete v1 history but no migration records, so the rebuild
 /// cannot tell it from an unrecovered foreign v1 tail (the barrier test above's
-/// cousin) — and correctly BARRIERS (fail-closed retained, Noah ruling 1). The
+/// cousin) — and correctly BARRIERS (fail-closed retained, maintainer ruling 1). The
 /// barrier's remedy works here (unlike the completed-migration case): one
 /// old-binary open recovers+checkpoints the v1 store, then the v2 binary
 /// migrates clean.

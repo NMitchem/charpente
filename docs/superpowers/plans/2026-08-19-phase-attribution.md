@@ -59,7 +59,7 @@ The spec says "attach to the existing connection sweep." **That is overridden he
 - **Modify `crates/bench-harness/src/report.rs`** — publish phase fields with provenance.
 - **Modify `crates/bench-harness/src/bin/bench.rs`** — surface phases in human and JSON output.
 - **Modify `docs/BENCH.md`** — the per-phase table, provenance, measured instrument overhead.
-- **Create `.superpowers/sdd/2026-08-19-phase-attribution/trigger-a-rereading.md`** — the drafted §7 re-reading. **Not** a `DECISIONS.md` edit: CLAUDE.md requires Noah's sign-off to reopen a DECISIONS entry.
+- **Create `.superpowers/sdd/2026-08-19-phase-attribution/trigger-a-rereading.md`** — the drafted §7 re-reading. **Not** a `DECISIONS.md` edit: CLAUDE.md requires the maintainer's sign-off to reopen a DECISIONS entry.
 
 ---
 
@@ -944,7 +944,7 @@ Give core (batch 1) and kernel (batch ≈62) as two columns, one row per phase, 
 
 Write `trigger-a-rereading.md` against the spec's three pre-committed outcomes (redb largest / present-but-dominated / negligible). Scope it the way the 2026-08-10 reading scoped itself: workload, hardware, and what it does not cover.
 
-**Do NOT edit `DECISIONS.md`.** CLAUDE.md: "When a decision contradicts DECISIONS.md, don't silently override it — reopen the entry with the new evidence and get Noah's sign-off." The draft goes to Noah; he edits the entry.
+**Do NOT edit `DECISIONS.md`.** CLAUDE.md: "When a decision contradicts DECISIONS.md, don't silently override it — reopen the entry with the new evidence and get the maintainer's sign-off." The draft goes to the maintainer; he edits the entry.
 
 - [ ] **Step 4: LEDGER entry, then commit**
 

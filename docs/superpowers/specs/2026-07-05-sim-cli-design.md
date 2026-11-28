@@ -1,6 +1,6 @@
 # M0 step 7 — `charpente test --sim`: design
 
-Status: approved (design reviewed with Noah in-session 2026-07-05; workload-source and
+Status: approved (design reviewed with the maintainer in-session 2026-07-05; workload-source and
 mechanism decisions below were presented as options and chosen by him). Also rules the
 open request-arm question from step 6.
 
@@ -13,17 +13,17 @@ harness the internal suite already trusts; it does not replace that suite.
 
 ## Ruled decisions
 
-1. **Workload source: user-written sim tests + a shipped checker library** (Noah,
+1. **Workload source: user-written sim tests + a shipped checker library** (the maintainer,
    in-session). App authors write property workloads with the same signature the
    internal suite uses; charpente ships reusable oracles. Auto-driving the app from its
    route/job registry (typed fuzzing) is an M1 layer on top — not step 7.
-2. **Mechanism: app-linked harness, CLI orchestrates** (Noah, in-session — "A"). The
+2. **Mechanism: app-linked harness, CLI orchestrates** (the maintainer, in-session — "A"). The
    app's sim tests compile into one cargo integration-test target with
    `harness = false`; the runner lives in charpente-sim; the `charpente` binary wraps
    `cargo test` and passes runner flags through. The self-testing-app-binary shape
    (process-per-universe, abort-proof) is deliberately deferred to M1's Vörtex-style
    edge harness.
-3. **Request arm: stop only when poisoned** (Noah, in-session; closes the step-6 open
+3. **Request arm: stop only when poisoned** (the maintainer, in-session; closes the step-6 open
    item). After a request-path `TxError::Io` 500, the kernel checks `Db::poisoned()`
    and stops the loop if the engine is poisoned — restart-and-recover is the only exit
    from poison. Non-poisoning faults (e.g. read-path redb errors) keep step 5's

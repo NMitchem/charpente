@@ -965,7 +965,7 @@ with:
 ```
 - **Retrofitting existing tables.** Scoping is opt-in per table; no migration is forced on
   any app, and none of the fixtures is converted except as an oracle needs one.
-  *Superseded 2026-09-16* (`2026-09-16-default-secure-surfaces-design.md`, Noah's 2026-09-13
+  *Superseded 2026-09-16* (`2026-09-16-default-secure-surfaces-design.md`, the maintainer's 2026-09-13
   ruling): opt-in ended — every table now declares `scoped_by` or `global`. The
   no-forced-migration half stands: `global` is what a bare table always was.
 ```
