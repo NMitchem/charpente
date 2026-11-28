@@ -28,6 +28,17 @@ pub const REFUSED_ENV: &[&str] = &[
     "CARGO_BUILD_RUSTC_WRAPPER",
 ];
 
+/// Variables `run_universes!` reads in every test that calls it, each with
+/// what it does to that suite's batch; either also skips every coverage
+/// requirement (`require:`, `floor:`, `ceiling:`).
+pub const SEED_ENV: &[(&str, &str)] = &[
+    (
+        "CHARPENTE_SEED",
+        "replays one universe instead of its batch",
+    ),
+    ("CHARPENTE_BASE_SEED", "re-bases its batch on another seed"),
+];
+
 #[derive(Debug, Clone)]
 pub struct Package {
     pub name: String,
@@ -52,11 +63,19 @@ pub struct App {
 /// The refusal for the first build-altering variable in `env`, or `None`:
 /// every `REFUSED_ENV` name, `CARGO_BUILD_RUSTC`, `CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER`,
 /// `CARGO_ALIAS_CLIPPY` (an alias shadows cargo-clippy, so the fence's clippy run
-/// would run whatever it names), and per-target `CARGO_TARGET_<triple>_RUSTFLAGS` and
-/// `_RUNNER` (a runner wraps the test binaries and could fake a pass).
+/// would run whatever it names), per-target `CARGO_TARGET_<triple>_RUSTFLAGS` and
+/// `_RUNNER` (a runner wraps the test binaries and could fake a pass), and every
+/// `SEED_ENV` name (it shrinks what an app's `run_universes!` suites judge).
 pub fn environment_refusal(env: impl IntoIterator<Item = (String, String)>) -> Option<String> {
+    let seed = |n: &str| {
+        SEED_ENV
+            .iter()
+            .find(|(name, _)| *name == n)
+            .map(|(_, does)| *does)
+    };
     let refused = |n: &str| {
-        REFUSED_ENV.contains(&n)
+        seed(n).is_some()
+            || REFUSED_ENV.contains(&n)
             || matches!(
                 n,
                 "CARGO_BUILD_RUSTC" | "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER" | "CARGO_ALIAS_CLIPPY"
@@ -65,6 +84,14 @@ pub fn environment_refusal(env: impl IntoIterator<Item = (String, String)>) -> O
                 && (n.ends_with("_RUSTFLAGS") || n.ends_with("_RUNNER")))
     };
     env.into_iter().map(|(n, _)| n).filter(|n| refused(n)).min().map(|n| {
+        if let Some(does) = seed(&n) {
+            return format!(
+                "charpente verdict: {n} is set, and every run_universes! suite under it {does}, \
+                 skipping every coverage requirement, so the verdict would judge less than its \
+                 record says. Fix: unset it (`env -u {n} charpente verdict ...`): a verdict judges \
+                 the full batch."
+            );
+        }
         format!(
             "charpente verdict: {n} is set, and it changes what is compiled or run without changing any \
              file the verdict hashes, so the record could not say what it judged. Fix: unset it \
@@ -212,6 +239,24 @@ mod tests {
             assert!(msg.contains(name), "{msg}");
             assert!(msg.contains("changes what is compiled"), "{msg}");
             assert!(msg.contains("unset it"), "{msg}");
+        }
+        for (name, why) in [
+            (
+                "CHARPENTE_SEED",
+                "replays one universe instead of its batch",
+            ),
+            ("CHARPENTE_BASE_SEED", "re-bases its batch on another seed"),
+        ] {
+            let msg = environment_refusal([(name.to_string(), "0x1".to_string())]).unwrap();
+            for want in [
+                &format!("{name} is set"),
+                why,
+                "skipping every coverage requirement",
+                &format!("Fix: unset it (`env -u {name} charpente verdict ...`)"),
+                "a verdict judges the full batch",
+            ] {
+                assert!(msg.contains(want), "{want}: {msg}");
+            }
         }
         let benign = [
             ("PATH", "/bin"),

@@ -6210,7 +6210,9 @@ judges it. The run, in order:
    error, or a warning under `-D warnings`, fails clippy. Before anything is
    built, a variable that changes what is compiled or run without changing a
    file the verdict hashes (`RUSTFLAGS`, `RUSTC_WRAPPER`, `CLIPPY_CONF_DIR` and
-   their kin) is refused by name.
+   their kin) is refused by name, and so are `CHARPENTE_SEED` and
+   `CHARPENTE_BASE_SEED`, under which an app's `run_universes!` suites would
+   replay one universe or a re-based batch and skip every coverage requirement.
 3. **The sim batch, as the baseline.** One `cargo test --no-fail-fast` over the
    judged packages at the full count, with shrinking off. Each `sim_tests!`
    harness writes its batch's JSON ("Reading a batch" above) where the verdict
@@ -6224,7 +6226,8 @@ judges it. The run, in order:
    above; `--jobs N` and `--timeout SECS` are passed on. Its run directory,
    with each surviving mutant's diff, is
    `<cargo's target directory>/charpente/<package>/mutants/mutants.out/`. It
-   needs cargo-mutants 27.1.0.
+   needs cargo-mutants 27.1.0, and a machine without it is refused before
+   anything is built.
 5. **Binaries.** `cargo build --release --locked --bins`, and each binary's
    sha256, so a deploy can be matched to its verdict.
 6. **Arguments and the result**, below.
@@ -6334,7 +6337,10 @@ runs that check's runs of the batch again and shrinks its first failure
 ("Shrinking a failure" above). The verdict exits 0 green and 1 red. It exits 2
 when it could not run: a refusal, a build that failed, or any stage that
 stopped, and leaves no record. A usage error exits 2 too and touches nothing,
-since the `--out` it would delete may be the flag it got wrong.
+since the `--out` it would delete may be the flag it got wrong. Gate on the exit
+code, never on a record being there: a run that fails before it resolves the app
+(no `Cargo.toml` at `--dir`, say) does not know where the default `--out` is, so
+it cannot remove an earlier record there.
 
 ### A note on the edge harness (platform dev tooling, not app surface)
 

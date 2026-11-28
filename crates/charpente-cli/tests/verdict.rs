@@ -783,8 +783,37 @@ fn verdict() -> Command {
         .env_remove("CHARPENTE_SIM_MASTER_SEED")
         .env_remove("CHARPENTE_SIM_FIRST_RUNS")
         .env_remove("CHARPENTE_SIM_REPORT_DIR")
+        .env_remove("CHARPENTE_SEED")
+        .env_remove("CHARPENTE_BASE_SEED")
         .env_remove("CARGO_MUTANTS_JOBS");
     command
+}
+
+/// A PATH whose first entry holds a `cargo-mutants` stand-in, written under
+/// `dir`, that answers the verdict's install probe (`cargo mutants --version`)
+/// with `version_exit` and fails by name on any other call. CI installs no
+/// cargo-mutants, and the tests that use it never reach a mutation run.
+#[allow(clippy::disallowed_methods)] // test scaffolding writes the stand-in and reads PATH
+fn mutants_shim(dir: &Path, version_exit: i32) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = dir.join("shim-bin");
+    write(
+        &bin,
+        "cargo-mutants",
+        &format!(
+            "#!/bin/sh\nif [ \"$2\" = --version ]; then echo 'cargo-mutants 27.1.0'; exit {version_exit}; fi\necho \"shim: this test runs no mutation, but got: cargo mutants $*\" >&2\nexit 2\n"
+        ),
+    );
+    std::fs::set_permissions(
+        bin.join("cargo-mutants"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    )
 }
 
 /// A fresh, empty scratch directory named for the test.
@@ -890,19 +919,52 @@ fn a_run_that_cannot_start_leaves_no_record() {
     );
 }
 
+/// R32: CHARPENTE_SEED collapses a `run_universes!` suite to one universe and
+/// CHARPENTE_BASE_SEED re-bases it, each skipping every coverage requirement,
+/// so either inherited would judge less than the record says.
 #[test]
 fn a_refused_environment_exits_2_before_building() {
     let app = stand_in("refused-env", Some(RED_REPORT), 1);
+    for (name, value, why) in [
+        ("RUSTFLAGS", "-Awarnings", "changes what is compiled"),
+        ("CHARPENTE_SEED", "0x1", "replays one universe"),
+        ("CHARPENTE_BASE_SEED", "0x1", "re-bases its batch"),
+    ] {
+        let r = run(verdict()
+            .arg("--dir")
+            .arg(&app)
+            .env(name, value)
+            .env_remove("CARGO_TARGET_DIR"));
+        assert_eq!(r.code, 2, "{name}: {}", r.stderr);
+        for want in [&format!("{name} is set"), why, "unset it"] {
+            assert!(r.stderr.contains(want), "{name}: {want}: {}", r.stderr);
+        }
+        assert!(!app.join("target").exists(), "{name}: nothing was built");
+    }
+}
+
+/// R35: a machine without cargo-mutants learns that before the fence's clippy
+/// and the baseline, which take minutes, as `charpente test --mutants` does.
+#[test]
+fn a_machine_without_cargo_mutants_learns_that_before_anything_is_built() {
+    let app = stand_in("no-mutants", Some(RED_REPORT), 1);
+    let out = app.parent().unwrap().join("verdict.json");
     let r = run(verdict()
         .arg("--dir")
         .arg(&app)
-        .env("RUSTFLAGS", "-Awarnings")
+        .arg("--out")
+        .arg(&out)
+        .env("PATH", mutants_shim(app.parent().unwrap(), 101))
         .env_remove("CARGO_TARGET_DIR"));
     assert_eq!(r.code, 2, "{}", r.stderr);
-    for want in ["RUSTFLAGS is set", "changes what is compiled", "unset it"] {
+    for want in [
+        "charpente verdict: cargo-mutants is not installed (`cargo mutants --version` exited 101)",
+        "Fix: cargo install cargo-mutants --version 27.1.0 --locked",
+    ] {
         assert!(r.stderr.contains(want), "{want}: {}", r.stderr);
     }
     assert!(!app.join("target").exists(), "nothing was built");
+    assert!(!out.exists(), "and no record was written");
 }
 
 #[test]
@@ -978,6 +1040,7 @@ fn a_red_sim_batch_is_a_red_verdict_with_mutation_not_run() {
         .arg(&app)
         .arg("--out")
         .arg(&out)
+        .env("PATH", mutants_shim(app.parent().unwrap(), 0))
         .env("CARGO_TARGET_DIR", &target));
     assert_eq!(r.code, 1, "{}", r.stderr);
     let record: Value = serde_json::from_str(&read(&out)).unwrap();
@@ -1074,6 +1137,7 @@ fn a_failing_unit_test_is_red_and_the_sim_batch_still_reports() {
         .arg(&app)
         .arg("--out")
         .arg(&out)
+        .env("PATH", mutants_shim(app.parent().unwrap(), 0))
         .env("CARGO_TARGET_DIR", app.parent().unwrap().join("target")));
     assert_eq!(r.code, 1, "{}", r.stderr);
     let record: Value = serde_json::from_str(&read(&out)).unwrap();
@@ -1145,6 +1209,7 @@ fn a_build_another_tree_left_in_a_shared_target_is_never_what_the_baseline_runs(
         .arg(&app)
         .arg("--out")
         .arg(&out)
+        .env("PATH", mutants_shim(app.parent().unwrap(), 0))
         .env("CARGO_TARGET_DIR", &target));
     assert_eq!(r.code, 1, "{}", r.stderr);
     let record: Value = serde_json::from_str(&read(&out)).unwrap();
@@ -1168,6 +1233,7 @@ fn a_sim_harness_that_writes_no_report_is_refused_by_name() {
         .arg(&app)
         .arg("--out")
         .arg(&out)
+        .env("PATH", mutants_shim(app.parent().unwrap(), 0))
         .env("CARGO_TARGET_DIR", app.parent().unwrap().join("target")));
     assert_eq!(r.code, 2, "{}", r.stderr);
     for want in [

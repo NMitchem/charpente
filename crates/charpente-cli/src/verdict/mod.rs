@@ -166,6 +166,17 @@ fn fresh(flags: &Flags) -> i32 {
     if let Some(refusal) = app::environment_refusal(env) {
         return fail(refusal);
     }
+    // Before the fence's clippy and the baseline, which take minutes, as
+    // `charpente test --mutants` does. Here and not in `judge`, which unit tests
+    // call on machines without the tool, so a re-check must probe before its
+    // `judge` the same way.
+    if let Err(how) = mutants::mutants_installed(&app.root) {
+        return fail(format!(
+            "charpente verdict: cargo-mutants is not installed (`cargo mutants --version` {how}), \
+             and the verdict's mutation run needs it. Fix: cargo install cargo-mutants --version \
+             27.1.0 --locked"
+        ));
+    }
     let seed = mutants::fresh_master_seed();
     println!(
         "verdict: master seed {seed:#x}, drawn fresh and recorded; only `charpente verdict --check` replays a record's seed"

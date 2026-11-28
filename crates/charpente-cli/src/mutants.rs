@@ -280,6 +280,26 @@ fn shared_target_dir_refusal(
     ))
 }
 
+/// `cargo mutants --version` in `dir`, or how it failed (`exited 101`, `could
+/// not run: …`). Process spawning is edge tooling (DESIGN.md §1).
+pub(crate) fn mutants_installed(dir: &std::path::Path) -> Result<(), String> {
+    #[allow(clippy::disallowed_methods)]
+    let probe = Command::new("cargo")
+        .args(["mutants", "--version"])
+        .current_dir(dir)
+        .output();
+    match probe {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => Err(format!(
+            "exited {}",
+            out.status
+                .code()
+                .map_or("on a signal".to_string(), |c| c.to_string())
+        )),
+        Err(e) => Err(format!("could not run: {e}")),
+    }
+}
+
 /// The tables cargo-mutants 27.1.0 does not rewrite a relative `path` in. It rewrites
 /// `[dependencies]`, `[replace]` and `[patch]` only, so in these the copy under
 /// the temp dir resolves `../outside` against itself and the unmutated baseline
@@ -721,22 +741,8 @@ pub(crate) fn execute(opts: &Opts, args: &[String]) -> Result<Executed, i32> {
 
     // The tool is checked for before anything that takes time: the timing run
     // below can take minutes, and a machine without cargo-mutants should
-    // learn that first. Process spawning is edge tooling (DESIGN.md §1).
-    #[allow(clippy::disallowed_methods)]
-    let probe = Command::new("cargo")
-        .args(["mutants", "--version"])
-        .current_dir(&opts.dir)
-        .output();
-    if !probe.as_ref().is_ok_and(|out| out.status.success()) {
-        let how = match &probe {
-            Ok(out) => format!(
-                "exited {}",
-                out.status
-                    .code()
-                    .map_or("on a signal".to_string(), |c| c.to_string())
-            ),
-            Err(e) => format!("could not run: {e}"),
-        };
+    // learn that first.
+    if let Err(how) = mutants_installed(std::path::Path::new(&opts.dir)) {
         eprintln!(
             "error: cargo-mutants is not installed (`cargo mutants --version` {how}) — install \
              the pinned version with\n  cargo install cargo-mutants --version 27.1.0 --locked"
