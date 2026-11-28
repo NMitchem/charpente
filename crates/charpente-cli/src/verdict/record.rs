@@ -194,7 +194,30 @@ pub fn write_atomically(path: &Path, text: &str) -> Result<(), String> {
 
 /// Removes the record at `path` and any temp file a dead run left beside it,
 /// so a run that stops before writing leaves no record to be read as its own.
+/// A file at `path` that is not a record is refused and kept.
 pub fn remove(path: &Path) -> Result<(), String> {
+    // Only a record is ever deleted: `--out verdict.toml` or `--out src/lib.rs`
+    // must not cost the file it names.
+    #[allow(clippy::disallowed_methods)] // edge tooling reads what it would delete
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let is_record = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .is_ok_and(|v| v.as_object().is_some_and(|o| o.contains_key("format")));
+            if !is_record {
+                return Err(format!(
+                    "charpente verdict: --out {} exists and is not a verdict record (a JSON object with a \"format\" field), and a run deletes its --out first. Fix: pass --out a new path, or an earlier record's.",
+                    path.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "charpente verdict: cannot read --out {} to check it is an earlier record before deleting it: {e}. Fix: pass --out a new path, or an earlier record's.",
+                path.display()
+            ));
+        }
+    }
     for p in [path.to_path_buf(), tmp_path(path)] {
         // Edge tooling deletes the record it is about to replace (DESIGN.md §1).
         #[allow(clippy::disallowed_methods)]
@@ -514,6 +537,49 @@ pub(crate) mod tests {
             assert!(err.contains(want), "{err}");
         }
         assert!(!tmp_path(&blocked).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R40: only a verdict record (a JSON object with a `format` field) is
+    /// ever removed; any other file at the path is refused by name and kept.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // test scaffolding writes the files it guards
+    fn a_file_that_is_not_a_record_is_never_removed() {
+        let dir =
+            std::env::temp_dir().join(format!("charpente-verdict-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, text) in [
+            ("verdict.toml", "[[file]]\npath = \"src/main.rs\"\n"),
+            ("lib.rs", "pub fn one() {}\n"),
+            ("object.json", "{\"result\": {\"green\": true}}\n"),
+            ("array.json", "[{\"format\": 1}]\n"),
+            ("empty.json", ""),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, text).unwrap();
+            let err = remove(&path).unwrap_err();
+            for want in [
+                &format!(
+                    "charpente verdict: --out {} exists and is not a verdict record",
+                    path.display()
+                ),
+                "Fix: pass --out a new path, or an earlier record's",
+            ] {
+                assert!(err.contains(want), "{name}: {want}: {err}");
+            }
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                text,
+                "{name} is kept"
+            );
+        }
+        let record = dir.join("verdict.json");
+        std::fs::write(&record, "{\"format\": 1}\n").unwrap();
+        std::fs::write(tmp_path(&record), "{").unwrap();
+        remove(&record).unwrap();
+        assert!(!record.exists() && !tmp_path(&record).exists());
+        remove(&record).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

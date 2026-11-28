@@ -13,6 +13,7 @@ use app::App;
 use identity::Binary;
 use record::{ArgumentEntry, MutantOutcome, Mutation, Outcome, Record, SimSection, Wall};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -243,13 +244,11 @@ pub fn judge(app: &App, master_seed: u64, opts: &RunOpts) -> Result<Record, i32>
     let baseline =
         mutants::full_count_baseline(&root, &names, master_seed, &report_dir).map_err(fail)?;
     let sim = reports(app, &report_dir).map_err(fail)?;
+    let (binaries, compiled) = release_build(app).map_err(fail)?;
+    identity.binaries = binaries;
 
     let (mutation, timeout_quick, timeout_full) = if baseline.green {
-        let files = sources(app).map_err(fail)?;
-        assert!(
-            !files.is_empty(),
-            "every package has a src/lib.rs or a src/main.rs"
-        );
+        let files = sources(app, &compiled).map_err(fail)?;
         let mopts = mutants::Opts {
             dir: root,
             files: files.clone(),
@@ -273,6 +272,12 @@ pub fn judge(app: &App, master_seed: u64, opts: &RunOpts) -> Result<Record, i32>
         let done = done?;
         cleaned.map_err(fail)?;
         let two = done.first_runs.is_some();
+        // Pass 2's `--iterate` moves pass 1's run directory aside.
+        let listing = scratch.join(if done.second.is_some() {
+            "mutants/mutants.out.old/mutants.json"
+        } else {
+            "mutants/mutants.out/mutants.json"
+        });
         let o = mutants::merge(done.first, done.second, two).map_err(fail)?;
         holes.extend(holes::mutation_holes(&mutants::findings(&o), &o));
         for file in &files {
@@ -312,6 +317,14 @@ pub fn judge(app: &App, master_seed: u64, opts: &RunOpts) -> Result<Record, i32>
             });
         }
         list.sort_by(|a, b| a.name.cmp(&b.name));
+        #[allow(clippy::disallowed_methods)] // edge tooling reads cargo-mutants' run record
+        let listed = std::fs::read_to_string(&listing).map_err(|e| {
+            fail(format!(
+                "charpente verdict: cannot read {}, cargo-mutants' list of the run's mutants: {e}, so the record could not show every one was judged. Fix: rerun; nothing else should write the target directory meanwhile.",
+                listing.display()
+            ))
+        })?;
+        unjudged(&listed, &list, &listing).map_err(fail)?;
         let mutation = Mutation {
             ran: true,
             total: o.total_mutants,
@@ -337,7 +350,6 @@ pub fn judge(app: &App, master_seed: u64, opts: &RunOpts) -> Result<Record, i32>
         (mutation, None, None)
     };
 
-    identity.binaries = binaries(app).map_err(fail)?;
     let stale = holes::argue(&mut holes, &arguments);
     record::sort_holes(&mut holes);
     let mut record = Record {
@@ -360,6 +372,57 @@ pub fn judge(app: &App, master_seed: u64, opts: &RunOpts) -> Result<Record, i32>
     };
     record.result = record::decide(&record, &stale);
     Ok(record)
+}
+
+/// The command that reruns a batch whole and shrinks each check's first
+/// failure: the batch's master seed and, when it was not the default, its
+/// count. Never `--filter`: it selects checks before the seeds are drawn, so
+/// every check but the first would run other universes.
+fn shrink_command(dir_word: &str, report: &serde_json::Value) -> String {
+    let seed = match &report["master_seed"] {
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    let mut line = format!("charpente test --sim --dir {dir_word} --master-seed {seed}");
+    if let Some(runs) = report["runs"].as_u64().filter(|&n| n != SIM_DEFAULT_RUNS) {
+        line.push_str(&format!(" --runs {runs}"));
+    }
+    line
+}
+
+/// `charpente test --sim`'s count when `--runs` is not given (charpente-sim's
+/// harness, `DEFAULT_RUNS`).
+const SIM_DEFAULT_RUNS: u64 = 256;
+
+/// R41: every mutant cargo-mutants listed for the run (`listing`, its
+/// `mutants.json`) must have an outcome. A worker that died (a full disk) leaves
+/// the outcomes short while every counter still adds up, so only the listing
+/// can show it.
+fn unjudged(listing: &str, judged: &[MutantOutcome], at: &Path) -> Result<(), String> {
+    let listed: Vec<String> = serde_json::from_str::<serde_json::Value>(listing)
+        .ok()
+        .and_then(|v| {
+            v.as_array()?
+                .iter()
+                .map(|m| m["name"].as_str().map(str::to_string))
+                .collect()
+        })
+        .ok_or_else(|| {
+            format!(
+                "charpente verdict: cannot read {} as cargo-mutants 27.1.0's list of the run's mutants, so the record could not show every listed mutant was judged. Fix: install the pinned version with `cargo install cargo-mutants --version 27.1.0 --locked`, and rerun.",
+                at.display()
+            )
+        })?;
+    let have: BTreeSet<&str> = judged.iter().map(|m| m.name.as_str()).collect();
+    match listed.iter().find(|n| !have.contains(n.as_str())) {
+        None => Ok(()),
+        Some(first) => Err(format!(
+            "charpente verdict: cargo-mutants listed {} mutants for this run ({}) and judged {}, so the rest have no outcome (first unjudged: {first}). A worker that died, on a full disk say, leaves that behind, and the record could not say what they would have shown. Fix: free space under the target directory (`df -h` it), and rerun.",
+            listed.len(),
+            at.display(),
+            judged.len()
+        )),
+    }
 }
 
 /// Every `verdict.toml` entry, in the file's tables' order.
@@ -468,43 +531,88 @@ fn reports(app: &App, dir: &Path) -> Result<Vec<SimSection>, String> {
     Ok(sections)
 }
 
-/// Every `.rs` file under each judged package's `src/`, binaries included, as
-/// `cargo package` lists it, workspace-root-relative as cargo-mutants names
-/// files.
-fn sources(app: &App) -> Result<Vec<String>, String> {
+/// The files the mutation run judges: each `.rs` file a judged package ships
+/// (`cargo package --list`) that its lib and bin targets compiled in the
+/// release build, workspace-root-relative, wherever it lives: a lib outside
+/// `src/`, a `#[path]` module, each `src/bin/*.rs`. A file only a test build
+/// compiles (`#[cfg(test)] mod tests;`) is in no such build, and a compiled file
+/// the package does not ship is already a fence hole.
+fn sources(app: &App, compiled: &BTreeSet<PathBuf>) -> Result<Vec<String>, String> {
     let mut files = Vec::new();
     for p in &app.packages {
         let at = p.dir.strip_prefix(&app.root).unwrap_or(&p.dir);
         for f in identity::package_files(p)? {
-            if f.starts_with("src") && f.extension().is_some_and(|e| e == "rs") {
+            if f.extension().is_some_and(|e| e == "rs")
+                && compiled.contains(&canonical(p.dir.join(&f)))
+            {
                 files.push(at.join(f).to_string_lossy().into_owned());
             }
         }
     }
+    if files.is_empty() {
+        let names: Vec<&str> = app.packages.iter().map(|p| p.name.as_str()).collect();
+        return Err(format!(
+            "charpente verdict: the release build of {} compiled no .rs file that `cargo package` ships for {}, so the mutation run would judge nothing and the record could not say what the app does. Fix: keep each lib and bin target's source inside its package and committed to git (a target path outside the package, or a file git ignores, is not shipped).",
+            names.join(", "),
+            if names.len() == 1 { "it" } else { "them" }
+        ));
+    }
     Ok(files)
 }
 
-/// `cargo build --release --locked --bins` over the judged packages that have
-/// binaries, and each binary's sha256, so a deploy can be matched to its
-/// verdict.
-fn binaries(app: &App) -> Result<Vec<Binary>, String> {
-    let with_bins: Vec<&app::Package> =
-        app.packages.iter().filter(|p| !p.bins.is_empty()).collect();
-    if with_bins.is_empty() {
-        return Ok(Vec::new());
+/// `path` with every symlink and `..` resolved, so cargo's paths and the
+/// package's compare; as given when it cannot be (it is then in no set).
+fn canonical(path: PathBuf) -> PathBuf {
+    #[allow(clippy::disallowed_methods)] // edge tooling resolves a path
+    std::fs::canonicalize(&path).unwrap_or(path)
+}
+
+/// The sources cargo's dep-info names (`target: dep dep …`, make syntax, a
+/// space in a path escaped as `\ `), relative ones (under
+/// `build.dep-info-basedir`) taken from the workspace root.
+fn dep_info_paths(text: &str, root: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for line in text.lines() {
+        let Some((_, deps)) = line.split_once(": ") else {
+            continue;
+        };
+        let mut path = String::new();
+        let mut chars = deps.chars().peekable();
+        loop {
+            match chars.next() {
+                Some('\\') if chars.peek() == Some(&' ') => {
+                    chars.next();
+                    path.push(' ');
+                }
+                Some(c) if c != ' ' => path.push(c),
+                end => {
+                    if !path.is_empty() {
+                        paths.push(root.join(std::mem::take(&mut path)));
+                    }
+                    if end.is_none() {
+                        break;
+                    }
+                }
+            }
+        }
     }
-    let mut args = vec![
-        "build",
-        "--release",
-        "--locked",
-        "--bins",
-        "--message-format=json",
-    ];
-    for p in &with_bins {
+    paths
+}
+
+/// The release build, `cargo build --release --locked` over every judged
+/// package: cargo's default targets, each lib and bin as it ships. It returns
+/// each binary with its sha256, so a deploy can be matched to its verdict, and
+/// every source file those targets compiled, read from the dep-info cargo
+/// writes beside each artifact: what the mutation run judges, so it runs first.
+fn release_build(app: &App) -> Result<(Vec<Binary>, BTreeSet<PathBuf>), String> {
+    let mut args = vec!["build", "--release", "--locked", "--message-format=json"];
+    for p in &app.packages {
         args.extend(["-p", &p.name]);
     }
     let command = format!("cargo {}", args.join(" "));
-    println!("verdict: running `{command}`, to hash the binaries");
+    println!(
+        "verdict: running `{command}`, to hash the binaries and name every file the lib and bin targets compile"
+    );
     #[allow(clippy::disallowed_methods)] // edge tooling: the build is a process spawn
     let out = Command::new("cargo")
         .args(&args)
@@ -523,21 +631,55 @@ fn binaries(app: &App) -> Result<Vec<Binary>, String> {
         ));
     }
     let mut found = Vec::new();
+    let mut compiled = BTreeSet::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let Ok(j) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
-        let is_bin = j["target"]["kind"]
-            .as_array()
-            .is_some_and(|k| k.iter().any(|k| k == "bin"));
         let manifest = Path::new(j["manifest_path"].as_str().unwrap_or_default());
-        let (Some(exe), Some(pkg), true) = (
-            j["executable"].as_str(),
-            with_bins
-                .iter()
-                .find(|p| p.dir.join("Cargo.toml") == manifest),
-            j["reason"] == "compiler-artifact" && is_bin,
-        ) else {
+        let kind = |k: &str| {
+            j["target"]["kind"]
+                .as_array()
+                .is_some_and(|ks| ks.iter().any(|x| x == k))
+        };
+        let Some(pkg) = app
+            .packages
+            .iter()
+            .find(|p| p.dir.join("Cargo.toml") == manifest)
+        else {
+            continue;
+        };
+        if j["reason"] != "compiler-artifact" || kind("custom-build") {
+            continue;
+        }
+        // cargo's own dep-info lies beside the artifact it uplifted
+        // (`release/app.d`, `release/libapp.d`), with absolute paths.
+        let filenames: Vec<PathBuf> = j["filenames"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|f| f.as_str().map(PathBuf::from))
+            .collect();
+        let dep_info = filenames
+            .iter()
+            .map(|f| f.with_extension("d"))
+            .find(|d| d.is_file())
+            .ok_or_else(|| {
+                format!(
+                    "charpente verdict: `{command}` built {} for {} but wrote no dep-info beside it, so the verdict cannot tell which files the mutation run must judge. Fix: `cargo clean` that target directory and rerun.",
+                    filenames.first().map_or("an artifact".into(), |f| f.display().to_string()),
+                    pkg.name
+                )
+            })?;
+        #[allow(clippy::disallowed_methods)] // edge tooling reads cargo's dep-info
+        let text = std::fs::read_to_string(&dep_info).map_err(|e| {
+            format!(
+                "charpente verdict: cannot read {}, the dep-info cargo just wrote: {e}. Fix: rerun; nothing else should write the target directory meanwhile.",
+                dep_info.display()
+            )
+        })?;
+        compiled.extend(dep_info_paths(&text, &app.root).into_iter().map(canonical));
+        let (Some(exe), true) = (j["executable"].as_str(), kind("bin")) else {
             continue;
         };
         #[allow(clippy::disallowed_methods)] // edge tooling reads the binary it hashes
@@ -553,7 +695,8 @@ fn binaries(app: &App) -> Result<Vec<Binary>, String> {
         });
     }
     found.sort_by(|a, b| (&a.package, &a.name).cmp(&(&b.package, &b.name)));
-    let mut want: Vec<(&str, &str)> = with_bins
+    let mut want: Vec<(&str, &str)> = app
+        .packages
         .iter()
         .flat_map(|p| p.bins.iter().map(|b| (p.name.as_str(), b.as_str())))
         .collect();
@@ -567,7 +710,7 @@ fn binaries(app: &App) -> Result<Vec<Binary>, String> {
             "charpente verdict: `{command}` reported binaries {got:?}, not the {want:?} the manifests declare, so the record could not name them all. Fix: rerun; if it recurs, report it with cargo's version."
         ));
     }
-    Ok(found)
+    Ok((found, compiled))
 }
 
 /// The human report: what was judged, each sim check, clippy, the mutation
@@ -637,11 +780,7 @@ fn human(r: &Record, out: &Path, dir: &Path) -> String {
                     "    replay it, unshrunk: {} --dir {dir_word}",
                     text(&f["repro"])
                 ));
-                lines.push(format!(
-                    "    shrink it: charpente test --sim --dir {dir_word} --master-seed {} --filter {}",
-                    text(&rep["master_seed"]),
-                    text(&c["check"])
-                ));
+                lines.push(format!("    shrink it: {}", shrink_command(&dir_word, rep)));
             }
         }
     }
@@ -837,5 +976,131 @@ mod tests {
             r
         };
         assert_eq!(unwalled(first), unwalled(second));
+    }
+
+    /// A committed scratch package of `files`, its lockfile generated.
+    #[allow(clippy::disallowed_methods)] // a scratch app and git over it are edge tooling
+    fn committed(name: &str, files: &[(&str, &str)]) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("charpente-verdict-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (file, text) in files {
+            let path = dir.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        for (prog, args) in [
+            ("cargo", &["generate-lockfile"][..]),
+            ("git", &["init", "-q"][..]),
+            ("git", &["add", "-A"][..]),
+            (
+                "git",
+                &[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-qm",
+                    "app",
+                ][..],
+            ),
+        ] {
+            let out = Command::new(prog)
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{prog} {args:?}");
+        }
+        std::fs::canonicalize(dir).unwrap()
+    }
+
+    /// R38: the mutation run judges what the lib and bin targets compile in a
+    /// non-test build, where they live: a lib outside `src/`, the `#[path]`
+    /// module it declares and each `src/bin/*.rs`, and never the file of a
+    /// `#[cfg(test)] mod tests;`, which only a test build compiles.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // removes its scratch app
+    fn the_mutated_files_are_what_the_lib_and_bins_compile() {
+        let dir = committed(
+            "compiled",
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"dx\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n\n[lib]\npath = \"lib.rs\"\n",
+                ),
+                (
+                    "lib.rs",
+                    "#[path = \"gen/extra.rs\"]\nmod extra;\n\npub fn double(x: u32) -> u32 {\n    extra::two() * x\n}\n",
+                ),
+                ("gen/extra.rs", "pub fn two() -> u32 {\n    2\n}\n"),
+                (
+                    "src/main.rs",
+                    "#[cfg(test)]\nmod tests;\n\nfn main() {\n    println!(\"{}\", dx::double(2));\n}\n",
+                ),
+                ("src/tests.rs", "fn helper() -> u32 {\n    1\n}\n"),
+                ("src/bin/tool.rs", "fn main() {}\n"),
+                (".gitignore", "/target\n"),
+            ],
+        );
+        let app = app::resolve(&dir).unwrap();
+        let (binaries, compiled) = release_build(&app).unwrap();
+        let mut files = sources(&app, &compiled).unwrap();
+        files.sort();
+        assert_eq!(binaries.len(), 2, "dx and tool");
+        // Nothing compiled is nothing to judge: a refusal by name.
+        let err = sources(&app, &BTreeSet::new()).unwrap_err();
+        assert!(
+            err.contains(
+                "the release build of dx compiled no .rs file that `cargo package` ships for it"
+            ),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            files,
+            ["gen/extra.rs", "lib.rs", "src/bin/tool.rs", "src/main.rs"]
+        );
+    }
+
+    /// R41: a run that judged fewer mutants than cargo-mutants listed for it (a
+    /// worker that died, on a full disk say) leaves every counter adding up, so
+    /// the listing is the only witness: a shortfall is refused, naming both
+    /// counts and the first mutant left unjudged.
+    #[test]
+    fn a_short_mutation_run_is_refused_naming_both_counts() {
+        let (a, b, c) = (
+            "src/lib.rs:2:5: replace one -> u32 with 0",
+            "src/lib.rs:2:5: replace one -> u32 with 1",
+            "src/lib.rs:6:5: replace two -> u32 with 0",
+        );
+        let listing = format!(
+            r#"[{{"name":"{a}","file":"src/lib.rs"}},{{"name":"{b}","file":"src/lib.rs"}},{{"name":"{c}","file":"src/lib.rs"}}]"#
+        );
+        let judged = |names: &[&str]| -> Vec<MutantOutcome> {
+            names
+                .iter()
+                .map(|n| MutantOutcome {
+                    name: n.to_string(),
+                    outcome: "caught".into(),
+                })
+                .collect()
+        };
+        let at = Path::new("/r/mutants.out/mutants.json");
+        assert_eq!(unjudged(&listing, &judged(&[c, b, a]), at), Ok(()));
+        let err = unjudged(&listing, &judged(&[a, c]), at).unwrap_err();
+        for want in [
+            "charpente verdict: cargo-mutants listed 3 mutants for this run (/r/mutants.out/mutants.json) and judged 2",
+            &format!("first unjudged: {b}"),
+            "Fix: free space under the target directory",
+        ] {
+            assert!(err.contains(want), "{want}: {err}");
+        }
+        // A listing in another shape is refused, never read as listing nothing.
+        let err = unjudged("{}", &judged(&[a]), at).unwrap_err();
+        assert!(err.contains("/r/mutants.out/mutants.json"), "{err}");
     }
 }

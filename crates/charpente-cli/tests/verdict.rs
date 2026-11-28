@@ -919,6 +919,50 @@ fn a_run_that_cannot_start_leaves_no_record() {
     );
 }
 
+/// R40: `--out` names a file the run will delete, so a file there that is not
+/// a verdict record (the arguments file, a source file) is refused by name and
+/// left as it was, before anything runs.
+#[test]
+#[allow(clippy::disallowed_methods)] // test scaffolding writes the files it guards
+fn an_out_that_is_not_a_record_is_refused_and_kept() {
+    let dir = scratch("out-not-a-record");
+    for (name, text) in [
+        (
+            "verdict.toml",
+            "[[file]]\npath = \"src/main.rs\"\nwhy = \"starts the server\"\n",
+        ),
+        ("lib.rs", "pub fn one() -> u32 {\n    1\n}\n"),
+        ("other.json", "{\"result\": {\"green\": true}}\n"),
+    ] {
+        let out = dir.join(name);
+        std::fs::write(&out, text).unwrap();
+        let r = run(verdict()
+            .arg("--dir")
+            .arg(dir.join("empty"))
+            .arg("--out")
+            .arg(&out));
+        assert_eq!(r.code, 2, "{name}: {}", r.stderr);
+        for want in [
+            format!(
+                "charpente verdict: --out {} exists and is not a verdict record",
+                out.display()
+            ),
+            "Fix: pass --out a new path, or an earlier record's".to_string(),
+        ] {
+            assert!(r.stderr.contains(&want), "{name}: {want}: {}", r.stderr);
+        }
+        assert!(
+            !r.stderr.contains("cargo metadata"),
+            "{name}: refused before resolving"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&out).unwrap(),
+            text,
+            "{name} is untouched"
+        );
+    }
+}
+
 /// R32: CHARPENTE_SEED collapses a `run_universes!` suite to one universe and
 /// CHARPENTE_BASE_SEED re-bases it, each skipping every coverage requirement,
 /// so either inherited would judge less than the record says.
@@ -1086,8 +1130,10 @@ fn a_red_sim_batch_is_a_red_verdict_with_mutation_not_run() {
     for want in [
         "  check holds FAILED (3 passed, 1 failed, 0 skipped)".to_string(),
         "    first failure, seed 0x2a: it broke".to_string(),
+        // R39: the whole batch again, on its count; `--filter` would draw
+        // other seeds for every check but the first.
         format!(
-            "    shrink it: charpente test --sim --dir {} --master-seed 0x1 --filter holds",
+            "    shrink it: charpente test --sim --dir {} --master-seed 0x1 --runs 4\n",
             app.display()
         ),
         "mutation: not run, since the sim batch it would judge against is red".to_string(),
@@ -1245,6 +1291,114 @@ fn a_sim_harness_that_writes_no_report_is_refused_by_name() {
         assert!(r.stderr.contains(want), "{want}: {}", r.stderr);
     }
     assert!(!out.exists());
+}
+
+/// A one-check batch that passes.
+const GREEN_REPORT: &str = r#"{"master_seed":"0x1","runs":4,"checks":[{"check":"holds","status":"ok","passed":4,"failed":0,"skipped":0}],"failures":[],"result":"ok","exit":0}"#;
+
+/// R38: a package whose lib and bin targets compile no file it ships, here a
+/// lib at a path outside the package, leaves the mutation run nothing to
+/// judge: a refusal by name, never a panic.
+#[test]
+#[allow(clippy::disallowed_methods)] // test scaffolding moves the stand-in's source
+fn a_package_that_ships_none_of_the_source_it_compiles_is_refused_by_name() {
+    let app = stand_in("no-source", Some(GREEN_REPORT), 0);
+    let mut manifest = read(&app.join("Cargo.toml"));
+    manifest.push_str("\n[lib]\npath = \"../shared/lib.rs\"\n");
+    write(&app, "Cargo.toml", &manifest);
+    write(
+        app.parent().unwrap(),
+        "shared/lib.rs",
+        "pub fn one() -> u32 {\n    1\n}\n",
+    );
+    std::fs::remove_dir_all(app.join("src")).unwrap();
+    commit(&app);
+    let out = app.parent().unwrap().join("verdict.json");
+    let r = run(verdict()
+        .arg("--dir")
+        .arg(&app)
+        .arg("--out")
+        .arg(&out)
+        .env("PATH", mutants_shim(app.parent().unwrap(), 0))
+        .env("CARGO_TARGET_DIR", app.parent().unwrap().join("target")));
+    assert_eq!(r.code, 2, "{}", r.stderr);
+    for want in [
+        "charpente verdict: the release build of stand-in compiled no .rs file that `cargo package` ships for it",
+        "Fix: keep each lib and bin target's source inside its package",
+    ] {
+        assert!(r.stderr.contains(want), "{want}: {}", r.stderr);
+    }
+    assert!(!out.exists(), "no record");
+}
+
+/// R38, end to end: a lib outside `src/` (`[lib] path = "lib.rs"`), the
+/// `#[path]` module it declares, and every `src/bin/*.rs` are mutated or named,
+/// and a `#[cfg(test)] mod tests;` file, which no non-test build compiles, is
+/// neither. The stand-in batch tests nothing, so every mutant survives.
+#[test]
+#[ignore = "runs cargo-mutants 27.1.0 over a stand-in: \
+            cargo test -p charpente-cli --test verdict -- --ignored code_outside_src"]
+#[allow(clippy::disallowed_methods)] // test scaffolding moves the lib and removes its scratch app
+fn code_outside_src_is_mutated_and_a_test_module_is_not() {
+    let app = stand_in("outside-src", Some(GREEN_REPORT), 0);
+    let mut manifest = read(&app.join("Cargo.toml"));
+    manifest.push_str("\n[lib]\npath = \"lib.rs\"\n");
+    write(&app, "Cargo.toml", &manifest);
+    write(
+        &app,
+        "lib.rs",
+        "#[path = \"gen/extra.rs\"]\nmod extra;\n\npub fn double(x: u32) -> u32 {\n    extra::two() * x\n}\n",
+    );
+    write(&app, "gen/extra.rs", "pub fn two() -> u32 {\n    2\n}\n");
+    write(
+        &app,
+        "src/main.rs",
+        "#[cfg(test)]\nmod tests;\n\nfn main() {\n    println!(\"{}\", stand_in::double(2));\n}\n",
+    );
+    write(
+        &app,
+        "src/tests.rs",
+        "fn helper() -> u32 {\n    1\n}\n\n#[test]\nfn helps() {\n    assert_eq!(helper(), 1);\n}\n",
+    );
+    write(
+        &app,
+        "src/bin/tool.rs",
+        "fn main() {\n    println!(\"{}\", tool());\n}\n\nfn tool() -> u32 {\n    7\n}\n",
+    );
+    std::fs::remove_file(app.join("src/lib.rs")).unwrap();
+    commit(&app);
+    let (_, record, stdout) = verdict_of(&app);
+    let named = |file: &str| {
+        let in_mutants = record["mutation"]["mutants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["name"].as_str().unwrap().starts_with(&format!("{file}:")));
+        let in_holes = record["holes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["file"] == file);
+        in_mutants || in_holes
+    };
+    for file in ["lib.rs", "gen/extra.rs", "src/main.rs", "src/bin/tool.rs"] {
+        assert!(named(file), "{file} is judged or named:\n{stdout}");
+    }
+    assert!(
+        record["mutation"]["mutants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["name"].as_str().unwrap().starts_with("lib.rs:")
+                && m["name"].as_str().unwrap().contains("double")),
+        "the lib's function is mutated:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("survivor lib.rs:"),
+        "and its surviving mutant is listed:\n{stdout}"
+    );
+    assert!(!named("src/tests.rs"), "a test module is not:\n{stdout}");
+    let _ = std::fs::remove_dir_all(app.parent().unwrap());
 }
 
 /// Task 8's `templates/verdict.toml`, written by each scaffold test until Task

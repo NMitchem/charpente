@@ -134,9 +134,10 @@ rows marked "In 1.0" are 1.0 work.
 - **Verdict (on demand, NOT in `cargo test --workspace`):** `charpente verdict [--dir PATH]
   [--out FILE] [--jobs N] [--timeout SECS]` judges the app at `--dir` whole from a commit
   (commit it first): the fence forced in dev and release, the full-count sim batch as the
-  baseline, a mutation run over every `src/**/*.rs` of its packages (cargo-mutants 27.1.0),
-  and the release binaries' hashes. It writes one record to `--out`, default
-  `<cargo's target directory>/charpente/verdict.json`. Exit 0 green, 1 red (a failure, or a
+  baseline, the release build (binaries hashed), and a mutation run over every `.rs` file its
+  packages' lib and bin targets compile and ship (cargo-mutants 27.1.0). It writes one record
+  to `--out`, default `<cargo's target directory>/charpente/verdict.json`, deleting only an
+  earlier record there. Exit 0 green, 1 red (a failure, or a
   hole `verdict.toml` does not argue), 2 usage, refusal or infrastructure, which leaves no
   record. It draws its own master seed and refuses `--master-seed`. Dogfood target
   `cargo run -p charpente-cli -- verdict --dir crates/sim-fixture`.

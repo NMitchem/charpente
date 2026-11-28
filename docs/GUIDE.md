@@ -6218,18 +6218,28 @@ judges it. The run, in order:
    harness writes its batch's JSON ("Reading a batch" above) where the verdict
    reads it, so the batch runs once and its report is the record's sim section.
    A package with a harness that writes no report is refused by name.
-4. **Mutation**, when every test in that baseline passed. The machinery of
-   `charpente test --mutants` runs over every `.rs` file under each judged
-   package's `src/`, binaries included, judged by every test of the judged
+4. **The release build.** `cargo build --release --locked` over the judged
+   packages, so each lib and bin as it ships, and each binary's sha256, so a
+   deploy can be matched to its verdict. The dep-info cargo writes beside each
+   artifact names every file those targets compiled, which is what step 5
+   mutates.
+5. **Mutation**, when every test in that baseline passed. The machinery of
+   `charpente test --mutants` runs over every `.rs` file a judged package ships
+   that its lib and bin targets compiled in step 4, wherever it lives: a lib
+   outside `src/`, a `#[path]` module, each `src/bin/*.rs`. A file only a test
+   build compiles, such as the one behind `#[cfg(test)] mod tests;`, is not
+   judged, and a package whose targets compile none of the files it ships is
+   refused by name. The mutants are judged by every test of the judged
    packages, with `--no-config`, so an app's `.cargo/mutants.toml` hides
    nothing. The two passes, the derived timeout and the refusals are the ones
    above; `--jobs N` and `--timeout SECS` are passed on. Its run directory,
    with each surviving mutant's diff, is
-   `<cargo's target directory>/charpente/<package>/mutants/mutants.out/`. It
-   needs cargo-mutants 27.1.0, and a machine without it is refused before
+   `<cargo's target directory>/charpente/<package>/mutants/mutants.out/`. Every
+   mutant cargo-mutants listed there (`mutants.json`) must have an outcome: a
+   worker that died, on a full disk say, leaves the outcomes short while every
+   count still adds up, and the verdict refuses that run, naming both counts.
+   It needs cargo-mutants 27.1.0, and a machine without it is refused before
    anything is built.
-5. **Binaries.** `cargo build --release --locked --bins`, and each binary's
-   sha256, so a deploy can be matched to its verdict.
 6. **Arguments and the result**, below.
 
 The verdict runs `cargo clean -p` for each judged package before the baseline
@@ -6248,7 +6258,9 @@ included.
 `<cargo's target directory>/charpente/verdict.json`, never a member's own
 `target/`). The old record is deleted before the run, and the new one is
 written to a temp file and renamed into place, so a run that stops leaves no
-record to be read as its own. Its fields, in order:
+record to be read as its own. Only a record is deleted: a file at `--out` that
+is not a JSON object with a `format` field, such as `verdict.toml`, is refused
+by name and kept. Its fields, in order:
 
 - `format`: `1`.
 - `identity`: step 1's versions and hashes, the judged `packages`, the
@@ -6332,9 +6344,11 @@ the command that re-checks the record (`--check`). A failing check's lines give
 its first failure's seed and message, the command that replays that run, and
 the command that shrinks it. The baseline does not shrink, since a shrink of up
 to 500 replays would inflate the wall time a mutant's timeout is derived from,
-so `charpente test --sim --dir <dir> --master-seed <seed> --filter <check>`
-runs that check's runs of the batch again and shrinks its first failure
-("Shrinking a failure" above). The verdict exits 0 green and 1 red. It exits 2
+so `charpente test --sim --dir <dir> --master-seed <seed>`, with `--runs <n>`
+when the batch ran another count than 256, runs the same batch again and
+shrinks each check's first failure ("Shrinking a failure" above). Adding
+`--filter` would not: it selects checks before any seed is drawn, so every
+check but the first would run other universes (`--filter` above). The verdict exits 0 green and 1 red. It exits 2
 when it could not run: a refusal, a build that failed, or any stage that
 stopped, and leaves no record. A usage error exits 2 too and touches nothing,
 since the `--out` it would delete may be the flag it got wrong. Gate on the exit
