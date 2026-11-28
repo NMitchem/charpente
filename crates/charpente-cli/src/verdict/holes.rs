@@ -15,8 +15,8 @@ pub enum HoleKind {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Hole {
     pub kind: HoleKind,
-    /// Workspace-root-relative, as cargo-mutants spells files; a cargo config
-    /// outside the workspace keeps its absolute path.
+    /// Workspace-root-relative, as cargo-mutants spells files; a file outside
+    /// the workspace (a cargo config, a generated source) keeps its absolute path.
     pub file: String,
     pub line: u32,
     pub name: String,

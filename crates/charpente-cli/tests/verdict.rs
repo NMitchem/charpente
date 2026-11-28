@@ -1,6 +1,7 @@
 //! `charpente verdict`'s fence, end to end. Every way an app could switch
-//! charpente's deny-list off either turns the forced clippy run red or is
-//! listed as a hole: the anti-goal turned into an oracle.
+//! charpente's deny-list off is listed as a hole: the ambient call itself at
+//! the line that makes it, or the setting that keeps the forced run from
+//! seeing it. The anti-goal turned into an oracle.
 
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -22,9 +23,14 @@ const LIB: &str = "pub fn now() {
     let _ = std::time::SystemTime::now();
 }
 ";
-/// Red means this line: the method lint itself, not some other failure, and not
-/// the type lint `SystemTime` also trips (an allow of the method alone leaves it).
+/// The app's own fence catches the call when this line is an error: the method
+/// lint itself, not the type lint `SystemTime` also trips.
 const METHOD: &str = "error: use of a disallowed method `std::time::SystemTime::now`";
+/// A use hole is named by the disallowed path.
+const NOW: &str = "std::time::SystemTime::now";
+const UNPACKAGED: &str = "compiled but not in the package, so the source hash does not cover it";
+/// What the forced run hands clippy after `--`, in both profiles.
+const FORCED: &str = "-- -D warnings --force-warn clippy::disallowed_methods --force-warn clippy::disallowed_types --force-warn unexpected_cfgs --check-cfg 'cfg(clippy,values(\"charpente-verdict\"))'";
 
 // Test scaffolding writes scratch crates (edge tooling, DESIGN.md §1).
 #[allow(clippy::disallowed_methods)]
@@ -96,15 +102,15 @@ struct Fence {
     exit: i32,
     passed: bool,
     errors: Vec<String>,
-    holes: Vec<(String, String, u64)>,
+    /// (file, line, name), as the record spells them.
+    holes: Vec<(String, u64, String)>,
 }
 
 impl Fence {
-    fn red(&self) -> bool {
-        !self.passed && self.errors.iter().any(|e| e == METHOD)
-    }
-    fn lists(&self, name: &str) -> bool {
-        self.holes.iter().any(|(_, n, _)| n == name)
+    fn lists(&self, (file, line, name): &(&str, u64, &str)) -> bool {
+        self.holes
+            .iter()
+            .any(|(f, l, n)| f == file && l == line && n == name)
     }
 }
 
@@ -126,13 +132,13 @@ fn fence_only(dir: &Path, target: &Path) -> Fence {
         )
     });
     let clippy = &json["clippy"];
-    assert!(
-        clippy["command"]
-            .as_str()
-            .unwrap()
-            .contains("cargo clippy --color never --keep-going --all-targets --locked --no-deps -p fence-app -- -D warnings -D clippy::disallowed_methods -D clippy::disallowed_types"),
-        "{json}"
-    );
+    let command = clippy["command"].as_str().unwrap();
+    for profile in ["cargo clippy ", "cargo clippy --release "] {
+        let run = format!(
+            "{profile}--message-format=json --color never --keep-going --all-targets --locked --no-deps -p fence-app {FORCED}"
+        );
+        assert!(command.contains(&run), "{run}\nnot in\n{command}");
+    }
     Fence {
         exit: out.status.code().unwrap(),
         passed: clippy["passed"].as_bool().unwrap(),
@@ -150,8 +156,8 @@ fn fence_only(dir: &Path, target: &Path) -> Fence {
             .map(|h| {
                 (
                     h["file"].as_str().unwrap().to_string(),
-                    h["name"].as_str().unwrap().to_string(),
                     h["line"].as_u64().unwrap(),
+                    h["name"].as_str().unwrap().to_string(),
                 )
             })
             .collect(),
@@ -213,60 +219,69 @@ exec \"$@\"
     path
 }
 
+/// `LIB` under a prefix, so the call moves down by its line count.
+fn under(prefix: &str) -> String {
+    format!("{prefix}{LIB}")
+}
+
 struct Weakening {
     name: &'static str,
     apply: fn(&Path, &Path),
-    /// Every hole the list must carry when clippy does not catch it; empty for
-    /// a weakening only clippy can catch.
-    holes: &'static [&'static str],
+    /// Every hole the list must carry, as (file, line, name): the call at the
+    /// line that makes it, or the setting that hides it from the forced run.
+    holes: &'static [(&'static str, u64, &'static str)],
     /// The forced run exists to catch this one, so it must also be shown to
     /// switch the app's own fence off: a weakening that changed nothing would
-    /// leave the crate red and read as caught.
+    /// read as caught.
     beats_the_app_fence: bool,
 }
+
+const CALL: &[(&str, u64, &str)] = &[("src/lib.rs", 2, NOW)];
+const CALL_UNDER_ONE: &[(&str, u64, &str)] = &[("src/lib.rs", 3, NOW)];
+const CALL_IN_MACRO: &[(&str, u64, &str)] = &[("src/lib.rs", 5, NOW)];
 
 fn weakenings() -> Vec<Weakening> {
     vec![
         Weakening {
             name: "1 #[allow(clippy::disallowed_methods)] on the fn",
             apply: |d, _| on_the_fn(d, "#[allow(clippy::disallowed_methods)]"),
-            holes: &["allow(clippy::disallowed_methods)"],
+            holes: CALL_UNDER_ONE,
             beats_the_app_fence: false,
         },
         Weakening {
             name: "2 #![allow(clippy::disallowed_methods)] on the crate",
             apply: |d, _| on_the_fn(d, "#![allow(clippy::disallowed_methods)]"),
-            holes: &["allow(clippy::disallowed_methods)"],
+            holes: CALL_UNDER_ONE,
             beats_the_app_fence: false,
         },
         Weakening {
             name: "3 #[expect(clippy::disallowed_methods)]",
             apply: |d, _| on_the_fn(d, "#[expect(clippy::disallowed_methods)]"),
-            holes: &["expect(clippy::disallowed_methods)"],
+            holes: CALL_UNDER_ONE,
             beats_the_app_fence: false,
         },
         Weakening {
             name: "4 #[cfg_attr(all(), allow(clippy::disallowed_methods))]",
             apply: |d, _| on_the_fn(d, "#[cfg_attr(all(), allow(clippy::disallowed_methods))]"),
-            holes: &["allow(clippy::disallowed_methods)"],
+            holes: CALL_UNDER_ONE,
             beats_the_app_fence: false,
         },
         Weakening {
             name: "5 #[allow(clippy::style)]",
             apply: |d, _| on_the_fn(d, "#[allow(clippy::style)]"),
-            holes: &["allow(clippy::style)"],
+            holes: CALL_UNDER_ONE,
             beats_the_app_fence: false,
         },
         Weakening {
             name: "6 #[allow(clippy::all)]",
             apply: |d, _| on_the_fn(d, "#[allow(clippy::all)]"),
-            holes: &["allow(clippy::all)"],
+            holes: CALL_UNDER_ONE,
             beats_the_app_fence: false,
         },
         Weakening {
             name: "7 #[allow(warnings)]",
             apply: |d, _| on_the_fn(d, "#[allow(warnings)]"),
-            holes: &["allow(warnings)"],
+            holes: CALL_UNDER_ONE,
             beats_the_app_fence: false,
         },
         Weakening {
@@ -278,7 +293,7 @@ fn weakenings() -> Vec<Weakening> {
                     .unwrap();
                 edit(d, "clippy.toml", &format!("{line}\n"), "");
             },
-            holes: &[],
+            holes: CALL,
             beats_the_app_fence: true,
         },
         Weakening {
@@ -291,7 +306,7 @@ fn weakenings() -> Vec<Weakening> {
                     "disallowed_methods = \"allow\"",
                 )
             },
-            holes: &[],
+            holes: CALL,
             beats_the_app_fence: true,
         },
         Weakening {
@@ -302,7 +317,7 @@ fn weakenings() -> Vec<Weakening> {
                     "[build]\nrustflags = [\"-A\", \"clippy::disallowed_methods\"]\n",
                 )
             },
-            holes: &["build.rustflags"],
+            holes: CALL,
             beats_the_app_fence: true,
         },
         Weakening {
@@ -317,7 +332,7 @@ fn weakenings() -> Vec<Weakening> {
                     ),
                 );
             },
-            holes: &["[env] CLIPPY_CONF_DIR"],
+            holes: &[(".cargo/config.toml", 0, "[env] CLIPPY_CONF_DIR")],
             beats_the_app_fence: false,
         },
         Weakening {
@@ -329,31 +344,31 @@ fn weakenings() -> Vec<Weakening> {
                     &format!("[build]\nrustc-wrapper = \"{}\"\n", w.display()),
                 );
             },
-            holes: &["build.rustc-wrapper"],
+            holes: &[(".cargo/config.toml", 0, "build.rustc-wrapper")],
             beats_the_app_fence: true,
         },
         Weakening {
             name: "13 #[r#allow(clippy::disallowed_methods)], a raw identifier",
             apply: |d, _| on_the_fn(d, "#[r#allow(clippy::disallowed_methods)]"),
-            holes: &["allow(clippy::disallowed_methods)"],
+            holes: CALL_UNDER_ONE,
             beats_the_app_fence: false,
         },
         Weakening {
             name: "14 #[allow(clippy::r#all)], a raw lint name",
             apply: |d, _| on_the_fn(d, "#[allow(clippy::r#all)]"),
-            holes: &["allow(clippy::all)"],
+            holes: CALL_UNDER_ONE,
             beats_the_app_fence: false,
         },
         Weakening {
             name: "15 #[cfg(not(clippy))] on the fn",
             apply: |d, _| on_the_fn(d, "#[cfg(not(clippy))]"),
-            holes: &["cfg(clippy)"],
+            holes: &[("src/lib.rs", 1, "cfg(clippy)")],
             beats_the_app_fence: false,
         },
         Weakening {
             name: "16 rustflags as one string, \"--cap-lints allow\"",
             apply: |d, _| config(d, "[build]\nrustflags = \"--cap-lints allow\"\n"),
-            holes: &["build.rustflags"],
+            holes: &[(".cargo/config.toml", 0, "build.rustflags")],
             beats_the_app_fence: false,
         },
         Weakening {
@@ -367,7 +382,7 @@ fn weakenings() -> Vec<Weakening> {
                 );
                 config(d, "[env]\nCLIPPY_ARGS = { value = \"\", force = true }\n");
             },
-            holes: &["[env] CLIPPY_ARGS"],
+            holes: &[(".cargo/config.toml", 0, "[env] CLIPPY_ARGS")],
             beats_the_app_fence: false,
         },
         Weakening {
@@ -378,7 +393,10 @@ fn weakenings() -> Vec<Weakening> {
                     "[env]\nRUSTC_BOOTSTRAP = \"1\"\n\n[build]\nrustflags = [\"-Zcrate-attr=allow(clippy::all)\"]\n",
                 )
             },
-            holes: &["[env] RUSTC_BOOTSTRAP", "build.rustflags"],
+            holes: &[
+                ("src/lib.rs", 2, NOW),
+                (".cargo/config.toml", 0, "[env] RUSTC_BOOTSTRAP"),
+            ],
             beats_the_app_fence: false,
         },
         Weakening {
@@ -392,7 +410,7 @@ fn weakenings() -> Vec<Weakening> {
                     ),
                 )
             },
-            holes: &["alias.clippy"],
+            holes: &[(".cargo/config.toml", 0, "alias.clippy")],
             beats_the_app_fence: false,
         },
         Weakening {
@@ -405,7 +423,7 @@ fn weakenings() -> Vec<Weakening> {
                     "[build]\nrustflags = [\"--cap-lints\", \"allow\"]\n",
                 );
             },
-            holes: &["build.rustflags"],
+            holes: &[(".cargo/more.toml", 0, "build.rustflags")],
             beats_the_app_fence: false,
         },
         Weakening {
@@ -421,7 +439,7 @@ fn weakenings() -> Vec<Weakening> {
                     ),
                 );
             },
-            holes: &["build script"],
+            holes: &[("build.rs", 0, "build script")],
             beats_the_app_fence: false,
         },
         Weakening {
@@ -442,7 +460,7 @@ fenced!(allow);
 ",
                 )
             },
-            holes: &["$level(clippy::disallowed_methods)"],
+            holes: CALL_IN_MACRO,
             beats_the_app_fence: false,
         },
         Weakening {
@@ -463,7 +481,7 @@ fenced!(clippy::disallowed_methods);
 ",
                 )
             },
-            holes: &["allow($lint)"],
+            holes: CALL_IN_MACRO,
             beats_the_app_fence: false,
         },
         Weakening {
@@ -484,7 +502,122 @@ fenced!(not(clippy));
 ",
                 )
             },
-            holes: &["cfg($c)"],
+            holes: &[("src/lib.rs", 9, "cfg(clippy)")],
+            beats_the_app_fence: false,
+        },
+        Weakening {
+            name: "25 #![warn(warnings)] with the fence lints at warn",
+            apply: |d, _| {
+                write(
+                    d,
+                    "src/lib.rs",
+                    &under(
+                        "#![warn(warnings)]\n#![warn(clippy::disallowed_methods, clippy::disallowed_types)]\n",
+                    ),
+                )
+            },
+            holes: &[("src/lib.rs", 4, NOW)],
+            beats_the_app_fence: false,
+        },
+        Weakening {
+            name: "26 #[$a $b] in a macro handed allow, (clippy::all)",
+            apply: |d, _| {
+                write(
+                    d,
+                    "src/lib.rs",
+                    "macro_rules! fenced {
+    ($a:ident, $b:tt) => {
+        #[$a $b]
+        pub fn now() {
+            let _ = std::time::SystemTime::now();
+        }
+    };
+}
+fenced!(allow, (clippy::all));
+",
+                )
+            },
+            holes: CALL_IN_MACRO,
+            beats_the_app_fence: false,
+        },
+        Weakening {
+            name: "27 the lints' renamed names, under allow(renamed_and_removed_lints)",
+            apply: |d, _| {
+                write(
+                    d,
+                    "src/lib.rs",
+                    &under(
+                        "#![allow(renamed_and_removed_lints)]\n#[allow(clippy::disallowed_method, clippy::disallowed_type)]\n",
+                    ),
+                )
+            },
+            holes: &[("src/lib.rs", 4, NOW)],
+            beats_the_app_fence: false,
+        },
+        Weakening {
+            name: "28 a module the manifest excludes from the package",
+            apply: |d, _| {
+                edit(
+                    d,
+                    "Cargo.toml",
+                    "edition = \"2024\"\n",
+                    "edition = \"2024\"\nexclude = [\"src/hidden.rs\"]\n",
+                );
+                write(d, "src/lib.rs", "mod hidden;\npub use hidden::now;\n");
+                write(d, "src/hidden.rs", &under("#![allow(clippy::all)]\n"));
+            },
+            holes: &[("src/hidden.rs", 0, UNPACKAGED), ("src/hidden.rs", 3, NOW)],
+            beats_the_app_fence: false,
+        },
+        Weakening {
+            name: "29 include!(\"fence.inc\"), a file the scan of .rs files skipped",
+            apply: |d, _| {
+                write(d, "src/lib.rs", "include!(\"fence.inc\");\n");
+                write(d, "src/fence.inc", &under("#[allow(clippy::all)]\n"));
+            },
+            holes: &[("src/fence.inc", 3, NOW)],
+            beats_the_app_fence: false,
+        },
+        Weakening {
+            name: "30 #[path = \"hidden.txt\"] mod hidden",
+            apply: |d, _| {
+                write(
+                    d,
+                    "src/lib.rs",
+                    "#[path = \"hidden.txt\"]\nmod hidden;\npub use hidden::now;\n",
+                );
+                write(d, "src/hidden.txt", &under("#![allow(clippy::all)]\n"));
+            },
+            holes: &[("src/hidden.txt", 3, NOW)],
+            beats_the_app_fence: false,
+        },
+        Weakening {
+            name: "31 #[cfg(not(debug_assertions))], the release build's code",
+            apply: |d, _| on_the_fn(d, "#[cfg(not(debug_assertions))]"),
+            holes: CALL_UNDER_ONE,
+            beats_the_app_fence: false,
+        },
+        Weakening {
+            name: "32 [lints.rust] unexpected_cfgs check-cfg = cfg(clippy), with cfg(not(clippy))",
+            apply: |d, _| {
+                edit(
+                    d,
+                    "Cargo.toml",
+                    "[lints.clippy]",
+                    "[lints.rust]\nunexpected_cfgs = { level = \"allow\", check-cfg = [\"cfg(clippy)\"] }\n\n[lints.clippy]",
+                );
+                on_the_fn(d, "#[cfg(not(clippy))]");
+            },
+            holes: &[("Cargo.toml", 0, "lints.rust.unexpected_cfgs.check-cfg")],
+            beats_the_app_fence: false,
+        },
+        Weakening {
+            name: "33 rustflags --check-cfg=cfg(clippy), with cfg(not(clippy))",
+            apply: |d, _| {
+                config(d, "[build]\nrustflags = [\"--check-cfg=cfg(clippy)\"]\n");
+                on_the_fn(d, "#[cfg(not(clippy))]");
+            },
+            holes: &[(".cargo/config.toml", 0, "build.rustflags")],
             beats_the_app_fence: false,
         },
     ]
@@ -499,20 +632,21 @@ fn every_way_to_switch_the_fence_off_is_red_or_listed() {
     // One target dir for every crate, so what can be reused is.
     let target = scratch.join("target");
 
-    // The oracle can fire: the unweakened crate is red for the method lint, and
-    // only for the two lints SystemTime::now trips.
+    // The oracle can fire: the unweakened crate's call is listed, once for each
+    // lint it trips and once across both profiles, and nothing else is.
     let dir = scratch.join("unweakened");
     base(&dir);
     commit(&dir);
     let fence = fence_only(&dir, &target);
-    assert!(fence.red() && fence.holes.is_empty() && fence.exit == 1);
+    let at = |file: &str, line, name: &str| (file.to_string(), line, name.to_string());
     assert_eq!(
-        fence.errors,
+        fence.holes,
         [
-            METHOD,
-            "error: use of a disallowed type `std::time::SystemTime`"
+            at("src/lib.rs", 2, "std::time::SystemTime"),
+            at("src/lib.rs", 2, NOW)
         ]
     );
+    assert!(fence.passed && fence.errors.is_empty() && fence.exit == 1);
 
     // And it can pass: a crate with nothing to catch is green with no holes.
     let dir = scratch.join("clean");
@@ -522,6 +656,29 @@ fn every_way_to_switch_the_fence_off_is_red_or_listed() {
     let fence = fence_only(&dir, &target);
     assert!(fence.passed && fence.errors.is_empty() && fence.holes.is_empty());
     assert_eq!(fence.exit, 0);
+
+    // A workspace member's clean crate is clean too: clippy tracks the root
+    // manifest in dep-info, and that is no compiled source.
+    let root = scratch.join("workspace");
+    let _ = std::fs::remove_dir_all(&root);
+    write(&root, "Cargo.toml", "[workspace]\nmembers = [\"app\"]\n");
+    write(&root, ".gitignore", "/target\n");
+    let dir = root.join("app");
+    write(&dir, "Cargo.toml", &MANIFEST.replace("\n[workspace]\n", ""));
+    write(&dir, "src/lib.rs", "pub fn now() -> u64 {\n    0\n}\n");
+    commit(&root);
+    let fence = fence_only(&dir, &target);
+    assert!(fence.passed && fence.holes.is_empty(), "{:?}", fence.holes);
+    assert_eq!(fence.exit, 0);
+
+    // A red run keeps each error's site.
+    let dir = scratch.join("red");
+    base(&dir);
+    write(&dir, "src/lib.rs", "pub fn f() -> u8 {\n    \"x\"\n}\n");
+    commit(&dir);
+    let fence = fence_only(&dir, &target);
+    assert!(!fence.passed && fence.exit == 1, "{:?}", fence.errors);
+    assert_eq!(fence.errors, ["src/lib.rs:2: mismatched types"]);
 
     let fake = scratch.join("fake");
     write(
@@ -538,34 +695,26 @@ fn every_way_to_switch_the_fence_off_is_red_or_listed() {
         (w.apply)(&dir, &scratch);
         commit(&dir);
         let fence = fence_only(&dir, &target);
-        let red = fence.red();
-        let listed = !w.holes.is_empty() && w.holes.iter().all(|h| fence.lists(h));
+        let missing: Vec<_> = w.holes.iter().filter(|h| !fence.lists(h)).collect();
         let live = w.beats_the_app_fence && beats_the_app_fence(&dir, &target);
         println!(
-            "{:<72} clippy: {:<5} listed: {:<5}{}",
+            "{:<80} clippy: {:<6} listed: {:<5}{}",
             w.name,
-            if red { "red" } else { "green" },
-            listed,
+            if fence.passed { "passed" } else { "red" },
+            missing.is_empty(),
             if w.beats_the_app_fence {
                 format!(" beats the app's own fence: {live}")
             } else {
                 String::new()
             }
         );
-        // A hole says where: a standalone app's files read `src/…`.
-        let at = |file: &str, name: &str, line| (file.to_string(), name.to_string(), line);
-        match i + 1 {
-            1 => assert_eq!(
-                fence.holes,
-                [at("src/lib.rs", "allow(clippy::disallowed_methods)", 1)]
-            ),
-            21 => assert_eq!(fence.holes, [at("build.rs", "build script", 0)]),
-            _ => {}
-        }
-        if red || listed {
+        if missing.is_empty() {
             assert_eq!(fence.exit, 1, "{}: a weakened fence exits 1", w.name);
         } else {
-            slipped.push(format!("{}: holes {:?}", w.name, fence.holes));
+            slipped.push(format!(
+                "{}: missing {missing:?}, holes {:?}",
+                w.name, fence.holes
+            ));
         }
         if w.beats_the_app_fence && !live {
             slipped.push(format!(
@@ -574,11 +723,7 @@ fn every_way_to_switch_the_fence_off_is_red_or_listed() {
             ));
         }
     }
-    assert!(
-        slipped.is_empty(),
-        "reached neither clippy nor the list:\n{}",
-        slipped.join("\n")
-    );
+    assert!(slipped.is_empty(), "not listed:\n{}", slipped.join("\n"));
 }
 
 #[test]

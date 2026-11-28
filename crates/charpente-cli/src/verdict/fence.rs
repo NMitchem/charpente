@@ -1,55 +1,72 @@
-//! The fence: every attribute and cargo setting that could switch charpente's
-//! deny-list off, and clippy run with that deny-list forced from outside the app.
+//! The fence: clippy run with charpente's deny-list and lint levels forced
+//! from outside the app, in both profiles the verdict builds, listing every
+//! disallowed use it sees at the line that makes it, every compiled file the
+//! package does not ship, and every cargo setting or build script that could
+//! keep that run from seeing a use at all.
 
 use super::app::App;
 use super::holes::{Hole, HoleKind};
 use super::identity::package_files;
-use proc_macro2::{Delimiter, Ident, TokenStream, TokenTree};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::str::FromStr;
-
-/// The lints an `allow` or `expect` switches the fence off with: the two
-/// deny-list lints and every group holding them.
-pub const FENCE_LINTS: &[&str] = &[
-    "clippy::disallowed_methods",
-    "clippy::disallowed_types",
-    "clippy::style",
-    "clippy::all",
-    "warnings",
-];
 
 /// charpente's own deny-list for apps, which the forced run reads instead of
 /// the app's clippy.toml.
 pub const DENY_LIST: &str = include_str!("../../templates/clippy.toml");
 
-/// rustflags entries that lower a lint level, cap every level, or reach an
-/// unstable option (`-Zcrate-attr=allow(…)` injects an attribute no source holds).
-const FENCE_FLAGS: &[&str] = &[
-    "-A",
-    "--allow",
-    "-W",
-    "--warn",
+/// The name of a hole for a file rustc compiled that `cargo package` does not ship.
+pub const UNPACKAGED: &str =
+    "compiled but not in the package, so the source hash does not cover it";
+
+/// The lints whose every report is a use of something the deny-list names.
+const DISALLOWED: &[&str] = &["clippy::disallowed_methods", "clippy::disallowed_types"];
+
+/// What the forced run hands clippy-driver. `--force-warn` reports every
+/// disallowed use whatever an attribute, a `[lints]` table or a rustflag says,
+/// and `-D warnings` cannot raise it, so the run's exit says only whether the
+/// code compiles. clippy-driver always sets `cfg(clippy)`, so code under
+/// `cfg(not(clippy))` is never linted: declaring `clippy` with a value no
+/// predicate spells makes rustc report each such predicate as an unexpected cfg.
+const FORCED: &[&str] = &[
+    "-D",
+    "warnings",
     "--force-warn",
-    "--cap-lints",
-    "-Z",
+    "clippy::disallowed_methods",
+    "--force-warn",
+    "clippy::disallowed_types",
+    "--force-warn",
+    "unexpected_cfgs",
+    "--check-cfg",
+    "cfg(clippy,values(\"charpente-verdict\"))",
 ];
+
+/// rustflags that keep clippy from linting at all (`--cap-lints allow`), reach
+/// an unstable option rustc would otherwise refuse, or declare cfgs: a
+/// `--check-cfg` naming clippy makes `cfg(clippy)` expected, which silences the
+/// forced run's report of code only a build without clippy compiles. A level
+/// flag (`-A`, `-W`) is none of these: `--force-warn` outranks it.
+const FENCE_FLAGS: &[&str] = &["--cap-lints", "-Z", "--check-cfg"];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Clippy {
     pub passed: bool,
     pub command: String,
-    /// The first 20 `error` lines clippy printed, sorted and deduplicated so the
-    /// order parallel jobs finish in cannot change the record.
+    /// The first 20 errors as `file:line: message`, sorted and deduplicated so
+    /// the order parallel jobs finish in cannot change the record.
     pub errors: Vec<String>,
 }
 
-/// An identifier as rustc reads it: `r#allow` is `allow`.
-fn bare(i: &Ident) -> String {
-    let s = i.to_string();
-    s.strip_prefix("r#").map(str::to_string).unwrap_or(s)
+/// What the forced runs saw: clippy's result, each disallowed use and each
+/// `cfg(clippy)` predicate as a hole, and every source file rustc read for the
+/// judged packages, canonical.
+#[derive(Debug)]
+pub struct Forced {
+    pub clippy: Clippy,
+    pub uses: Vec<Hole>,
+    pub compiled: BTreeSet<PathBuf>,
 }
 
 fn fence_hole(file: &str, line: u32, name: String) -> Hole {
@@ -62,131 +79,330 @@ fn fence_hole(file: &str, line: u32, name: String) -> Hole {
     }
 }
 
-/// The group's tokens as text with the whitespace removed, split at its own
-/// commas: one entry per lint (or `reason = "…"`) an attribute names.
-fn entries(group: TokenStream) -> Vec<String> {
-    fn flat(tokens: TokenStream, out: &mut String) {
-        for tt in tokens {
-            match tt {
-                TokenTree::Group(g) => {
-                    let (open, close) = match g.delimiter() {
-                        Delimiter::Parenthesis => ("(", ")"),
-                        Delimiter::Bracket => ("[", "]"),
-                        Delimiter::Brace => ("{", "}"),
-                        Delimiter::None => ("", ""),
-                    };
-                    out.push_str(open);
-                    flat(g.stream(), out);
-                    out.push_str(close);
-                }
-                TokenTree::Ident(i) => out.push_str(&bare(&i)),
-                TokenTree::Punct(p) => out.push(p.as_char()),
-                TokenTree::Literal(l) => out.push_str(&l.to_string()),
-            }
-        }
-    }
-    let mut entries = vec![String::new()];
-    for tt in group {
-        match tt {
-            TokenTree::Punct(p) if p.as_char() == ',' => entries.push(String::new()),
-            tt => flat(tt.into(), entries.last_mut().expect("never empty")),
-        }
-    }
-    entries
+/// A path as a hole names it: workspace-root-relative when it lies under the
+/// root, absolute otherwise.
+fn rel(app: &App, path: &Path) -> String {
+    path.strip_prefix(&app.root)
+        .unwrap_or(path)
+        .display()
+        .to_string()
 }
 
-/// Whether a cfg predicate names `clippy` itself (not a `clippy::` path): code
-/// under `cfg(not(clippy))` is compiled into the app and never linted.
-fn names_clippy(tokens: TokenStream) -> bool {
-    let mut tokens = tokens.into_iter().peekable();
-    while let Some(tt) = tokens.next() {
-        match tt {
-            TokenTree::Ident(i) if bare(&i) == "clippy" => {
-                if !matches!(tokens.peek(), Some(TokenTree::Punct(p)) if p.as_char() == ':') {
-                    return true;
-                }
-            }
-            TokenTree::Group(g) if names_clippy(g.stream()) => return true,
-            _ => {}
-        }
-    }
-    false
+/// The canonical path, or the path itself when it does not resolve.
+fn real(path: &Path) -> PathBuf {
+    #[allow(clippy::disallowed_methods)] // edge tooling resolves a path
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// `in_attr`: these tokens sit inside `#[…]` or `#![…]`, where a `macro_rules!`
-/// metavariable can stand for the level (`#[$level(clippy::all)]`), the lint
-/// (`#[allow($lint)]`) or the cfg predicate (`#[cfg($c)]`) the macro is handed,
-/// so no call site spells the attribute.
-fn scan(tokens: TokenStream, file: &str, in_attr: bool, holes: &mut Vec<Hole>) {
-    let mut tokens = tokens.into_iter().peekable();
-    let mut after_dollar = false;
-    let mut attr_next = false;
-    while let Some(tt) = tokens.next() {
-        match &tt {
-            TokenTree::Ident(ident) => {
-                if let Some(TokenTree::Group(g)) = tokens.peek()
-                    && g.delimiter() == Delimiter::Parenthesis
-                {
-                    let line = ident.span().start().line as u32;
-                    let word = bare(ident);
-                    let entries = entries(g.stream());
-                    let name = |e: &str| format!("{word}({e})");
-                    match word.as_str() {
-                        _ if in_attr && after_dollar => {
-                            holes.push(fence_hole(
-                                file,
-                                line,
-                                format!("${}", name(&entries.join(","))),
-                            ));
-                        }
-                        "allow" | "expect" => {
-                            for e in &entries {
-                                if FENCE_LINTS.contains(&e.as_str()) || (in_attr && e.contains('$'))
-                                {
-                                    holes.push(fence_hole(file, line, name(e)));
-                                }
-                            }
-                        }
-                        "cfg" | "cfg_attr" if names_clippy(g.stream()) => {
-                            holes.push(fence_hole(file, line, name("clippy")));
-                        }
-                        // The predicate a macro is handed can be `not(clippy)`.
-                        "cfg" | "cfg_attr" if in_attr && entries[0].contains('$') => {
-                            holes.push(fence_hole(file, line, name(&entries[0])));
-                        }
-                        _ => {}
-                    }
-                }
+/// The file and line a diagnostic names, followed out of any macro defined
+/// outside the workspace to the first site under it. rustc spells a workspace
+/// member's files relative to the workspace root.
+fn site(app: &App, span: &Value) -> (String, u32) {
+    let mut span = span;
+    loop {
+        let file = Path::new(span["file_name"].as_str().unwrap_or_default());
+        let outside = file.is_absolute() && !file.starts_with(&app.root);
+        match &span["expansion"]["span"] {
+            next if outside && next.is_object() => span = next,
+            _ => {
+                let line = span["line_start"].as_u64().unwrap_or_default() as u32;
+                return (rel(app, file), line);
             }
-            TokenTree::Group(g) => {
-                let attr = attr_next && g.delimiter() == Delimiter::Bracket;
-                scan(g.stream(), file, in_attr || attr, holes);
-            }
-            _ => {}
         }
-        let punct = match &tt {
-            TokenTree::Punct(p) => Some(p.as_char()),
-            _ => None,
+    }
+}
+
+/// The source text a span underlines.
+fn underlined(span: &Value) -> String {
+    let text = &span["text"][0];
+    let from = text["highlight_start"].as_u64().unwrap_or(1) as usize;
+    let to = text["highlight_end"].as_u64().unwrap_or(1) as usize;
+    text["text"]
+        .as_str()
+        .unwrap_or_default()
+        .chars()
+        .skip(from.saturating_sub(1))
+        .take(to.saturating_sub(from))
+        .collect()
+}
+
+/// Reads one run's `--message-format=json` stdout: each disallowed use and each
+/// `cfg(clippy)` predicate into `uses`, each error into `errors`, and the
+/// artifacts it built for the judged packages (not their build scripts) into
+/// `artifacts`. Lines that are not cargo's JSON are not clippy's and are skipped.
+fn read_run(
+    stdout: &str,
+    app: &App,
+    uses: &mut Vec<Hole>,
+    errors: &mut BTreeSet<String>,
+    artifacts: &mut Vec<PathBuf>,
+) {
+    let judged: BTreeSet<PathBuf> = app
+        .packages
+        .iter()
+        .map(|p| p.dir.join("Cargo.toml"))
+        .collect();
+    for line in stdout.lines() {
+        let Ok(j) = serde_json::from_str::<Value>(line) else {
+            continue;
         };
-        after_dollar = punct == Some('$');
-        attr_next = punct == Some('#') || (attr_next && punct == Some('!'));
+        match j["reason"].as_str() {
+            Some("compiler-message") => {
+                let m = &j["message"];
+                let text = m["message"].as_str().unwrap_or_default();
+                let spans = m["spans"].as_array().map(Vec::as_slice).unwrap_or_default();
+                let primary = spans.iter().find(|s| s["is_primary"] == true);
+                let code = m["code"]["code"].as_str().unwrap_or_default();
+                match primary {
+                    Some(span) if DISALLOWED.contains(&code) => {
+                        let (file, line) = site(app, span);
+                        // "use of a disallowed method `std::time::SystemTime::now`"
+                        let path = text.split('`').nth(1).unwrap_or(text);
+                        uses.push(fence_hole(&file, line, path.to_string()));
+                    }
+                    Some(span)
+                        if code == "unexpected_cfgs"
+                            && underlined(span).split('=').next().map(str::trim)
+                                == Some("clippy") =>
+                    {
+                        let (file, line) = site(app, span);
+                        uses.push(fence_hole(&file, line, "cfg(clippy)".into()));
+                    }
+                    _ if m["level"] == "error" && !text.starts_with("aborting due to") => {
+                        errors.insert(match primary {
+                            Some(span) => {
+                                let (file, line) = site(app, span);
+                                format!("{file}:{line}: {text}")
+                            }
+                            None => text.to_string(),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            Some("compiler-artifact")
+                if judged.contains(Path::new(j["manifest_path"].as_str().unwrap_or_default()))
+                    && !j["target"]["kind"]
+                        .as_array()
+                        .is_some_and(|k| k.iter().any(|k| k == "custom-build")) =>
+            {
+                artifacts.extend(
+                    j["filenames"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(PathBuf::from),
+                );
+            }
+            _ => {}
+        }
     }
 }
 
-/// Every attribute in `source` that switches the fence off, wherever it sits:
-/// on an item, in a `cfg_attr`, inside a `macro_rules!` body, or assembled
-/// there from the macro's arguments, and every `cfg` that names clippy. Comments
-/// and string literals are not tokens, so a lint named in one is never a hole.
-pub fn source_allows(file: &str, source: &str) -> Result<Vec<Hole>, String> {
-    let tokens = TokenStream::from_str(source).map_err(|e| {
-        format!(
-            "charpente verdict: {file}:{} does not lex as Rust ({e}), so the fence check cannot see its attributes. Fix: make it compile, or move it out of the package (`exclude` in its Cargo.toml) if it is not Rust.",
-            e.span().start().line
-        )
+/// The source files a rustc dep-info file lists: each `path:` line, with
+/// make's `\ ` unescaped. The target lines carry `: ` and the env lines `#`.
+fn dep_info_sources(text: &str) -> Vec<String> {
+    text.lines()
+        .filter(|l| !l.starts_with('#') && !l.contains(": "))
+        .filter_map(|l| l.strip_suffix(':'))
+        .map(|p| p.replace("\\ ", " "))
+        .collect()
+}
+
+/// The dep-info rustc wrote beside an artifact: `libname-hash.rmeta` has
+/// `name-hash.d` next to it.
+fn dep_info_of(artifact: &Path) -> Result<PathBuf, String> {
+    let stem = artifact
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let dir = artifact.parent().unwrap_or(Path::new("."));
+    [stem.strip_prefix("lib").unwrap_or(stem), stem]
+        .into_iter()
+        .map(|s| dir.join(format!("{s}.d")))
+        .find(|d| d.is_file())
+        .ok_or_else(|| {
+            format!(
+                "charpente verdict: clippy built {} but no dep-info lies beside it, so the fence cannot tell which files rustc compiled. Fix: `cargo clean` that target directory and rerun; if it recurs, run the verdict with a cargo that writes `<crate>-<hash>.d` next to each artifact (cargo 1.99 does).",
+                artifact.display()
+            )
+        })
+}
+
+fn shell(arg: &str) -> String {
+    if arg
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "-_=:./,".contains(c))
+    {
+        arg.to_string()
+    } else {
+        format!("'{arg}'")
+    }
+}
+
+fn sort_holes(holes: &mut Vec<Hole>) {
+    holes.sort_by(|a, b| (&a.file, a.line, &a.name).cmp(&(&b.file, b.line, &b.name)));
+    holes.dedup();
+}
+
+/// clippy over the judged packages, dev and release, each `--all-targets` with
+/// default features: the builds the verdict judges. charpente's deny-list and
+/// the lint levels come from outside (`CLIPPY_CONF_DIR`, `FORCED`), so neither
+/// the app's clippy.toml, its `[lints]` tables, nor any attribute can hide a
+/// use. `Err` means clippy could not run; code that does not compile is
+/// `passed: false`.
+pub fn forced_clippy(app: &App, scratch: &Path) -> Result<Forced, String> {
+    let conf = scratch.join("clippy");
+    #[allow(clippy::disallowed_methods)] // edge tooling writes the deny-list it forces
+    std::fs::create_dir_all(&conf)
+        .and_then(|()| std::fs::write(conf.join("clippy.toml"), DENY_LIST))
+        .map_err(|e| {
+            format!(
+                "charpente verdict: cannot write charpente's deny-list to {}: {e}. Fix: make that directory writable.",
+                conf.display()
+            )
+        })?;
+    let mut commands = Vec::new();
+    let mut passed = true;
+    let mut uses = Vec::new();
+    let mut errors = BTreeSet::new();
+    let mut artifacts = Vec::new();
+    for profile in [None, Some("--release")] {
+        // `--color never`: CARGO_TERM_COLOR=always would put escapes in cargo's
+        // own lines. `--keep-going`: every target is judged however jobs race.
+        let mut args = vec!["clippy"];
+        args.extend(profile);
+        args.extend([
+            "--message-format=json",
+            "--color",
+            "never",
+            "--keep-going",
+            "--all-targets",
+            "--locked",
+            "--no-deps",
+        ]);
+        for p in &app.packages {
+            args.extend(["-p", &p.name]);
+        }
+        args.push("--");
+        args.extend(FORCED);
+        let command = format!(
+            "CLIPPY_CONF_DIR={} cargo {}",
+            conf.display(),
+            args.iter().map(|a| shell(a)).collect::<Vec<_>>().join(" ")
+        );
+        #[allow(clippy::disallowed_methods)] // edge tooling: clippy is a process spawn
+        let out = Command::new("cargo")
+            .args(&args)
+            .current_dir(&app.dir)
+            .env("CLIPPY_CONF_DIR", &conf)
+            .output()
+            .map_err(|e| {
+                format!(
+                    "charpente verdict: cannot run `{command}`: {e}. Fix: install the Rust toolchain."
+                )
+            })?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let dir = app.dir.display();
+        if !out.status.success() && !stderr.contains("error: could not compile") {
+            if stderr.contains("--locked was passed") {
+                return Err(format!(
+                    "charpente verdict: Cargo.lock does not match the manifests in {dir} (`{command}` would have to rewrite it). Fix: run `cargo generate-lockfile` (or `cargo update -w`) and commit the result."
+                ));
+            }
+            if stderr.contains("no such command: `clippy`") {
+                return Err(format!(
+                    "charpente verdict: clippy is not installed for the toolchain {dir} selects, so the fence cannot be checked. Fix: `rustup component add clippy`."
+                ));
+            }
+            return Err(format!(
+                "charpente verdict: `{command}` failed in {dir} before clippy judged any code: {}. Fix: repair what cargo names (the manifest, a cargo config, or the toolchain) and rerun.",
+                stderr.trim()
+            ));
+        }
+        passed &= out.status.success();
+        read_run(
+            &String::from_utf8_lossy(&out.stdout),
+            app,
+            &mut uses,
+            &mut errors,
+            &mut artifacts,
+        );
+        commands.push(command);
+    }
+    // Not sources: the deny-list clippy read, and the workspace manifest clippy
+    // tracks for its own metadata lints (it lists `Cargo.toml` from rustc's
+    // working directory, the workspace root).
+    let not_sources = [
+        real(&conf.join("clippy.toml")),
+        real(&app.root.join("Cargo.toml")),
+    ];
+    let mut compiled = BTreeSet::new();
+    for artifact in artifacts {
+        let dep_info = dep_info_of(&artifact)?;
+        #[allow(clippy::disallowed_methods)] // edge tooling reads what rustc compiled
+        let text = std::fs::read_to_string(&dep_info).map_err(|e| {
+            format!(
+                "charpente verdict: cannot read {}: {e}. Fix: rerun; nothing else should write the target directory meanwhile.",
+                dep_info.display()
+            )
+        })?;
+        for source in dep_info_sources(&text) {
+            let source = real(&app.root.join(source));
+            if !not_sources.contains(&source) {
+                compiled.insert(source);
+            }
+        }
+    }
+    sort_holes(&mut uses);
+    Ok(Forced {
+        clippy: Clippy {
+            passed,
+            command: commands.join(" && "),
+            errors: errors.into_iter().take(20).collect(),
+        },
+        uses,
+        compiled,
+    })
+}
+
+/// Holes in a manifest's check-cfg lists (`<table>.rust.unexpected_cfgs.check-cfg`)
+/// that name clippy: they make `cfg(clippy)` expected, which silences the
+/// forced run's report of code only a build without clippy compiles.
+fn check_cfg_holes(app: &App, manifest: &Path, table: &str) -> Result<Vec<Hole>, String> {
+    #[allow(clippy::disallowed_methods)] // edge tooling reads the manifest it judges
+    let Ok(text) = std::fs::read_to_string(manifest) else {
+        return Ok(Vec::new());
+    };
+    let file = rel(app, manifest);
+    let doc: toml::Table = text.parse().map_err(|e| {
+        format!("charpente verdict: {file} is not valid TOML: {e}. Fix: repair it (cargo would refuse it too).")
     })?;
-    let mut holes = Vec::new();
-    scan(tokens, file, false, &mut holes);
-    Ok(holes)
+    let mut lints = Some(&doc);
+    for key in table.split('.') {
+        lints = lints.and_then(|t| t.get(key)?.as_table());
+    }
+    let names_clippy = lints
+        .and_then(|l| {
+            l.get("rust")?
+                .get("unexpected_cfgs")?
+                .get("check-cfg")?
+                .as_array()
+        })
+        .is_some_and(|c| {
+            c.iter()
+                .any(|c| c.as_str().is_some_and(|c| c.contains("clippy")))
+        });
+    Ok(if names_clippy {
+        vec![fence_hole(
+            &file,
+            0,
+            format!("{table}.rust.unexpected_cfgs.check-cfg"),
+        )]
+    } else {
+        Vec::new()
+    })
 }
 
 /// The path a hole names for a config file: workspace-root-relative when it
@@ -200,7 +416,7 @@ fn config_name(app: &App, path: &Path) -> String {
 
 /// rustflags as cargo reads them: an array of flags, or one string it splits
 /// at whitespace.
-fn lowers_a_level(flags: &toml::Value) -> bool {
+fn hides_from_clippy(flags: &toml::Value) -> bool {
     let flags: Vec<&str> = match flags {
         toml::Value::String(s) => s.split_whitespace().collect(),
         v => v
@@ -268,13 +484,13 @@ fn config_holes(
                 names.push(format!("build.{k}"));
             }
         }
-        if build.get("rustflags").is_some_and(lowers_a_level) {
+        if build.get("rustflags").is_some_and(hides_from_clippy) {
             names.push("build.rustflags".into());
         }
     }
     if let Some(targets) = table("target") {
         for (t, body) in targets {
-            if body.get("rustflags").is_some_and(lowers_a_level) {
+            if body.get("rustflags").is_some_and(hides_from_clippy) {
                 names.push(format!("target.{}.rustflags", key(t)));
             }
             // A runner wraps the test binaries, so it could fake a sim pass.
@@ -328,251 +544,157 @@ pub fn cargo_config_holes(app: &App) -> Result<Vec<Hole>, String> {
     Ok(holes)
 }
 
-/// clippy over the judged packages with charpente's deny-list and the lint
-/// levels forced from outside, so neither the app's clippy.toml nor its
-/// `[lints]` tables can weaken it. `Err` means clippy could not run; red lints
-/// are `passed: false`.
-pub fn forced_clippy(app: &App, scratch: &Path) -> Result<Clippy, String> {
-    let conf = scratch.join("clippy");
-    #[allow(clippy::disallowed_methods)] // edge tooling writes the deny-list it forces
-    std::fs::create_dir_all(&conf)
-        .and_then(|()| std::fs::write(conf.join("clippy.toml"), DENY_LIST))
-        .map_err(|e| {
-            format!(
-                "charpente verdict: cannot write charpente's deny-list to {}: {e}. Fix: make that directory writable.",
-                conf.display()
-            )
-        })?;
-    // `--color never`: CARGO_TERM_COLOR=always would put escapes before every
-    // `error`. `--keep-going`: every target is judged however the jobs race.
-    let mut args = vec![
-        "clippy",
-        "--color",
-        "never",
-        "--keep-going",
-        "--all-targets",
-        "--locked",
-        "--no-deps",
-    ];
-    for p in &app.packages {
-        args.extend(["-p", &p.name]);
-    }
-    args.extend([
-        "--",
-        "-D",
-        "warnings",
-        "-D",
-        "clippy::disallowed_methods",
-        "-D",
-        "clippy::disallowed_types",
-    ]);
-    let command = format!(
-        "CLIPPY_CONF_DIR={} cargo {}",
-        conf.display(),
-        args.join(" ")
-    );
-    #[allow(clippy::disallowed_methods)] // edge tooling: clippy is a process spawn
-    let out = Command::new("cargo")
-        .args(&args)
-        .current_dir(&app.dir)
-        .env("CLIPPY_CONF_DIR", &conf)
-        .output()
-        .map_err(|e| {
-            format!(
-                "charpente verdict: cannot run `{command}`: {e}. Fix: install the Rust toolchain."
-            )
-        })?;
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let errors: BTreeSet<&str> = stderr
-        .lines()
-        .filter(|l| l.starts_with("error") && !l.starts_with("error: could not compile"))
-        .collect();
-    let errors: Vec<String> = errors.into_iter().take(20).map(str::to_string).collect();
-    if out.status.success() || stderr.contains("error: could not compile") {
-        return Ok(Clippy {
-            passed: out.status.success(),
-            command,
-            errors,
-        });
-    }
-    let dir = app.dir.display();
-    if stderr.contains("--locked was passed") {
-        return Err(format!(
-            "charpente verdict: Cargo.lock does not match the manifests in {dir} (`{command}` would have to rewrite it). Fix: run `cargo generate-lockfile` (or `cargo update -w`) and commit the result."
-        ));
-    }
-    if stderr.contains("no such command: `clippy`") {
-        return Err(format!(
-            "charpente verdict: clippy is not installed for the toolchain {dir} selects, so the fence cannot be checked. Fix: `rustup component add clippy`."
-        ));
-    }
-    Err(format!(
-        "charpente verdict: `{command}` failed in {dir} before clippy judged any code: {}. Fix: repair what cargo names (the manifest, a cargo config, or the toolchain) and rerun.",
-        stderr.trim()
-    ))
-}
-
-/// The fence stage: the holes in every `.rs` file the judged packages ship,
-/// their build scripts, and the cargo configs the run reads, then the forced
-/// clippy run, whose deny-list lands in `<scratch>/clippy`.
+/// The fence stage: the forced clippy runs' uses and `cfg(clippy)` predicates,
+/// every file they compiled that no judged package ships, each build script,
+/// each manifest check-cfg naming clippy, and the cargo configs the run reads;
+/// sorted by file, line and name. The forced deny-list lands in `<scratch>/clippy`.
 pub fn check(app: &App, scratch: &Path) -> Result<(Vec<Hole>, Clippy), String> {
     let mut holes = Vec::new();
+    let mut packaged = BTreeSet::new();
     for pkg in &app.packages {
-        let under = pkg
-            .dir
-            .strip_prefix(&app.root)
-            .expect("a workspace member lies under its workspace root");
         for f in package_files(pkg)? {
-            if f.extension().is_some_and(|e| e == "rs") {
-                let path = pkg.dir.join(&f);
-                #[allow(clippy::disallowed_methods)] // edge tooling reads the source it judges
-                let source = std::fs::read_to_string(&path).map_err(|e| {
-                    format!(
-                        "charpente verdict: cannot read {} to check its attributes: {e}. Fix: make it readable UTF-8.",
-                        path.display()
-                    )
-                })?;
-                holes.extend(source_allows(
-                    &under.join(&f).display().to_string(),
-                    &source,
-                )?);
-            }
+            packaged.insert(real(&pkg.dir.join(f)));
         }
         // A build script's `cargo::rustc-env=CLIPPY_CONF_DIR=…` reaches the
         // compiler for this package, and it can spell that line any way it likes.
         for script in &pkg.build_scripts {
-            let file = script.strip_prefix(&app.root).unwrap_or(script);
-            holes.push(fence_hole(
-                &file.display().to_string(),
-                0,
-                "build script".into(),
-            ));
+            holes.push(fence_hole(&rel(app, script), 0, "build script".into()));
         }
+        holes.extend(check_cfg_holes(app, &pkg.dir.join("Cargo.toml"), "lints")?);
     }
+    holes.extend(check_cfg_holes(
+        app,
+        &app.root.join("Cargo.toml"),
+        "workspace.lints",
+    )?);
     holes.extend(cargo_config_holes(app)?);
-    let clippy = forced_clippy(app, scratch)?;
-    Ok((holes, clippy))
+    let forced = forced_clippy(app, scratch)?;
+    holes.extend(forced.uses);
+    for f in forced.compiled.difference(&packaged) {
+        holes.push(fence_hole(&rel(app, f), 0, UNPACKAGED.into()));
+    }
+    sort_holes(&mut holes);
+    Ok((holes, forced.clippy))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::verdict::app::{App, Package, resolve};
-    use crate::verdict::holes::HoleKind;
     use crate::verdict::identity::tests::scratch_package;
 
-    #[test]
-    fn each_attribute_spelling_is_found() {
-        let source = "#![expect(clippy::disallowed_types)]
-#[allow(clippy::disallowed_methods)]
-fn a() {}
-#[cfg_attr(all(), allow(clippy :: style))]
-fn b() {}
-macro_rules! m {
-    () => {
-        #[allow(warnings)]
-        fn c() {}
-    };
-}
-// allow(clippy::all)
-const S: &str = \"allow(clippy::all)\";
-";
-        let holes = source_allows("src/lib.rs", source).unwrap();
-        let found: Vec<(u32, &str)> = holes.iter().map(|h| (h.line, h.name.as_str())).collect();
-        assert_eq!(
-            found,
-            [
-                (1, "expect(clippy::disallowed_types)"),
-                (2, "allow(clippy::disallowed_methods)"),
-                (4, "allow(clippy::style)"),
-                (8, "allow(warnings)"),
-            ]
-        );
-        for h in &holes {
-            assert_eq!(h.kind, HoleKind::Fence);
-            assert_eq!(h.file, "src/lib.rs");
-            assert_eq!(h.argued, None);
+    const CONFIG: &str = ".cargo/config.toml";
+
+    fn app_at(root: &str) -> App {
+        App {
+            root: PathBuf::from(root),
+            dir: PathBuf::from(root),
+            packages: vec![Package {
+                name: "app".into(),
+                dir: PathBuf::from(root),
+                has_sim_harness: false,
+                bins: Vec::new(),
+                build_scripts: Vec::new(),
+            }],
+            check_packages: Vec::new(),
         }
-        // Lines count from each file's own start, however many came before it.
-        let next = source_allows("src/b.rs", "#[allow(warnings)]\nfn f() {}\n").unwrap();
-        assert_eq!((next[0].line, next[0].file.as_str()), (1, "src/b.rs"));
     }
 
     #[test]
-    fn a_source_that_does_not_lex_is_refused_with_the_file_and_the_fix() {
-        let err = source_allows("src/broken.rs", "fn f() {\n    let s = \"open;\n").unwrap_err();
-        for want in ["src/broken.rs", "does not lex as Rust", "Fix:"] {
+    fn a_use_a_clippy_cfg_and_an_error_are_read_at_the_site_that_makes_them() {
+        let use_in_a_foreign_macro = r##"{"reason":"compiler-message","message":{"message":"use of a disallowed method `std::time::SystemTime::now`","code":{"code":"clippy::disallowed_methods"},"level":"warning","spans":[{"file_name":"/registry/dep/src/lib.rs","line_start":40,"is_primary":true,"expansion":{"span":{"file_name":"src/lib.rs","line_start":7,"is_primary":false,"expansion":null}}}]}}"##;
+        let type_use = r##"{"reason":"compiler-message","message":{"message":"use of a disallowed type `std::time::SystemTime`","code":{"code":"clippy::disallowed_types"},"level":"error","spans":[{"file_name":"/w/src/a.rs","line_start":3,"is_primary":true,"expansion":null}]}}"##;
+        let clippy_cfg = r##"{"reason":"compiler-message","message":{"message":"unexpected `cfg` condition value: (none)","code":{"code":"unexpected_cfgs"},"level":"warning","spans":[{"file_name":"src/lib.rs","line_start":1,"is_primary":true,"text":[{"text":"#[cfg(not(clippy))]","highlight_start":11,"highlight_end":17}],"expansion":null}]}}"##;
+        let other_cfg = r##"{"reason":"compiler-message","message":{"message":"unexpected `cfg` condition value: `x`","code":{"code":"unexpected_cfgs"},"level":"warning","spans":[{"file_name":"src/lib.rs","line_start":2,"is_primary":true,"text":[{"text":"#[cfg(feature = \"x\")]","highlight_start":7,"highlight_end":20}],"expansion":null}]}}"##;
+        let error = r##"{"reason":"compiler-message","message":{"message":"mismatched types","code":{"code":"E0308"},"level":"error","spans":[{"file_name":"src/lib.rs","line_start":9,"is_primary":true,"expansion":null}]}}"##;
+        let aborting = r##"{"reason":"compiler-message","message":{"message":"aborting due to 1 previous error","code":null,"level":"error","spans":[]}}"##;
+        let artifact = r##"{"reason":"compiler-artifact","manifest_path":"/w/Cargo.toml","target":{"kind":["lib"]},"filenames":["/t/debug/deps/libapp-1.rmeta"]}"##;
+        let build_script = r##"{"reason":"compiler-artifact","manifest_path":"/w/Cargo.toml","target":{"kind":["custom-build"]},"filenames":["/t/debug/build/app-2/build_script_build-2"]}"##;
+        let dependency = r##"{"reason":"compiler-artifact","manifest_path":"/registry/dep/Cargo.toml","target":{"kind":["lib"]},"filenames":["/t/debug/deps/libdep-3.rmeta"]}"##;
+        let stdout = [
+            use_in_a_foreign_macro,
+            type_use,
+            clippy_cfg,
+            other_cfg,
+            error,
+            aborting,
+            artifact,
+            build_script,
+            dependency,
+            "not cargo's JSON",
+        ]
+        .join("\n");
+        let (mut uses, mut errors, mut artifacts) = (Vec::new(), BTreeSet::new(), Vec::new());
+        read_run(
+            &stdout,
+            &app_at("/w"),
+            &mut uses,
+            &mut errors,
+            &mut artifacts,
+        );
+        let found: Vec<(&str, u32, &str)> = uses
+            .iter()
+            .map(|h| (h.file.as_str(), h.line, h.name.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("src/lib.rs", 7, "std::time::SystemTime::now"),
+                ("src/a.rs", 3, "std::time::SystemTime"),
+                ("src/lib.rs", 1, "cfg(clippy)"),
+            ]
+        );
+        assert!(
+            uses.iter()
+                .all(|h| h.kind == HoleKind::Fence && h.argued.is_none())
+        );
+        assert_eq!(
+            errors.into_iter().collect::<Vec<_>>(),
+            ["src/lib.rs:9: mismatched types"]
+        );
+        assert_eq!(artifacts, [PathBuf::from("/t/debug/deps/libapp-1.rmeta")]);
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // test scaffolding writes a scratch artifact
+    fn dep_info_is_found_beside_its_artifact_or_refused_with_the_fix() {
+        let dir =
+            std::env::temp_dir().join(format!("charpente-verdict-depinfo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("libapp-1.rmeta"), "").unwrap();
+        std::fs::write(dir.join("app-1.d"), "").unwrap();
+        assert_eq!(
+            dep_info_of(&dir.join("libapp-1.rmeta")).unwrap(),
+            dir.join("app-1.d")
+        );
+        let err = dep_info_of(&dir.join("libgone-2.rmeta")).unwrap_err();
+        for want in [
+            "libgone-2.rmeta",
+            "no dep-info lies beside it",
+            "Fix: `cargo clean`",
+        ] {
             assert!(err.contains(want), "{err}");
         }
     }
 
-    const CONFIG: &str = ".cargo/config.toml";
-
     #[test]
-    fn raw_identifiers_and_a_clippy_cfg_are_found_and_lookalikes_are_not() {
-        let source = "#[r#allow(clippy::disallowed_methods)]
-fn a() {}
-#[allow(clippy::r#all)]
-fn b() {}
-#[cfg(not(clippy))]
-fn c() {}
-#[cfg_attr(any(test, clippy), derive(Debug))]
-struct D;
-#[allow(clippy::allow_attributes, dead_code, reason = \"a, warnings\")]
-#[deny(clippy::all)]
-#[cfg(feature = \"clippy\")]
-#[cfg_attr(all(), clippy::msrv = \"1.0\")]
-fn e() { let _ = Some(1).expect(\"warnings\"); }
-";
-        let holes = source_allows("src/lib.rs", source).unwrap();
-        let found: Vec<(u32, &str)> = holes.iter().map(|h| (h.line, h.name.as_str())).collect();
-        assert_eq!(
-            found,
-            [
-                (1, "allow(clippy::disallowed_methods)"),
-                (3, "allow(clippy::all)"),
-                (5, "cfg(clippy)"),
-                (7, "cfg_attr(clippy)"),
-            ]
-        );
-    }
+    fn dep_info_names_every_source_rustc_read() {
+        let text = "/t/deps/app-1.d: src/lib.rs src/my\\ file.rs src/x.inc Cargo.toml
 
-    #[test]
-    fn an_attribute_a_macro_assembles_from_its_arguments_is_found() {
-        let source = "macro_rules! level {
-    ($level:ident) => {
-        #[$level(clippy::disallowed_methods)]
-        fn a() {}
-    };
-}
-macro_rules! lint {
-    ($lint:path) => {
-        #[cfg_attr(all(), allow($lint))]
-        fn b() {}
-    };
-}
-macro_rules! hidden {
-    ($c:meta) => {
-        #[cfg($c)]
-        fn d() {}
-    };
-}
-macro_rules! forward {
-    ($(#[$m:meta])* $f:ident, $e:expr, $x:expr) => {
-        $(#[$m])*
-        fn $f() { $f($x); $e.expect($x); }
-    };
-}
+/t/deps/libapp-1.rmeta: src/lib.rs src/my\\ file.rs src/x.inc Cargo.toml
+
+src/lib.rs:
+src/my\\ file.rs:
+src/x.inc:
+Cargo.toml:
+
+# env-dep:CLIPPY_ARGS=--no-deps
+# env-dep:CLIPPY_CONF_DIR
 ";
-        let holes = source_allows("src/lib.rs", source).unwrap();
-        let found: Vec<(u32, &str)> = holes.iter().map(|h| (h.line, h.name.as_str())).collect();
         assert_eq!(
-            found,
-            [
-                (3, "$level(clippy::disallowed_methods)"),
-                (9, "allow($lint)"),
-                (15, "cfg($c)"),
-            ]
+            dep_info_sources(text),
+            ["src/lib.rs", "src/my file.rs", "src/x.inc", "Cargo.toml"]
         );
     }
 
@@ -627,12 +749,12 @@ CLIPPY_CONF_DIR = { value = \"x\", force = true }
 runner = \"r\"
 ",
         );
+        // `-A` is no hole: the forced run's `--force-warn` outranks it.
         assert_eq!(
             own_holes(&app, CONFIG),
             [
                 "[env] CLIPPY_CONF_DIR",
                 "build.rustc-wrapper",
-                "build.rustflags",
                 "target.'cfg(all())'.runner",
             ]
         );
@@ -657,6 +779,9 @@ clippy = \"check\"
 
 [target.aarch64-apple-darwin]
 rustflags = [\"-Zcrate-attr=allow(clippy::all)\"]
+
+[target.'cfg(unix)']
+rustflags = [\"--check-cfg\", \"cfg(clippy)\"]
 ",
         );
         // An include cycle ends: config.toml is not read twice.
@@ -672,6 +797,7 @@ rustflags = [\"-Zcrate-attr=allow(clippy::all)\"]
                 "[env] RUSTC_BOOTSTRAP",
                 "alias.clippy",
                 "build.rustflags",
+                "target.'cfg(unix)'.rustflags",
                 "target.aarch64-apple-darwin.rustflags",
             ]
         );
@@ -683,7 +809,7 @@ rustflags = [\"-Zcrate-attr=allow(clippy::all)\"]
         let app = scratch_config(
             "benign",
             "[build]
-rustflags = [\"-D\", \"warnings\", \"--cfg\", \"tokio_unstable\", \"-C\", \"target-cpu=native\"]
+rustflags = [\"-D\", \"warnings\", \"-A\", \"dead_code\", \"-Wmissing_docs\", \"--force-warn\", \"unused\", \"--cfg\", \"tokio_unstable\", \"-C\", \"target-cpu=native\"]
 jobs = 4
 
 [env]
