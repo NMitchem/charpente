@@ -4,6 +4,7 @@ use crate::mutants::{Findings, Mutant, Outcomes, Scenario};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::Path;
+use syn::visit::Visit;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -40,7 +41,7 @@ pub struct FnSite {
 pub fn functions(source: &str) -> Result<Vec<FnSite>, String> {
     let file = syn::parse_file(source).map_err(|e| format!("cannot parse the source: {e}"))?;
     let mut sites = Vec::new();
-    items(&file.items, "", &mut sites);
+    items(&file.items, &mut sites);
     Ok(sites)
 }
 
@@ -53,68 +54,123 @@ fn is_test(attrs: &[syn::Attribute]) -> bool {
     })
 }
 
-fn site(prefix: &str, name: &syn::Ident, block: &syn::Block, out: &mut Vec<FnSite>) {
-    let end = block.brace_token.span.close().end();
-    out.push(FnSite {
-        name: format!("{prefix}{name}"),
-        line: name.span().start().line as u32,
-        end_line: end.line as u32,
-        // proc-macro2 counts columns from 0 and ends exclusive; cargo-mutants from 1.
-        end_column: end.column as u32 + 1,
-    });
+/// A type or path as cargo-mutants prints it: the token text with the spaces
+/// `to_string` puts around punctuation taken out again.
+fn spell(t: &impl quote::ToTokens) -> String {
+    let mut s = t.to_token_stream().to_string();
+    for (from, to) in [
+        (" :: ", "::"),
+        (" ::", "::"),
+        (":: ", "::"),
+        (" < ", "<"),
+        (" <", "<"),
+        ("< ", "<"),
+        (" >", ">"),
+        (" ,", ","),
+        ("& ", "&"),
+        ("( ", "("),
+        (" )", ")"),
+        ("[ ", "["),
+        (" ]", "]"),
+        (" ;", ";"),
+    ] {
+        s = s.replace(from, to);
+    }
+    s
 }
 
-fn items(list: &[syn::Item], prefix: &str, out: &mut Vec<FnSite>) {
-    for item in list {
-        match item {
-            syn::Item::Fn(f) if !is_test(&f.attrs) => site(prefix, &f.sig.ident, &f.block, out),
-            syn::Item::Mod(m) if !is_test(&m.attrs) => {
-                if let Some((_, inner)) = &m.content {
-                    items(inner, &format!("{prefix}{}::", m.ident), out);
-                }
-            }
-            syn::Item::Impl(i) if !is_test(&i.attrs) => {
-                let ty = match &*i.self_ty {
-                    syn::Type::Path(p) => p
-                        .path
-                        .segments
-                        .iter()
-                        .map(|s| s.ident.to_string())
-                        .collect::<Vec<_>>()
-                        .join("::"),
-                    _ => "_".to_string(),
-                };
-                let head = match &i.trait_ {
-                    Some((_, t, _)) => {
-                        let t = t.segments.iter().map(|s| s.ident.to_string());
-                        format!(
-                            "{prefix}<impl {} for {ty}>::",
-                            t.collect::<Vec<_>>().join("::")
-                        )
-                    }
-                    None => format!("{prefix}{ty}::"),
-                };
-                for it in &i.items {
-                    if let syn::ImplItem::Fn(f) = it
-                        && !is_test(&f.attrs)
-                    {
-                        site(&head, &f.sig.ident, &f.block, out);
-                    }
-                }
-            }
-            syn::Item::Trait(t) if !is_test(&t.attrs) => {
-                for it in &t.items {
-                    if let syn::TraitItem::Fn(f) = it
-                        && let Some(block) = &f.default
-                        && !is_test(&f.attrs)
-                    {
-                        site(&format!("{prefix}{}::", t.ident), &f.sig.ident, block, out);
-                    }
-                }
-            }
-            _ => {}
+/// Walks every item position cargo-mutants does: modules, impls, trait default
+/// methods, and everything inside a fn body or a const/static initialiser.
+struct Walk {
+    prefix: Vec<String>,
+    out: Vec<FnSite>,
+}
+
+impl Walk {
+    fn site(&mut self, name: &syn::Ident, block: &syn::Block) {
+        let end = block.brace_token.span.close().end();
+        self.out.push(FnSite {
+            name: format!("{}{name}", self.prefix.concat()),
+            line: name.span().start().line as u32,
+            end_line: end.line as u32,
+            // proc-macro2 counts columns from 0 and ends exclusive; cargo-mutants from 1.
+            end_column: end.column as u32 + 1,
+        });
+        self.prefix.push(format!("{name}::"));
+        self.visit_block(block);
+        self.prefix.pop();
+    }
+
+    fn within(&mut self, segment: String, f: impl FnOnce(&mut Self)) {
+        self.prefix.push(segment);
+        f(self);
+        self.prefix.pop();
+    }
+}
+
+impl<'ast> syn::visit::Visit<'ast> for Walk {
+    fn visit_item_fn(&mut self, f: &'ast syn::ItemFn) {
+        if !is_test(&f.attrs) {
+            self.site(&f.sig.ident, &f.block);
         }
     }
+
+    fn visit_item_mod(&mut self, m: &'ast syn::ItemMod) {
+        if let (false, Some((_, inner))) = (is_test(&m.attrs), &m.content) {
+            self.within(format!("{}::", m.ident), |w| {
+                for item in inner {
+                    w.visit_item(item);
+                }
+            });
+        }
+    }
+
+    fn visit_item_impl(&mut self, i: &'ast syn::ItemImpl) {
+        if is_test(&i.attrs) {
+            return;
+        }
+        let ty = spell(&i.self_ty);
+        let head = match &i.trait_ {
+            Some((_, t, _)) => format!("<impl {} for {ty}>::", spell(t)),
+            None => format!("{ty}::"),
+        };
+        self.within(head, |w| {
+            for it in &i.items {
+                match it {
+                    syn::ImplItem::Fn(f) if !is_test(&f.attrs) => w.site(&f.sig.ident, &f.block),
+                    syn::ImplItem::Const(c) => w.visit_expr(&c.expr),
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    fn visit_item_trait(&mut self, t: &'ast syn::ItemTrait) {
+        if is_test(&t.attrs) {
+            return;
+        }
+        self.within(format!("{}::", t.ident), |w| {
+            for it in &t.items {
+                if let syn::TraitItem::Fn(f) = it
+                    && let Some(block) = &f.default
+                    && !is_test(&f.attrs)
+                {
+                    w.site(&f.sig.ident, block);
+                }
+            }
+        });
+    }
+}
+
+fn items(list: &[syn::Item], out: &mut Vec<FnSite>) {
+    let mut walk = Walk {
+        prefix: Vec::new(),
+        out: Vec::new(),
+    };
+    for item in list {
+        walk.visit_item(item);
+    }
+    out.append(&mut walk.out);
 }
 
 /// The sites no mutant reached: none of `file`'s mutants, unviable ones included,
@@ -490,6 +546,77 @@ why = "edge file"
     }
 
     #[test]
+    fn each_table_argues_only_its_own_kinds() {
+        let mut holes = vec![
+            hole(HoleKind::Untested, "src/a.rs", "h"),
+            hole(HoleKind::Unmutated, "src/a.rs", "h2"),
+            hole(HoleKind::Survivor, "src/a.rs", "src/a.rs: h"),
+            hole(HoleKind::Fence, "src/a.rs", "h"),
+            hole(HoleKind::Fence, "src/b.rs", "std::time::SystemTime::now"),
+            hole(HoleKind::Fence, "src/b.rs", "std::env::var"),
+            hole(HoleKind::Fence, "src/c.rs", "std::time::SystemTime::now"),
+            hole(HoleKind::Survivor, "src/b.rs", "k1"),
+            hole(HoleKind::TimedOut, "src/b.rs", "k2"),
+            hole(HoleKind::Fence, "src/d.rs", "k1"),
+            hole(HoleKind::Untested, "src/d.rs", "k1"),
+            hole(HoleKind::Untested, "src/b.rs", "q"),
+            hole(HoleKind::Survivor, "src/b.rs", "unlisted"),
+        ];
+        let args = parse_arguments(
+            r#"
+[[untested]]
+function = "src/a.rs: h"
+why = "u"
+[[untested]]
+function = "src/a.rs: h2"
+why = "u2"
+[[fence]]
+at = "src/b.rs"
+why = "f"
+[[survivor]]
+mutant = "k1"
+why = "s1"
+[[survivor]]
+mutant = "k2"
+why = "s2"
+"#,
+        )
+        .unwrap();
+        assert!(argue(&mut holes, &args).is_empty());
+        let argued: Vec<Option<&str>> = holes.iter().map(|h| h.argued.as_deref()).collect();
+        assert_eq!(
+            argued,
+            [
+                Some("u"),
+                Some("u2"),
+                None,
+                None,
+                Some("f"),
+                Some("f"),
+                None,
+                Some("s1"),
+                Some("s2"),
+                None,
+                None,
+                None,
+                None
+            ]
+        );
+    }
+
+    #[test]
+    fn a_file_entry_that_matches_nothing_is_a_reason() {
+        let mut holes = vec![hole(HoleKind::Fence, "src/b.rs", "x")];
+        let args = parse_arguments("[[file]]\npath = \"src/z.rs\"\nwhy = \"w\"\n").unwrap();
+        assert_eq!(
+            argue(&mut holes, &args),
+            [
+                "verdict.toml: [[file]] \"src/z.rs\" argues a hole this run did not find: delete the entry"
+            ]
+        );
+    }
+
+    #[test]
     fn an_entry_that_matches_nothing_is_a_reason_by_name() {
         let mut holes = vec![hole(HoleKind::Fence, "src/b.rs", "x")];
         let args = parse_arguments("[[survivor]]\nmutant = \"m\"\nwhy = \"w\"\n").unwrap();
@@ -545,7 +672,189 @@ why = "edge file"
         );
     }
 
+    /// Every shape the walk must reach, each with a body cargo-mutants mutates.
+    const FIXTURE: &str = r#"use std::fmt::{Display, Formatter};
+
+pub struct Charge(pub u32);
+pub struct W<X>(pub X);
+pub struct MyError;
+pub trait T {
+    fn d(&self) -> u32 {
+        1
+    }
+    fn on_dyn(&self) -> u32 {
+        2
+    }
+}
+
+pub fn free() -> u32 {
+    fn inner() -> u32 {
+        3
+    }
+    struct L;
+    impl L {
+        fn v(&self) -> u32 {
+            4
+        }
+    }
+    inner() + L.v()
+}
+
+pub async fn a() -> u32 {
+    5
+}
+
+const _: () = {
+    impl Charge {
+        pub fn k(&self) -> u32 {
+            6
+        }
+    }
+};
+
+pub static S: u32 = {
+    fn in_static() -> u32 {
+        7
+    }
+    in_static()
+};
+
+impl Charge {
+    pub fn plan(&self) -> u32 {
+        8
+    }
+}
+
+impl<X> W<X> {
+    pub fn g(&self) -> u32 {
+        9
+    }
+}
+
+impl W<u8> {
+    pub fn same(&self) -> u32 {
+        10
+    }
+}
+
+impl W<u16> {
+    pub fn same(&self) -> u32 {
+        11
+    }
+}
+
+impl From<u8> for MyError {
+    fn from(_: u8) -> Self {
+        let _ = 12u32;
+        MyError
+    }
+}
+
+impl From<u16> for MyError {
+    fn from(_: u16) -> Self {
+        let _ = 13u32;
+        MyError
+    }
+}
+
+impl<X: Copy> From<X> for W<X> {
+    fn from(x: X) -> Self {
+        let _ = 14u32;
+        W(x)
+    }
+}
+
+impl T for [u8] {
+    fn d(&self) -> u32 {
+        15
+    }
+}
+
+impl T for (u8, u8) {
+    fn d(&self) -> u32 {
+        16
+    }
+}
+
+impl<'a> T for &'a Charge {
+    fn d(&self) -> u32 {
+        17
+    }
+}
+
+impl dyn T {
+    pub fn on_d(&self) -> u32 {
+        18
+    }
+}
+
+impl Display for Charge {
+    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+        write!(f, "{}", 19u32)
+    }
+}
+
+pub mod outer {
+    pub mod deeper {
+        pub fn x() -> u32 {
+            20
+        }
+    }
+    pub fn y() -> u32 {
+        fn z() -> u32 {
+            21
+        }
+        mod in_fn {
+            pub fn h() -> u32 {
+                22
+            }
+        }
+        z() + in_fn::h()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    fn t() -> u32 {
+        23
+    }
+}
+
+#[test]
+fn u() {}
+"#;
+
+    #[test]
+    fn two_distinct_generic_impls_in_one_file_have_distinct_names() {
+        let sites = functions(
+            "struct W<X>(X);\nimpl W<u8> {\n    fn new() {\n        1;\n    }\n}\nimpl W<u16> {\n    fn new() {\n        2;\n    }\n}\nimpl From<u8> for W<u8> {\n    fn from(_: u8) -> Self {\n        loop {}\n    }\n}\nimpl From<u16> for W<u8> {\n    fn from(_: u16) -> Self {\n        loop {}\n    }\n}\n",
+        )
+        .unwrap();
+        let names: Vec<&str> = sites.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "W<u8>::new",
+                "W<u16>::new",
+                "<impl From<u8> for W<u8>>::from",
+                "<impl From<u16> for W<u8>>::from"
+            ]
+        );
+    }
+
+    #[test]
+    fn functions_inside_bodies_and_initialisers_are_found() {
+        let sites = functions(
+            "const _: () = {\n    impl C {\n        fn k() {}\n    }\n};\nfn host() {\n    unsafe fn add() {}\n    impl L {\n        fn v() {}\n    }\n}\n",
+        )
+        .unwrap();
+        let names: Vec<&str> = sites.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["C::k", "host", "host::add", "host::L::v"]);
+    }
+
     /// Run by hand: `cargo test -p charpente-cli --bin charpente -- --ignored the_names_match`.
+    /// Two directions: every function cargo-mutants lists is among ours, and every
+    /// site of ours that cargo-mutants mutated carries its name and its span end.
     #[test]
     #[ignore = "needs cargo-mutants 27.1.0; run by hand"]
     #[allow(clippy::disallowed_methods)] // runs cargo-mutants on a scratch crate
@@ -557,50 +866,48 @@ why = "edge file"
             "[package]\nname = \"fx\"\nversion = \"0.0.0\"\nedition = \"2021\"\n[workspace]\n",
         )
         .unwrap();
-        let src = SOURCE
-            .replace(
-                "fn free() {\n    let _ = 1;\n}",
-                "fn free() -> u32 {\n    1\n}",
-            )
-            .replace("pub fn helper() {}", "pub fn helper() -> u32 { 1 }")
-            .replace("fn t() {}", "fn t() -> u32 { 1 }");
-        std::fs::write(dir.join("src/lib.rs"), &src).unwrap();
+        std::fs::write(dir.join("src/lib.rs"), FIXTURE).unwrap();
         let out = std::process::Command::new("cargo")
             .args(["mutants", "--list", "--json", "--no-config"])
             .current_dir(&dir)
             .output()
             .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
         assert!(
             out.status.success(),
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
         let listed: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
-        let sites = functions(&src).unwrap();
-        let ours: Vec<&str> = sites.iter().map(|s| s.name.as_str()).collect();
-        let ends: Vec<(u64, u64)> = sites
+        let sites = functions(FIXTURE).unwrap();
+        let theirs: BTreeSet<(String, u64, u64)> = listed
             .iter()
-            .map(|s| (s.end_line.into(), s.end_column.into()))
+            .map(|m| {
+                let f = &m["function"];
+                (
+                    f["function_name"].as_str().unwrap().to_string(),
+                    f["span"]["end"]["line"].as_u64().unwrap(),
+                    f["span"]["end"]["column"].as_u64().unwrap(),
+                )
+            })
             .collect();
-        let mut seen = 0;
-        for m in &listed {
-            let name = m["function"]["function_name"].as_str().unwrap();
-            assert!(
-                ours.contains(&name),
-                "cargo-mutants lists {name}, we list {ours:?}"
-            );
-            let end = &m["function"]["span"]["end"];
-            let end = (
-                end["line"].as_u64().unwrap(),
-                end["column"].as_u64().unwrap(),
-            );
-            assert!(
-                ends.contains(&end),
-                "cargo-mutants ends {name} at {end:?}, we list {ends:?}"
-            );
-            seen += 1;
-        }
-        assert!(seen > 0, "cargo-mutants listed nothing");
-        std::fs::remove_dir_all(&dir).unwrap();
+        let ours: BTreeSet<(String, u64, u64)> = sites
+            .iter()
+            .map(|s| (s.name.clone(), s.end_line.into(), s.end_column.into()))
+            .collect();
+        assert!(theirs.len() > 20, "cargo-mutants listed {theirs:?}");
+        let missing: Vec<_> = theirs.difference(&ours).collect();
+        assert!(
+            missing.is_empty(),
+            "cargo-mutants lists, we do not: {missing:?}"
+        );
+        // Our sites cargo-mutants did not mutate (the `u`-style empty bodies) are the
+        // only ones allowed to differ: each such site's span end is absent from theirs.
+        let their_ends: BTreeSet<(u64, u64)> = theirs.iter().map(|t| (t.1, t.2)).collect();
+        let extra: Vec<_> = ours
+            .difference(&theirs)
+            .filter(|o| their_ends.contains(&(o.1, o.2)))
+            .collect();
+        assert!(extra.is_empty(), "same span end, different name: {extra:?}");
     }
 }
