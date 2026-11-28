@@ -122,6 +122,14 @@ const NO_SHRINK_ENV: &str = "CHARPENTE_SIM_NO_SHRINK";
 /// `NO_SHRINK_ENV`'s reason and held equal by the same census.
 const MASTER_SEED_ENV: &str = "CHARPENTE_SIM_MASTER_SEED";
 
+/// Set on the full-count baseline's `cargo test` only (`full_count_baseline`),
+/// so an app's sim harness writes its batch's JSON report into that directory
+/// and the verdict reads the batch it judged against instead of running it
+/// again. Never set in the verb's own environment: a timing run or a mutant's
+/// batch inheriting it would overwrite that report. charpente-sim's
+/// `harness::REPORT_DIR_ENV`, spelled out for `NO_SHRINK_ENV`'s reason.
+const REPORT_DIR_ENV: &str = "CHARPENTE_SIM_REPORT_DIR";
+
 /// Set on pass 1 only, and removed everywhere else, so a value exported in the
 /// verb's own environment cannot make a full-count run a quick pass.
 /// charpente-sim's `harness::FIRST_RUNS_ENV`, held equal the same way.
@@ -164,26 +172,26 @@ CHARPENTE_SIM_MASTER_SEED, and pass 1's see CHARPENTE_SIM_FIRST_RUNS.";
 /// stream) because these are the numbers the report states, and a silently
 /// missing field must be an error rather than a zero.
 #[derive(serde::Deserialize)]
-struct Outcomes {
-    total_mutants: u64,
-    caught: u64,
-    missed: u64,
-    timeout: u64,
-    unviable: u64,
+pub(crate) struct Outcomes {
+    pub(crate) total_mutants: u64,
+    pub(crate) caught: u64,
+    pub(crate) missed: u64,
+    pub(crate) timeout: u64,
+    pub(crate) unviable: u64,
     #[serde(default)]
-    outcomes: Vec<Outcome>,
+    pub(crate) outcomes: Vec<Outcome>,
     /// When the run that wrote this record started; it tells a pass's own
     /// record from one an earlier pass or run left.
     #[serde(default)]
-    start_time: Option<String>,
+    pub(crate) start_time: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
-struct Outcome {
-    scenario: Scenario,
-    summary: String,
+pub(crate) struct Outcome {
+    pub(crate) scenario: Scenario,
+    pub(crate) summary: String,
     /// Relative to `mutants.out`; the baseline's is its build/test log.
-    log_path: Option<String>,
+    pub(crate) log_path: Option<String>,
     /// The pass this verdict came from; set by the verb, not read.
     #[serde(skip)]
     pass: Pass,
@@ -200,7 +208,7 @@ enum Pass {
 
 /// cargo-mutants' `scenario`: the unmutated baseline, or one mutant.
 #[derive(serde::Deserialize)]
-enum Scenario {
+pub(crate) enum Scenario {
     Baseline,
     Mutant(Mutant),
 }
@@ -209,15 +217,15 @@ enum Scenario {
 /// `--iterate` matches on), and the function it sits in, absent for a mutant
 /// outside any function.
 #[derive(serde::Deserialize)]
-struct Mutant {
-    file: String,
-    name: String,
-    function: Option<Function>,
+pub(crate) struct Mutant {
+    pub(crate) file: String,
+    pub(crate) name: String,
+    pub(crate) function: Option<Function>,
 }
 
 #[derive(serde::Deserialize)]
-struct Function {
-    function_name: String,
+pub(crate) struct Function {
+    pub(crate) function_name: String,
 }
 
 /// `Some(refusal)` when the effective `--jobs` (flag or `CARGO_MUTANTS_JOBS`,
@@ -551,7 +559,7 @@ fn has_sim_harness(manifest: &str) -> bool {
 /// freshness costs no reproducibility.
 // Reading the wall clock is edge tooling, outside the deterministic core (DESIGN.md §1).
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-fn fresh_master_seed() -> u64 {
+pub(crate) fn fresh_master_seed() -> u64 {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos()) as u64;
@@ -616,7 +624,60 @@ pub fn run(args: &[String]) -> i32 {
         Ok(opts) => opts,
         Err(code) => return code,
     };
+    let done = match execute(&opts, args) {
+        Ok(done) => done,
+        Err(code) => return code,
+    };
+    let run = Run {
+        args,
+        master_seed: done.master_seed,
+        first_runs: done.first_runs,
+        full_count: done.full_count,
+        property: opts.property.as_deref(),
+        where_: done.where_,
+    };
+    report(
+        done.first,
+        done.second,
+        &run,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    )
+}
 
+/// What `execute` leaves for a report: each pass's record, read and checked
+/// as `read_pass` checks one, with `second` only when pass 2 ran, and the run
+/// around them. `first_runs` is `Some` for a run of two passes. The timeouts
+/// are the `--timeout` each kind of pass was given, `None` where cargo-mutants
+/// set its own: `timeout_quick` is pass 1's, and `timeout_full` a full-count
+/// pass's, a one-pass run's or pass 2's, set even when pass 1 left pass 2
+/// nothing to judge.
+pub(crate) struct Executed {
+    pub(crate) first: Outcomes,
+    pub(crate) second: Option<Outcomes>,
+    pub(crate) master_seed: u64,
+    pub(crate) first_runs: Option<u64>,
+    // used by the verdict verb (plan 2026-11-28-verdict, Task 6)
+    #[allow(dead_code)]
+    pub(crate) timeout_quick: Option<String>,
+    // used by the verdict verb (plan 2026-11-28-verdict, Task 6)
+    #[allow(dead_code)]
+    pub(crate) timeout_full: Option<String>,
+    /// `Run::full_count`, which only `cargo metadata` can say.
+    full_count: Vec<String>,
+    /// `Run::where_`.
+    where_: String,
+}
+
+/// Everything `charpente test --mutants` does before its report: the
+/// refusals, the install probe, the timing runs and the passes, each with its
+/// progress line, up to the passes' records. `Err` is the exit code of a run
+/// that stopped, its error already printed. `opts.baseline_secs` is the wall
+/// time of a full-count `cargo test` over `opts.test_packages` that the caller
+/// already ran green (`full_count_baseline`): the verb's own full-count timing
+/// run is then not run, and the full-count timeout is derived from that time,
+/// unless `--timeout` was given, which still wins.
+pub(crate) fn execute(opts: &Opts, args: &[String]) -> Result<Executed, i32> {
     // cargo-mutants' own precedence (clap): an explicit --jobs flag overrides
     // CARGO_MUTANTS_JOBS.
     let env_jobs = std::env::var("CARGO_MUTANTS_JOBS").ok();
@@ -629,20 +690,20 @@ pub fn run(args: &[String]) -> i32 {
         shared_target_dir_refusal(jobs, std::env::var_os("CARGO_TARGET_DIR").as_deref())
     {
         eprintln!("{refusal}");
-        return 2;
+        return Err(2);
     }
 
     let meta = workspace_metadata(&opts.dir);
     if let Some(refusal) = meta.as_ref().and_then(unrewritten_path_refusal_in) {
         eprintln!("{refusal}");
-        return 2;
+        return Err(2);
     }
     if let Some(refusal) = meta
         .as_ref()
-        .and_then(|meta| outside_workspace_refusal(meta, &opts, args))
+        .and_then(|meta| outside_workspace_refusal(meta, opts, args))
     {
         eprintln!("{refusal}");
-        return 2;
+        return Err(2);
     }
 
     // The tool is checked for before anything that takes time: the timing run
@@ -667,7 +728,7 @@ pub fn run(args: &[String]) -> i32 {
             "error: cargo-mutants is not installed (`cargo mutants --version` {how}) — install \
              the pinned version with\n  cargo install cargo-mutants --version 27.1.0 --locked"
         );
-        return 2;
+        return Err(2);
     }
 
     // Absolute, because the verb and the tool resolve it from different
@@ -683,36 +744,10 @@ pub fn run(args: &[String]) -> i32 {
                     "error: could not resolve --dir {} to an absolute path: {e}",
                     opts.dir
                 );
-                return 2;
+                return Err(2);
             }
         };
-    let mut argv: Vec<String> = vec!["mutants".into(), "--output".into(), display(&out_dir)];
-    for file in &opts.files {
-        argv.push("--file".into());
-        argv.push(file.clone());
-    }
-    for re in &opts.res {
-        argv.push("--re".into());
-        argv.push(re.clone());
-    }
-    for pkg in &opts.test_packages {
-        argv.push("--test-package".into());
-        argv.push(pkg.clone());
-    }
-    // The app-side convention this CLI already assumes elsewhere (`sim.rs`'s
-    // `find_sim_executable`): the sim target is `tests/sim.rs` with
-    // `harness = false`, so its own `--filter` reaches it only after a bare
-    // `--`. Naming `--test sim` is not optional: without it the args also
-    // reach the crate's libtest targets, which have no `--filter` flag and
-    // exit 101, failing the BASELINE rather than filtering anything.
-    let property_args: Vec<&str> = match &opts.property {
-        Some(prop) => vec!["--test", "sim", "--", "--filter", prop],
-        None => Vec::new(),
-    };
-    for arg in &property_args {
-        argv.push("--cargo-test-arg".into());
-        argv.push((*arg).into());
-    }
+    let argv = mutants_argv(opts, &out_dir);
 
     // cargo-mutants needs `--output`'s parent to exist and dies with its own
     // error when it does not; under an exported CARGO_TARGET_DIR `./target`
@@ -724,7 +759,7 @@ pub fn run(args: &[String]) -> i32 {
             "error: could not create the output directory {}: {e}",
             display(&out_dir)
         );
-        return 2;
+        return Err(2);
     }
 
     let master_seed = opts.master_seed.unwrap_or_else(fresh_master_seed);
@@ -740,40 +775,34 @@ pub fn run(args: &[String]) -> i32 {
     let differs =
         opts.timeout.is_none() && baseline_differs(&opts.dir, &opts.files, &opts.test_packages);
     let outcomes = out_dir.join("mutants.out/outcomes.json");
-    let (mut stdout, mut stderr) = (std::io::stdout(), std::io::stderr());
-    let mut run = Run {
-        args,
-        master_seed,
-        first_runs: None,
-        full_count: opts
-            .test_packages
-            .iter()
-            .filter(|pkg| !sims.contains(pkg))
-            .cloned()
-            .collect(),
-        property: opts.property.as_deref(),
-        where_: display(&outcomes),
-    };
+    let mut stderr = std::io::stderr();
+    let full_count: Vec<String> = opts
+        .test_packages
+        .iter()
+        .filter(|pkg| !sims.contains(pkg))
+        .cloned()
+        .collect();
+    let where_ = display(&outcomes);
 
     if sims.is_empty() {
-        let timeout = match pass_timeout(&opts, differs, master_seed, None, "") {
-            Ok(timeout) => timeout,
-            Err(code) => return code,
-        };
+        let timeout = pass_timeout(opts, differs, master_seed, None, "")?;
         let before = record_start(&outcomes);
-        let code = match mutants_pass(&opts, &argv, &[], timeout.as_deref(), master_seed, None) {
-            Ok(code) => code,
-            Err(code) => return code,
-        };
-        let bound = PassTimeout::of(&opts, timeout.as_deref());
-        return match read_pass(&outcomes, code, before.as_deref(), bound, &mut stderr) {
-            Ok(only) => report(only, None, &run, &mut stdout, &mut stderr),
-            Err(code) => code,
-        };
+        let code = mutants_pass(opts, &argv, &[], timeout.as_deref(), master_seed, None)?;
+        let bound = PassTimeout::of(opts, timeout.as_deref());
+        let only = read_pass(&outcomes, code, before.as_deref(), bound, &mut stderr)?;
+        return Ok(Executed {
+            first: only,
+            second: None,
+            master_seed,
+            first_runs: None,
+            timeout_quick: None,
+            timeout_full: timeout,
+            full_count,
+            where_,
+        });
     }
 
     let first_runs = opts.first_runs;
-    run.first_runs = Some(first_runs);
     println!(
         "mutants: this run is two passes, for the sim_tests! harness in {}: pass 1 judges every \
          mutant on the first {first_runs} runs of each check, failed runs only unless that is the \
@@ -783,20 +812,22 @@ pub fn run(args: &[String]) -> i32 {
     // The unmutated tests at the full count, before either pass: the baseline
     // pass 2 judges against, which the coverage rules and the untested rule
     // must judge even when pass 1 leaves pass 2 nothing (spec §4 E). It runs
-    // what each pass-2 mutant runs, so it also times pass 2.
-    let secs = match time_the_package_set(
-        &opts.dir,
-        &opts.test_packages,
-        &property_args,
-        master_seed,
-        None,
-        "at the full count, the baseline pass 2 judges against",
-    ) {
-        Ok(secs) => secs,
-        Err(msg) => {
+    // what each pass-2 mutant runs, so it also times pass 2. A caller that
+    // ran it green already passes its time instead.
+    let secs = match opts.baseline_secs {
+        Some(secs) => secs,
+        None => time_the_package_set(
+            &opts.dir,
+            &opts.test_packages,
+            &property_args(opts.property.as_deref()),
+            master_seed,
+            None,
+            "at the full count, the baseline pass 2 judges against",
+        )
+        .map_err(|msg| {
             eprintln!("{msg}");
-            return 2;
-        }
+            2
+        })?,
     };
     let over = format!("{} at the full count", opts.test_packages.join(", "));
     // `differs` is false under an explicit --timeout, so the line saying the
@@ -818,66 +849,103 @@ pub fn run(args: &[String]) -> i32 {
         println!("mutants: `cargo test` over {over} is green ({secs:.1} s of wall time)");
         opts.timeout.clone()
     };
-    let quick_timeout =
-        match pass_timeout(&opts, differs, master_seed, Some(first_runs), "pass 1: ") {
-            Ok(timeout) => timeout,
-            Err(code) => return code,
-        };
+    let quick_timeout = pass_timeout(opts, differs, master_seed, Some(first_runs), "pass 1: ")?;
     println!(
         "mutants: pass 1 of 2, {FIRST_RUNS_ENV}={first_runs}: a MISSED or TIMEOUT line from it is \
          judged again in pass 2"
     );
     let before = record_start(&outcomes);
-    let code = match mutants_pass(
-        &opts,
+    let code = mutants_pass(
+        opts,
         &argv,
         &[],
         quick_timeout.as_deref(),
         master_seed,
         Some(first_runs),
-    ) {
-        Ok(code) => code,
-        Err(code) => return code,
-    };
-    let bound = PassTimeout::of(&opts, quick_timeout.as_deref());
-    let first = match read_pass(&outcomes, code, before.as_deref(), bound, &mut stderr) {
-        Ok(first) => first,
-        Err(code) => return code,
-    };
+    )?;
+    let bound = PassTimeout::of(opts, quick_timeout.as_deref());
+    let first = read_pass(&outcomes, code, before.as_deref(), bound, &mut stderr)?;
     let left = first.missed + first.timeout;
-    if left == 0 {
+    let second = if left == 0 {
         println!("mutants: pass 1 caught every viable mutant, so pass 2 has none to judge");
-        return report(first, None, &run, &mut stdout, &mut stderr);
-    }
-    // `--iterate` skips the mutants the record in `--output` lists as caught
-    // or unviable, matching on each mutant's name, and moves that record to
-    // `mutants.out.old`; pass 1's is already read.
-    println!(
-        "mutants: pass 2 of 2, at the full count: the {} pass 1 did not catch",
-        count(left, "mutant")
-    );
-    let code = match mutants_pass(
-        &opts,
-        &argv,
-        &["--iterate"],
-        full_timeout.as_deref(),
-        master_seed,
-        None,
-    ) {
-        Ok(code) => code,
-        Err(code) => return code,
+        None
+    } else {
+        // `--iterate` skips the mutants the record in `--output` lists as
+        // caught or unviable, matching on each mutant's name, and moves that
+        // record to `mutants.out.old`; pass 1's is already read.
+        println!(
+            "mutants: pass 2 of 2, at the full count: the {} pass 1 did not catch",
+            count(left, "mutant")
+        );
+        let code = mutants_pass(
+            opts,
+            &argv,
+            &["--iterate"],
+            full_timeout.as_deref(),
+            master_seed,
+            None,
+        )?;
+        let bound = PassTimeout::of(opts, full_timeout.as_deref());
+        Some(read_pass(
+            &outcomes,
+            code,
+            first.start_time.as_deref(),
+            bound,
+            &mut stderr,
+        )?)
     };
-    let bound = PassTimeout::of(&opts, full_timeout.as_deref());
-    match read_pass(
-        &outcomes,
-        code,
-        first.start_time.as_deref(),
-        bound,
-        &mut stderr,
-    ) {
-        Ok(second) => report(first, Some(second), &run, &mut stdout, &mut stderr),
-        Err(code) => code,
+    Ok(Executed {
+        first,
+        second,
+        master_seed,
+        first_runs: Some(first_runs),
+        timeout_quick: quick_timeout,
+        timeout_full: full_timeout,
+        full_count,
+        where_,
+    })
+}
+
+/// The words that scope a `cargo test` to one sim property, or none without
+/// `--property`. The app-side convention this CLI already assumes elsewhere
+/// (`sim.rs`'s `find_sim_executable`): the sim target is `tests/sim.rs` with
+/// `harness = false`, so its own `--filter` reaches it only after a bare
+/// `--`. Naming `--test sim` is not optional: without it the args also reach
+/// the crate's libtest targets, which have no `--filter` flag and exit 101,
+/// failing the BASELINE rather than filtering anything.
+fn property_args(property: Option<&str>) -> Vec<&str> {
+    match property {
+        Some(prop) => vec!["--test", "sim", "--", "--filter", prop],
+        None => Vec::new(),
     }
+}
+
+/// cargo-mutants' argv for every pass, before the flags each pass adds: the
+/// record goes under `out_dir`, then `--no-config` when `opts.no_config`, so
+/// a tree's own `.cargo/mutants.toml` cannot hide a mutant from the run, then
+/// the run's files, filters, test packages and property.
+fn mutants_argv(opts: &Opts, out_dir: &std::path::Path) -> Vec<String> {
+    let mut argv: Vec<String> = vec!["mutants".into(), "--output".into(), display(out_dir)];
+    if opts.no_config {
+        argv.push("--no-config".into());
+    }
+    for file in &opts.files {
+        argv.push("--file".into());
+        argv.push(file.clone());
+    }
+    for re in &opts.res {
+        argv.push("--re".into());
+        argv.push(re.clone());
+    }
+    for pkg in &opts.test_packages {
+        argv.push("--test-package".into());
+        argv.push(pkg.clone());
+    }
+    for arg in property_args(opts.property.as_deref()) {
+        argv.push("--cargo-test-arg".into());
+        argv.push(arg.into());
+    }
+    argv
 }
 
 /// `n` and `noun`, plural unless `n` is 1.
@@ -933,7 +1001,8 @@ fn mutants_pass(
 /// The `--timeout` for a pass with no explicit one: five times a timed
 /// `cargo test` over the whole test set, under the pass's environment, when
 /// cargo-mutants' own baseline times another command (`differs`), else the
-/// tool's own. `label` names the pass in the timing line.
+/// tool's own. `label` names the pass in the timing line. A full-count pass
+/// takes `opts.baseline_secs` for that time when the caller gives one.
 fn pass_timeout(
     opts: &Opts,
     differs: bool,
@@ -947,14 +1016,18 @@ fn pass_timeout(
     if !differs {
         return Ok(None);
     }
-    match time_the_package_set(
-        &opts.dir,
-        &opts.test_packages,
-        &[],
-        master_seed,
-        first_runs,
-        "while timing the test set for --timeout",
-    ) {
+    let timed = match (first_runs, opts.baseline_secs) {
+        (None, Some(secs)) => Ok(secs),
+        _ => time_the_package_set(
+            &opts.dir,
+            &opts.test_packages,
+            &[],
+            master_seed,
+            first_runs,
+            "while timing the test set for --timeout",
+        ),
+    };
+    match timed {
         Ok(secs) => {
             let derived = derived_timeout(secs);
             // Under --property each mutant runs one sim property, a subset of
@@ -1056,9 +1129,6 @@ fn derived_timeout(secs: f64) -> u64 {
 /// before it names the run, so a long silent wait has a reason on screen.
 /// `why` says what the run is for, in that line and in the error for any other
 /// red.
-// Spawning cargo and reading the wall clock are edge tooling, outside the
-// deterministic core (DESIGN.md §1).
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn time_the_package_set(
     dir: &str,
     packages: &[String],
@@ -1067,6 +1137,70 @@ fn time_the_package_set(
     first_runs: Option<u64>,
     why: &str,
 ) -> Result<f64, String> {
+    let timed = test_the_package_set(dir, packages, tail, master_seed, first_runs, None, why)?;
+    timed.red.map_or(Ok(timed.secs), Err)
+}
+
+/// A full-count `cargo test` over the package set that judges a run's
+/// mutants: its wall time, and whether it was green.
+// used by the verdict verb (plan 2026-11-28-verdict, Task 6)
+#[allow(dead_code)]
+pub(crate) struct Baseline {
+    pub(crate) secs: f64,
+    pub(crate) green: bool,
+}
+
+/// The unmutated tests over `packages` at the full count: the build and the
+/// timed `cargo test` that `time_the_package_set` runs, with `REPORT_DIR_ENV`
+/// set to `report_dir` on the test run alone, so each sim harness among them
+/// writes its batch's JSON there. A red run is `Ok` with `green: false`, its
+/// output printed; `Err` is a build that failed or a run that did not start.
+// used by the verdict verb (plan 2026-11-28-verdict, Task 6)
+#[allow(dead_code)]
+pub(crate) fn full_count_baseline(
+    dir: &str,
+    packages: &[String],
+    master_seed: u64,
+    report_dir: &std::path::Path,
+) -> Result<Baseline, String> {
+    let timed = test_the_package_set(
+        dir,
+        packages,
+        &[],
+        master_seed,
+        None,
+        Some(report_dir),
+        "at the full count, the sim batch and the baseline the mutation run judges against",
+    )?;
+    Ok(Baseline {
+        secs: timed.secs,
+        green: timed.red.is_none(),
+    })
+}
+
+/// One timed `cargo test` over a package set: its wall time, and the error a
+/// red run is, or `None` for a green one.
+struct Timed {
+    secs: f64,
+    red: Option<String>,
+}
+
+/// `time_the_package_set`'s build and timed run, and its text, with
+/// `REPORT_DIR_ENV` set on the timed run when `report_dir` is given. `Err` is
+/// a build that failed or a run that did not start; a red run is `Ok`, its
+/// output printed and its error in `red`.
+// Spawning cargo and reading the wall clock are edge tooling, outside the
+// deterministic core (DESIGN.md §1).
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+fn test_the_package_set(
+    dir: &str,
+    packages: &[String],
+    tail: &[&str],
+    master_seed: u64,
+    first_runs: Option<u64>,
+    report_dir: Option<&std::path::Path>,
+    why: &str,
+) -> Result<Timed, String> {
     let mut args: Vec<&str> = vec!["test"];
     for pkg in packages {
         args.push("--package");
@@ -1104,11 +1238,15 @@ fn time_the_package_set(
         "mutants: running `cargo {}` {why}; its output shows only if it fails",
         args.join(" ")
     );
+    let mut run = cargo(&args);
+    if let Some(report_dir) = report_dir {
+        run.env(REPORT_DIR_ENV, report_dir);
+    }
     let start = std::time::Instant::now();
-    let out = cargo(&args).output().map_err(|e| could_not(&args, e))?;
+    let out = run.output().map_err(|e| could_not(&args, e))?;
     let secs = start.elapsed().as_secs_f64();
     if out.status.success() {
-        return Ok(secs);
+        return Ok(Timed { secs, red: None });
     }
     std::io::stdout()
         .write_all(&out.stdout)
@@ -1121,7 +1259,10 @@ fn time_the_package_set(
         String::from_utf8_lossy(&out.stderr),
     ]
     .concat();
-    Err(untested_baseline(&log).unwrap_or_else(|| red(&args, out.status.code())))
+    Ok(Timed {
+        secs,
+        red: Some(untested_baseline(&log).unwrap_or_else(|| red(&args, out.status.code()))),
+    })
 }
 
 /// What to say when the run left no `outcomes.json` at all. The tool's exit
@@ -1414,7 +1555,11 @@ fn report(
 /// catches where a full pass would time out. Pass 2 judges exactly the mutants
 /// pass 1 missed or timed out, matched by name, so anything else is refused,
 /// and so is pass 2 calling one of them unviable: pass 1 built it.
-fn merge(mut first: Outcomes, second: Option<Outcomes>, two: bool) -> Result<Outcomes, String> {
+pub(crate) fn merge(
+    mut first: Outcomes,
+    second: Option<Outcomes>,
+    two: bool,
+) -> Result<Outcomes, String> {
     for x in &mut first.outcomes {
         x.pass = if two { Pass::First } else { Pass::Only };
     }
@@ -1571,22 +1716,7 @@ fn verdict(
     // zero-mutant run's absent measurement, at function grain. It is named,
     // as the sim names an untested check, and is never a failure on its own,
     // since a return type the tool cannot build would fail every run.
-    let mut measured: BTreeMap<(&str, &str), bool> = BTreeMap::new();
-    for x in &o.outcomes {
-        if let Scenario::Mutant(m) = &x.scenario {
-            let function = m
-                .function
-                .as_ref()
-                .map_or("(outside any function)", |f| f.function_name.as_str());
-            *measured.entry((m.file.as_str(), function)).or_insert(false) |=
-                x.summary != "Unviable";
-        }
-    }
-    let untested: Vec<(&str, &str)> = measured
-        .into_iter()
-        .filter(|&(_, measured)| !measured)
-        .map(|(at, _)| at)
-        .collect();
+    let untested = findings(o).untested;
     if !untested.is_empty() {
         lines.push(match untested.len() {
             1 => "  1 function had no viable mutant, so this run says nothing about it (untested):"
@@ -1597,7 +1727,7 @@ fn verdict(
             ),
         });
         let mut file = "";
-        for &(at, function) in &untested {
+        for (at, function) in &untested {
             if at != file {
                 lines.push(format!("    {at}"));
                 file = at;
@@ -1614,21 +1744,73 @@ fn verdict(
     Verdict { code, lines }
 }
 
-struct Opts {
-    dir: String,
-    files: Vec<String>,
+/// What a run's record found, by name: each MISSED and each TIMEOUT mutant,
+/// in the record's order, and each `(file, function)` with no viable mutant,
+/// sorted, `(outside any function)` standing in for a mutant outside one.
+/// `verdict` names the untested from it, so a verb that reads these instead
+/// of the report reads the same functions.
+pub(crate) struct Findings {
+    // used by the verdict verb (plan 2026-11-28-verdict, Task 6)
+    #[allow(dead_code)]
+    pub(crate) missed: Vec<String>,
+    // used by the verdict verb (plan 2026-11-28-verdict, Task 6)
+    #[allow(dead_code)]
+    pub(crate) timed_out: Vec<String>,
+    pub(crate) untested: Vec<(String, String)>,
+}
+
+pub(crate) fn findings(o: &Outcomes) -> Findings {
+    let (mut missed, mut timed_out) = (Vec::new(), Vec::new());
+    let mut measured: BTreeMap<(&str, &str), bool> = BTreeMap::new();
+    for x in &o.outcomes {
+        let Scenario::Mutant(m) = &x.scenario else {
+            continue;
+        };
+        match x.summary.as_str() {
+            "MissedMutant" => missed.push(m.name.clone()),
+            "Timeout" => timed_out.push(m.name.clone()),
+            _ => {}
+        }
+        let function = m
+            .function
+            .as_ref()
+            .map_or("(outside any function)", |f| f.function_name.as_str());
+        *measured.entry((m.file.as_str(), function)).or_insert(false) |= x.summary != "Unviable";
+    }
+    let untested = measured
+        .into_iter()
+        .filter(|&(_, measured)| !measured)
+        .map(|((file, function), _)| (file.to_string(), function.to_string()))
+        .collect();
+    Findings {
+        missed,
+        timed_out,
+        untested,
+    }
+}
+
+pub(crate) struct Opts {
+    pub(crate) dir: String,
+    pub(crate) files: Vec<String>,
     /// `files` is `DEFAULT_TARGETS` because no `--file` was given.
-    files_defaulted: bool,
-    res: Vec<String>,
-    test_packages: Vec<String>,
+    pub(crate) files_defaulted: bool,
+    pub(crate) res: Vec<String>,
+    pub(crate) test_packages: Vec<String>,
     /// `test_packages` is `DEFAULT_TEST_PACKAGES` because no `--test-package`
     /// was given.
-    test_packages_defaulted: bool,
-    property: Option<String>,
-    timeout: Option<String>,
-    jobs: Option<String>,
-    first_runs: u64,
-    master_seed: Option<u64>,
+    pub(crate) test_packages_defaulted: bool,
+    pub(crate) property: Option<String>,
+    pub(crate) timeout: Option<String>,
+    pub(crate) jobs: Option<String>,
+    pub(crate) first_runs: u64,
+    pub(crate) master_seed: Option<u64>,
+    /// Pass `--no-config` to cargo-mutants, so the tree's own
+    /// `.cargo/mutants.toml` hides nothing. No flag sets it.
+    pub(crate) no_config: bool,
+    /// The wall time of a full-count `cargo test` over `test_packages` the
+    /// caller ran green, in place of the verb's own (`execute`). No flag sets
+    /// it.
+    pub(crate) baseline_secs: Option<f64>,
 }
 
 fn parse(args: &[String]) -> Result<Opts, i32> {
@@ -1716,6 +1898,8 @@ fn parse(args: &[String]) -> Result<Opts, i32> {
         jobs,
         first_runs,
         master_seed,
+        no_config: false,
+        baseline_secs: None,
     })
 }
 
@@ -2243,6 +2427,186 @@ mod tests {
                  a one-sided property\").",
             ]
         );
+    }
+
+    /// `findings` is what another verb reads where this one prints, so the two
+    /// must name the same mutants: each MISSED and TIMEOUT line `report` prints
+    /// is one `findings` lists, and the untested block `verdict` prints is
+    /// `findings.untested`, both ways round.
+    #[test]
+    fn findings_and_the_report_lines_name_the_same_mutants() {
+        let record = || {
+            run_of(
+                r#""total_mutants":4,"caught":1,"missed":1,"timeout":1,"unviable":1"#,
+                &[
+                    mutant("src/lib.rs", "submit_report", "MissedMutant"),
+                    mutant("src/lib.rs", "read_product", "Timeout"),
+                    mutant("src/merge.rs", "lowest", "Unviable"),
+                    mutant("src/lib.rs", "every_run", "CaughtMutant"),
+                ],
+            )
+        };
+        let f = findings(&record());
+        assert_eq!(f.missed, ["src/lib.rs:1:1: replace submit_report"]);
+        assert_eq!(f.timed_out, ["src/lib.rs:1:1: replace read_product"]);
+        assert_eq!(
+            f.untested,
+            [("src/merge.rs".to_string(), "lowest".to_string())]
+        );
+
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = report(record(), None, &run_ctx(None, &["app"]), &mut out, &mut err);
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!((code, err.as_slice()), (1, &b""[..]), "{out}");
+        let named = |word: &str| -> Vec<String> {
+            out.lines()
+                .filter_map(|l| l.strip_prefix(&format!("  {word:<8} ")))
+                .map(|l| {
+                    l.strip_suffix(" (one full pass)")
+                        .expect("a pass tag")
+                        .to_string()
+                })
+                .collect()
+        };
+        assert_eq!(named("MISSED"), f.missed, "{out}");
+        assert_eq!(named("TIMEOUT"), f.timed_out, "{out}");
+
+        let lines = verdict(&record(), "out", None, None).lines;
+        let block: Vec<&str> = lines
+            .iter()
+            .skip_while(|l| !l.contains("no viable mutant"))
+            .skip(1)
+            .take_while(|l| !l.starts_with("  To measure one"))
+            .map(String::as_str)
+            .collect();
+        let mut listed = Vec::new();
+        let mut file = "";
+        for line in block {
+            match line.strip_prefix("      ") {
+                Some(function) => listed.push((file.to_string(), function.to_string())),
+                None => file = line.trim_start(),
+            }
+        }
+        assert_eq!(listed, f.untested, "{lines:?}");
+        assert!(
+            out.contains(&lines.join("\n")),
+            "the report prints verdict()'s lines whole: {out}"
+        );
+    }
+
+    /// The verdict verb runs cargo-mutants with `--no-config`, so an app's own
+    /// `.cargo/mutants.toml` cannot hide a mutant from it; `test --mutants`
+    /// reads that file, and its argv is the one it built before the split.
+    #[test]
+    fn no_config_reaches_cargo_mutants_argv() {
+        let mut opts = parse(&["--file", "src/lib.rs", "--property", "acked"].map(String::from))
+            .expect("parses");
+        assert_eq!((opts.no_config, opts.baseline_secs), (false, None));
+        let out = std::path::Path::new("/out");
+        assert_eq!(
+            mutants_argv(&opts, out),
+            [
+                "mutants",
+                "--output",
+                "/out",
+                "--file",
+                "src/lib.rs",
+                "--test-package",
+                "charpente-core",
+                "--test-package",
+                "charpente-sim",
+                "--cargo-test-arg",
+                "--test",
+                "--cargo-test-arg",
+                "sim",
+                "--cargo-test-arg",
+                "--",
+                "--cargo-test-arg",
+                "--filter",
+                "--cargo-test-arg",
+                "acked",
+            ]
+        );
+        opts.no_config = true;
+        let argv = mutants_argv(&opts, out);
+        assert_eq!(
+            argv.iter().filter(|a| *a == "--no-config").count(),
+            1,
+            "{argv:?}"
+        );
+    }
+
+    /// A caller's green full-count baseline stands in for the verb's own
+    /// full-count timing run, and for nothing else: pass 1's quick timing run
+    /// still runs (in a directory that does not exist, so it fails to start),
+    /// and an explicit --timeout wins over both.
+    #[test]
+    fn a_given_baseline_replaces_only_the_full_count_timing_run() {
+        let mut opts = parse(&[
+            "--dir".to_string(),
+            std::env::temp_dir()
+                .join(format!("charpente-no-such-dir-{}", std::process::id()))
+                .to_string_lossy()
+                .into_owned(),
+        ])
+        .expect("parses");
+        opts.baseline_secs = Some(13.5);
+        assert_eq!(
+            pass_timeout(&opts, true, 0x1, None, ""),
+            Ok(Some("68".to_string()))
+        );
+        assert_eq!(pass_timeout(&opts, false, 0x1, None, ""), Ok(None));
+        assert_eq!(pass_timeout(&opts, true, 0x1, Some(32), "pass 1: "), Err(2));
+        opts.timeout = Some("600".to_string());
+        assert_eq!(
+            pass_timeout(&opts, true, 0x1, None, ""),
+            Ok(Some("600".to_string()))
+        );
+    }
+
+    /// The full-count baseline over a one-test package whose test writes into
+    /// the directory `REPORT_DIR_ENV` hands it, and over a directory that does
+    /// not exist, where cargo cannot start, which is `Err`, not a red run. A
+    /// red run and a failed build are not run here: each puts cargo's
+    /// `error: …` lines into this suite's log, which reads green otherwise.
+    // A scratch package and cargo over it are edge tooling, as the function is.
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn the_full_count_baseline_hands_its_test_run_the_report_dir() {
+        let root =
+            std::env::temp_dir().join(format!("charpente-mutants-baseline-{}", std::process::id()));
+        let (dir, reports) = (root.join("green"), root.join("reports"));
+        std::fs::create_dir_all(dir.join("src")).expect("scratch");
+        std::fs::create_dir_all(&reports).expect("scratch");
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"green\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[workspace]\n",
+        )
+        .expect("manifest");
+        std::fs::write(
+            dir.join("src/lib.rs"),
+            format!(
+                "#[test]\nfn writes() {{\n    let dir = std::env::var(\"{REPORT_DIR_ENV}\").unwrap();\n    \
+                 std::fs::write(std::path::Path::new(&dir).join(\"green.json\"), \"{{}}\").unwrap();\n}}\n"
+            ),
+        )
+        .expect("source");
+        let packages = ["green".to_string()];
+        let green = full_count_baseline(&display(&dir), &packages, 0x1, &reports).expect("ran");
+        assert!(green.green && green.secs > 0.0);
+        assert!(
+            reports.join("green.json").exists(),
+            "the test run saw the dir"
+        );
+        let nowhere = display(&root.join("nowhere"));
+        let err = full_count_baseline(&nowhere, &packages, 0x1, &reports)
+            .err()
+            .expect("cargo that cannot start is not a red run");
+        assert!(
+            err.starts_with("error: could not run `cargo test --no-run --package green`"),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A single viable mutant measures its function, whatever the tool made
