@@ -30,6 +30,8 @@ fn main() {
         (Some("new"), _) => new::run(&args[1..]),
         (Some("gen-client"), _) => genclient::generate(&args[1..]),
         (Some("check-client"), _) => genclient::check(&args[1..]),
+        // Only `--fence-only` runs until the verb is built (plan 2026-11-28-verdict, Task 6).
+        (Some("verdict"), _) => verdict::run(&args[1..]),
         (Some("--version" | "-V"), _) => {
             println!("charpente {}", env!("CARGO_PKG_VERSION"));
             0

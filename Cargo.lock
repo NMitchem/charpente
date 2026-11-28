@@ -87,6 +87,7 @@ version = "0.7.0"
 dependencies = [
  "charpente",
  "charpente-tsgen",
+ "proc-macro2",
  "serde",
  "serde_json",
  "sha2",

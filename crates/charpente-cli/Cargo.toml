@@ -29,6 +29,10 @@ toml = "=1.1.8"
 # verdict: hashes the source, lockfile and binaries a verdict names; pure computation, no IO,
 # no threads, no time; Cargo.lock already carries it via charpente.
 sha2 = "0.10"
+# verdict: tokenizes app sources to find attributes that switch the fence off, in macro
+# bodies too; pure parsing, no IO, no threads, no time. Cargo.lock already carries it via
+# charpente-macros; `span-locations` gives each hole its line.
+proc-macro2 = { version = "1", features = ["span-locations"] }
 
 [lints]
 workspace = true

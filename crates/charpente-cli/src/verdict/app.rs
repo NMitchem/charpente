@@ -34,6 +34,8 @@ pub struct Package {
     pub dir: PathBuf,
     pub has_sim_harness: bool,
     pub bins: Vec<String>,
+    /// Absolute paths of the package's build scripts, as cargo resolved them.
+    pub build_scripts: Vec<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -46,14 +48,15 @@ pub struct App {
 
 /// The refusal for the first build-altering variable in `env`, or `None`:
 /// every `REFUSED_ENV` name, `CARGO_BUILD_RUSTC`, `CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER`,
-/// and per-target `CARGO_TARGET_<triple>_RUSTFLAGS` and `_RUNNER` (a runner wraps the
-/// test binaries and could fake a pass).
+/// `CARGO_ALIAS_CLIPPY` (an alias shadows cargo-clippy, so the fence's clippy run
+/// would run whatever it names), and per-target `CARGO_TARGET_<triple>_RUSTFLAGS` and
+/// `_RUNNER` (a runner wraps the test binaries and could fake a pass).
 pub fn environment_refusal(env: impl IntoIterator<Item = (String, String)>) -> Option<String> {
     let refused = |n: &str| {
         REFUSED_ENV.contains(&n)
             || matches!(
                 n,
-                "CARGO_BUILD_RUSTC" | "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"
+                "CARGO_BUILD_RUSTC" | "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER" | "CARGO_ALIAS_CLIPPY"
             )
             || (n.starts_with("CARGO_TARGET_")
                 && (n.ends_with("_RUSTFLAGS") || n.ends_with("_RUNNER")))
@@ -69,16 +72,19 @@ pub fn environment_refusal(env: impl IntoIterator<Item = (String, String)>) -> O
 
 fn package_of(p: &serde_json::Value) -> Option<Package> {
     let manifest = p.get("manifest_path")?.as_str()?;
-    let bins = p
-        .get("targets")?
-        .as_array()?
-        .iter()
-        .filter(|t| {
+    let targets = p.get("targets")?.as_array()?;
+    let of_kind = |kind: &'static str| {
+        targets.iter().filter(move |t| {
             t.get("kind")
                 .and_then(|k| k.as_array())
-                .is_some_and(|k| k.iter().any(|k| k.as_str() == Some("bin")))
+                .is_some_and(|k| k.iter().any(|k| k.as_str() == Some(kind)))
         })
+    };
+    let bins = of_kind("bin")
         .filter_map(|t| Some(t.get("name")?.as_str()?.to_string()))
+        .collect();
+    let build_scripts = of_kind("custom-build")
+        .filter_map(|t| Some(PathBuf::from(t.get("src_path")?.as_str()?)))
         .collect();
     #[allow(clippy::disallowed_methods)] // edge tooling reads the manifest it names
     let text = std::fs::read_to_string(manifest).unwrap_or_default();
@@ -87,6 +93,7 @@ fn package_of(p: &serde_json::Value) -> Option<Package> {
         dir: Path::new(manifest).parent()?.to_path_buf(),
         has_sim_harness: crate::mutants::has_sim_harness(&text),
         bins,
+        build_scripts,
     })
 }
 
@@ -187,6 +194,7 @@ mod tests {
         let extra = [
             "CARGO_BUILD_RUSTC",
             "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+            "CARGO_ALIAS_CLIPPY",
             "CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS",
             "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER",
         ];
