@@ -39,6 +39,14 @@ fn run_in(dir: &Path, program: &str, args: &[&str]) -> Result<String, String> {
         .output()
         .map_err(|e| format!("charpente verdict: cannot run `{program} {}`: {e}. Fix: install the Rust toolchain.", args.join(" ")))?;
     if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if stderr.contains("--locked was passed") {
+            return Err(format!(
+                "charpente verdict: Cargo.lock does not match the manifests in {} (`{program} {}` would have to rewrite it). Fix: run `cargo generate-lockfile` (or `cargo update -w`) and commit the result.",
+                dir.display(),
+                args.join(" ")
+            ));
+        }
         return Err(format!(
             "charpente verdict: `{program} {}` failed in {}: {}. Fix: read cargo's message above, repair what it names (the manifest, the lockfile, network access to the registry, or the toolchain in rust-toolchain.toml) and rerun.",
             args.join(" "),
@@ -69,7 +77,14 @@ pub fn package_files(pkg: &Package) -> Result<Vec<PathBuf>, String> {
     let listing = run_in(
         &pkg.dir,
         "cargo",
-        &["package", "--list", "--allow-dirty", "-p", &pkg.name],
+        &[
+            "package",
+            "--list",
+            "--allow-dirty",
+            "--locked",
+            "-p",
+            &pkg.name,
+        ],
     )?;
     let mut files: Vec<PathBuf> = listing
         .lines()
@@ -254,6 +269,37 @@ pub(crate) mod tests {
         assert_eq!(identity(&dir, &out).source, untracked);
         std::fs::write(dir.join("src/lib.rs"), "pub fn g() {}\n").unwrap();
         assert_ne!(identity(&dir, &out).source, untracked);
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // test scaffolding edits the scratch manifest
+    fn a_stale_lockfile_is_refused_by_name_and_left_untouched() {
+        let dir = scratch_package("stalelock");
+        let lock = std::fs::read(dir.join("Cargo.lock")).unwrap();
+        let mut manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+        manifest.push_str("\n[dependencies]\nhelper = { path = \"helper\" }\n");
+        std::fs::write(dir.join("Cargo.toml"), manifest).unwrap();
+        std::fs::create_dir_all(dir.join("helper/src")).unwrap();
+        std::fs::write(
+            dir.join("helper/Cargo.toml"),
+            "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("helper/src/lib.rs"), "").unwrap();
+        Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        let err = identify(&resolve(&dir).unwrap(), &dir.join("verdict.json"), 7).unwrap_err();
+        for want in [
+            "Cargo.lock does not match the manifests",
+            "cargo generate-lockfile",
+            "commit",
+        ] {
+            assert!(err.contains(want), "{err}");
+        }
+        assert_eq!(std::fs::read(dir.join("Cargo.lock")).unwrap(), lock);
     }
 
     #[test]
