@@ -2322,7 +2322,9 @@ a record that names a tenant this transaction did not open panics with
 Dead record names`. The record is the timed enqueue (tag `0x0e`) with its key
 supplied, so a follower and a promoted node hold the same row.
 `charpente_sim::checks::keys_are_per_effect` holds the rule in a sim run (§8, "The
-checkers").
+checkers"). `Drive::recover`'s tail waits for an outbound job's re-issue however
+late it is due, because it is the dead job's effect still owed (§8, "The tail
+settles outbound work"): a re-issue an hour on costs a sim run one wake-up.
 
 ```rust
 use charpente::kernel::JobError;
@@ -3936,9 +3938,13 @@ the store and the wall time the kernel judges due times by: the greater of the
 clock's reading and the kernel's held wall, which the kernel's open seeds from
 the store's recorded time, so it can sit up to the 60 s clock tolerance above
 the clock. It stops when every Pending outbound row is not yet due: no attempt
-made, and a due time after that wall time, as a delayed job (§6) or a re-issue
-scheduled later is. Any other Pending outbound row extends the tail: the
-kernel runs again, as far as the most, over those rows, of the row's wait (to
+made, and a due time after that wall time, as a delayed job (§6) is. A
+re-issue (§6, "Re-issuing a dead job") is the dead job's effect still owed,
+while a delayed job is new work, so the tail waits for a re-issue however late
+it is due, and a check that the effect happened holds whether the hook
+re-issues at once or an hour on. Any other Pending outbound
+row extends the tail: the kernel runs again, as far as the most, over those
+rows, of the row's wait (to
 its due time; none once it is due) or the drawn outage's remaining length,
 whichever is longer, plus its job's declared timeout plus 1 s, and the store
 is read again. Idle virtual time costs a wake-up, so a retry's wait costs at
@@ -3948,7 +3954,8 @@ no app sizes `tail` to its retry policy. An `on_dead` hook that enqueues a fresh
 on every Dead, or re-issues at once, makes a chain that ends when the outage
 ends: through a 4 h outage two such chains on the default policy take one
 extension, and one on `crates/outbound-fixture`'s `ChargeOrder` policy (eight
-attempts in 63.5 s) takes two. The extensions stop at
+attempts in 63.5 s) takes two. A hook that re-issues an hour on takes one
+extension more, to the first link due after the outage ends. The extensions stop at
 `charpente_sim::drive::TAIL_SETTLE_CAP`, 256, with work still Pending, and the
 run fails by name (below). No extension runs past the year 2262: a retry whose
 doubling backoff grew past it stays Pending, and once one extension has run to

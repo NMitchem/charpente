@@ -2354,7 +2354,9 @@ Charpente treats the coding agent as the primary developer persona:
   refusal only by a fault since then. `charpente_sim::drive`'s `Drive::recover` tail is
   free of per-call faults, while a drawn provider outage runs to its end. The tail runs on
   past its horizon until every outbound job is Done, Dead or not yet due at the greater of
-  the clock's reading and the kernel's held wall. Each extension runs as far as the
+  the clock's reading and the kernel's held wall. A re-issue is the dead job's effect still
+  owed, so the tail waits for it however late it is due; a delayed job is new work, and
+  the tail does not wait for it. Each extension runs as far as the
   largest, over the rows still due, of this sum: the longer of the row's wait (to its due
   time, or none once it is due) and the drawn outage's remaining length, plus its job's
   declared timeout, plus 1 s. That way a retry's wait or an outage costs a wake-up.

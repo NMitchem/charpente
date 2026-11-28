@@ -1288,7 +1288,8 @@ fn drive(sim: &Sim, body: NoteBody) -> Result<(), String> {
     // declares hosts), wait out a clock refusal, boot, re-send each request
     // with no answer or a fallout 5xx, and run `tail` past the boot so jobs,
     // retries and cron drain. Then it runs on, at most `TAIL_SETTLE_CAP`
-    // extensions, until each outbound job is Done, Dead or not yet due. Last
+    // extensions, until each outbound job is Done, Dead or not yet due, a
+    // re-issue waited for however late it is due. Last
     // it marks `dead:<job>` per Dead row. `Ok(None)`: the
     // run gave up by name, so the check returns `Ok(())`.
     let Some(recovered): Option<Recovered> = drive.recover(&phase, Duration::from_secs(30))? else {

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.0 (unreleased)
+
+### Breaking changes
+- **`Drive::recover`'s tail waits for a re-issue however late it is due.** A Pending outbound row that carries the key of a Dead row is a re-issue (`tx.reissue_at`, `tx.reissue_after`): the dead job's effect, still owed. The tail used to stop at one due after its wall time, as it stops at a delayed job, so a run whose job died in an outage and re-issued an hour on ended with the effect owed, and a check that the effect happened failed. Now the tail runs on to the re-issue's due time, as one extension, and that check holds whether the hook re-issues at once or later. A delayed job is still not waited for. A chain that never settles, such as a hook that re-issues later against a remote that never answers 200, now fails the run at `TAIL_SETTLE_CAP` by name, where it used to pass with the effect still owed. A universe whose tail stopped at a later re-issue now runs on from there. No recorded batch in this repo has one.
+
 ## 0.7.0 (2026-11-27)
 
 ### Breaking changes

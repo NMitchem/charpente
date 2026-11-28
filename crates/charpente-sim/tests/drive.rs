@@ -1345,7 +1345,8 @@ fn an_outage_window_is_closed_at_its_start_and_open_at_its_end() {
 // ------------------------------------------- the tail settles outbound work
 //
 // 0.5.0 spec §5 E: once its horizon has passed, `recover` runs on until every
-// outbound job is Done, Dead or not yet due, under a cap. Every test here runs
+// outbound job is Done, Dead or not yet due, under a cap; since 2026-11-28 a
+// re-issue is waited for however late it is due. Every test here runs
 // under `FaultConfig::none()`, at most with the outage axis or a fixed latency
 // on, from virtual time 0, so the seed only names the universe: nothing here
 // draws a fault.
@@ -1809,6 +1810,173 @@ fn a_delayed_outbound_job_is_not_waited_for() {
     );
     assert_eq!(calls.load(Ordering::Relaxed), 0);
     assert_eq!(outbound_settles_by_horizon(&snap, recovered.wall), Ok(()));
+}
+
+/// GUIDE §6's re-issue, an hour after each Dead, on the default policy.
+#[job(global, on_dead, outbound = "later.test")]
+struct Later {
+    n: u64,
+}
+
+impl Later {
+    fn call(&self, _tx: &Tx, key: &IdempotencyKey) -> Result<Option<Call>, JobError> {
+        Ok(Some(post_to(key, self.n)))
+    }
+
+    fn settle(self, _tx: &mut Tx, reply: Reply) -> Result<(), JobError> {
+        settled("later.test", &reply)
+    }
+
+    fn on_dead(self, tx: &mut Tx, dead: charpente::Dead<Self>) -> Result<(), JobError> {
+        tx.reissue_after(HOUR, dead);
+        Ok(())
+    }
+}
+
+#[route(POST "/later/:id", public)]
+fn start_later(tx: &mut Tx, id: Id<Note>) -> Result<Id<Note>, ApiError> {
+    tx.enqueue(Later { n: id.raw() });
+    Ok(id)
+}
+
+fn later_app(sim: &Sim) -> io::Result<App> {
+    Ok(App::open(
+        Box::new(sim.disk()),
+        Schema::new().table::<Note>(),
+        Box::new(sim.entropy()),
+        AppConfig::default(),
+    )?
+    .mount(routes![start_later])
+    .mount_jobs(jobs![Later])
+    .outbound(Host::new("later.test")))
+}
+
+#[test]
+fn a_re_issue_scheduled_later_is_waited_for() {
+    // A re-issue is the dead job's own effect, still owed, where a delayed
+    // job is new work: the tail runs on to it. Until 2026-11-28 the tail
+    // stopped at the chain's fifth link, Pending and not yet due, and the
+    // effect never happened in the run (an outside agent's 0.7.0 follow-up).
+    let sim = Sim::with_faults(0xD7_0B09, outage(4 * HOUR));
+    let calls = Arc::new(AtomicU64::new(0));
+    sim.remote("later.test", Counting(Arc::clone(&calls)));
+    let drive = Drive::new(&sim, later_app);
+    let phase = drive
+        .faulted_phase(
+            &[(Duration::ZERO, Request::new(Method::Post, "/later/1"))],
+            Duration::from_secs(1),
+        )
+        .unwrap();
+    assert_eq!(phase.status(0), Some(200));
+    let recovered = drive
+        .recover(&phase, Duration::from_secs(60))
+        .unwrap()
+        .expect("the fault-free tail boots");
+    let snap = recovered.kernel.app().db().snapshot().unwrap();
+    let chain = outbound_rows(&snap);
+    let (last, dead) = chain.split_last().expect("the chain has a link");
+    // A link lasts 450 s and the next is due an hour after its Dead: links
+    // die at 450, 4 500, 8 550 and 12 600 s, inside the 14 400 s outage, and
+    // the fifth, due at 16 200 s, is past it.
+    assert_eq!(
+        last,
+        &("Later".to_string(), JobStatus::Done, 0),
+        "the fifth link is answered at its first attempt"
+    );
+    assert_eq!(dead.len(), 4, "links that died in the outage");
+    assert!(
+        dead.iter()
+            .all(|(_, status, attempts)| *status == JobStatus::Dead && *attempts == 5),
+        "every link before the last died after five attempts"
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    let deliveries = sim.outbound_deliveries();
+    assert_eq!(deliveries.len(), 1, "one effect, delivered once");
+    assert!(
+        deliveries[0].at >= (4 * HOUR).as_nanos() as u64,
+        "the chain ended after the outage: {deliveries:?}"
+    );
+    // The first extension reaches the outage's end plus 31 s, with the fifth
+    // link still 1 769 s off; the second runs to it.
+    assert_eq!(
+        recovered.extensions, 2,
+        "inside the cap of {TAIL_SETTLE_CAP}"
+    );
+    assert_eq!(sim.coverage().get("dead:Later"), Some(&4));
+    assert_eq!(keys_are_per_effect(&snap), Ok(()));
+    assert_eq!(outbound_settles_by_horizon(&snap, recovered.wall), Ok(()));
+}
+
+/// `Later` against a remote that never answers 200: each link dies and
+/// re-issues an hour on, forever.
+#[job(global, on_dead, outbound = "never.test")]
+struct Forever {
+    n: u64,
+}
+
+impl Forever {
+    fn call(&self, _tx: &Tx, key: &IdempotencyKey) -> Result<Option<Call>, JobError> {
+        Ok(Some(post_to(key, self.n)))
+    }
+
+    fn settle(self, _tx: &mut Tx, reply: Reply) -> Result<(), JobError> {
+        settled("never.test", &reply)
+    }
+
+    fn on_dead(self, tx: &mut Tx, dead: charpente::Dead<Self>) -> Result<(), JobError> {
+        tx.reissue_after(HOUR, dead);
+        Ok(())
+    }
+}
+
+#[route(POST "/forever/:id", public)]
+fn start_forever(tx: &mut Tx, id: Id<Note>) -> Result<Id<Note>, ApiError> {
+    tx.enqueue(Forever { n: id.raw() });
+    Ok(id)
+}
+
+#[test]
+fn a_re_issue_chain_that_never_ends_fails_at_the_cap() {
+    // No fault: the remote's model answers 503 to every call, so the chain
+    // never settles. Waiting for a re-issue must not turn into waiting
+    // forever, or stopping quietly with the effect still owed.
+    let sim = Sim::with_faults(0xD7_0B0A, FaultConfig::none());
+    sim.remote("never.test", Unanswering);
+    let drive = Drive::new(&sim, |sim: &Sim| {
+        Ok(App::open(
+            Box::new(sim.disk()),
+            Schema::new().table::<Note>(),
+            Box::new(sim.entropy()),
+            AppConfig::default(),
+        )?
+        .mount(routes![start_forever])
+        .mount_jobs(jobs![Forever])
+        .outbound(Host::new("never.test")))
+    });
+    let phase = drive
+        .faulted_phase(
+            &[(Duration::ZERO, Request::new(Method::Post, "/forever/1"))],
+            Duration::from_secs(1),
+        )
+        .unwrap();
+    assert_eq!(phase.status(0), Some(200));
+    let Err(err) = drive.recover(&phase, Duration::from_secs(60)) else {
+        panic!(
+            "a chain that never settles fails the run; recover returned Ok, with the \
+             chain at {:?}",
+            sim.now()
+        );
+    };
+    assert!(
+        err.starts_with(&format!(
+            "Drive::recover: the tail ran {TAIL_SETTLE_CAP} extensions past its horizon and \
+             outbound job "
+        )) && err.contains("(\"Forever\")")
+            && err.ends_with(
+                "give the job, and the chain its on_dead hook makes, a retry policy that ends"
+            ),
+        "{err}"
+    );
 }
 
 #[test]

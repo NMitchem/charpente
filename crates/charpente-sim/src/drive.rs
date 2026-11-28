@@ -18,6 +18,7 @@
 //! step ([`crate::checks`]). Nothing here reads a clock or draws entropy of its
 //! own: time is `sim`'s, and every draw is the sim's or the kernel's.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::time::Duration;
 
@@ -266,7 +267,10 @@ impl<'s> Drive<'s> {
     ///   of the clock's reading and the kernel's held wall, which its open
     ///   seeds from the store's recorded time. It stops when every Pending
     ///   outbound row is not yet due (no attempt made, due after that time: a
-    ///   delayed job or a later re-issue). Otherwise it runs again, as one
+    ///   delayed job) and none is a re-issue. A re-issue is the dead job's
+    ///   effect still owed, so the tail waits for it however late it is due:
+    ///   its wait is one extension, and a chain that never settles meets the
+    ///   cap. Otherwise it runs again, as one
     ///   extension, as far as the most, over those rows, of the row's wait
     ///   (to its due time; none once it is due) or the drawn outage's
     ///   remaining length, whichever is longer, plus its job's declared
@@ -538,7 +542,11 @@ fn stopped(e: io::Error) -> String {
 }
 
 /// What keeps the tail running at the wall time `now`: the app's Pending
-/// outbound rows, less those not yet due (no attempt made, due after `now`).
+/// outbound rows, less those not yet due (no attempt made, due after `now`)
+/// that are not re-issues. A re-issue carries the key of the Dead row it was
+/// made from, so it is that job's effect still owed and keeps the tail
+/// running however late it is due; a delayed job, under a key of its own, is
+/// new work the tail does not wait for.
 /// Hands back each such row, in id order, with how far a run must reach for
 /// it, in nanoseconds: the row's wait (to its due time, measured from
 /// `clock`, the clock's reading; none once it is due) or the drawn outage's
@@ -554,9 +562,16 @@ fn unsettled(
 ) -> Result<Vec<(u64, JobRow)>, String> {
     const SLACK: Duration = Duration::from_secs(1);
     let snap = app.db().snapshot().map_err(|e| e.to_string())?;
+    let rows = snap.scan::<JobRow>().map_err(|e| e.to_string())?;
+    let dead_keys: BTreeSet<[u8; 16]> = rows
+        .iter()
+        .filter(|row| row.status == JobStatus::Dead)
+        .filter_map(|row| row.outbound_key)
+        .collect();
     let mut due = Vec::new();
-    for row in snap.scan::<JobRow>().map_err(|e| e.to_string())? {
-        let not_yet_due = row.attempts == 0 && row.due_at > now;
+    for row in rows {
+        let owed = row.outbound_key.is_some_and(|key| dead_keys.contains(&key));
+        let not_yet_due = row.attempts == 0 && row.due_at > now && !owed;
         if row.outbound_key.is_none() || row.status != JobStatus::Pending || not_yet_due {
             continue;
         }
