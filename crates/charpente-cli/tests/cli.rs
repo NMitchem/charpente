@@ -4,16 +4,18 @@ use std::process::Command;
 // (DESIGN.md §1) — this test drives the built `charpente` binary as a real
 // subprocess, exactly as a user would. `charpente test --mutants` exports
 // CHARPENTE_SIM_NO_SHRINK, CHARPENTE_SIM_MASTER_SEED and, in its first pass,
-// CHARPENTE_SIM_FIRST_RUNS to every test it runs, these included; removed
-// here, so the batches below shrink, draw their own seeds and run in full,
-// asserting the same exit codes whatever runs them.
+// CHARPENTE_SIM_FIRST_RUNS to every test it runs, these included, and
+// `charpente verdict`'s baseline adds CHARPENTE_SIM_REPORT_DIR; removed here,
+// so the batches below shrink, draw their own seeds, run in full and write no
+// report over the verdict's, asserting the same exit codes whatever runs them.
 #[allow(clippy::disallowed_methods)]
 fn charpente() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_charpente"));
     command
         .env_remove("CHARPENTE_SIM_NO_SHRINK")
         .env_remove("CHARPENTE_SIM_MASTER_SEED")
-        .env_remove("CHARPENTE_SIM_FIRST_RUNS");
+        .env_remove("CHARPENTE_SIM_FIRST_RUNS")
+        .env_remove("CHARPENTE_SIM_REPORT_DIR");
     command
 }
 
@@ -2031,6 +2033,10 @@ fn an_unknown_argument_still_prints_usage_and_exits_two() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("usage: charpente --version"), "{stderr}");
     assert!(stderr.contains("usage: charpente new <name>"), "{stderr}");
+    assert!(
+        stderr.contains("usage: charpente verdict [--dir PATH]"),
+        "{stderr}"
+    );
 }
 
 /// A failed baseline's log, read through the real verb from the record the tool

@@ -139,7 +139,9 @@ pub fn identify(app: &App, out: &Path, master_seed: u64) -> Result<Identity, Str
             lock.display()
         ));
     }
-    let rustc = run_in(&app.dir, "rustc", &["-Vv"])?;
+    // From the root, where every cargo command the verdict runs starts, so a
+    // rust-toolchain.toml selects the same toolchain here as for the build.
+    let rustc = run_in(&app.root, "rustc", &["-Vv"])?;
     let field = |k: &str| {
         rustc
             .lines()
@@ -147,7 +149,7 @@ pub fn identify(app: &App, out: &Path, master_seed: u64) -> Result<Identity, Str
             .map(|v| v.trim().to_string())
             .ok_or_else(|| format!("charpente verdict: `rustc -Vv` printed no `{k}` line. Fix: use a released rustc."))
     };
-    let cargo = run_in(&app.dir, "cargo", &["-V"])?;
+    let cargo = run_in(&app.root, "cargo", &["-V"])?;
     // `out` may not exist yet, so canonicalize its directory and keep its file name; the
     // packages' paths are canonical, and a temp dir may sit behind a symlink.
     let out = if out.is_absolute() {

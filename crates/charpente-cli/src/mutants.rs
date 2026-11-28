@@ -70,7 +70,7 @@ const KNOWN_FLAGS: &[&str] = &[
 ];
 
 /// Pass 1's runs per check when `--first-runs` is not given.
-const DEFAULT_FIRST_RUNS: u64 = 32;
+pub(crate) const DEFAULT_FIRST_RUNS: u64 = 32;
 
 /// The default target set: the oracle-bearing files. A mutation run over the
 /// whole workspace is 4193 mutants (measured 2026-09-07) and would take days,
@@ -597,7 +597,8 @@ fn spread(nanos: u64) -> u64 {
 fn sim_env(command: &mut Command, master_seed: u64, first_runs: Option<u64>) -> &mut Command {
     command
         .env(NO_SHRINK_ENV, "1")
-        .env(MASTER_SEED_ENV, format!("{master_seed:#x}"));
+        .env(MASTER_SEED_ENV, format!("{master_seed:#x}"))
+        .env_remove(REPORT_DIR_ENV);
     match first_runs {
         Some(n) => command.env(FIRST_RUNS_ENV, n.to_string()),
         None => command.env_remove(FIRST_RUNS_ENV),
@@ -607,7 +608,7 @@ fn sim_env(command: &mut Command, master_seed: u64, first_runs: Option<u64>) -> 
 /// `word` as a pasted command must spell it: bare when a shell would neither
 /// split nor expand it, else single-quoted, so a `--re` holding `.*` pastes
 /// whole.
-fn shell_word(word: &str) -> String {
+pub(crate) fn shell_word(word: &str) -> String {
     if !word.is_empty()
         && word
             .chars()
@@ -673,11 +674,7 @@ pub(crate) struct Executed {
     pub(crate) second: Option<Outcomes>,
     pub(crate) master_seed: u64,
     pub(crate) first_runs: Option<u64>,
-    // used by the verdict verb (plan 2026-11-28-verdict, Task 6)
-    #[allow(dead_code)]
     pub(crate) timeout_quick: Option<String>,
-    // used by the verdict verb (plan 2026-11-28-verdict, Task 6)
-    #[allow(dead_code)]
     pub(crate) timeout_full: Option<String>,
     /// `Run::full_count`, which only `cargo metadata` can say.
     full_count: Vec<String>,
@@ -747,22 +744,16 @@ pub(crate) fn execute(opts: &Opts, args: &[String]) -> Result<Executed, i32> {
         return Err(2);
     }
 
-    // Absolute, because the verb and the tool resolve it from different
-    // places: the verb creates and reads it from its own working directory,
-    // and cargo-mutants runs from `--dir`, where a relative `<dir>/target/…`
-    // would name `<dir>/<dir>/target/…` (outbound-effects final review,
-    // carry 16).
-    let out_dir =
-        match std::path::absolute(PathBuf::from(&opts.dir).join("target/charpente-mutants")) {
-            Ok(path) => path,
-            Err(e) => {
-                eprintln!(
-                    "error: could not resolve --dir {} to an absolute path: {e}",
-                    opts.dir
-                );
-                return Err(2);
-            }
-        };
+    let out_dir = match output_dir(opts) {
+        Ok(path) => path,
+        Err(e) => {
+            eprintln!(
+                "error: could not resolve --dir {} to an absolute path: {e}",
+                opts.dir
+            );
+            return Err(2);
+        }
+    };
     let argv = mutants_argv(opts, &out_dir);
 
     // cargo-mutants needs `--output`'s parent to exist and dies with its own
@@ -922,6 +913,19 @@ pub(crate) fn execute(opts: &Opts, args: &[String]) -> Result<Executed, i32> {
     })
 }
 
+/// Where cargo-mutants writes the run's record: `opts.out_dir` when the caller
+/// names one, else `<--dir>/target/charpente-mutants`. Absolute, because the
+/// verb and the tool resolve it from different places: the verb creates and
+/// reads it from its own working directory, and cargo-mutants runs from
+/// `--dir`, where a relative `<dir>/target/…` would name `<dir>/<dir>/target/…`
+/// (outbound-effects final review, carry 16).
+fn output_dir(opts: &Opts) -> std::io::Result<PathBuf> {
+    match &opts.out_dir {
+        Some(dir) => std::path::absolute(dir),
+        None => std::path::absolute(PathBuf::from(&opts.dir).join("target/charpente-mutants")),
+    }
+}
+
 /// The words that scope a `cargo test` to one sim property, or none without
 /// `--property`. The app-side convention this CLI already assumes elsewhere
 /// (`sim.rs`'s `find_sim_executable`): the sim target is `tests/sim.rs` with
@@ -939,11 +943,16 @@ fn property_args(property: Option<&str>) -> Vec<&str> {
 /// cargo-mutants' argv for every pass, before the flags each pass adds: the
 /// record goes under `out_dir`, then `--no-config` when `opts.no_config`, so
 /// a tree's own `.cargo/mutants.toml` cannot hide a mutant from the run, then
-/// the run's files, filters, test packages and property.
+/// the packages to mutate, the run's files, filters, test packages and
+/// property.
 fn mutants_argv(opts: &Opts, out_dir: &std::path::Path) -> Vec<String> {
     let mut argv: Vec<String> = vec!["mutants".into(), "--output".into(), display(out_dir)];
     if opts.no_config {
         argv.push("--no-config".into());
+    }
+    for pkg in &opts.packages {
+        argv.push("--package".into());
+        argv.push(pkg.clone());
     }
     for file in &opts.files {
         argv.push("--file".into());
@@ -1159,8 +1168,6 @@ fn time_the_package_set(
 
 /// A full-count `cargo test` over the package set that judges a run's
 /// mutants: its wall time, and whether it was green.
-// used by the verdict verb (plan 2026-11-28-verdict, Task 6)
-#[allow(dead_code)]
 pub(crate) struct Baseline {
     pub(crate) secs: f64,
     pub(crate) green: bool,
@@ -1169,10 +1176,10 @@ pub(crate) struct Baseline {
 /// The unmutated tests over `packages` at the full count: the build and the
 /// timed `cargo test` that `time_the_package_set` runs, with `REPORT_DIR_ENV`
 /// set to `report_dir` on the test run alone, so each sim harness among them
-/// writes its batch's JSON there. A red run is `Ok` with `green: false`, its
-/// output printed; `Err` is a build that failed or a run that did not start.
-// used by the verdict verb (plan 2026-11-28-verdict, Task 6)
-#[allow(dead_code)]
+/// writes its batch's JSON there. `--no-fail-fast`, so a test target that
+/// fails before a sim harness's does not keep the batch from running and
+/// writing its report. A red run is `Ok` with `green: false`, its output
+/// printed; `Err` is a build that failed or a run that did not start.
 pub(crate) fn full_count_baseline(
     dir: &str,
     packages: &[String],
@@ -1182,7 +1189,7 @@ pub(crate) fn full_count_baseline(
     let timed = test_the_package_set(
         dir,
         packages,
-        &[],
+        &["--no-fail-fast"],
         master_seed,
         None,
         Some(report_dir),
@@ -1823,6 +1830,12 @@ pub(crate) struct Opts {
     /// caller ran green, in place of the verb's own (`execute`). No flag sets
     /// it.
     pub(crate) baseline_secs: Option<f64>,
+    /// The packages cargo-mutants mutates (`--package`), empty for its own
+    /// choice. No flag sets it.
+    pub(crate) packages: Vec<String>,
+    /// Where the run's record goes, `None` for `<dir>/target/charpente-mutants`
+    /// (`output_dir`). No flag sets it.
+    pub(crate) out_dir: Option<PathBuf>,
 }
 
 fn parse(args: &[String]) -> Result<Opts, i32> {
@@ -1912,6 +1925,8 @@ fn parse(args: &[String]) -> Result<Opts, i32> {
         master_seed,
         no_config: false,
         baseline_secs: None,
+        packages: Vec::new(),
+        out_dir: None,
     })
 }
 
@@ -2545,6 +2560,64 @@ mod tests {
             argv.iter().filter(|a| *a == "--no-config").count(),
             1,
             "{argv:?}"
+        );
+        // The verdict names the packages to mutate: from a root that is itself a
+        // package, cargo-mutants would otherwise mutate that package alone.
+        assert!(!argv.contains(&"--package".to_string()), "{argv:?}");
+        opts.packages = vec!["app".into(), "app-core".into()];
+        let argv = mutants_argv(&opts, out);
+        let at = argv.iter().position(|a| a == "--package").expect("named");
+        assert_eq!(
+            argv[at..at + 4],
+            ["--package", "app", "--package", "app-core"]
+        );
+        assert_eq!(argv.iter().filter(|a| *a == "--package").count(), 2);
+    }
+
+    /// `test --mutants` writes its run directory under `--dir`'s `target/`, and a
+    /// caller that names its own (the verdict, under cargo's target directory)
+    /// gets that one.
+    #[test]
+    fn the_output_directory_is_the_callers_when_it_names_one() {
+        let mut opts = parse(&["--dir".to_string(), "/w".to_string()]).expect("parses");
+        assert_eq!(opts.out_dir, None);
+        assert_eq!(
+            output_dir(&opts).unwrap(),
+            std::path::Path::new("/w/target/charpente-mutants")
+        );
+        opts.out_dir = Some(PathBuf::from("/t/charpente/app/mutants"));
+        assert_eq!(
+            output_dir(&opts).unwrap(),
+            std::path::Path::new("/t/charpente/app/mutants")
+        );
+    }
+
+    /// Every process the verb starts runs without an exported
+    /// CHARPENTE_SIM_REPORT_DIR: a timing run or a mutant's batch that kept it
+    /// would overwrite the verdict's report. `full_count_baseline` sets it
+    /// again on its own test run, after this.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // builds a Command to read its environment; spawns nothing
+    fn the_report_dir_is_removed_from_every_process_the_verb_starts() {
+        for first_runs in [None, Some(32)] {
+            let mut command = Command::new("cargo");
+            sim_env(&mut command, 0x1, first_runs);
+            let removed = command
+                .get_envs()
+                .any(|(k, v)| k == REPORT_DIR_ENV && v.is_none());
+            assert!(
+                removed,
+                "{first_runs:?}: {:?}",
+                command.get_envs().collect::<Vec<_>>()
+            );
+        }
+        let mut command = Command::new("cargo");
+        sim_env(&mut command, 0x1, None).env(REPORT_DIR_ENV, "/r");
+        assert!(
+            command
+                .get_envs()
+                .any(|(k, v)| k == REPORT_DIR_ENV && v == Some(std::ffi::OsStr::new("/r"))),
+            "a later set wins"
         );
     }
 

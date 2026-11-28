@@ -131,6 +131,15 @@ rows marked "In 1.0" are 1.0 work.
   longer needs a hand `mkdir`. Mutants proven equivalent are hidden by name in
   `.cargo/mutants.toml`, one rationale comment per entry, and `tests/mutants_exclusions.rs`
   pins the count — a third survivor is a property to write, not an entry to add.
+- **Verdict (on demand, NOT in `cargo test --workspace`):** `charpente verdict [--dir PATH]
+  [--out FILE] [--jobs N] [--timeout SECS]` judges the app at `--dir` whole from a commit
+  (commit it first): the fence forced in dev and release, the full-count sim batch as the
+  baseline, a mutation run over every `src/**/*.rs` of its packages (cargo-mutants 27.1.0),
+  and the release binaries' hashes. It writes one record to `--out`, default
+  `<cargo's target directory>/charpente/verdict.json`. Exit 0 green, 1 red (a failure, or a
+  hole `verdict.toml` does not argue), 2 usage, refusal or infrastructure, which leaves no
+  record. It draws its own master seed and refuses `--master-seed`. Dogfood target
+  `cargo run -p charpente-cli -- verdict --dir crates/sim-fixture`.
 - Editing docs/GUIDE.md can break the build: `crates/guide-examples`'s build.rs extracts
   and compiles every ```rust block. `cargo build -p guide-examples` checks it alone. A
   pinned `text` block (preceded by `<!-- pinned -->`) is gated

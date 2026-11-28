@@ -287,9 +287,10 @@ pub fn forced_clippy(app: &App, scratch: &Path) -> Result<Forced, String> {
             args.iter().map(|a| shell(a)).collect::<Vec<_>>().join(" ")
         );
         #[allow(clippy::disallowed_methods)] // edge tooling: clippy is a process spawn
+        // From the root, as every cargo command the verdict runs (identity's toolchain too).
         let out = Command::new("cargo")
             .args(&args)
-            .current_dir(&app.dir)
+            .current_dir(&app.root)
             .env("CLIPPY_CONF_DIR", &conf)
             .output()
             .map_err(|e| {
@@ -298,7 +299,7 @@ pub fn forced_clippy(app: &App, scratch: &Path) -> Result<Forced, String> {
                 )
             })?;
         let stderr = String::from_utf8_lossy(&out.stderr);
-        let dir = app.dir.display();
+        let dir = app.root.display();
         if !out.status.success() && !stderr.contains("error: could not compile") {
             if stderr.contains("--locked was passed") {
                 return Err(format!(
@@ -583,6 +584,7 @@ mod tests {
         App {
             root: PathBuf::from(root),
             dir: PathBuf::from(root),
+            target_dir: PathBuf::from(root).join("target"),
             packages: vec![Package {
                 name: "app".into(),
                 dir: PathBuf::from(root),
@@ -709,6 +711,7 @@ Cargo.toml:
         let dir = std::fs::canonicalize(&dir).unwrap();
         App {
             root: dir.clone(),
+            target_dir: dir.join("target"),
             dir,
             packages: Vec::new(),
             check_packages: Vec::new(),

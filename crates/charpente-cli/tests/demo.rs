@@ -53,14 +53,15 @@ rerun exactly this batch: charpente test --sim --master-seed 0x434841524745
 
 // Process spawning is edge tooling (DESIGN.md §1): this file drives the built
 // binary as a real subprocess. The CHARPENTE_SIM_* variables are removed so a
-// mutation run's exports cannot change the batches below.
+// mutation run's or a verdict's exports cannot change the batches below.
 #[allow(clippy::disallowed_methods)]
 fn charpente() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_charpente"));
     command
         .env_remove("CHARPENTE_SIM_NO_SHRINK")
         .env_remove("CHARPENTE_SIM_MASTER_SEED")
-        .env_remove("CHARPENTE_SIM_FIRST_RUNS");
+        .env_remove("CHARPENTE_SIM_FIRST_RUNS")
+        .env_remove("CHARPENTE_SIM_REPORT_DIR");
     command
 }
 

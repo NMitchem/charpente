@@ -15,8 +15,9 @@ error message cannot silently drift from what the code emits.
 Sections 1–4 cover the persistence layer:
 project setup, tables, the database, and transactions. Sections 5–7 cover
 the deterministic kernel: HTTP, jobs, and cron. Section 8 covers sim
-testing — writing `tests/sim.rs`, running `charpente test --sim`, and
-replaying a failure's seed. Section 9 is an error index: look up the
+testing — writing `tests/sim.rs`, running `charpente test --sim`,
+replaying a failure's seed, and `charpente verdict`, the one run a change
+is accepted on. Section 9 is an error index: look up the
 message you're staring at. Section 10 covers replication; section 11
 covers realtime SSE subscriptions; section 12 covers migrations —
 evolving a `#[table]` row's shape safely; section 13 covers `describe` —
@@ -6120,7 +6121,9 @@ asserts on its exit code or its shrink inherits all three variables under
 a check that tested nothing exits 0. Remove them from the child's environment
 (`Command::env_remove("CHARPENTE_SIM_NO_SHRINK")`, and the same for
 `CHARPENTE_SIM_MASTER_SEED` and `CHARPENTE_SIM_FIRST_RUNS`), as charpente's own
-CLI tests do.
+CLI tests do. `charpente verdict` (below) also sets `CHARPENTE_SIM_REPORT_DIR`
+on its baseline, and a child batch that kept it would write its own report over
+the verdict's: remove that one too.
 
 **It is not part of `cargo test`.** Every mutant is a rebuild plus a test run,
 so this is an on-demand instrument like the edge harness below, not something
@@ -6152,6 +6155,186 @@ runs the baseline over the mutated file's own package, which a timeout the verb
 derived from the test set need not cover (a `--file` in one crate judged by
 another crate's tests). Pass a larger `--timeout`, or a `--test-package` set
 that includes the `--file`'s own package.
+
+### Accepting a change: `charpente verdict`
+
+`charpente test --sim` and `charpente test --mutants` are the inner loop.
+`charpente verdict` is the run a change is accepted on, by someone who does not
+read the code: one command judges the app whole and writes one record of what
+it judged, how, and every place nothing judged. The record is green only when
+each of those places is argued.
+
+```text
+git add -A && git commit -m "the change"
+charpente verdict
+```
+
+**Commit the app first.** The record names the source by a hash of the files
+`cargo package --list` gives for each package, and cargo lists them through git:
+the files a re-checker checks out, without `.git/`, ignored files such as
+`./data`, or an earlier record. A package whose `Cargo.toml` git does not track
+is refused by name, and so are a missing `Cargo.lock` and one that does not
+match the manifests, since every build the verdict runs is `--locked`.
+
+**What it judges.** The app is the package at `--dir` (default `.`) and every
+path dependency of it in the same workspace, so logic moved into a sibling
+crate is judged with it. charpente's own crates never are. Every test of the
+judged packages judges: the `sim_tests!` batch, unit tests, goldens. The
+verdict judges what cargo builds with default features, in the dev profile
+(what the sim and the tests run) and the release profile (what the binaries
+are), for the machine it runs on. Code behind a feature that is off by
+default, or behind another target's `cfg`, is in neither build, and nothing
+judges it. The run, in order:
+
+1. **Identity.** charpente's version; the toolchain, as `rustc -Vv`'s release
+   and commit hash and `cargo -V`, with the host recorded but not compared; and
+   hashes of the source, the `Cargo.lock`, the check sources (each judged
+   package's `tests/` and every path package it has as a dev-dependency) and
+   `verdict.toml`. Every build, test and clippy run the verdict makes starts in
+   the workspace root, where it reads the toolchain too, so a
+   `rust-toolchain.toml` cannot select one toolchain for the record and another
+   for the build.
+2. **The fence, forced from outside the app.** clippy runs over the judged
+   packages in both profiles with charpente's deny-list, through
+   `CLIPPY_CONF_DIR` at a copy of its own rather than the app's `clippy.toml`,
+   and with `--force-warn` for `clippy::disallowed_methods` and
+   `clippy::disallowed_types`, which no `allow`, `[lints]` table or rustflag
+   can lower. So every deny-listed call is reported at the line that makes it,
+   whatever the app says, and so is each `cfg(clippy)` predicate, since code
+   under `cfg(not(clippy))` is never linted. The cargo configs the build reads,
+   from `--dir` up and in `$CARGO_HOME`, are read for what `--force-warn`
+   cannot beat: rustflags holding `--cap-lints`, `-Z` or `--check-cfg`, a rustc
+   or its wrapper, a runner, an alias named `clippy`, and `[env]` entries for
+   `CLIPPY_*` or `RUSTC_BOOTSTRAP`. Each build
+   script is listed too, since it can set the compiler's environment. A compile
+   error, or a warning under `-D warnings`, fails clippy. Before anything is
+   built, a variable that changes what is compiled or run without changing a
+   file the verdict hashes (`RUSTFLAGS`, `RUSTC_WRAPPER`, `CLIPPY_CONF_DIR` and
+   their kin) is refused by name.
+3. **The sim batch, as the baseline.** One `cargo test --no-fail-fast` over the
+   judged packages at the full count, with shrinking off. Each `sim_tests!`
+   harness writes its batch's JSON ("Reading a batch" above) where the verdict
+   reads it, so the batch runs once and its report is the record's sim section.
+   A package with a harness that writes no report is refused by name.
+4. **Mutation**, when every test in that baseline passed. The machinery of
+   `charpente test --mutants` runs over every `.rs` file under each judged
+   package's `src/`, binaries included, judged by every test of the judged
+   packages, with `--no-config`, so an app's `.cargo/mutants.toml` hides
+   nothing. The two passes, the derived timeout and the refusals are the ones
+   above; `--jobs N` and `--timeout SECS` are passed on. Its run directory,
+   with each surviving mutant's diff, is
+   `<cargo's target directory>/charpente/<package>/mutants/mutants.out/`. It
+   needs cargo-mutants 27.1.0.
+5. **Binaries.** `cargo build --release --locked --bins`, and each binary's
+   sha256, so a deploy can be matched to its verdict.
+6. **Arguments and the result**, below.
+
+The verdict runs `cargo clean -p` for each judged package before the baseline
+and after the mutation run. Under an inherited `CARGO_TARGET_DIR`, cargo-mutants
+builds each mutant into that directory, and the last one's build would look
+fresh to the next build of the real tree, so a baseline after it would run a
+mutant.
+
+**There is no `--master-seed`.** A fresh verdict draws its master seed and
+records it, and refuses the flag with the reason. With a seed you chose, a check
+that fails a few runs in a batch could be made green by trying seeds, and the
+record could not show it. Drawn, each try costs a whole verdict, mutation
+included.
+
+**The record.** JSON, written to `--out` (default
+`<cargo's target directory>/charpente/verdict.json`, never a member's own
+`target/`). The old record is deleted before the run, and the new one is
+written to a temp file and renamed into place, so a run that stops leaves no
+record to be read as its own. Its fields, in order:
+
+- `format`: `1`.
+- `identity`: step 1's versions and hashes, the judged `packages`, the
+  `master_seed`, and `binaries`, each `{package, name, sha256}`.
+- `sim`: each judged package's batch, `{package, report}`, with every key and
+  value its harness wrote (a JSON reader sees the keys sorted).
+- `clippy`: `{passed, command, errors}`, each error `file:line: message`.
+- `mutation`: `{ran, total, caught, missed, unviable, timed_out, two_passes,
+  mutants}`, each mutant `{name, outcome}`, its `outcome` one of `caught`,
+  `missed`, `timeout` and `unviable`, sorted by name. When the baseline was red,
+  `ran` is false and the rest is empty.
+- `holes`: each `{kind, file, line, name, argued}`, below.
+- `arguments`: every `verdict.toml` entry, `{table, key, why}`.
+- `wall`: the baseline's wall time and the timeouts the passes ran under. Two
+  runs of one commit on one seed disagree on these fields alone.
+- `result`: `{green, reasons}`.
+
+**Holes** are the places nothing judged, each with its file and line, which are
+workspace-root-relative, as cargo-mutants spells files. There are five kinds:
+
+- `survivor`: a mutant no test caught, named as cargo-mutants names it.
+- `timedout`: a mutant whose tests timed out. A timeout is not a catch.
+- `untested`: a function whose every mutant was unviable, so the run says
+  nothing about it.
+- `unmutated`: a function cargo-mutants made no mutant of at all, such as a
+  method named `new` that returns `Self`, whose validation it never sees.
+- `fence`: one of step 2's findings: a deny-listed call, named by the path
+  clippy reports, a `cfg(clippy)` predicate, a manifest `check-cfg` list that
+  names `clippy`, a cargo config setting or a build script. A file rustc compiled that `cargo package` does not ship is one too,
+  since the source hash does not cover it.
+
+**Arguments.** An app argues the holes it accepts in `verdict.toml`, beside the
+`--dir` package's `Cargo.toml`, one entry per hole, each with a `why`:
+
+```toml
+[[untested]]
+function = "src/billing.rs: Charge::plan"
+why = "its return type has no buildable value; the amount it returns is checked by billed_amount_matches_plan"
+
+[[survivor]]
+mutant = "src/lib.rs:63:5: replace RxState::as_str -> &'static str with \"\""
+why = "the string is only logged; no behaviour reads it"
+
+[[fence]]
+at = "src/bin/fake_remote.rs"
+why = "a test double run outside the deterministic boundary"
+
+[[file]]
+path = "src/main.rs"
+why = "starts the server from the environment; no sim check runs a binary"
+```
+
+`[[untested]]` argues an `untested` or `unmutated` hole, named
+`"<file>: <function>"`. `[[survivor]]` argues a `survivor` or `timedout` one by
+the mutant's whole name, as the report prints it. `[[fence]]` argues every
+fence hole in one file, and `[[file]]` every hole of any kind in one file, for a
+binary that only starts the server or a test double. The file is hashed into the
+identity and every entry is copied into the record, so an argued hole always
+shows. An entry that matches no hole the run found is a red reason by name, so
+an argument cannot outlive its hole, and so is an entry whose `why` is blank.
+Any other table is refused, naming the four.
+
+**Green** means none of these reasons, which the record lists in this order:
+
+<!-- pinned -->
+```text
+no sim_tests! harness in <packages>: nothing ran the app under faults
+sim: <package>: <result>, <n> check(s) not ok (first: <check> <status>)
+clippy with charpente's fence forced: <error>
+mutation did not run: the sim batch it would judge against is red
+mutation did not run: a test of <packages> outside the sim batch failed at the full count, and the mutation run judges against every test of the app
+<kind> <file>:<line> <name>: unargued (argue it in verdict.toml, or close it)
+verdict.toml: [[<table>]] "<key>" argues a hole this run did not find: delete the entry
+verdict.toml: [[<table>]] "<key>" has no why: say why the hole is acceptable
+```
+
+**The report and the exits.** The report on stdout names what was judged, each
+sim check's line, clippy's result, the mutation totals, every hole with its
+argument or `UNARGUED`, and the result with each reason, and its last line is
+the command that re-checks the record (`--check`). A failing check's lines give
+its first failure's seed and message, the command that replays that run, and
+the command that shrinks it. The baseline does not shrink, since a shrink of up
+to 500 replays would inflate the wall time a mutant's timeout is derived from,
+so `charpente test --sim --dir <dir> --master-seed <seed> --filter <check>`
+runs that check's runs of the batch again and shrinks its first failure
+("Shrinking a failure" above). The verdict exits 0 green and 1 red. It exits 2
+when it could not run: a refusal, a build that failed, or any stage that
+stopped, and leaves no record. A usage error exits 2 too and touches nothing,
+since the `--out` it would delete may be the flag it got wrong.
 
 ### A note on the edge harness (platform dev tooling, not app surface)
 

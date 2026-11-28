@@ -42,6 +42,9 @@ pub struct Package {
 pub struct App {
     pub root: PathBuf,
     pub dir: PathBuf,
+    /// cargo metadata's `target_directory`: every scratch file the verdict
+    /// writes lives under it, since a member's own `target/` is not ignored.
+    pub target_dir: PathBuf,
     pub packages: Vec<Package>,
     pub check_packages: Vec<Package>,
 }
@@ -125,6 +128,11 @@ pub fn resolve(dir: &Path) -> Result<App, String> {
             .and_then(|r| r.as_str())
             .ok_or("charpente verdict: cargo metadata named no workspace_root.")?,
     );
+    let target_dir = PathBuf::from(
+        meta.get("target_directory")
+            .and_then(|r| r.as_str())
+            .ok_or("charpente verdict: cargo metadata named no target_directory.")?,
+    );
     let members = meta
         .get("packages")
         .and_then(|p| p.as_array())
@@ -179,6 +187,7 @@ pub fn resolve(dir: &Path) -> Result<App, String> {
     Ok(App {
         root,
         dir,
+        target_dir,
         packages: build(&judged),
         check_packages: build(&checks),
     })

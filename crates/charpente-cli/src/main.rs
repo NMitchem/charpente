@@ -1,9 +1,11 @@
 //! `charpente` — the CLI: `test --sim` (seeded parallel runs under faults),
 //! `test --mutants` (scoped mutation run; the ruling is in the oracle-density spec),
-//! `promote`/`switchover` (replication control verbs), `describe` (the
-//! machine-readable contract), `restore` (rebuild a data directory from an
-//! object-storage archive), `new` (scaffold an app), `gen-client`/`check-client`
-//! (the TypeScript client and its staleness gate), `serve` (DESIGN.md §7).
+//! `verdict` (one record of everything a run judged and every hole, green only
+//! when each is argued), `promote`/`switchover` (replication control verbs),
+//! `describe` (the machine-readable contract), `restore` (rebuild a data
+//! directory from an object-storage archive), `new` (scaffold an app),
+//! `gen-client`/`check-client` (the TypeScript client and its staleness gate),
+//! `serve` (DESIGN.md §7).
 
 mod ctl;
 mod describe;
@@ -12,7 +14,6 @@ mod mutants;
 mod new;
 mod restore;
 mod sim;
-#[allow(dead_code)] // until Task 6 dispatches the verb
 mod verdict;
 
 fn main() {
@@ -30,7 +31,6 @@ fn main() {
         (Some("new"), _) => new::run(&args[1..]),
         (Some("gen-client"), _) => genclient::generate(&args[1..]),
         (Some("check-client"), _) => genclient::check(&args[1..]),
-        // Only `--fence-only` runs until the verb is built (plan 2026-11-28-verdict, Task 6).
         (Some("verdict"), _) => verdict::run(&args[1..]),
         (Some("--version" | "-V"), _) => {
             println!("charpente {}", env!("CARGO_PKG_VERSION"));
@@ -38,9 +38,10 @@ fn main() {
         }
         _ => {
             eprintln!(
-                "usage: charpente --version\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+                "usage: charpente --version\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
                 sim::USAGE,
                 mutants::USAGE,
+                verdict::USAGE,
                 ctl::USAGE,
                 describe::USAGE,
                 restore::USAGE,
