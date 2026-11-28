@@ -540,7 +540,7 @@ fn sim_harness_packages(meta: Option<&serde_json::Value>, test_packages: &[Strin
 
 /// Whether a manifest declares the `sim_tests!` target: `[[test]]` with
 /// `name = "sim"` and `harness = false`.
-fn has_sim_harness(manifest: &str) -> bool {
+pub(crate) fn has_sim_harness(manifest: &str) -> bool {
     let Ok(doc) = manifest.parse::<toml::Table>() else {
         return false;
     };

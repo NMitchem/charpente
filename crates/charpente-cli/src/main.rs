@@ -12,6 +12,8 @@ mod mutants;
 mod new;
 mod restore;
 mod sim;
+#[allow(dead_code)] // until Task 6 dispatches the verb
+mod verdict;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();

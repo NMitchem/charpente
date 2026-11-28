@@ -26,6 +26,9 @@ serde_json = "1"
 # path cargo-mutants will not rewrite; a line scan cannot tell [target.*.dev-dependencies]
 # from a value. Pure parsing, no IO, no threads, no time. Cargo.lock already carries it.
 toml = "=1.1.8"
+# verdict: hashes the source, lockfile and binaries a verdict names; pure computation, no IO,
+# no threads, no time; Cargo.lock already carries it via charpente.
+sha2 = "0.10"
 
 [lints]
 workspace = true
