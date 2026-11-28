@@ -79,6 +79,13 @@ pub struct HarnessArgs {
     /// `runs` or more runs every seed, so that batch is a full one, judged as
     /// one. No flag sets it: `sim_tests!` reads [`FIRST_RUNS_ENV`].
     pub first_runs: Option<u64>,
+    /// Where a batch also writes its JSON, as `<dir>/<package>.json`. No flag
+    /// sets it: `sim_tests!` reads [`REPORT_DIR_ENV`]. A `--seed` replay
+    /// never sets it.
+    pub report_dir: Option<std::path::PathBuf>,
+    /// The app's package name, which names the report file. Set by
+    /// [`HarnessArgs::with_package`]; `sim_tests!` passes `CARGO_PKG_NAME`.
+    pub package: Option<&'static str>,
 }
 
 /// The environment variable that turns shrinking off in an app's harness.
@@ -95,6 +102,11 @@ pub const MASTER_SEED_ENV: &str = "CHARPENTE_SIM_MASTER_SEED";
 /// The environment variable that makes a batch a quick pass
 /// (`HarnessArgs::first_runs`): a positive number of runs.
 pub const FIRST_RUNS_ENV: &str = "CHARPENTE_SIM_FIRST_RUNS";
+
+/// The environment variable that names a directory a batch also writes its
+/// JSON report to, as `<dir>/<package>.json`: how `charpente verdict` reads
+/// the batch it ran.
+pub const REPORT_DIR_ENV: &str = "CHARPENTE_SIM_REPORT_DIR";
 
 const VALID_FLAGS: &str =
     "--runs, --seed, --master-seed, --filter, --jobs, --format, --inputs, --faults-off";
@@ -208,15 +220,23 @@ impl HarnessArgs {
             faults_off,
             no_shrink: false,
             first_runs: None,
+            report_dir: None,
+            package: None,
         })
+    }
+
+    /// Names the app's package, so a report lands at `<dir>/<package>.json`.
+    pub fn with_package(mut self, name: &'static str) -> HarnessArgs {
+        self.package = Some(name);
+        self
     }
 
     /// The harness's environment variables, each read through `var`
     /// (`sim_tests!` passes `std::env::var_os`, so they are read there and
     /// nowhere else): [`NO_SHRINK_ENV`] into `no_shrink`, [`FIRST_RUNS_ENV`]
     /// into `first_runs`, and [`MASTER_SEED_ENV`] into `master_seed` when
-    /// `--master-seed` did not set it. A `--seed` replay takes neither of the
-    /// last two: it runs that one seed, once per check. A variable set to the
+    /// `--master-seed` did not set it, and [`REPORT_DIR_ENV`] into
+    /// `report_dir`. A `--seed` replay takes none of the last three: it runs that one seed, once per check. A variable set to the
     /// empty string is not set.
     pub fn with_env(
         mut self,
@@ -234,6 +254,9 @@ impl HarnessArgs {
         self.no_shrink = var(NO_SHRINK_ENV).is_some_and(|value| !value.is_empty());
         if self.seed.is_some() {
             return Ok(self);
+        }
+        if let Some(dir) = read(REPORT_DIR_ENV)? {
+            self.report_dir = Some(dir.into());
         }
         if let Some(raw) = read(FIRST_RUNS_ENV)? {
             self.first_runs = Some(raw.parse().ok().filter(|&n| n > 0).ok_or_else(|| {
@@ -966,6 +989,8 @@ struct CheckExtras {
     /// Skipped runs by reason, each with its count and the seed of its first
     /// run in run order: count descending, then reason ascending.
     skipped: Vec<(&'static str, u64, u64)>,
+    /// Every skipped run's seed in run order (ascending run index), one list per `skipped` entry.
+    skipped_seeds: Vec<Vec<u64>>,
     /// How many distinct `drawn` lists, values included, the tested runs drew.
     distinct_inputs: u64,
     /// Whether any tested run drew an input.
@@ -982,10 +1007,11 @@ struct CheckExtras {
 struct CheckTally {
     passed: u64,
     failed: u64,
-    /// Each reason's count and the seed of its first run. Runs are tallied in
-    /// run order, never completion order, so the first seed is the same for
-    /// any `--jobs`.
-    reasons: BTreeMap<&'static str, (u64, u64)>,
+    /// Each reason's skipped seeds, in run order. Runs are tallied in run
+    /// order, never completion order, so the lists are the same for any
+    /// `--jobs`; the first seed is the first run's, and the count is the
+    /// length.
+    reasons: BTreeMap<&'static str, Vec<u64>>,
     inputs: BTreeSet<Vec<(&'static str, String)>>,
     details: Vec<String>,
     fired: Vec<String>,
@@ -1002,16 +1028,18 @@ impl CheckTally {
     }
 
     fn into_extras(self) -> CheckExtras {
-        let mut skipped: Vec<(&'static str, u64, u64)> = self
-            .reasons
-            .into_iter()
-            .map(|(reason, (n, first))| (reason, n, first))
+        let mut reasons: Vec<(&'static str, Vec<u64>)> = self.reasons.into_iter().collect();
+        reasons.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(b.0)));
+        let skipped = reasons
+            .iter()
+            .map(|(reason, seeds)| (*reason, seeds.len() as u64, seeds[0]))
             .collect();
-        skipped.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        let skipped_seeds = reasons.into_iter().map(|(_, seeds)| seeds).collect();
         CheckExtras {
             passed: self.passed,
             failed: self.failed,
             skipped,
+            skipped_seeds,
             distinct_inputs: self.inputs.len() as u64,
             drew: self.inputs.iter().any(|drawn| !drawn.is_empty()),
             details: self.details,
@@ -1078,6 +1106,19 @@ pub fn run(tests: &[SimTest], args: &HarnessArgs, out: &mut dyn std::io::Write) 
         Format::Human => write_human(&batch, out),
         Format::Json => {
             let _ = writeln!(out, "{}", render_json(&batch));
+        }
+    }
+    if let (Some(dir), Some(package), None) = (&args.report_dir, args.package, &batch.replay) {
+        let path = dir.join(format!("{package}.json"));
+        // The verdict's one copy of the batch it reports; edge output, after
+        // every run has finished.
+        #[allow(clippy::disallowed_methods)]
+        if let Err(e) = std::fs::write(&path, render_json(&batch)) {
+            eprintln!(
+                "error: could not write the sim report to {}: {e}",
+                path.display()
+            );
+            return 2;
         }
     }
     batch_verdict(&batch).1
@@ -1241,7 +1282,7 @@ fn tally(outcomes: &mut TestOutcomes, check: &mut CheckTally, seed: u64, end: &U
     match &end.outcome {
         Outcome::GaveUp { reason, .. } => {
             outcomes.gave_up += 1;
-            check.reasons.entry(reason).or_insert((0, seed)).0 += 1;
+            check.reasons.entry(reason).or_default().push(seed);
         }
         Outcome::Verdict => {
             outcomes.verdicts += 1;
@@ -1534,6 +1575,11 @@ fn render_json(batch: &Batch) -> String {
             out.push_str("{\"reason\":\"");
             json_escape(reason, &mut out);
             out.push_str(&format!("\",\"count\":{n},\"first_seed\":\"{first:#x}\""));
+            let seeds: Vec<String> = c.skipped_seeds[j]
+                .iter()
+                .map(|seed| format!("\"{seed:#x}\""))
+                .collect();
+            out.push_str(&format!(",\"seeds\":[{}]", seeds.join(",")));
             if let Some(detail) = c.details.get(j) {
                 out.push_str(",\"detail\":\"");
                 json_escape(detail, &mut out);
@@ -5424,7 +5470,17 @@ mod tests {
         let entries: Vec<String> = want
             .iter()
             .map(|(n, reason, seed)| {
-                format!("{{\"reason\":\"{reason}\",\"count\":{n},\"first_seed\":\"{seed:#x}\"}}")
+                let list = if *reason == "the seed is a multiple of 3" {
+                    &zero
+                } else {
+                    &one
+                };
+                let list: Vec<String> = list.iter().map(|s| format!("\"{s:#x}\"")).collect();
+                format!(
+                    "{{\"reason\":\"{reason}\",\"count\":{n},\"first_seed\":\"{seed:#x}\",\
+                     \"seeds\":[{}]}}",
+                    list.join(",")
+                )
             })
             .collect();
         assert!(
@@ -6214,7 +6270,14 @@ mod tests {
         let failed = tested.iter().filter(|&&n| n == 0).count();
         let skipped = digits.len() - tested.len();
         let distinct = tested.iter().collect::<BTreeSet<_>>().len();
+        let skipped_seeds: Vec<String> = batch_seeds(0x1234, 64)
+            .iter()
+            .zip(&digits)
+            .filter(|(_, n)| **n >= 7)
+            .map(|(seed, _)| format!("\"{seed:#x}\""))
+            .collect();
         let first_skip = batch_seeds(0x1234, 64)[digits.iter().position(|&n| n >= 7).unwrap()];
+        let skipped_seeds = skipped_seeds.join(",");
         // Non-vacuous: failures, skips and several distinct inputs all occur.
         assert!(failed > 0 && skipped > 0 && distinct > 1, "{digits:?}");
         let passed = tested.len() - failed;
@@ -6240,7 +6303,7 @@ mod tests {
                 "[{{\"check\":\"draws_a_digit\",\"status\":\"FAILED\",\"passed\":{passed},\
                  \"failed\":{failed},\"skipped\":{skipped},\"distinct_inputs\":{distinct},\
                  \"drew_inputs\":true,\"skipped_reasons\":[{{\"reason\":\"drew 7 or more\",\
-                 \"count\":{skipped},\"first_seed\":\"{first_skip:#x}\"}}]}},{{\"check\":\"draws_nothing\",\"status\":\"ok\",\
+                 \"count\":{skipped},\"first_seed\":\"{first_skip:#x}\",\"seeds\":[{skipped_seeds}]}}]}},{{\"check\":\"draws_nothing\",\"status\":\"ok\",\
                  \"passed\":64,\"failed\":0,\"skipped\":0,\"distinct_inputs\":1,\
                  \"drew_inputs\":false,\"skipped_reasons\":[]}}]"
             )
@@ -6354,6 +6417,86 @@ mod tests {
         assert_eq!(out, "\\u0001|\\u001f| |~");
     }
 
+    fn skips_runs_three_seven_and_nine(sim: &mut Sim) -> Result<(), String> {
+        let seeds = batch_seeds(0x1234, 10);
+        if [3, 7, 9].iter().any(|&i| seeds[i] == sim.seed()) {
+            sim.give_up("the fixture skips three runs", "");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn every_skipped_seed_is_listed_after_first_seed() {
+        let tests = [sim_test("skips_three", skips_runs_three_seven_and_nine)];
+        let flags = [
+            "--runs",
+            "10",
+            "--master-seed",
+            "0x1234",
+            "--format",
+            "json",
+        ];
+        let (code, json) = run_to_string(&tests, &flags);
+        assert_eq!(code, 0, "{json}");
+        let seeds = batch_seeds(0x1234, 10);
+        let (a, b, c) = (seeds[3], seeds[7], seeds[9]);
+        assert!(
+            json.contains(&format!(
+                "\"count\":3,\"first_seed\":\"{a:#x}\",\"seeds\":[\"{a:#x}\",\"{b:#x}\",\"{c:#x}\"]"
+            )),
+            "{json}"
+        );
+    }
+
+    /// A scratch directory under the OS temp dir, empty, named for its test.
+    #[allow(clippy::disallowed_methods)]
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("charpente-sim-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn the_report_dir_gets_the_json_and_stdout_is_unchanged() {
+        let tests = [sim_test("skips_three", skips_runs_three_seven_and_nine)];
+        let flags = ["--runs", "10", "--master-seed", "0x1234"];
+        let dir = scratch("report");
+        let dir_str = dir.to_str().unwrap();
+        let run_with = |vars: &[(&str, &str)], flags: &[&str]| {
+            let args = with_env(flags, vars).unwrap().with_package("app");
+            let mut out = Vec::new();
+            let code = run(&tests, &args, &mut out);
+            (code, String::from_utf8(out).unwrap())
+        };
+        let (_, bare) = run_with(&[], &flags);
+        let (code, with) = run_with(&[(REPORT_DIR_ENV, dir_str)], &flags);
+        assert_eq!(code, 0, "{with}");
+        assert_eq!(with, bare, "stdout changed when the report dir was set");
+        let (_, json) = run_with(&[], &[&flags[..], &["--format", "json"]].concat());
+        let written = std::fs::read_to_string(dir.join("app.json")).unwrap();
+        assert_eq!(format!("{written}\n"), json);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_seed_replay_writes_no_report() {
+        let tests = [sim_test("skips_three", skips_runs_three_seven_and_nine)];
+        let dir = scratch("replay");
+        let args = with_env(
+            &["--seed", "0x1234"],
+            &[(REPORT_DIR_ENV, dir.to_str().unwrap())],
+        )
+        .unwrap()
+        .with_package("app");
+        let code = run(&tests, &args, &mut Vec::new());
+        assert_eq!(code, 0);
+        assert!(!dir.join("app.json").exists(), "a replay wrote a report");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_json_lists_every_reason_uncapped() {
         let tests = [sim_test("gives_up_twelve_ways", gives_up_twelve_ways)];
@@ -6368,14 +6511,24 @@ mod tests {
         let (code, json) = run_to_string(&tests, &flags);
         assert_eq!(code, 1, "the check tested nothing: {json}");
         let (counts, firsts) = twelve_reasons(0x1234, 256);
-        let mut reasons: Vec<(&str, u64, u64)> =
-            (0..12).map(|i| (TWELVE[i], counts[i], firsts[i])).collect();
+        let mut reasons: Vec<(&str, u64, u64, usize)> = (0..12)
+            .map(|i| (TWELVE[i], counts[i], firsts[i], i))
+            .collect();
         reasons.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
         assert!(counts.iter().all(|&n| n > 0), "{counts:?}");
         let want: Vec<String> = reasons
             .iter()
-            .map(|(r, n, first)| {
-                format!("{{\"reason\":\"{r}\",\"count\":{n},\"first_seed\":\"{first:#x}\"}}")
+            .map(|(r, n, first, i)| {
+                let list: Vec<String> = batch_seeds(0x1234, 256)
+                    .into_iter()
+                    .filter(|&seed| twelfth(seed) == *i)
+                    .map(|seed| format!("\"{seed:#x}\""))
+                    .collect();
+                format!(
+                    "{{\"reason\":\"{r}\",\"count\":{n},\"first_seed\":\"{first:#x}\",\
+                     \"seeds\":[{}]}}",
+                    list.join(",")
+                )
             })
             .collect();
         assert!(
@@ -6451,7 +6604,7 @@ mod tests {
                 "{\"check\":\"gives_up_with_detail\",\"status\":\"untested\",\"passed\":0,\
                  \"failed\":0,\"skipped\":1,\"distinct_inputs\":0,\"drew_inputs\":false,\
                  \"skipped_reasons\":[{\"reason\":\"the store hit fault fallout\",\"count\":1,\
-                 \"first_seed\":\"0x1234\",\"detail\":\"seq \\\"14\\\"\"}]}"
+                 \"first_seed\":\"0x1234\",\"seeds\":[\"0x1234\"],\"detail\":\"seq \\\"14\\\"\"}]}"
             ),
             "{json}"
         );
@@ -6541,6 +6694,7 @@ mod tests {
                 passed: 0,
                 failed: 0,
                 skipped: vec![("first", 1, 0x1), ("second", 1, 0x2)],
+                skipped_seeds: vec![vec![0x1], vec![0x2]],
                 distinct_inputs: 0,
                 drew: false,
                 details: vec!["the first run's detail".to_string()],

@@ -3355,6 +3355,7 @@ macro_rules! sim_tests {
             // a quick pass.
             let args = match $crate::harness::HarnessArgs::parse(::std::env::args().skip(1))
                 .and_then(|args| args.with_env(|name| ::std::env::var_os(name)))
+                .map(|args| args.with_package(::std::env!("CARGO_PKG_NAME")))
             {
                 Ok(args) => args,
                 Err(usage) => {

@@ -5449,9 +5449,13 @@ charpente test --sim [--runs N] [--seed 0x…] [--master-seed 0x…] \
   drew_inputs, skipped_reasons}`: `status` is `ok`, `FAILED` or `untested`
   (under `--seed` too, where the human line says `skipped`), and
   `skipped_reasons` lists every reason, uncapped, as `{reason,
-  count, first_seed}` by count descending then reason, `first_seed` being the
-  seed of the reason's first run in run order, plus `detail` under `--seed`,
-  the one run's own text. Each of `failures` lists every failing run, in seed order, as
+  count, first_seed, seeds}` by count descending then reason, `first_seed` being the
+  seed of the reason's first run in run order and `seeds` every skipped run's
+  seed, ascending by run (`first_seed` is its first), plus `detail` under `--seed`,
+  the one run's own text. A batch also writes this JSON to
+  `<dir>/<package>.json` when `CHARPENTE_SIM_REPORT_DIR=<dir>` is set (set by
+  `charpente verdict`); stdout is unchanged, a `--seed` replay writes nothing,
+  and a write that fails exits 2. Each of `failures` lists every failing run, in seed order, as
   `{check, seed, config, fired, message, inputs, faults_off, first_message,
   not_shrunk, replays, repro}`, with `config` carrying every fault axis. A
   check's first failure is the one a batch shrinks: its `inputs` are

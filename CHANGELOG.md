@@ -5,6 +5,9 @@
 ### Breaking changes
 - **`Drive::recover`'s tail waits for a re-issue however late it is due.** A Pending outbound row that carries the key of a Dead row is a re-issue (`tx.reissue_at`, `tx.reissue_after`): the dead job's effect, still owed. The tail used to stop at one due after its wall time, as it stops at a delayed job, so a run whose job died in an outage and re-issued an hour on ended with the effect owed, and a check that the effect happened failed. Now the tail runs on to the re-issue's due time, as one extension, and that check holds whether the hook re-issues at once or later. A delayed job is still not waited for. A chain that never settles, such as a hook that re-issues later against a remote that never answers 200, now fails the run at `TAIL_SETTLE_CAP` by name, where it used to pass with the effect still owed. A universe whose tail stopped at a later re-issue now runs on from there. No recorded batch in this repo has one.
 
+### Changed
+- **A sim batch's JSON lists every skipped seed, and `CHARPENTE_SIM_REPORT_DIR` writes it to a file.** Each `skipped_reasons` entry gains `seeds` after `first_seed`: every skipped run's seed in run order (`first_seed` is its first), where only the first was kept. With `CHARPENTE_SIM_REPORT_DIR=<dir>` set, a batch run through `sim_tests!` also writes its `--format json` output to `<dir>/<package>.json` (`HarnessArgs::with_package` names the package; the macro passes `CARGO_PKG_NAME`); stdout is unchanged, a `--seed` replay writes nothing, and a failed write prints `error: could not write the sim report to <path>: <e>` and exits 2. GUIDE §8.
+
 ## 0.7.0 (2026-11-27)
 
 ### Breaking changes
