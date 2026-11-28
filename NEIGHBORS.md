@@ -10,7 +10,7 @@ technique lineage an implementer must study.
 | Neighbor | What it proves | Why it isn't charpente |
 |---|---|---|
 | Convex (convex.dev; backend OSS'd 2024, FSL) | Closest in spirit: typed transactional functions and reactive subscriptions in one platform, and developers love the model | It's TypeScript, so its checks run at runtime and there is no compile-time oracle. It's hosted-first, has no determinism or DST story, and is separate components instead of one binary |
-| SpacetimeDB (Clockwork Labs) | Closest in shape: the database and server are fused into one process, "reducers" run inside the database, and realtime subscriptions are built in | Reducers are WASM modules, so a serialization boundary comes back and host languages vary. There's no deterministic-simulation testing story, and that's still true of 2.0 (2026-03), their explicit push into general web dev, which left the game-centric era behind without closing the DST gap. Study it seriously, because it validates demand for the fused shape |
+| SpacetimeDB (Clockwork Labs) | Closest in shape: the database and server are fused into one process, "reducers" run inside the database, and realtime subscriptions are built in | Reducers are WASM modules, so a serialization boundary comes back and host languages vary. Since 2026-06 its engine runs under a deterministic simulation runtime (`crates/runtime`: virtual time, seeded randomness, a single-threaded scheduler, fault injection; an engine DST test merged 2026-07-01), and since 2.12 (2026-10) module authors can unit-test against an in-memory store with a deterministic clock and random numbers. Storage and network are outside the simulator, and nothing runs an app's reducers under injected faults. 2.0 (2026-03) took it from games into general web dev. Study it seriously, because it validates demand for the fused shape |
 | PocketBase (Go) | A massive appetite for "backend in one file" (auth, DB, realtime and files on SQLite) | An untyped, dynamic surface in Go, with no transactional queue and no sim, and it explicitly positions itself as hobby or small-scale |
 | Supabase / Firebase | The bundle (auth, DB, realtime, storage and jobs) is the right product | The opposite shape: N separate services composed behind a dashboard, so they operate every boundary charpente deletes |
 | Cloudflare Durable Objects (+ SQLite-in-DO, 2024) | Data next to compute with zero-latency storage is real and shipping at scale, and single-threading each object tames concurrency | Proprietary runtime, JS/WASM, a per-object sharding model, no self-host and no sim |
@@ -19,15 +19,16 @@ technique lineage an implementer must study.
 | rqlite / Litestream / Turso(libsql) | SQLite plus replication or backup covers a huge share of real durability needs, and log shipping is a proven, simple way to replicate | Storage layer only. The app tier, queue, jobs and realtime are all still BYO |
 | Loco.rs (Rails-of-Rust) | Someone tried human-era conventions in Rust | Convention over configuration, aimed at humans, on SQL and an ORM, with no new guarantees. It's the clone-the-past trap DECISIONS.md §3 rejects |
 | Rama (Red Planet Labs, Clojure) | "Collapse the backend into one programmable system" resonates, and it is log-first dataflow end to end | Dynamic language, a dataflow/PState paradigm, a heavyweight cluster model, and proprietary |
-| EdgeDB (now Gel) | A typed, schema-first database with rich tooling can win people's love | Database only and query-language-first, and it keeps the client-server shape |
+| EdgeDB (now Gel) | A typed, schema-first database with rich tooling can win people's love | Database only and query-language-first, and it keeps the client-server shape. Gel Data Inc. announced its shutdown on 2025-12-02, its team joining Vercel, and closed Gel Cloud on 2026-01-31; the database stays open source |
 
 Each neighbor validates one edge of the quadrant: Convex typed transactional functions,
 SpacetimeDB the fused process, PocketBase the demand for a single binary, TigerBeetle and FDB
 the DST discipline, and Durable Objects data beside compute. None combines them. The two edges
 hardest to retrofit, the compile-time oracle and determinism, are the two charpente starts
-from. That asymmetry is the moat: for Convex or SpacetimeDB, adding DST is a multi-year
-rewrite (FDB and TigerBeetle show why), and for charpente, adding their features is milestone
-work.
+from. That asymmetry is the moat, and it is narrower than it was: SpacetimeDB began
+retrofitting determinism in 2026-06, and its engine now runs under a simulator. What no
+neighbor offers is an app's own code run under injected faults from a seed, which is where
+charpente starts. For charpente, adding the neighbors' features is milestone work.
 
 ## Technique lineage (read before implementing)
 
@@ -107,18 +108,22 @@ work.
 ## Standing intel questions
 
 Check these quarterly. Each would change positioning if its answer flips. Last checked
-2026-07-02, by a two-agent primary-source sweep:
+2026-11-28, by a primary-source sweep (the one before was 2026-07-02):
 1. Does Convex ship any determinism or replay story? No. It has only 2022-era property
-   tests and a JS mock backend, and its agent push (an "Agent" component) targets agents as
-   app users, not agents as developers.
+   tests and a JS mock backend. Its agent push has moved from agents as app users (an
+   "Agent" component) to agents as developers: since 2026-07 it publishes one-shot evals of
+   agents building apps on Convex and on Postgres.
 2. Does SpacetimeDB generalize beyond games, and add a testing story? It generalized, yes,
-   with 2.0 (2026-03), an explicit web-dev push. The row above is updated. It still has no
-   testing story. Reducers are still WASM, and there's been no new funding since the 2022
-   Series A.
+   with 2.0 (2026-03), an explicit web-dev push. It has started a testing story: its engine
+   runs under a deterministic simulator since 2026-06, and module authors got deterministic
+   unit-test helpers in 2.12 (2026-10). Neither runs an app's code under injected faults (the
+   row above). Reducers are still WASM, and no funding round since the 2022 Series A was
+   found.
 3. Does anyone else publish an "agent-native framework" explicitly targeting feedback-loop
-   quality? Still no. Agent tooling is table stakes everywhere now, though (Encore "for
-   Humans and Agents", Supabase's $500M agents-build-databases raise, Cloudflare Project
-   Think). The moat is specifically determinism plus the compile-time oracle. Being
+   quality? Still no framework, but closer: Antithesis, a simulation-testing service, now
+   sells itself as "an automated quality gate in your agentic coding loop". Agent tooling is
+   table stakes everywhere (Encore "for Humans and Agents", Supabase's $500M
+   agents-build-databases raise, Cloudflare Project Think). The moat is specifically determinism plus the compile-time oracle. Being
    "agent-friendly" no longer sets anyone apart on its own.
 4. Do Rust compile times improve enough (parallel frontend, cranelift backend) to void the
    compile-latency risk in PLAN.md? Not yet. The parallel frontend is still nightly-only,
