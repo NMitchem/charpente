@@ -44,11 +44,23 @@ pub struct App {
     pub check_packages: Vec<Package>,
 }
 
-/// The refusal for the first build-altering variable `get` knows, or `None`.
-pub fn environment_refusal(get: impl Fn(&str) -> Option<String>) -> Option<String> {
-    REFUSED_ENV.iter().find(|n| get(n).is_some()).map(|n| {
+/// The refusal for the first build-altering variable in `env`, or `None`:
+/// every `REFUSED_ENV` name, `CARGO_BUILD_RUSTC`, `CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER`,
+/// and per-target `CARGO_TARGET_<triple>_RUSTFLAGS` and `_RUNNER` (a runner wraps the
+/// test binaries and could fake a pass).
+pub fn environment_refusal(env: impl IntoIterator<Item = (String, String)>) -> Option<String> {
+    let refused = |n: &str| {
+        REFUSED_ENV.contains(&n)
+            || matches!(
+                n,
+                "CARGO_BUILD_RUSTC" | "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"
+            )
+            || (n.starts_with("CARGO_TARGET_")
+                && (n.ends_with("_RUSTFLAGS") || n.ends_with("_RUNNER")))
+    };
+    env.into_iter().map(|(n, _)| n).filter(|n| refused(n)).min().map(|n| {
         format!(
-            "charpente verdict: {n} is set, and it changes what is compiled without changing any \
+            "charpente verdict: {n} is set, and it changes what is compiled or run without changing any \
              file the verdict hashes, so the record could not say what it judged. Fix: unset it \
              (`env -u {n} charpente verdict ...`)."
         )
@@ -172,13 +184,26 @@ mod tests {
 
     #[test]
     fn each_refused_variable_is_named_with_the_fix() {
-        for name in REFUSED_ENV {
-            let msg = environment_refusal(|n| (n == *name).then(|| "x".into())).unwrap();
+        let extra = [
+            "CARGO_BUILD_RUSTC",
+            "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+            "CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS",
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER",
+        ];
+        for name in REFUSED_ENV.iter().chain(&extra) {
+            let msg = environment_refusal([(name.to_string(), "x".to_string())]).unwrap();
             assert!(msg.contains(name), "{msg}");
             assert!(msg.contains("changes what is compiled"), "{msg}");
             assert!(msg.contains("unset it"), "{msg}");
         }
-        assert_eq!(environment_refusal(|_| None), None);
+        let benign = [
+            ("PATH", "/bin"),
+            ("CARGO_TARGET_DIR", "t"),
+            ("CARGO_HOME", "h"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()));
+        assert_eq!(environment_refusal(benign), None);
+        assert_eq!(environment_refusal([]), None);
     }
 
     #[test]

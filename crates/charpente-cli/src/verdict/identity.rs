@@ -40,7 +40,7 @@ fn run_in(dir: &Path, program: &str, args: &[&str]) -> Result<String, String> {
         .map_err(|e| format!("charpente verdict: cannot run `{program} {}`: {e}. Fix: install the Rust toolchain.", args.join(" ")))?;
     if !out.status.success() {
         return Err(format!(
-            "charpente verdict: `{program} {}` failed in {}: {}. Fix: repair the toolchain in that directory (rust-toolchain.toml).",
+            "charpente verdict: `{program} {}` failed in {}: {}. Fix: read cargo's message above, repair what it names (the manifest, the lockfile, network access to the registry, or the toolchain in rust-toolchain.toml) and rerun.",
             args.join(" "),
             dir.display(),
             String::from_utf8_lossy(&out.stderr).trim()
@@ -50,26 +50,30 @@ fn run_in(dir: &Path, program: &str, args: &[&str]) -> Result<String, String> {
 }
 
 /// Files `cargo package --list` prints that exist under the package, relative
-/// and sorted, minus the two files cargo generates and `.gitignore` files (listed only once tracked).
+/// and sorted, minus the two files cargo generates. Refuses a package whose
+/// Cargo.toml git does not track: cargo then walks the directory (ignored files
+/// in, dotfiles out) instead of listing through git.
 pub fn package_files(pkg: &Package) -> Result<Vec<PathBuf>, String> {
+    #[allow(clippy::disallowed_methods)] // edge tooling asks git about the tree it hashes
+    let tracked = Command::new("git")
+        .args(["ls-files", "--error-unmatch", "Cargo.toml"])
+        .current_dir(&pkg.dir)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !tracked {
+        return Err(format!(
+            "charpente verdict: {}/Cargo.toml is not tracked by git, so cargo would list this package by walking the directory (ignored files in, dotfiles out) and the source hash would not name what a re-checker checks out. Fix: commit the app (git init, git add -A, git commit) and rerun.",
+            pkg.dir.display()
+        ));
+    }
     let listing = run_in(
         &pkg.dir,
         "cargo",
-        &[
-            "package",
-            "--list",
-            "--allow-dirty",
-            "--offline",
-            "-p",
-            &pkg.name,
-        ],
+        &["package", "--list", "--allow-dirty", "-p", &pkg.name],
     )?;
     let mut files: Vec<PathBuf> = listing
         .lines()
-        // cargo lists a `.gitignore` only once git tracks it, so `git add` would move the hash
-        .filter(|l| {
-            !matches!(*l, "Cargo.toml.orig" | ".cargo_vcs_info.json") && !l.ends_with(".gitignore")
-        })
+        .filter(|l| !matches!(*l, "Cargo.toml.orig" | ".cargo_vcs_info.json"))
         .map(PathBuf::from)
         .filter(|f| pkg.dir.join(f).is_file())
         .collect();
@@ -113,6 +117,13 @@ fn labelled(
 }
 
 pub fn identify(app: &App, out: &Path, master_seed: u64) -> Result<Identity, String> {
+    let lock = app.root.join("Cargo.lock");
+    if !lock.is_file() {
+        return Err(format!(
+            "charpente verdict: no Cargo.lock at {}, so the dependencies a verdict judged are not pinned. Fix: run `cargo generate-lockfile` there and commit it.",
+            lock.display()
+        ));
+    }
     let rustc = run_in(&app.dir, "rustc", &["-Vv"])?;
     let field = |k: &str| {
         rustc
@@ -146,13 +157,6 @@ pub fn identify(app: &App, out: &Path, master_seed: u64) -> Result<Identity, Str
     }
     for p in &app.check_packages {
         checks.extend(labelled(p, &out, false)?);
-    }
-    let lock = app.root.join("Cargo.lock");
-    if !lock.is_file() {
-        return Err(format!(
-            "charpente verdict: no Cargo.lock at {}, so the dependencies a verdict judged are not pinned. Fix: run `cargo generate-lockfile` there and commit it.",
-            lock.display()
-        ));
     }
     let args = app.dir.join("verdict.toml");
     Ok(Identity {
@@ -194,7 +198,7 @@ pub(crate) mod tests {
         );
         w("src/lib.rs", "pub fn f() {}\n");
         w("tests/sim.rs", "fn main() {}\n");
-        w(".gitignore", "/target\n/data\n");
+        w(".gitignore", "/target\n/data\n/.cache\n");
         let sh = |prog: &str, args: &[&str]| {
             let s = Command::new(prog)
                 .args(args)
@@ -208,7 +212,8 @@ pub(crate) mod tests {
             );
         };
         sh("git", &["init", "-q"]);
-        sh("cargo", &["generate-lockfile", "--offline"]);
+        sh("cargo", &["generate-lockfile"]);
+        sh("git", &["add", "-A"]);
         dir
     }
 
@@ -217,23 +222,61 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[allow(clippy::disallowed_methods)]
+    #[allow(clippy::disallowed_methods)] // test scaffolding writes and stages scratch files
     fn the_source_hash_covers_what_cargo_would_package_and_nothing_else() {
         let dir = scratch_package("source");
         let out = dir.join("verdict.json");
+        let git_add = || {
+            Command::new("git")
+                .args(["add", "-A"])
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+        };
         let base = identity(&dir, &out);
-        assert!(base.source.starts_with("sha256:"));
+        assert!(
+            base.source.starts_with("sha256:") && base.source.len() == 71,
+            "{}",
+            base.source
+        );
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        std::fs::write(dir.join("data/store.redb"), "x").unwrap();
+        std::fs::write(dir.join(".cache"), "x").unwrap();
+        std::fs::write(&out, "{}").unwrap();
+        assert_eq!(identity(&dir, &out).source, base.source);
+        git_add();
+        assert_eq!(identity(&dir, &out).source, base.source);
+        // a new source file is in the hash whether or not it is staged
+        std::fs::write(dir.join("src/extra.rs"), "// x\n").unwrap();
+        let untracked = identity(&dir, &out).source;
+        assert_ne!(untracked, base.source);
+        git_add();
+        assert_eq!(identity(&dir, &out).source, untracked);
+        std::fs::write(dir.join("src/lib.rs"), "pub fn g() {}\n").unwrap();
+        assert_ne!(identity(&dir, &out).source, untracked);
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // test scaffolding edits the scratch repo
+    fn an_untracked_manifest_is_refused_with_the_site_and_the_fix() {
+        let dir = scratch_package("untracked");
         Command::new("git")
-            .args(["add", "-A"])
+            .args(["rm", "-rq", "--cached", "."])
             .current_dir(&dir)
             .output()
             .unwrap();
-        std::fs::create_dir_all(dir.join("data")).unwrap();
-        std::fs::write(dir.join("data/store.redb"), "x").unwrap();
-        std::fs::write(&out, "{}").unwrap();
-        assert_eq!(identity(&dir, &out).source, base.source);
-        std::fs::write(dir.join("src/lib.rs"), "pub fn g() {}\n").unwrap();
-        assert_ne!(identity(&dir, &out).source, base.source);
+        let err = identify(&resolve(&dir).unwrap(), &dir.join("verdict.json"), 7).unwrap_err();
+        for want in [
+            "Cargo.toml is not tracked by git",
+            "walking the directory",
+            "git add -A",
+            "git commit",
+        ] {
+            assert!(err.contains(want), "{err}");
+        }
+        std::fs::remove_dir_all(dir.join(".git")).unwrap();
+        let err = identify(&resolve(&dir).unwrap(), &dir.join("verdict.json"), 7).unwrap_err();
+        assert!(err.contains("Cargo.toml is not tracked by git"), "{err}");
     }
 
     #[test]
