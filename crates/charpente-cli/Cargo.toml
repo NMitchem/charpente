@@ -29,6 +29,10 @@ toml = "=1.1.8"
 # verdict: hashes the source, lockfile and binaries a verdict names; pure computation, no IO,
 # no threads, no time; Cargo.lock already carries it via charpente.
 sha2 = "0.10"
+# verdict: lists every function with a body, to name those cargo-mutants generated no mutant for;
+# pure parsing. proc-macro2's span-locations is what gives those bodies line and column numbers.
+syn = { version = "2", features = ["full", "visit", "parsing"] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
 
 [lints]
 workspace = true

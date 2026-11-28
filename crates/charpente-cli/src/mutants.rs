@@ -226,6 +226,22 @@ pub(crate) struct Mutant {
 #[derive(serde::Deserialize)]
 pub(crate) struct Function {
     pub(crate) function_name: String,
+    /// The whole function, as cargo-mutants spells it; absent from records
+    /// that predate it.
+    #[serde(default)]
+    pub(crate) span: Option<Span>,
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct Span {
+    pub(crate) start: LineCol,
+    pub(crate) end: LineCol,
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct LineCol {
+    pub(crate) line: u32,
+    pub(crate) column: u32,
 }
 
 /// `Some(refusal)` when the effective `--jobs` (flag or `CARGO_MUTANTS_JOBS`,
@@ -1750,11 +1766,7 @@ fn verdict(
 /// `verdict` names the untested from it, so a verb that reads these instead
 /// of the report reads the same functions.
 pub(crate) struct Findings {
-    // used by the verdict verb (plan 2026-11-28-verdict, Task 6)
-    #[allow(dead_code)]
     pub(crate) missed: Vec<String>,
-    // used by the verdict verb (plan 2026-11-28-verdict, Task 6)
-    #[allow(dead_code)]
     pub(crate) timed_out: Vec<String>,
     pub(crate) untested: Vec<(String, String)>,
 }
