@@ -1108,20 +1108,29 @@ pub fn run(tests: &[SimTest], args: &HarnessArgs, out: &mut dyn std::io::Write) 
             let _ = writeln!(out, "{}", render_json(&batch));
         }
     }
-    if let (Some(dir), Some(package), None) = (&args.report_dir, args.package, &batch.replay) {
-        let path = dir.join(format!("{package}.json"));
-        // The verdict's one copy of the batch it reports; edge output, after
-        // every run has finished.
-        #[allow(clippy::disallowed_methods)]
-        if let Err(e) = std::fs::write(&path, render_json(&batch)) {
-            eprintln!(
-                "error: could not write the sim report to {}: {e}",
-                path.display()
-            );
-            return 2;
-        }
+    if let (Some(dir), Some(package), None) = (&args.report_dir, args.package, &batch.replay)
+        && let Err(message) = write_report(dir, package, &render_json(&batch))
+    {
+        eprintln!("{message}");
+        return 2;
     }
     batch_verdict(&batch).1
+}
+
+/// Writes a batch's JSON to `<dir>/<package>.json`; the error is the whole
+/// message, naming the path, the cause and the fix.
+fn write_report(dir: &std::path::Path, package: &str, json: &str) -> Result<(), String> {
+    let path = dir.join(format!("{package}.json"));
+    // The verdict's one copy of the batch it reports; edge output, after
+    // every run has finished.
+    #[allow(clippy::disallowed_methods)]
+    std::fs::write(&path, json).map_err(|e| {
+        format!(
+            "error: could not write the sim report to {}: {e} \u{2014} create the directory, or \
+             point {REPORT_DIR_ENV} at a writable one",
+            path.display()
+        )
+    })
 }
 
 /// The batch's verdict: the word its result line gives and the code it exits
@@ -6478,6 +6487,32 @@ mod tests {
         let written = std::fs::read_to_string(dir.join("app.json")).unwrap();
         assert_eq!(format!("{written}\n"), json);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn an_unwritable_report_dir_exits_2_and_names_the_fix() {
+        let tests = [sim_test("skips_three", skips_runs_three_seven_and_nine)];
+        let missing = scratch("unwritable").join("not-created");
+        let args = with_env(
+            &["--runs", "2", "--master-seed", "0x1234"],
+            &[(REPORT_DIR_ENV, missing.to_str().unwrap())],
+        )
+        .unwrap()
+        .with_package("app");
+        assert_eq!(run(&tests, &args, &mut Vec::new()), 2);
+        let path = missing.join("app.json");
+        let message = write_report(&missing, "app", "{}").unwrap_err();
+        let cause = std::fs::write(&path, "{}").unwrap_err();
+        assert_eq!(
+            message,
+            format!(
+                "error: could not write the sim report to {}: {cause} \u{2014} create the \
+                 directory, or point CHARPENTE_SIM_REPORT_DIR at a writable one",
+                path.display()
+            )
+        );
+        let _ = std::fs::remove_dir_all(missing.parent().unwrap());
     }
 
     #[test]
