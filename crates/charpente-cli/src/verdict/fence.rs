@@ -112,18 +112,16 @@ fn site(app: &App, span: &Value) -> (String, u32) {
     }
 }
 
-/// The source text a span underlines.
-fn underlined(span: &Value) -> String {
-    let text = &span["text"][0];
-    let from = text["highlight_start"].as_u64().unwrap_or(1) as usize;
-    let to = text["highlight_end"].as_u64().unwrap_or(1) as usize;
-    text["text"]
-        .as_str()
-        .unwrap_or_default()
-        .chars()
-        .skip(from.saturating_sub(1))
-        .take(to.saturating_sub(from))
-        .collect()
+/// Whether rustc's unexpected-cfg report is about the `clippy` cfg. The name
+/// comes from rustc's own note, never from the source text, which may spell it
+/// `r#clippy` or be a proc macro's call site.
+fn about_clippy(message: &Value) -> bool {
+    message["children"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c["message"].as_str())
+        .any(|note| note.starts_with("expected values for `clippy` are:"))
 }
 
 /// Reads one run's `--message-format=json` stdout: each disallowed use and each
@@ -160,11 +158,7 @@ fn read_run(
                         let path = text.split('`').nth(1).unwrap_or(text);
                         uses.push(fence_hole(&file, line, path.to_string()));
                     }
-                    Some(span)
-                        if code == "unexpected_cfgs"
-                            && underlined(span).split('=').next().map(str::trim)
-                                == Some("clippy") =>
-                    {
+                    Some(span) if code == "unexpected_cfgs" && about_clippy(m) => {
                         let (file, line) = site(app, span);
                         uses.push(fence_hole(&file, line, "cfg(clippy)".into()));
                     }
@@ -604,8 +598,10 @@ mod tests {
     fn a_use_a_clippy_cfg_and_an_error_are_read_at_the_site_that_makes_them() {
         let use_in_a_foreign_macro = r##"{"reason":"compiler-message","message":{"message":"use of a disallowed method `std::time::SystemTime::now`","code":{"code":"clippy::disallowed_methods"},"level":"warning","spans":[{"file_name":"/registry/dep/src/lib.rs","line_start":40,"is_primary":true,"expansion":{"span":{"file_name":"src/lib.rs","line_start":7,"is_primary":false,"expansion":null}}}]}}"##;
         let type_use = r##"{"reason":"compiler-message","message":{"message":"use of a disallowed type `std::time::SystemTime`","code":{"code":"clippy::disallowed_types"},"level":"error","spans":[{"file_name":"/w/src/a.rs","line_start":3,"is_primary":true,"expansion":null}]}}"##;
-        let clippy_cfg = r##"{"reason":"compiler-message","message":{"message":"unexpected `cfg` condition value: (none)","code":{"code":"unexpected_cfgs"},"level":"warning","spans":[{"file_name":"src/lib.rs","line_start":1,"is_primary":true,"text":[{"text":"#[cfg(not(clippy))]","highlight_start":11,"highlight_end":17}],"expansion":null}]}}"##;
-        let other_cfg = r##"{"reason":"compiler-message","message":{"message":"unexpected `cfg` condition value: `x`","code":{"code":"unexpected_cfgs"},"level":"warning","spans":[{"file_name":"src/lib.rs","line_start":2,"is_primary":true,"text":[{"text":"#[cfg(feature = \"x\")]","highlight_start":7,"highlight_end":20}],"expansion":null}]}}"##;
+        let raw_clippy_cfg = r##"{"reason":"compiler-message","message":{"message":"unexpected `cfg` condition value: (none)","code":{"code":"unexpected_cfgs"},"level":"warning","children":[{"message":"expected values for `clippy` are: `charpente-verdict`","children":[],"spans":[]}],"spans":[{"file_name":"src/lib.rs","line_start":1,"is_primary":true,"text":[{"text":"#[cfg(not(r#clippy))]","highlight_start":11,"highlight_end":19}],"expansion":null}]}}"##;
+        // A proc macro's output carries its call site, so the source text is the invocation.
+        let emitted_clippy_cfg = r##"{"reason":"compiler-message","message":{"message":"unexpected `cfg` condition value: (none)","code":{"code":"unexpected_cfgs"},"level":"warning","children":[{"message":"expected values for `clippy` are: `charpente-verdict`","children":[],"spans":[]}],"spans":[{"file_name":"src/lib.rs","line_start":4,"is_primary":true,"text":[{"text":"#[hide::hide]","highlight_start":1,"highlight_end":14}],"expansion":{"span":{"file_name":"src/lib.rs","line_start":4,"is_primary":false,"expansion":null}}}]}}"##;
+        let other_cfg = r##"{"reason":"compiler-message","message":{"message":"unexpected `cfg` condition name: `clipy`","code":{"code":"unexpected_cfgs"},"level":"warning","children":[{"message":"there is a config with a similar name: `clippy`","children":[],"spans":[]}],"spans":[{"file_name":"src/lib.rs","line_start":2,"is_primary":true,"text":[{"text":"#[cfg(clipy)]","highlight_start":7,"highlight_end":12}],"expansion":null}]}}"##;
         let error = r##"{"reason":"compiler-message","message":{"message":"mismatched types","code":{"code":"E0308"},"level":"error","spans":[{"file_name":"src/lib.rs","line_start":9,"is_primary":true,"expansion":null}]}}"##;
         let aborting = r##"{"reason":"compiler-message","message":{"message":"aborting due to 1 previous error","code":null,"level":"error","spans":[]}}"##;
         let artifact = r##"{"reason":"compiler-artifact","manifest_path":"/w/Cargo.toml","target":{"kind":["lib"]},"filenames":["/t/debug/deps/libapp-1.rmeta"]}"##;
@@ -614,7 +610,8 @@ mod tests {
         let stdout = [
             use_in_a_foreign_macro,
             type_use,
-            clippy_cfg,
+            raw_clippy_cfg,
+            emitted_clippy_cfg,
             other_cfg,
             error,
             aborting,
@@ -642,6 +639,7 @@ mod tests {
                 ("src/lib.rs", 7, "std::time::SystemTime::now"),
                 ("src/a.rs", 3, "std::time::SystemTime"),
                 ("src/lib.rs", 1, "cfg(clippy)"),
+                ("src/lib.rs", 4, "cfg(clippy)"),
             ]
         );
         assert!(

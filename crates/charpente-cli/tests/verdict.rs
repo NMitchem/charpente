@@ -135,10 +135,15 @@ fn fence_only(dir: &Path, target: &Path) -> Fence {
     let command = clippy["command"].as_str().unwrap();
     for profile in ["cargo clippy ", "cargo clippy --release "] {
         let run = format!(
-            "{profile}--message-format=json --color never --keep-going --all-targets --locked --no-deps -p fence-app {FORCED}"
+            "{profile}--message-format=json --color never --keep-going --all-targets --locked --no-deps -p fence-app "
         );
         assert!(command.contains(&run), "{run}\nnot in\n{command}");
     }
+    assert_eq!(
+        command.matches(FORCED).count(),
+        2,
+        "{FORCED}\nnot twice in\n{command}"
+    );
     Fence {
         exit: out.status.code().unwrap(),
         passed: clippy["passed"].as_bool().unwrap(),
@@ -618,6 +623,44 @@ fenced!(allow, (clippy::all));
                 on_the_fn(d, "#[cfg(not(clippy))]");
             },
             holes: &[(".cargo/config.toml", 0, "build.rustflags")],
+            beats_the_app_fence: false,
+        },
+        Weakening {
+            name: "34 #[cfg(not(r#clippy))], a raw cfg name",
+            apply: |d, _| on_the_fn(d, "#[cfg(not(r#clippy))]"),
+            holes: &[("src/lib.rs", 1, "cfg(clippy)")],
+            beats_the_app_fence: false,
+        },
+        Weakening {
+            name: "35 a workspace proc macro that emits #[cfg(not(clippy))]",
+            apply: |d, _| {
+                edit(
+                    d,
+                    "Cargo.toml",
+                    "[workspace]\n",
+                    "[dependencies]\nhide = { path = \"hide\" }\n\n[workspace]\n",
+                );
+                write(
+                    d,
+                    "hide/Cargo.toml",
+                    "[package]\nname = \"hide\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\nproc-macro = true\n",
+                );
+                write(
+                    d,
+                    "hide/src/lib.rs",
+                    "use proc_macro::TokenStream;
+
+#[proc_macro_attribute]
+pub fn hide(_attr: TokenStream, item: TokenStream) -> TokenStream {
+    let mut out: TokenStream = \"#[cfg(not(clippy))]\".parse().unwrap();
+    out.extend(item);
+    out
+}
+",
+                );
+                on_the_fn(d, "#[hide::hide]");
+            },
+            holes: &[("src/lib.rs", 1, "cfg(clippy)")],
             beats_the_app_fence: false,
         },
     ]
