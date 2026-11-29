@@ -10397,3 +10397,87 @@ plan `565aacab`. No product code changed.
 - **Commits.** e78ae137 ("verdict: the final review's fix wave: no code or weaker batch out
   of reach"), 376fe994 ("verdict: +dirty compares a symlink at its own path and at its
   target"), and this entry.
+
+## 2026-11-29 — the verdict accepts by allowlist (realignment)
+
+- **The stance.** Where the verdict decides what it accepts, it accepts by allowlist and
+  fails closed (DECISIONS §13). Its only user is an agent, so a hole on code already judged
+  is a false no (R72). The spec's amendment records the two rules this replaces.
+- **What changed**, one commit each:
+  - **Macros by structure (R72 C).** A call no fn body holds, or one whose input holds an item
+    keyword (`'static` is a lifetime), is an `unmutated` hole `<path>!`, once per file and
+    path. A `macro_rules!` whose template holds one is a hole at its definition, and its
+    calls by that name add none. No name exemptions. R55's per-position arms are gone.
+  - **A fixed environment (R71 A).** Every process the verdict starts goes through `spawn`:
+    a cleared environment plus one allowlist. REFUSED_ENV, SEED_ENV and the refusals are
+    deleted. The report names the dropped `CARGO_`/`RUST`/`CLIPPY_`/`CHARPENTE_` variables,
+    and a failed build names every dropped one with where to set it. `--jobs` is the flag's.
+  - **Configs by allowlist (R71 B, R72, R68).** `[net]`, `[http]`, `[registries]`,
+    `[registry]`, `[term]` and `[cargo-new]` pass. Every other key in a config inside the
+    git work tree is a fence hole by dotted path, and each file is hashed and in `+dirty`.
+    Outside the work tree the keys go by name to the record's new `machine` section, never
+    red and never compared. `--jobs` above 1 with `build.target-dir` set is refused.
+  - **R65, R66, R69.** A bin is gated only by a feature off by default. A charpente crate
+    from a path is a hole named by its directory (`crates/sim-fixture/verdict.toml` argues
+    its four). An edit under assume-unchanged or skip-worktree reads `+dirty`. An untracked
+    platform checkout is refused naming it.
+  - **Docs.** GUIDE §8, CHANGELOG 0.8.0, CLAUDE.md, a DESIGN §7 bullet, the spec amendment.
+- **Tests first.** Run on 07d6bfaf in a scratch worktree with its own target directory:
+  - **Unit tests copied in:** 4 of 5 failed: both macro-hole tests, the default-feature bin
+    (`left: ["gated"]`), and the index-flag `+dirty` test. The zero-holes walk over the 11
+    apps is green there by nature. A hand mutation that holes every call makes it red,
+    listing `format!` and `routes!` from docs/experiments apps. The tests of new API
+    (`spawn`, `dropped_line`, `relative`, `read_configs`, `machine`) cannot compile there,
+    so the verb tests show their behaviour red instead.
+  - **Verb tests, one at a time:** 10 failed. They are: every config key a hole (`left: []`),
+    machine (`left: Null`), R68 (exit 1), the build note (exit 1), the platform crate (no
+    hole), the inherited target ("nothing built in the inherited target"), both shared-target
+    tests, the default-feature bin (exit 2), and the fence table (renamed holes). Run in
+    parallel, three more failed there: 07d6bfaf passes the run's own `CARGO_TARGET_DIR` to
+    every verdict, and concurrent verdicts read each other's sim reports. That is the A
+    defect.
+  - **The table** at 07d6bfaf: p7, p6, p8 and all four variable rows SLIPPED. RUSTFLAGS and
+    CHARPENTE_SEED were refused (exit 2). The other two were green there, but with no
+    dropped line.
+  - **The changed ignored tests** all failed there: the scaffolds' platform arguments match
+    nothing, dep-info's config argument matches nothing, and the included file has no
+    `include_str!` hole.
+  - **Totals:** charpente-cli unit tests 160 to 165 (1 ignored), verb tests 24 to 28 (8
+    ignored).
+- **Known limits, restated.** The earlier entry's `build.target-dir` under `--jobs` above 1
+  is now refused (R68). Configs above the work tree or in `$CARGO_HOME` are recorded by key
+  in `machine`, not judged; a re-check on a clean machine is what shows one that changes
+  results. A statement- or expression-position macro call is judged with its fn. A registry
+  proc macro that emits deny-listed code, and nightly `[profile] rustflags` with
+  `--cap-lints`, stay unjudged.
+- **Cost.** Scaffold verdicts no longer share the workspace's target: the two scaffold tests
+  took 231 to 239 s, up from 201 to 210 s.
+- **Ignored verdict tests**, all 9 on 1be1e5b4, each verdict on a freshly drawn seed:
+
+  | Test | Seed |
+  |---|---|
+  | table, control | `0x8158d06ab34bfd` |
+  | table, rows | `0xdea26f0d67c6b834`, `0xb80045490e0ad6c3`, `0x574fa1c3332475cd`, `0x5f65f4c20108147e`, `0x77095c306aeeefbd`, `0xe80623244499649c`, `0x13466d946ba7e081`, `0xae908424cecee283`, `0x81442da6728fd818`, `0xa14281448380e0b5`, `0x7f319c7b48f64834` |
+  | dep-info basedir | `0x73217ca5b0d82cc8`, `0x273605a26e0ba13f`, `0x85dd51f064fef907` |
+  | constructor | `0xc5940116876f9ef` |
+  | code outside `src` | `0x3fe40e4324a7d1ad` |
+  | cargo-mutants' own files | `0xbb83b0ba6b9d2a59` |
+  | included file | `0xcdd77400eb79e404`, `0x711b087114c2d967` |
+  | fresh scaffold | `0x20344cc934ba25fb` (`--check` the same) |
+  | planted survivor | `0x4a84d9d0f9a65461`, `0xa6a015e0f99857a7`, `0xce57930de59e5556` |
+
+  The table's two path rows are refused before a seed is drawn.
+  `the_names_match_cargo_mutants_on_a_fixture` passed too.
+- **Dogfood.** `charpente verdict --dir crates/sim-fixture` from 1be1e5b4: `verdict: GREEN`,
+  master seed `0xbf37f4e9b8f05a90`.
+  - `sim sim-fixture: ok ... 256 runs`, all 6 checks ok.
+  - `mutation: 3 mutants: 3 caught, 0 missed, 0 unviable, 0 timed out, in two passes`.
+  - `holes: 4, 4 argued`, the four charpente crates.
+  - `machine` is empty, and the commit reads `1be1e5b4…` clean.
+- **The gate**, on 1be1e5b4: fmt and workspace clippy are clean. `cargo test -p charpente-cli`,
+  `-p guide-examples` and `-p sim-fixture`, each with `--no-fail-fast`, gave 16 of 16, 11 of
+  11 and 2 of 2 `test result: ok`. Six of charpente-cli's 16 are a unit test's child
+  package's own lines, as before. The sim-fixture batch was ok on `0xc6f504b8c195df49`. The
+  workspace suite was not run.
+- **Commits.** cfcb3847 (macros), 7703022a (environment), 1773c188 (configs), 7be8654d
+  (R65/R66/R69), 1be1e5b4 (docs), and this entry.
