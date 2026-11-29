@@ -6325,8 +6325,12 @@ only these passed through: `PATH`, `HOME`, `USER`, `LOGNAME`, `TMPDIR`,
 `LANG`, `LC_ALL`, `TERM`, `CARGO_HOME`, `RUSTUP_HOME`, `RUSTUP_TOOLCHAIN`,
 the proxy variables (`http_proxy`, `https_proxy`, `no_proxy` and their
 upper-case forms), `SSL_CERT_FILE`, `SSL_CERT_DIR`, `SSH_AUTH_SOCK`,
-`CARGO_REGISTRY_TOKEN`, `CARGO_REGISTRIES_*_TOKEN`, `CARGO_NET_*`,
-`CARGO_HTTP_*` and `CARGO_TERM_*`; then the verdict sets its own. So
+`GIT_SSH_COMMAND`, `GIT_SSH`, `GIT_ASKPASS`, `CARGO_REGISTRY_TOKEN`,
+`CARGO_REGISTRIES_*_TOKEN`, `CARGO_NET_*`, `CARGO_HTTP_*` and
+`CARGO_TERM_*`; then the verdict sets its own. The three `GIT_` ones say only
+how a git dependency is fetched and authenticated, whose commit `Cargo.lock`
+pins, and no `[env]` reaches cargo's own fetch; every other `GIT_` variable is
+dropped, since the verdict runs git itself. So
 `RUSTFLAGS`, `RUSTC_WRAPPER`, `CLIPPY_CONF_DIR`, `CARGO_TARGET_DIR`,
 `CARGO_MUTANTS_JOBS`, `CHARPENTE_SEED` and every other variable that would
 change what is compiled or run never reach the build. The report says so in

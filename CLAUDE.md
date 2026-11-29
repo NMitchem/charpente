@@ -137,9 +137,9 @@ rows marked "In 1.0" are 1.0 work.
   baseline, a mutation run over the files cargo-mutants walks for its packages' lib and bin
   targets (cargo-mutants 27.1.0; a compiled file it misses is a hole), and the release
   binaries' hashes. Every process it starts gets a fixed environment (an allowlist:
-  `PATH`, `HOME`, the cargo/rustup homes, proxies, registry tokens and kin), so an
-  exported `RUSTFLAGS`, `CARGO_TARGET_DIR` or `CHARPENTE_SEED` never reaches it and the
-  report names what it dropped. Every key a cargo config in the app's git work tree sets
+  `PATH`, `HOME`, the cargo/rustup homes, proxies, registry tokens, git's SSH and
+  askpass hooks, and kin), so an exported `RUSTFLAGS`, `CARGO_TARGET_DIR` or
+  `CHARPENTE_SEED` never reaches it and the report names what it dropped. Every key a cargo config in the app's git work tree sets
   outside `[net]`/`[http]`/`[registries]`/`[registry]`/`[term]`/`[cargo-new]` is a
   fence hole; a config outside the work tree is recorded by key name in `machine` and
   never judged. A charpente crate built from a path is a hole (`crates/sim-fixture`'s
