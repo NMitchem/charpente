@@ -52,13 +52,14 @@ pub fn functions(source: &str) -> Result<Vec<FnSite>, String> {
     Ok(walk(source)?.0)
 }
 
-/// `functions`, and every macro call the mutation run cannot judge (R72),
-/// outside `#[cfg(test)]`. cargo-mutants mutates a fn body, macro calls and
-/// all, and never what a macro expands to, so a call is judged with the fn
-/// that holds it unless it has no such fn (at module level, in an impl or
-/// trait, in a signature, a type or an item-level initialiser) or its input
-/// holds an item keyword (it defines code no fn holds). A `macro_rules!` is
-/// listed at its definition when its template holds one, and its calls by
+/// `functions`, and every macro call the mutation run cannot judge (R72,
+/// R73), outside `#[cfg(test)]`. cargo-mutants mutates the source, never
+/// what a macro expands to, so a call where an item goes (module level, an
+/// impl, trait or extern block, a module inside a fn) is listed: it expands
+/// to items no listing has. Any other call (an expression, a statement, an
+/// initialiser, a type, an attribute's value) expands to code its neighbours
+/// are judged with, unless its input holds an item keyword. A `macro_rules!`
+/// is listed at its definition when its template holds one, and its calls by
 /// that name in the file are not.
 pub fn walk(source: &str) -> Result<(Vec<FnSite>, Vec<MacroCall>), String> {
     let file = syn::parse_file(source).map_err(|e| format!("cannot parse the source: {e}"))?;
@@ -66,7 +67,6 @@ pub fn walk(source: &str) -> Result<(Vec<FnSite>, Vec<MacroCall>), String> {
         prefix: Vec::new(),
         out: Vec::new(),
         calls: Vec::new(),
-        in_fn: 0,
     };
     for item in &file.items {
         walk.visit_item(item);
@@ -180,13 +180,11 @@ fn spell(t: &impl quote::ToTokens) -> String {
 }
 
 /// Walks every item position cargo-mutants does: modules, impls, trait default
-/// methods, and everything inside a fn body or a const/static initialiser;
-/// `in_fn` counts the fn bodies the node is in, since the item nearest it.
+/// methods, and everything inside a fn body or a const/static initialiser.
 struct Walk {
     prefix: Vec<String>,
     out: Vec<FnSite>,
     calls: Vec<MacroCall>,
-    in_fn: u32,
 }
 
 impl Walk {
@@ -200,9 +198,7 @@ impl Walk {
             end_column: end.column as u32 + 1,
         });
         self.prefix.push(format!("{name}::"));
-        self.in_fn += 1;
         self.visit_block(block);
-        self.in_fn -= 1;
         self.prefix.pop();
     }
 
@@ -218,19 +214,18 @@ impl Walk {
             line: line.start().line as u32,
         });
     }
+
+    /// A call where an item goes: a hole whatever its input.
+    fn item_call(&mut self, attrs: &[syn::Attribute], m: &syn::Macro) {
+        if !is_test(attrs) {
+            self.named(format!("{}!", spell(&m.path)), m.bang_token.span);
+        }
+    }
 }
 
 impl<'ast> syn::visit::Visit<'ast> for Walk {
-    // An item inside a fn body (a local const, static, impl or mod) is no part
-    // of the body cargo-mutants mutates; only a fn inside it has a body again.
-    fn visit_item(&mut self, i: &'ast syn::Item) {
-        let around = std::mem::take(&mut self.in_fn);
-        syn::visit::visit_item(self, i);
-        self.in_fn = around;
-    }
-
     fn visit_macro(&mut self, m: &'ast syn::Macro) {
-        if self.in_fn == 0 || defines_items(m.tokens.clone()) {
+        if defines_items(m.tokens.clone()) {
             self.named(format!("{}!", spell(&m.path)), m.bang_token.span);
         }
     }
@@ -246,7 +241,7 @@ impl<'ast> syn::visit::Visit<'ast> for Walk {
                     self.named(format!("macro_rules! {name}"), name.span());
                 }
             }
-            None => self.visit_macro(&m.mac),
+            None => self.item_call(&m.attrs, &m.mac),
         }
     }
 
@@ -257,15 +252,15 @@ impl<'ast> syn::visit::Visit<'ast> for Walk {
     }
 
     fn visit_impl_item_macro(&mut self, m: &'ast syn::ImplItemMacro) {
-        if !is_test(&m.attrs) {
-            self.visit_macro(&m.mac);
-        }
+        self.item_call(&m.attrs, &m.mac);
     }
 
     fn visit_trait_item_macro(&mut self, m: &'ast syn::TraitItemMacro) {
-        if !is_test(&m.attrs) {
-            self.visit_macro(&m.mac);
-        }
+        self.item_call(&m.attrs, &m.mac);
+    }
+
+    fn visit_foreign_item_macro(&mut self, m: &'ast syn::ForeignItemMacro) {
+        self.item_call(&m.attrs, &m.mac);
     }
 
     fn visit_item_fn(&mut self, f: &'ast syn::ItemFn) {
@@ -1032,16 +1027,19 @@ fn u() {}
             .collect()
     }
 
-    /// R72 (C): a macro call with no fn body around it, or inside one with an
-    /// item keyword in its input, is a hole named `<path>!` once per file at
-    /// its first line, and so is a `macro_rules!` whose template defines items,
-    /// at its definition, whose calls add none, at item level or not; a call a
-    /// fn body holds, std's or any crate's, is judged with that fn and is
-    /// none, nor is test code. The fns the listed
+    /// R72 (C), R73: a macro called where an item goes (module level, an
+    /// extern block), or anywhere with an item keyword in its input, is a hole
+    /// named `<path>!` once per file at its first line, and so is a
+    /// `macro_rules!` whose template defines items, at its definition, whose
+    /// calls add none, at item level or not. Every other call, std's or any
+    /// crate's, in a fn body, an initialiser or an attribute's value, is judged
+    /// with its neighbours and is none, nor is test code. The fns the listed
     /// calls define are in no listing, so only the hole can show them.
     #[test]
-    fn a_macro_call_no_fn_body_holds_or_that_defines_items_is_a_hole() {
-        let source = r#"macro_rules! define {
+    fn a_macro_call_where_an_item_goes_or_that_defines_items_is_a_hole() {
+        let source = r#"#![doc = include_str!("../README.md")]
+
+macro_rules! define {
     ($($i:item)*) => { $($i)* };
 }
 
@@ -1078,6 +1076,15 @@ std::thread_local! {
     static N: u32 = 0;
 }
 
+other::routes! { a, b }
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+const _: () = assert!(N > 0);
+
+extern "C" {
+    other::decls! {}
+}
+
 pub fn host(a: u32, x: u32) -> u32 {
     other::passthrough! {
         impl Charge {
@@ -1111,10 +1118,12 @@ mod tests {
         assert_eq!(
             macro_names(source),
             [
-                (25, "define!".to_string()),
-                (5, "macro_rules! define_impl".to_string()),
-                (39, "other::passthrough!".to_string()),
-                (34, "std::thread_local!".to_string()),
+                (27, "define!".to_string()),
+                (7, "macro_rules! define_impl".to_string()),
+                (46, "other::decls!".to_string()),
+                (50, "other::passthrough!".to_string()),
+                (40, "other::routes!".to_string()),
+                (36, "std::thread_local!".to_string()),
             ]
         );
         // `[[untested]]` argues one by `<file>: <name>`.
@@ -1126,20 +1135,21 @@ mod tests {
         .unwrap();
         assert!(argue(&mut holes, &args).is_empty());
         let argued: Vec<bool> = holes.iter().map(|h| h.argued.is_some()).collect();
-        assert_eq!(argued, [false, true, false, false]);
+        assert_eq!(argued, [false, true, false, false, false, false]);
     }
 
-    /// R72 (C): a call at item position, in a module or an impl, inside a fn
-    /// body is no part of that body, so it is a hole.
+    /// R72 (C), R73: a call where an item goes, in a module or an impl inside
+    /// a fn body, is no part of that body, so it is a hole; a local const's
+    /// initialiser is judged by its input, a hole only when that defines items.
     #[test]
     fn an_item_position_call_inside_a_fn_body_is_a_hole() {
-        let source = "pub fn host() -> u32 {\n    struct L;\n    impl L {\n        other::methods! {}\n    }\n    mod inner {\n        other::items! {}\n    }\n    const K: u32 = other::value!();\n    K\n}\n";
+        let source = "pub fn host() -> u32 {\n    struct L;\n    impl L {\n        other::methods! {}\n    }\n    mod inner {\n        other::items! {}\n    }\n    const K: u32 = other::value!();\n    const J: u32 = other::make! { fn f() -> u32 { 1 } };\n    K + J\n}\n";
         assert_eq!(
             macro_names(source),
             [
                 (7, "other::items!".to_string()),
+                (10, "other::make!".to_string()),
                 (4, "other::methods!".to_string()),
-                (9, "other::value!".to_string()),
             ]
         );
     }

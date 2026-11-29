@@ -6273,20 +6273,25 @@ default is built, judged and hashed like any other. The run, in order:
    file can tell every `include!` of it. Argue a data file with a `[[file]]`
    entry and its why. cargo-mutants mutates the source it reads, never what a
    macro expands to, so the verdict reads each walked file's macros by their
-   structure, never their names. A macro called where no fn body holds it (in
-   a module, an `impl`, a trait, or a `const _: () = { define! { ... } };`
-   initialiser, `thread_local!` among them, and `include_str!` in a `pub
-   const`) is an `unmutated` hole named `<path>!`, once per file and path, at
-   its first call's line. A call inside a
-   fn body is judged with that fn, unless its input holds an item keyword
-   (`fn`, `impl`, `struct`, `enum`, `trait`, `mod`, `static`, `const`, `type`,
+   structure, never their names. A macro called where an item goes (at
+   module level, in an `impl`, a trait or an `extern` block, or in a module
+   inside a fn; `thread_local!` among them) is an `unmutated` hole named
+   `<path>!`, once per file and path, at its first call's line, since the
+   items it expands to are in no listing. Every other call (in a fn body, a
+   `const` or `static` initialiser, a type or an attribute's value) is judged
+   with the code around it, unless its input holds an item keyword (`fn`,
+   `impl`, `struct`, `enum`, `trait`, `mod`, `static`, `const`, `type`,
    `union` or `use`) at any depth, since the items it defines would be in no
-   body cargo-mutants mutates; an ident after `'` is a lifetime, so
-   `&'static str` is none. A `macro_rules!` whose transcriber holds an item
-   keyword is one hole at its definition, `macro_rules! <name>`, and its calls
-   add none. `tracing::info!("{}", a * 10)`, `serde_json::json!({...})` or an
-   expression-only local `macro_rules!` called in a fn are no hole. Test code
-   is left out. `[[untested]] function = "<file>: <name>"` or `[[file]]`
+   body cargo-mutants mutates: the `define! { impl ... }` in
+   `const _: () = { define! { impl ... } };` is a hole. An ident after `'` is
+   a lifetime, so `&'static str` is none. A
+   `macro_rules!` whose transcriber holds an item keyword is one hole at its
+   definition, `macro_rules! <name>`, and its calls add none.
+   `tracing::info!("{}", a * 10)` and `serde_json::json!({...})` in a fn,
+   `pub const VERSION: &str = env!("CARGO_PKG_VERSION");`,
+   `const _: () = assert!(N > 0);`, `#![doc = include_str!("../README.md")]`
+   and an expression-only local `macro_rules!` are no hole. Test code is left
+   out. `[[untested]] function = "<file>: <name>"` or `[[file]]`
    argues one. The files are read from rustc's own dep-info for those
    units in step 2's clippy run (not cargo's, which `build.dep-info-basedir`
    rewrites and which lists a build script's files too). The mutants are judged by every test of the judged
@@ -6410,8 +6415,8 @@ workspace-root-relative, as cargo-mutants spells files. There are five kinds:
   a whole file the lib and bin targets compile that cargo-mutants never walks
   (line 0, `compiled but cargo-mutants does not mutate it`): `include!`d code
   under any name, or a data file an `include_str!` or `include_bytes!` reads,
-  which `[[file]]` argues. So is a macro no fn body holds or whose input
-  defines items (`<path>!`, at its first line in the file), a `macro_rules!`
+  which `[[file]]` argues. So is a macro called where an item goes or whose
+  input defines items (`<path>!`, at its first line in the file), a `macro_rules!`
   whose template defines items (at its definition), a `[[bin]]` that needs a
   feature off by default (line 0), and a package named like one of
   charpente's crates built from a path (its directory, line 0).

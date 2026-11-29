@@ -1652,9 +1652,9 @@ fn cargo_mutants_own_files_are_judged_and_every_other_compiled_file_shows() {
 /// R43: a file the lib compiles that cargo-mutants never walks is a hole
 /// whatever its name: code `include!`d from `gen/table.in` (an untested `tax`)
 /// is red until argued, and so is a data file read by `include_str!`, which a
-/// `[[file]]` entry with a why argues. R72: the `include!` call, and the
-/// `include_str!` in a const initialiser, have no fn body around them, so each
-/// is a hole of its own.
+/// `[[file]]` entry with a why argues. R72, R73: the `include!` call, where an
+/// item goes, is a hole of its own; the `include_str!` in a const initialiser
+/// is judged by its input, and is none.
 #[test]
 #[ignore = "runs cargo-mutants 27.1.0 over a stand-in twice: \
             cargo test -p charpente-cli --test verdict -- --ignored an_included_file"]
@@ -1684,8 +1684,6 @@ fn an_included_file_of_any_name_is_a_hole_until_argued() {
     };
     let include =
         "unmutated src/lib.rs:1 include!: unargued (argue it in verdict.toml, or close it)";
-    let include_str =
-        "unmutated src/lib.rs:3 include_str!: unargued (argue it in verdict.toml, or close it)";
     let (code, record, stdout) = verdict_of(&app);
     assert_eq!(
         (code, reasons(&record)),
@@ -1694,7 +1692,6 @@ fn an_included_file_of_any_name_is_a_hole_until_argued() {
             vec![
                 unwalked("gen/table.in"),
                 include.to_string(),
-                include_str.to_string(),
                 unwalked("src/schema.sql")
             ]
         ),
@@ -1710,14 +1707,7 @@ fn an_included_file_of_any_name_is_a_hole_until_argued() {
     let (code, record, stdout) = verdict_of(&app);
     assert_eq!(
         (code, reasons(&record)),
-        (
-            1,
-            vec![
-                unwalked("gen/table.in"),
-                include.to_string(),
-                include_str.to_string()
-            ]
-        ),
+        (1, vec![unwalked("gen/table.in"), include.to_string()]),
         "{stdout}"
     );
     assert!(
