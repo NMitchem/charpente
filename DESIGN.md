@@ -2271,12 +2271,12 @@ Charpente treats the coding agent as the primary developer persona:
   instead of trusting that someone re-ran the generator after a Rust change
   (docs/GUIDE.md §14). Transport is SSE only, and no WebSocket client ships.
 - **`charpente new` (v0, implemented; `crates/charpente-cli/src/new.rs`).** The scaffold a
-  stranger starts from has six files: the GUIDE §1 manifest byte for byte, hard rule 1's
+  stranger starts from has seven files: the GUIDE §1 manifest byte for byte, hard rule 1's
   standard-library fence as the app's own `clippy.toml`, one table/route/job/event, a
   one-line `launch` main, and three sim properties in the give-up idiom, driven through
   `charpente_sim::drive`, the second of which is DEMO.md's outbox oracle. Its templates are
   compiled, linted under their own fence and run under the sim on every push
-  (`tests/new.rs`), and refusals name the rule and the fix (docs/GUIDE.md §1).
+  (`tests/new.rs`), its `verdict.toml` argues the two holes no property can reach, and refusals name the rule and the fix (docs/GUIDE.md §1).
 - **Errors an agent can act on.** Compile-time and sim-failure output is structured for
   machine consumption: the exact contract violated, the file/line, the seed and fault
   schedule for sim failures, and the minimal repro command. Error quality is a feature

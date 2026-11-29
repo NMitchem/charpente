@@ -1,0 +1,11 @@
+# What `charpente verdict` may leave unjudged in this app, each with why
+# (GUIDE §8, "Accepting a change: charpente verdict"). Every entry is copied
+# into the record, and one that matches nothing fails the verdict.
+
+[[file]]
+path = "src/main.rs"
+why = "starts the server from the environment; no sim check runs a binary, and the app it serves is the one the sim judges"
+
+[[untested]]
+function = "src/lib.rs: build_app"
+why = "its one mutant, Ok(Default::default()), cannot compile, since an App has no Default; every sim check boots the app through it, so a route or job it failed to mount fails them"

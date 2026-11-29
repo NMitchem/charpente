@@ -10265,3 +10265,31 @@ plan `565aacab`. No product code changed.
   charpente-sim's integration suites at base `0x71c785defbbc2153`, 103 passed; sim-fixture,
   invoicing and outbound-fixture at 10,000 runs per check under master `0x0bbe0737fb2b0674`, 14 of
   14 checks green.
+
+## 2026-11-28 — `charpente verdict` landed, and the scaffold starts green under it
+
+- **What landed.** `charpente verdict` judges an app whole from a commit and writes one record: the
+  identity, the fence forced in dev and release, the full-count sim batch, a mutation run over the
+  files cargo-mutants walks (plus every compiled file it misses, named as a hole), and the release
+  binaries' hashes. It is green only when each hole is argued in `verdict.toml`. `verdict --check
+  FILE` re-runs a record on its seed and names what differs. `charpente new` now writes a seventh
+  file, `verdict.toml`, arguing the scaffold's two holes: `src/main.rs`, which no sim check runs,
+  and `build_app`, whose one mutant cannot compile. The harness and mutants changes it rests on:
+  skipped seeds in the batch JSON and `CHARPENTE_SIM_REPORT_DIR`, and `test --mutants` removing an
+  exported `CHARPENTE_SIM_REPORT_DIR` from its children. Commits `22216ec0^` through the one titled
+  "new: the scaffold argues its main.rs, and starts green under the verdict".
+- **Task 8's test.** `success_writes_exactly_seven_files_and_names_them` failed first on
+  `missing verdict.toml`, then passed with the file written. `tests/verdict.rs` no longer carries a
+  copy of the template: each scaffold ships its own, so the two cannot drift.
+- **The ignored verdict tests**, 7 of 7 ok. Run together they share one target directory and
+  clean each other's builds, so six read red (a false red from the harness, not the code); run
+  with `--test-threads=1` in groups, all passed. Every seed is drawn fresh by the verb, so none is
+  pinned: the scaffold's `--check` ran on `0x6707c463ca49f40f` and agreed. The scaffold was green
+  with no change to `templates/sim.rs.tmpl`.
+- **Dogfood.** `charpente verdict --dir crates/sim-fixture`: `verdict: GREEN`, master seed
+  `0xf0d798001e31af1e`, 256 runs, 6 checks ok, 3 mutants 3 caught, 0 holes.
+- **The gate** (the workspace suite is run separately): fmt and clippy clean;
+  `cargo test -p charpente-cli --no-fail-fast` and `cargo test -p guide-examples --no-fail-fast`,
+  16 of 16 and 11 of 11 `test result: ok`, no failure.
+- **Next:** plan 2, the commit-keyed corruption excuse (spec
+  docs/superpowers/specs/2026-11-28-verdict-design.md §7).

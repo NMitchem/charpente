@@ -1,5 +1,5 @@
 //! `charpente new <name>` — the scaffold (spec docs/superpowers/specs/
-//! 2026-09-13-publish-path-design.md §4, §5). Six files, three placeholders,
+//! 2026-09-13-publish-path-design.md §4, §5). Seven files, three placeholders,
 //! no git, no cargo, no prompts. The templates are the `templates/` directory
 //! next to `src/`, `include_str!`'d so the binary is self-contained; their
 //! oracles are `tests/new.rs`.
@@ -7,8 +7,8 @@
 use std::path::Path;
 
 pub const USAGE: &str = "usage: charpente new <name>\n       \
-       writes <name>/ with Cargo.toml, clippy.toml, .gitignore, src/lib.rs, src/main.rs and \
-       tests/sim.rs — one table, one route, one job, one event, and four sim properties";
+       writes <name>/ with Cargo.toml, clippy.toml, .gitignore, src/lib.rs, src/main.rs, \
+       tests/sim.rs and verdict.toml — one table, one route, one job, one event, and four sim properties";
 
 const CARGO_TOML: &str = include_str!("../templates/Cargo.toml.tmpl");
 const CLIPPY_TOML: &str = include_str!("../templates/clippy.toml");
@@ -16,6 +16,7 @@ const GITIGNORE: &str = include_str!("../templates/gitignore");
 const LIB_RS: &str = include_str!("../templates/lib.rs");
 const MAIN_RS: &str = include_str!("../templates/main.rs.tmpl");
 const SIM_RS: &str = include_str!("../templates/sim.rs.tmpl");
+const VERDICT_TOML: &str = include_str!("../templates/verdict.toml");
 
 /// Rust's strict and reserved keywords. The name becomes `use <ident>::…`
 /// in two files, so a keyword would fail there rather than here — refuse
@@ -84,7 +85,7 @@ fn refuse_name(name: &str) -> Option<String> {
     None
 }
 
-/// The six files, as (relative path, contents), rendered for `name`.
+/// The seven files, as (relative path, contents), rendered for `name`.
 fn render(name: &str) -> Vec<(&'static str, String)> {
     let ident = name.replace('-', "_");
     let version = dependency_version();
@@ -101,6 +102,7 @@ fn render(name: &str) -> Vec<(&'static str, String)> {
         ("src/lib.rs", LIB_RS.to_string()),
         ("src/main.rs", fill(MAIN_RS)),
         ("tests/sim.rs", fill(SIM_RS)),
+        ("verdict.toml", VERDICT_TOML.to_string()),
     ]
 }
 

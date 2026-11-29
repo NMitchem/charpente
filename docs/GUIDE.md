@@ -46,7 +46,7 @@ charpente test --sim                        # seeded fault-injection runs
 charpente test --mutants --file src/lib.rs --test-package myapp   # every mutant your properties miss
 ```
 
-`charpente new` writes six files and does nothing else — no `git init`, no build, no
+`charpente new` writes seven files and does nothing else — no `git init`, no build, no
 prompts. It refuses a name cargo would reject, a Rust keyword or a reserved crate or
 build-directory name, and an existing path, each by name.
 
@@ -58,6 +58,7 @@ build-directory name, and an existing path, each by name.
 | `src/lib.rs` | one table, one route, one job, one event, and `build_app` |
 | `src/main.rs` | `charpente::launch(...)` — one line (§13) |
 | `tests/sim.rs` | four properties in the give-up idiom (§8), their inputs drawn with `sim.input()` and the recovery judged in a fault-free tail |
+| `verdict.toml` | the two holes `charpente verdict` may leave in the scaffold, each argued: `src/main.rs`, which no sim check runs, and `build_app`, whose one mutant cannot compile (§8) |
 
 ### `Cargo.toml`
 

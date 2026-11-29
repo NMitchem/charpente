@@ -1,5 +1,5 @@
 //! `charpente new` — the scaffold's oracles (spec 2026-09-13-publish-path §7).
-//! Refusals by name; six files and nothing else; no placeholder survives.
+//! Refusals by name; seven files and nothing else; no placeholder survives.
 //! Tasks 4 and 5 add the end-to-end build and the GUIDE byte-diff below.
 
 use std::path::{Path, PathBuf};
@@ -140,23 +140,24 @@ fn an_existing_path_is_never_written_into() {
     assert!(!dir.join("taken/Cargo.toml").exists());
 }
 
-const SIX: [&str; 6] = [
+const SEVEN: [&str; 7] = [
     "Cargo.toml",
     "clippy.toml",
     ".gitignore",
     "src/lib.rs",
     "src/main.rs",
     "tests/sim.rs",
+    "verdict.toml",
 ];
 
 #[test]
 #[allow(clippy::disallowed_methods)] // read_dir: counting what the verb wrote, edge tooling
-fn success_writes_exactly_six_files_and_names_them() {
+fn success_writes_exactly_seven_files_and_names_them() {
     let dir = scratch("success");
     let (code, out, err) = run_in(&dir, &["new", "my-app"]);
     assert_eq!(code, 0, "stderr: {err}");
     let app = dir.join("my-app");
-    for rel in SIX {
+    for rel in SEVEN {
         assert!(app.join(rel).is_file(), "missing {rel}");
         assert!(out.contains(rel), "stdout must list {rel}:\n{out}");
     }
@@ -166,7 +167,7 @@ fn success_writes_exactly_six_files_and_names_them() {
             && out.contains("charpente test --mutants --file src/lib.rs --test-package my-app"),
         "{out}"
     );
-    // Exactly six: nothing else at the top level or under src/ and tests/.
+    // Exactly seven: nothing else at the top level or under src/ and tests/.
     let mut found = Vec::new();
     for sub in ["", "src", "tests"] {
         for entry in std::fs::read_dir(app.join(sub)).unwrap() {
@@ -182,9 +183,13 @@ fn success_writes_exactly_six_files_and_names_them() {
         }
     }
     found.sort();
-    let mut expected: Vec<String> = SIX.iter().map(|s| s.to_string()).collect();
+    let mut expected: Vec<String> = SEVEN.iter().map(|s| s.to_string()).collect();
     expected.sort();
     assert_eq!(found, expected);
+    assert_eq!(
+        read(&app.join("verdict.toml")),
+        include_str!("../templates/verdict.toml")
+    );
 }
 
 #[test]
@@ -193,7 +198,7 @@ fn no_placeholder_survives_rendering_and_the_ident_is_underscored() {
     let (code, _, err) = run_in(&dir, &["new", "my-app"]);
     assert_eq!(code, 0, "stderr: {err}");
     let app = dir.join("my-app");
-    for rel in SIX {
+    for rel in SEVEN {
         let text = read(&app.join(rel));
         assert!(
             !text.contains("{{"),

@@ -1603,22 +1603,6 @@ fn dep_info_basedir_changes_nothing_the_verdict_judges() {
     let _ = std::fs::remove_dir_all(app.parent().unwrap());
 }
 
-/// Task 8's `templates/verdict.toml`, written by each scaffold test until Task
-/// 8 ships it (ruling R3), and what Task 8's rule adds to it: the one hole no
-/// property can reach.
-const TEMPLATE: &str = "# What `charpente verdict` may leave unjudged in this app, each with why
-# (GUIDE §8, \"Accepting a change: charpente verdict\"). Every entry is copied
-# into the record, and one that matches nothing fails the verdict.
-
-[[file]]
-path = \"src/main.rs\"
-why = \"starts the server from the environment; no sim check runs a binary, and the app it serves is the one the sim judges\"
-
-[[untested]]
-function = \"src/lib.rs: build_app\"
-why = \"its one mutant, Ok(Default::default()), cannot compile, since an App has no Default; every sim check boots the app through it, so a route or job it failed to mount fails them\"
-";
-
 /// The workspace's target directory, from the binary under test, so a
 /// scaffold's build reuses the dependency graph already compiled here. The
 /// verdict cleans the scaffold's own artifacts around its mutation run, so the
@@ -1634,7 +1618,7 @@ fn target_dir() -> PathBuf {
 /// `charpente new <name>`, built against this workspace (`[patch.crates-io]`
 /// with absolute paths) on the workspace's Cargo.lock, with `cargo update -w`
 /// adding the scaffold's own entry so the verdict's `--locked` builds accept
-/// it, `TEMPLATE` as its verdict.toml, and committed (R20).
+/// it, and committed (R20); it ships its own verdict.toml.
 #[allow(clippy::disallowed_methods)] // test scaffolding rewrites the scaffold
 fn patched_scaffold(name: &str) -> PathBuf {
     let dir = scratch(name);
@@ -1653,7 +1637,6 @@ fn patched_scaffold(name: &str) -> PathBuf {
     write(&app, "Cargo.toml", &manifest);
     std::fs::copy(ws.join("Cargo.lock"), app.join("Cargo.lock")).unwrap();
     sh(&app, "cargo", &["update", "-w", "--offline"]);
-    write(&app, "verdict.toml", TEMPLATE);
     commit(&app);
     app
 }

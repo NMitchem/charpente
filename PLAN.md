@@ -314,6 +314,7 @@ ordinary 0.x minors, and nothing waits for a 1.0 tag except the tag.
 
 **Stage 1: the verdict** (about one to two weeks).
 
+- **Built (2026-11-28, commits `22216ec0^` through the one titled "new: the scaffold argues its main.rs, and starts green under the verdict"; docs/LEDGER.md):** `charpente verdict`, `verdict --check`, and the scaffold's `verdict.toml`. The commit-keyed corruption excuse is plan 2 (spec docs/superpowers/specs/2026-11-28-verdict-design.md §7).
 - **A verdict file.** `charpente test --sim --format json` and `charpente test --mutants`
   write one machine-readable record, bound to what will deploy. At minimum it holds a
   format version; hashes of the source tree, the built binary and the check sources (stage
