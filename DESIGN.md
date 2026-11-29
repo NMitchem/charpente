@@ -2369,6 +2369,16 @@ Charpente treats the coding agent as the primary developer persona:
   (every run skipped: a vacuous check fails the batch, and a `--seed` replay of a skipped
   run exits 0). Exit code 2 is a build/usage/infrastructure error. The platform's own
   runners hold the same rule: a test in which every universe gave up fails.
+- **`charpente verdict` (v0, implemented; `crates/charpente-cli/src/verdict/`).** The run a
+  change is accepted on, by someone who does not read it: from a commit, it forces the
+  fence from outside the app in dev and release, runs the full-count sim batch as the
+  baseline, mutates the files cargo-mutants walks for the app's lib and bin targets, hashes
+  the release binaries and the inputs, and writes one record of what it judged, how, and
+  every hole, green only when `verdict.toml` argues each one; `--check` re-runs a record on
+  its seed against the same code (GUIDE §8). Where it decides what it accepts, it accepts by
+  allowlist and fails closed (DECISIONS §13): a fixed environment for every process it
+  starts, the cargo config tables it knows to be harmless, and a hole for every macro, path
+  crate or gated bin it cannot see judged, so what nothing judged is named, not assumed.
 - **The edge harness (v0, implemented; `crates/edge-harness`).** The sim owns everything
   below the IO traits. The edge harness owns everything above them that only a real
   process can show. It drives real built binaries (`examples/invoicing/src/bin/node.rs`

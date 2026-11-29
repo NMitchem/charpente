@@ -136,9 +136,17 @@ rows marked "In 1.0" are 1.0 work.
   (commit it first): the fence forced in dev and release, the full-count sim batch as the
   baseline, a mutation run over the files cargo-mutants walks for its packages' lib and bin
   targets (cargo-mutants 27.1.0; a compiled file it misses is a hole), and the release
-  binaries' hashes. It refuses a path package the app builds that its workspace does
-  not hold, a sim batch weaker than the full count on the seed it drew (a forced cargo
-  `[env]` can make one), and a run whose hashed inputs moved while it ran. Its own
+  binaries' hashes. Every process it starts gets a fixed environment (an allowlist:
+  `PATH`, `HOME`, the cargo/rustup homes, proxies, registry tokens and kin), so an
+  exported `RUSTFLAGS`, `CARGO_TARGET_DIR` or `CHARPENTE_SEED` never reaches it and the
+  report names what it dropped. Every key a cargo config in the app's git work tree sets
+  outside `[net]`/`[http]`/`[registries]`/`[registry]`/`[term]`/`[cargo-new]` is a
+  fence hole; a config outside the work tree is recorded by key name in `machine` and
+  never judged. A charpente crate built from a path is a hole (`crates/sim-fixture`'s
+  `verdict.toml` argues them). It refuses a path package the app builds that its
+  workspace does not hold, a sim batch weaker than the full count on the seed it drew (a
+  forced machine `[env]` can make one), `--jobs` above 1 when a config sets
+  `build.target-dir`, and a run whose hashed inputs moved while it ran. Its own
   builds go to a target directory of its own under cargo's, and it never runs
   `cargo clean`. It writes one record to `--out`, default
   `<cargo's target directory>/charpente/verdict.json`, deleting only an earlier record

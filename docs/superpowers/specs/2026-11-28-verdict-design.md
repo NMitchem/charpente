@@ -279,3 +279,33 @@ hashes are reported, matched or not, without failing the check (re-check option 
 - The order of the two plans (my call: the verdict verb first, then the excuse, whose excused
   absences join the record when it lands).
 - Commit boundaries.
+
+## Amendment (2026-11-29, the maintainer)
+
+Where the verdict decides what it accepts, it accepts by allowlist and fails closed
+(DECISIONS §13 applied to the verb). Its only user is an agent, so a hole on code already
+judged is a false no, and a list of known-bad settings is a list an agent can walk past. Two
+rules above are replaced where they conflict:
+
+- **A fixed environment replaces §9's "existing refusals apply unchanged"** where they
+  conflict. Every process the verdict starts gets a cleared environment with one allowlist
+  passed through (where the tools and their homes are, who runs them, the locale and
+  terminal, and what a registry fetch needs), then what the verdict sets. A variable that
+  would change the build or the batch (`RUSTFLAGS`, `CARGO_TARGET_DIR`, `CARGO_MUTANTS_JOBS`,
+  `CHARPENTE_SEED`, and every one nobody has listed yet) never reaches it, so none is refused
+  by name: the report names the dropped ones in one line, and a build that fails names every
+  dropped variable with where to set the one it needs (the app's `.cargo/config.toml`
+  `[env]`, where it is a hole to argue). `--jobs` comes from the flag alone, and is refused
+  above 1 when a cargo config sets `build.target-dir`, argued or not.
+- **The config allowlist replaces §4 step 2's list of keys.** A cargo config may set `[net]`,
+  `[http]`, `[registries]`, `[registry]`, `[term]` and `[cargo-new]`. Inside the app's git
+  work tree, every other key is a fence hole named by its dotted path. Outside it (above the
+  work tree, `$CARGO_HOME`) a config is the machine's: its other keys are recorded by name in
+  the record's `machine` section, never a value, never red, never compared by `--check`, and
+  a re-check on a clean machine is what catches one that changes results.
+
+The same stance sets three holes. A macro is judged by its structure, never its name: a call
+no fn body holds, a call whose input holds an item keyword, and a `macro_rules!` whose
+template does are holes, and every other call is judged with its fn. A package named like one
+of charpente's crates that the app builds from a path is a hole named by its directory. A
+`[[bin]]` is a hole only when it needs a feature off by default.
