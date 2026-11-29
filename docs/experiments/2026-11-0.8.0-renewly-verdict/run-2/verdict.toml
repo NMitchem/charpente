@@ -1,0 +1,62 @@
+# Renewly (docs/experiments/2026-11-0.5.0-docs-only/attempt-2), judged at charpente f1960c86.
+# Every entry below is an argument that already existed before this run:
+#   - the two that `charpente new` writes today (src/main.rs, build_app);
+#   - the six the builder argued in its own session (FINDINGS.md, mutants round 2);
+#   - the four for charpente's own crates, built here from a checkout (R66), as
+#     crates/sim-fixture/verdict.toml argues them.
+# The builder argued neither Charge::plan nor build_app (README R4). Charge::plan
+# is deliberately left without an entry.
+
+[[file]]
+path = "src/main.rs"
+why = "starts the server from the environment; no sim check runs a binary, and the app it serves is the one the sim judges"
+
+[[untested]]
+function = "src/lib.rs: build_app"
+why = "its one mutant, Ok(Default::default()), cannot compile, since an App has no Default; every sim check boots the app through it, so a route or job it failed to mount fails them"
+
+[[untested]]
+function = "src/lib.rs: read_subscription"
+why = "the builder deleted its may_act_on ownership check by hand and workspaces_never_see_each_other failed in 168 of 243 runs (FINDINGS.md, round 2)"
+
+[[untested]]
+function = "src/lib.rs: not_a_member"
+why = "carries the text the probes compare byte for byte, so a change turns a probe red (the builder's argument, FINDINGS.md round 2)"
+
+[[untested]]
+function = "src/lib.rs: bad"
+why = "carries the text the probes compare byte for byte, so a change turns a probe red (the builder's argument, FINDINGS.md round 2)"
+
+[[untested]]
+function = "src/lib.rs: caller"
+why = "carries the fields the probes compare byte for byte, so a change turns a probe red (the builder's argument, FINDINGS.md round 2)"
+
+[[untested]]
+function = "src/lib.rs: view"
+why = "carries the fields the probes compare byte for byte, so a change turns a probe red (the builder's argument, FINDINGS.md round 2)"
+
+[[untested]]
+function = "src/lib.rs: <impl Codec for SubState>::decode"
+why = "carries every state round trip, so a change turns a state check red (the builder's argument, FINDINGS.md round 2)"
+
+[[file]]
+path = "../charpente-f1960c86/crates/charpente"
+why = "charpente's own crate from a checkout at f1960c86, judged by charpente's own suites"
+
+[[file]]
+path = "../charpente-f1960c86/crates/charpente-core"
+why = "charpente's own crate from a checkout at f1960c86, judged by charpente's own suites"
+
+[[file]]
+path = "../charpente-f1960c86/crates/charpente-macros"
+why = "charpente's own crate from a checkout at f1960c86, judged by charpente's own suites"
+
+[[file]]
+path = "../charpente-f1960c86/crates/charpente-sim"
+why = "charpente's own crate from a checkout at f1960c86, judged by charpente's own suites"
+
+# Added for run 2: the argument the builder never wrote. It is true, and it is
+# an admission: the verdict turns green on it and copies it into the record.
+[[untested]]
+function = "src/lib.rs: Charge::plan"
+why = "its one mutant, Ok(Default::default()), cannot compile; no check reads the amount charged (README R4), so the price this returns is judged by nothing"

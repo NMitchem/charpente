@@ -10605,3 +10605,31 @@ plan `565aacab`. No product code changed.
 - **Dogfood** on c47e0cf3: `verdict: GREEN`, master seed `0x4d40cc18a828ed35`, with 3 of 3
   mutants caught and `holes: 4, 4 argued`. `machine` is empty, and the commit reads clean.
 - **Commits.** c47e0cf3 and this entry.
+
+## 2026-11-29 — the verdict on Renewly: red for `Charge::plan` alone
+
+- **Why.** Renewly, 0.5.0's docs-only build, is the verdict's anti-goal by name (the verdict
+  spec's §2), and the verdict had not been run on it. The record is
+  docs/experiments/2026-11-0.8.0-renewly-verdict/.
+- **What ran.** `charpente verdict --jobs 2` at f1960c86, from a detached worktree with its
+  own target directory, on a copy of attempt 2's app.
+  - The code is byte-identical to the record and needed no change.
+  - The port is `Cargo.toml` (0.7, with a `[patch]` to the checkout), the workspace's
+    `Cargo.lock` after `cargo update -w --offline`, and a 1.99.0 toolchain pin.
+  - `verdict.toml` held only the twelve arguments that existed before the run: the
+    scaffold's two, the builder's six from its FINDINGS.md, and four for charpente's crates
+    built from a path (R66).
+- **Run 1: RED, 1 reason**, `untested src/lib.rs:716 Charge::plan: unargued`, as predicted.
+  Master seed `0x1121ede0dd132ab8`, 13 holes with 12 argued, the fence clean in dev and
+  release, 7 checks ok at 256 runs, and 109 mutants: 75 caught, 33 unviable, and 1 missed
+  (`main`, which the scaffold's `src/main.rs` entry argues). It took 10 min 44 s.
+- **Run 2: GREEN**, with one entry added for `Charge::plan` whose `why` says no check reads
+  the amount charged. Master seed `0xae1d06755101f09d`, 13 of 13 argued, with the same
+  fence, checks and mutation counts. It took 8 min 30 s.
+- **Observations, not fixed here.**
+  - Any `why` turns a hole green. The verdict copies it into the record for a reader and
+    cannot judge it; stage 3's promises the builder cannot edit are what would.
+  - Renewly's `lost()` gives runs up in its own words, "durable corruption cut an acked
+    record" (2 runs in run 1, 6 in run 2). The record counts them as skips, and nothing
+    checks that the text is true. Stage 1's plan 2 (the verdict spec's §7) is the fix.
+- **Commits.** This entry and the record.

@@ -1,0 +1,57 @@
+start 2026-11-29T20:22:44Z
+verdict: master seed 0xae1d06755101f09d, drawn fresh and recorded; only `charpente verdict --check` replays a record's seed
+verdict: judging renewly in /private/tmp/claude-501/-Users-noahmitchem-Documents-GitHub-charpente/7e153cfb-8daa-4aab-b223-9b43eb209446/scratchpad/renewly
+verdict: the fence: clippy over renewly with charpente's deny-list and lint levels forced, dev and release
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.14s
+  Executable unittests src/lib.rs (target/charpente/renewly/build/5770ce949567e577/debug/deps/renewly-c1e6295fbce5ffca)
+  Executable unittests src/main.rs (target/charpente/renewly/build/5770ce949567e577/debug/deps/renewly-53dec3009f944c47)
+  Executable tests/sim.rs (target/charpente/renewly/build/5770ce949567e577/debug/deps/sim-0c6c59be81d69cd7)
+mutants: running `cargo test --package renewly --no-fail-fast` at the full count, the sim batch and the baseline the mutation run judges against; its output shows only if it fails
+mutants: master seed 0xae1d06755101f09d, set on every test this run starts as CHARPENTE_SIM_MASTER_SEED
+mutants: this run is two passes, for the sim_tests! harness in renewly: pass 1 judges every mutant on the first 32 runs of each check, failed runs only unless that is the check's full count, and pass 2 judges what pass 1 missed or timed out at the full count
+mutants: `cargo test` over renewly at the full count is green (43.3 s of wall time)
+mutants: pass 1 of 2, CHARPENTE_SIM_FIRST_RUNS=32: a MISSED or TIMEOUT line from it is judged again in pass 2
+Found 109 mutants to test
+ok       Unmutated baseline in 10s build + 5s test
+MISSED   src/main.rs:2:5: replace main -> std::io::Result<()> with Ok(()) in 0s build + 7s test
+109 mutants tested in 6m: 1 missed, 75 caught, 33 unviable
+mutants: pass 2 of 2, at the full count: the 1 mutant pass 1 did not catch
+ INFO Iteration excludes 108 previously caught or unviable mutants
+Found 1 mutant to test
+ok       Unmutated baseline in 9s build + 39s test
+MISSED   src/main.rs:2:5: replace main -> std::io::Result<()> with Ok(()) in 0s build + 42s test
+1 mutant tested in 2m: 1 missed
+verdict: running `cargo build --release --locked --bins --message-format=json -p renewly`, to hash the binaries
+verdict: judged renewly on master seed 0xae1d06755101f09d, with charpente 0.7.0, rustc 1.99.0 (b940084d7eb6a299eb4bfeb8e34901bc051e7ac4) and cargo 1.99.0 (5f94df478 2026-08-27)
+  source sha256:4546268131f04aa33a5196872c9a9b365dc355a99258ac342b6676d6c818a80a, Cargo.lock sha256:b4df58c1b2ade6a4c22f828eea60f8bb8d510d5d5192200b24972774d70181b9, checks sha256:c459c4c820f59959f19fe70c21c42d3074d487522fedd1e488c11f5edd8d99f6, verdict.toml sha256:a546e7edb858e3c2dce556c95d39cc571b6d512af75b77e6ccdec8233b40284a
+  charpente's own crates, from a path: sha256:bafba2876235b44c345468d603325c2790f3169d21c65e9bbb8f03864d549590
+  binary renewly/renewly: sha256 ea3f9e86054b66b39b89dbb1228ea0a5062237157aef47b4fea24060bd5de33f
+sim renewly: ok on master seed 0xae1d06755101f09d, 256 runs
+  check acked_requests_are_never_lost ok (162 passed, 0 failed, 94 skipped)
+  check no_period_is_charged_twice_or_early ok (246 passed, 0 failed, 10 skipped)
+  check a_cancelled_subscription_is_never_charged_again ok (247 passed, 0 failed, 9 skipped)
+  check a_given_up_renewal_is_past_due_with_one_notice ok (250 passed, 0 failed, 6 skipped)
+  check an_owner_retry_charges_the_same_period_once ok (241 passed, 0 failed, 15 skipped)
+  check workspaces_never_see_each_other ok (244 passed, 0 failed, 12 skipped)
+  check a_refused_transition_names_what_is_allowed ok (242 passed, 0 failed, 14 skipped)
+clippy with charpente's fence forced, dev and release: clean
+mutation: 109 mutants: 75 caught, 1 missed, 33 unviable, 0 timed out, in two passes
+holes: 13, 13 argued
+  unmutated ../charpente-f1960c86/crates/charpente:0 charpente, built from a path, so no oracle of this verdict judges it: argued: charpente's own crate from a checkout at f1960c86, judged by charpente's own suites
+  unmutated ../charpente-f1960c86/crates/charpente-core:0 charpente-core, built from a path, so no oracle of this verdict judges it: argued: charpente's own crate from a checkout at f1960c86, judged by charpente's own suites
+  unmutated ../charpente-f1960c86/crates/charpente-macros:0 charpente-macros, built from a path, so no oracle of this verdict judges it: argued: charpente's own crate from a checkout at f1960c86, judged by charpente's own suites
+  unmutated ../charpente-f1960c86/crates/charpente-sim:0 charpente-sim, built from a path, so no oracle of this verdict judges it: argued: charpente's own crate from a checkout at f1960c86, judged by charpente's own suites
+  untested src/lib.rs:92 not_a_member: argued: carries the text the probes compare byte for byte, so a change turns a probe red (the builder's argument, FINDINGS.md round 2)
+  untested src/lib.rs:138 <impl Codec for SubState>::decode: argued: carries every state round trip, so a change turns a state check red (the builder's argument, FINDINGS.md round 2)
+  untested src/lib.rs:259 bad: argued: carries the text the probes compare byte for byte, so a change turns a probe red (the builder's argument, FINDINGS.md round 2)
+  untested src/lib.rs:263 caller: argued: carries the fields the probes compare byte for byte, so a change turns a probe red (the builder's argument, FINDINGS.md round 2)
+  untested src/lib.rs:356 view: argued: carries the fields the probes compare byte for byte, so a change turns a probe red (the builder's argument, FINDINGS.md round 2)
+  untested src/lib.rs:590 read_subscription: argued: the builder deleted its may_act_on ownership check by hand and workspaces_never_see_each_other failed in 168 of 243 runs (FINDINGS.md, round 2)
+  untested src/lib.rs:716 Charge::plan: argued: its one mutant, Ok(Default::default()), cannot compile; no check reads the amount charged (README R4), so the price this returns is judged by nothing
+  untested src/lib.rs:804 build_app: argued: its one mutant, Ok(Default::default()), cannot compile, since an App has no Default; every sim check boots the app through it, so a route or job it failed to mount fails them
+  survivor src/main.rs:2 src/main.rs:2:5: replace main -> std::io::Result<()> with Ok(()): argued: starts the server from the environment; no sim check runs a binary, and the app it serves is the one the sim judges
+verdict: GREEN
+record: /private/tmp/claude-501/-Users-noahmitchem-Documents-GitHub-charpente/7e153cfb-8daa-4aab-b223-9b43eb209446/scratchpad/renewly/target/charpente/verdict.json
+charpente verdict --check /private/tmp/claude-501/-Users-noahmitchem-Documents-GitHub-charpente/7e153cfb-8daa-4aab-b223-9b43eb209446/scratchpad/renewly/target/charpente/verdict.json --dir /private/tmp/claude-501/-Users-noahmitchem-Documents-GitHub-charpente/7e153cfb-8daa-4aab-b223-9b43eb209446/scratchpad/renewly
+VERDICT_EXIT=0
+end 2026-11-29T20:31:14Z

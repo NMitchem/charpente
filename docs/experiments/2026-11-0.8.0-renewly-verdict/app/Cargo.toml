@@ -1,0 +1,24 @@
+[package]
+name = "renewly"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+
+[dependencies]
+charpente = "0.7"
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+charpente-sim = "0.7"
+
+[[test]]
+name = "sim"
+harness = false
+
+[lints.clippy]
+disallowed_methods = "deny"
+disallowed_types = "deny"
+
+[patch.crates-io]
+charpente = { path = "/private/tmp/claude-501/-Users-noahmitchem-Documents-GitHub-charpente/7e153cfb-8daa-4aab-b223-9b43eb209446/scratchpad/charpente-f1960c86/crates/charpente" }
+charpente-sim = { path = "/private/tmp/claude-501/-Users-noahmitchem-Documents-GitHub-charpente/7e153cfb-8daa-4aab-b223-9b43eb209446/scratchpad/charpente-f1960c86/crates/charpente-sim" }

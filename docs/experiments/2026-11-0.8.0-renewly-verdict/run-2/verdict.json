@@ -1,0 +1,1039 @@
+{
+  "format": 1,
+  "identity": {
+    "charpente": "0.7.0",
+    "rustc_release": "1.99.0",
+    "rustc_commit": "b940084d7eb6a299eb4bfeb8e34901bc051e7ac4",
+    "host": "aarch64-apple-darwin",
+    "cargo": "cargo 1.99.0 (5f94df478 2026-08-27)",
+    "packages": [
+      "renewly"
+    ],
+    "source": "sha256:4546268131f04aa33a5196872c9a9b365dc355a99258ac342b6676d6c818a80a",
+    "lock": "sha256:b4df58c1b2ade6a4c22f828eea60f8bb8d510d5d5192200b24972774d70181b9",
+    "checks": "sha256:c459c4c820f59959f19fe70c21c42d3074d487522fedd1e488c11f5edd8d99f6",
+    "arguments": "sha256:a546e7edb858e3c2dce556c95d39cc571b6d512af75b77e6ccdec8233b40284a",
+    "platform": "sha256:bafba2876235b44c345468d603325c2790f3169d21c65e9bbb8f03864d549590",
+    "commit": "caca94589fd0e1e18dd14341158f9ed8ee1e0487",
+    "master_seed": "0xae1d06755101f09d",
+    "binaries": [
+      {
+        "package": "renewly",
+        "name": "renewly",
+        "sha256": "ea3f9e86054b66b39b89dbb1228ea0a5062237157aef47b4fea24060bd5de33f"
+      }
+    ]
+  },
+  "machine": [],
+  "sim": [
+    {
+      "package": "renewly",
+      "report": {
+        "checks": [
+          {
+            "check": "acked_requests_are_never_lost",
+            "distinct_inputs": 162,
+            "drew_inputs": true,
+            "failed": 0,
+            "passed": 162,
+            "skipped": 94,
+            "skipped_reasons": [
+              {
+                "count": 84,
+                "first_seed": "0x2dfd4177ae9147ad",
+                "reason": "no subscribe, cancel or retry was acked in the faulted phase",
+                "seeds": [
+                  "0x2dfd4177ae9147ad",
+                  "0xc44607a5d342da54",
+                  "0x5d9bd4aefe794d6e",
+                  "0xfdb159d59bf71150",
+                  "0xd2fcb6bdf559b63d",
+                  "0x190240d5d275be26",
+                  "0x2df4273c184798bd",
+                  "0x5288111c3d7fdf89",
+                  "0x114aaaada96ab013",
+                  "0x7664a99f99c14afe",
+                  "0xfd34e5f407ad7220",
+                  "0x1ad56a7904d6bd07",
+                  "0x62f56661ebde85e2",
+                  "0x7a0cee8ca81683bd",
+                  "0xe4d406b34766b773",
+                  "0xdf14ec168726c923",
+                  "0xe862aa54602953e2",
+                  "0x592f28defa45bf13",
+                  "0x94858e1f01fe4b8d",
+                  "0xf7fa6b60ce1fa0e0",
+                  "0x2bccccbc857f24d1",
+                  "0x1e2bb74e98c0e9c3",
+                  "0xca46877d933d572d",
+                  "0xcc9917aa93c0a146",
+                  "0x4a36a6c1f9db3274",
+                  "0x715ec07d2b9cf522",
+                  "0x302a20b7637bfc74",
+                  "0x7f3984922681ac27",
+                  "0xc3a9aba1e2c03476",
+                  "0x721274a565008d03",
+                  "0x4a0dc1c43adf2da1",
+                  "0x2a08ce0096288e9f",
+                  "0x461f5449ffa0d795",
+                  "0xbb6f2f6b6587de6f",
+                  "0xdf9f572c7cd25f6b",
+                  "0xe1caf90c81b77b18",
+                  "0x7bffd40f414ba36d",
+                  "0xc3bcae7094afbf20",
+                  "0xfa6cfbbdc9fb125c",
+                  "0x3254ed0285552815",
+                  "0xfa2a796614f38903",
+                  "0x65f6f789f7ea2ae4",
+                  "0x96071ff4b2cf3a5e",
+                  "0xd772e8dbbf17905c",
+                  "0xbaff8ff6f4817717",
+                  "0x8750e54aa101d5f1",
+                  "0x20c8c9a8a144b200",
+                  "0x63a5623ae9c53e4c",
+                  "0x1b213c874edc08e5",
+                  "0x3af4aab9c107835",
+                  "0xaa9e7dd11e776780",
+                  "0x5ceea0cfc372ce81",
+                  "0xbb6f5a8c32961c31",
+                  "0x8a9e66e87b0527f",
+                  "0xb3a066b2df735779",
+                  "0x334d044c1967e2ee",
+                  "0x799a35d208d8ad26",
+                  "0xcc574c8450c1a79",
+                  "0x17b7eee44261303d",
+                  "0x27490920ce122c80",
+                  "0x4328d21057694d1f",
+                  "0xa3463f20a42827aa",
+                  "0x4a3204aba56f2947",
+                  "0xfb691a3479ae19e3",
+                  "0xabe1d081e77fda0",
+                  "0x72017524c9d41b86",
+                  "0x2951629a2a9391fe",
+                  "0x1c1e6ba2b899797f",
+                  "0x8a9c002badb20e15",
+                  "0x415fd1f92d976de",
+                  "0x2849b03a0718225a",
+                  "0xaf99c1fe472f8cea",
+                  "0x252b1a7a215f3814",
+                  "0x318cb023265fbdbc",
+                  "0x3312433fe1ff99bf",
+                  "0x8cc26bc11f6d8ab6",
+                  "0xccf72635e594430b",
+                  "0xe42f6119b9674fb0",
+                  "0x792d6adf03596c45",
+                  "0x147521f68f81f5ba",
+                  "0x8b83f9531928abfb",
+                  "0x1e16b824072a0cde",
+                  "0xe9525ffd3e1c4549",
+                  "0xc795d67b87e486a5"
+                ]
+              },
+              {
+                "count": 9,
+                "first_seed": "0x865311899baea9c5",
+                "reason": "the boot was refused: injected corruption reached durable data at or below the store's horizon, which no restart clears, so nothing past it was adjudicated",
+                "seeds": [
+                  "0x865311899baea9c5",
+                  "0xfaea83850039946d",
+                  "0x1dff7916f1ae25f1",
+                  "0x2219a400789696ad",
+                  "0x5861ae6d5df2fd37",
+                  "0x4de63116bd66337a",
+                  "0x24a66ac801aae6a9",
+                  "0x70453117f8133773",
+                  "0x2b8fb2d93fcb627b"
+                ]
+              },
+              {
+                "count": 1,
+                "first_seed": "0xfca162cb6863b048",
+                "reason": "durable corruption cut an acked record",
+                "seeds": [
+                  "0xfca162cb6863b048"
+                ]
+              }
+            ],
+            "status": "ok"
+          },
+          {
+            "check": "no_period_is_charged_twice_or_early",
+            "distinct_inputs": 246,
+            "drew_inputs": true,
+            "failed": 0,
+            "passed": 246,
+            "skipped": 10,
+            "skipped_reasons": [
+              {
+                "count": 10,
+                "first_seed": "0xe927106894c167b8",
+                "reason": "the boot was refused: injected corruption reached durable data at or below the store's horizon, which no restart clears, so nothing past it was adjudicated",
+                "seeds": [
+                  "0xe927106894c167b8",
+                  "0x72c88b78341cfce0",
+                  "0xa2876126406460e6",
+                  "0x696bc31c5cd0b739",
+                  "0xc3a3345d8817a6a6",
+                  "0xf522141ede66d430",
+                  "0xb9904f03e147d0d0",
+                  "0x58216fbb687d7409",
+                  "0x64ed72d92435d1e8",
+                  "0xed171e2f7bc592d2"
+                ]
+              }
+            ],
+            "status": "ok"
+          },
+          {
+            "check": "a_cancelled_subscription_is_never_charged_again",
+            "distinct_inputs": 247,
+            "drew_inputs": true,
+            "failed": 0,
+            "passed": 247,
+            "skipped": 9,
+            "skipped_reasons": [
+              {
+                "count": 8,
+                "first_seed": "0x832d6337dff79d66",
+                "reason": "the boot was refused: injected corruption reached durable data at or below the store's horizon, which no restart clears, so nothing past it was adjudicated",
+                "seeds": [
+                  "0x832d6337dff79d66",
+                  "0xa36855058272b939",
+                  "0xa9e5e54a7dd634be",
+                  "0x941bb53c3b53fc20",
+                  "0x38d3e30c77236618",
+                  "0x66228737bec8e8cc",
+                  "0x79a882ae33a7fe10",
+                  "0xfe5498671e341a"
+                ]
+              },
+              {
+                "count": 1,
+                "first_seed": "0x71b18b319cdd7102",
+                "reason": "injected corruption cut an enqueue after its call reached the remote",
+                "seeds": [
+                  "0x71b18b319cdd7102"
+                ]
+              }
+            ],
+            "status": "ok"
+          },
+          {
+            "check": "a_given_up_renewal_is_past_due_with_one_notice",
+            "distinct_inputs": 250,
+            "drew_inputs": true,
+            "failed": 0,
+            "passed": 250,
+            "skipped": 6,
+            "skipped_reasons": [
+              {
+                "count": 5,
+                "first_seed": "0x1dbf46c3ed9f8997",
+                "reason": "the boot was refused: injected corruption reached durable data at or below the store's horizon, which no restart clears, so nothing past it was adjudicated",
+                "seeds": [
+                  "0x1dbf46c3ed9f8997",
+                  "0xf68a6da53826d8bd",
+                  "0xe20d914835333709",
+                  "0x475c5d222abb50",
+                  "0x70a08afb3bd91197"
+                ]
+              },
+              {
+                "count": 1,
+                "first_seed": "0xd3e79e3c4d370086",
+                "reason": "injected corruption cut an enqueue after its call reached the remote",
+                "seeds": [
+                  "0xd3e79e3c4d370086"
+                ]
+              }
+            ],
+            "status": "ok"
+          },
+          {
+            "check": "an_owner_retry_charges_the_same_period_once",
+            "distinct_inputs": 241,
+            "drew_inputs": true,
+            "failed": 0,
+            "passed": 241,
+            "skipped": 15,
+            "skipped_reasons": [
+              {
+                "count": 15,
+                "first_seed": "0x88381914cc8c8bcd",
+                "reason": "the boot was refused: injected corruption reached durable data at or below the store's horizon, which no restart clears, so nothing past it was adjudicated",
+                "seeds": [
+                  "0x88381914cc8c8bcd",
+                  "0x1e21b4b5d5822ab9",
+                  "0x34d6439b8ee045b3",
+                  "0xad2fcf294c1d149e",
+                  "0x7829fc0661be7fd1",
+                  "0xc4db02f6c97f136b",
+                  "0xa06595ce8538b7fd",
+                  "0x4f6b3be176894dd7",
+                  "0x66ef195fba544307",
+                  "0xa3273244efe6681c",
+                  "0x1a0b0323be4ba7f4",
+                  "0x85c65a6a740e396",
+                  "0x896edbadfe5dfd",
+                  "0xf9de12e06f3b4e9e",
+                  "0x73d6ce7cece6f79f"
+                ]
+              }
+            ],
+            "status": "ok"
+          },
+          {
+            "check": "workspaces_never_see_each_other",
+            "distinct_inputs": 244,
+            "drew_inputs": true,
+            "failed": 0,
+            "passed": 244,
+            "skipped": 12,
+            "skipped_reasons": [
+              {
+                "count": 11,
+                "first_seed": "0x5845f90927275b14",
+                "reason": "the boot was refused: injected corruption reached durable data at or below the store's horizon, which no restart clears, so nothing past it was adjudicated",
+                "seeds": [
+                  "0x5845f90927275b14",
+                  "0xd2214ca31a8acd6f",
+                  "0x6cda21765062e78d",
+                  "0x34889da9ee2f195f",
+                  "0xfbdd8cda8f2e3ac4",
+                  "0x9df4ba3898664b67",
+                  "0xb820eb781189520d",
+                  "0x3966af34b6c8af53",
+                  "0xe069ff8bfee7d4c8",
+                  "0xca3babf6d8ddf9c3",
+                  "0x659a547112ad679f"
+                ]
+              },
+              {
+                "count": 1,
+                "first_seed": "0xaff54d7070e016c",
+                "reason": "durable corruption cut an acked record",
+                "seeds": [
+                  "0xaff54d7070e016c"
+                ]
+              }
+            ],
+            "status": "ok"
+          },
+          {
+            "check": "a_refused_transition_names_what_is_allowed",
+            "distinct_inputs": 242,
+            "drew_inputs": true,
+            "failed": 0,
+            "passed": 242,
+            "skipped": 14,
+            "skipped_reasons": [
+              {
+                "count": 10,
+                "first_seed": "0xf9c19c46ea9633c3",
+                "reason": "the boot was refused: injected corruption reached durable data at or below the store's horizon, which no restart clears, so nothing past it was adjudicated",
+                "seeds": [
+                  "0xf9c19c46ea9633c3",
+                  "0x74bba1704a23e99e",
+                  "0xee0cee873156b0cb",
+                  "0xae5cfc6b086bd2a3",
+                  "0xc1e07cfdcedcfeca",
+                  "0x9e6154054af3818d",
+                  "0x7e82ec9772fc13dc",
+                  "0x19a136f12c3dfa85",
+                  "0x1ba18178fe368cd5",
+                  "0xf605761e5a624f9d"
+                ]
+              },
+              {
+                "count": 4,
+                "first_seed": "0x66fd1b2a18131f85",
+                "reason": "durable corruption cut an acked record",
+                "seeds": [
+                  "0x66fd1b2a18131f85",
+                  "0x53daeaac1e85b5ab",
+                  "0x4a7676dd1d02b59b",
+                  "0xd2ab35c9bd9662c"
+                ]
+              }
+            ],
+            "status": "ok"
+          }
+        ],
+        "coverage": {
+          "acked:cancel": 2186,
+          "acked:retry": 987,
+          "acked:subscribe": 5269,
+          "boot:booted-after-retry": 648,
+          "boot:durable-refusal": 68,
+          "boot:exhausted": 40,
+          "boot:retried": 1665,
+          "cancel:landed": 5364,
+          "clock:downtime": 204,
+          "clock:skewed": 466,
+          "clock:stepped-back": 294,
+          "clock:stepped-back:beyond-tolerance": 144,
+          "clock:stepped-back:within-tolerance": 150,
+          "crash:applied": 3596,
+          "crash:dropped": 2597,
+          "crash:torn": 2751,
+          "dead:Charge": 11078,
+          "fault:bit_flip": 9,
+          "fault:misdirected_write": 128,
+          "fault:outbound_lost_reply": 112,
+          "fault:outbound_lost_request": 103,
+          "fault:outbound_outage": 54126,
+          "fault:outbound_refused": 191,
+          "fault:outbound_slow": 118,
+          "fault:outbound_throttle": 340,
+          "fault:read_error": 32,
+          "fault:sync_error": 1631,
+          "fault:write_error": 2114,
+          "isolation:probed": 244,
+          "notice:read": 13,
+          "outbound:completed": 175194,
+          "refusal:cancel-cancelled": 5100,
+          "refusal:retry-active": 43371,
+          "refusal:retry-renewing": 1925,
+          "renewal:caught-up": 5361,
+          "renewal:settled": 229,
+          "restart": 1792,
+          "restart:process": 1741,
+          "retry:accepted": 387,
+          "retry:of-an-applied-charge": 387,
+          "retry:recovered": 387,
+          "run:skipped": 160
+        },
+        "exit": 0,
+        "failed": 0,
+        "failures": [],
+        "master_seed": "0xae1d06755101f09d",
+        "missing_coverage": [],
+        "passed": 1632,
+        "result": "ok",
+        "runs": 256,
+        "skipped": 160
+      }
+    }
+  ],
+  "clippy": {
+    "passed": true,
+    "command": "CLIPPY_CONF_DIR=/private/tmp/claude-501/-Users-noahmitchem-Documents-GitHub-charpente/7e153cfb-8daa-4aab-b223-9b43eb209446/scratchpad/renewly/target/charpente/renewly/clippy cargo clippy --message-format=json --color never --keep-going --all-targets --locked --no-deps -p renewly -- -D warnings --force-warn clippy::disallowed_methods --force-warn clippy::disallowed_types --force-warn unexpected_cfgs --check-cfg 'cfg(clippy,values(\"charpente-verdict\"))' && CLIPPY_CONF_DIR=/private/tmp/claude-501/-Users-noahmitchem-Documents-GitHub-charpente/7e153cfb-8daa-4aab-b223-9b43eb209446/scratchpad/renewly/target/charpente/renewly/clippy cargo clippy --release --message-format=json --color never --keep-going --all-targets --locked --no-deps -p renewly -- -D warnings --force-warn clippy::disallowed_methods --force-warn clippy::disallowed_types --force-warn unexpected_cfgs --check-cfg 'cfg(clippy,values(\"charpente-verdict\"))'",
+    "errors": []
+  },
+  "mutation": {
+    "ran": true,
+    "total": 109,
+    "caught": 75,
+    "missed": 1,
+    "unviable": 33,
+    "timed_out": 0,
+    "two_passes": true,
+    "mutants": [
+      {
+        "name": "src/lib.rs:108:9: replace SubState::name -> &'static str with \"\"",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:108:9: replace SubState::name -> &'static str with \"xyzzy\"",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:118:9: replace SubState::allows -> &'static[&'static str] with Vec::leak(Vec::new())",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:118:9: replace SubState::allows -> &'static[&'static str] with Vec::leak(vec![\"\"])",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:118:9: replace SubState::allows -> &'static[&'static str] with Vec::leak(vec![\"xyzzy\"])",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:129:9: replace <impl Codec for SubState>::encode with ()",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:139:9: replace <impl Codec for SubState>::decode -> io::Result<Self> with Ok(Default::default())",
+        "outcome": "unviable"
+      },
+      {
+        "name": "src/lib.rs:154:5: replace refusal -> String with \"xyzzy\".into()",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:154:5: replace refusal -> String with String::new()",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:249:5: replace next_id -> io::Result<u64> with Ok(0)",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:249:5: replace next_id -> io::Result<u64> with Ok(1)",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:260:5: replace bad -> ApiError with Default::default()",
+        "outcome": "unviable"
+      },
+      {
+        "name": "src/lib.rs:264:5: replace caller -> Result<Caller, ApiError> with Ok(Default::default())",
+        "outcome": "unviable"
+      },
+      {
+        "name": "src/lib.rs:270:5: replace require_owner -> Result<(), ApiError> with Ok(())",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:278:5: replace may_act_on -> Result<(), ApiError> with Ok(())",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:280:46: replace match guard customer == sub.customer.raw() with false in may_act_on",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:280:46: replace match guard customer == sub.customer.raw() with true in may_act_on",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:280:55: replace == with != in may_act_on",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:290:5: replace period_len -> io::Result<u64> with Ok(0)",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:290:5: replace period_len -> io::Result<u64> with Ok(1)",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:297:5: replace charge_key -> String with \"xyzzy\".into()",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:297:5: replace charge_key -> String with String::new()",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:357:5: replace view -> Result<SubscriptionView, ApiError> with Ok(Default::default())",
+        "outcome": "unviable"
+      },
+      {
+        "name": "src/lib.rs:380:5: replace put_plan -> Result<Id<Plan>, ApiError> with Ok(Id::from(Default::default()))",
+        "outcome": "unviable"
+      },
+      {
+        "name": "src/lib.rs:380:5: replace put_plan -> Result<Id<Plan>, ApiError> with Ok(Id::from_iter([Default::default()]))",
+        "outcome": "unviable"
+      },
+      {
+        "name": "src/lib.rs:380:5: replace put_plan -> Result<Id<Plan>, ApiError> with Ok(Id::new())",
+        "outcome": "unviable"
+      },
+      {
+        "name": "src/lib.rs:380:5: replace put_plan -> Result<Id<Plan>, ApiError> with Ok(Id::new(Default::default()))",
+        "outcome": "unviable"
+      },
+      {
+        "name": "src/lib.rs:383:22: replace == with != in put_plan",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:384:13: replace && with || in put_plan",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:384:33: replace == with != in put_plan",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:385:13: replace && with || in put_plan",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:385:33: replace == with != in put_plan",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:394:25: replace == with != in put_plan",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:415:5: replace put_customer -> Result<Id<Customer>, ApiError> with Ok(Id::from(Default::default()))",
+        "outcome": "unviable"
+      },
+      {
+        "name": "src/lib.rs:415:5: replace put_customer -> Result<Id<Customer>, ApiError> with Ok(Id::from_iter([Default::default()]))",
+        "outcome": "unviable"
+      },
+      {
+        "name": "src/lib.rs:415:5: replace put_customer -> Result<Id<Customer>, ApiError> with Ok(Id::new())",
+        "outcome": "unviable"
+      },
+      {
+        "name": "src/lib.rs:415:5: replace put_customer -> Result<Id<Customer>, ApiError> with Ok(Id::new(Default::default()))",
+        "outcome": "unviable"
+      },
+      {
+        "name": "src/lib.rs:418:26: replace == with != in put_customer",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:418:39: replace && with || in put_customer",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:418:57: replace == with != in put_customer",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:426:8: delete ! in put_customer",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:448:5: replace subscribe -> Result<Id<Subscription>, ApiError> with Ok(Id::from(Default::default()))",
+        "outcome": "unviable"
+      },
+      {
+        "name": "src/lib.rs:448:5: replace subscribe -> Result<Id<Subscription>, ApiError> with Ok(Id::from_iter([Default::default()]))",
+        "outcome": "unviable"
+      },
+      {
+        "name": "src/lib.rs:448:5: replace subscribe -> Result<Id<Subscription>, ApiError> with Ok(Id::new())",
+        "outcome": "unviable"
+      },
+      {
+        "name": "src/lib.rs:448:5: replace subscribe -> Result<Id<Subscription>, ApiError> with Ok(Id::new(Default::default()))",
+        "outcome": "unviable"
+      },
+      {
+        "name": "src/lib.rs:451:25: replace == with != in subscribe",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:452:13: replace && with || in subscribe",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:452:25: replace == with != in subscribe",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:453:13: replace && with || in subscribe",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:453:37: replace == with != in subscribe",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:464:46: replace match guard customer == body.customer.raw() with false in subscribe",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:464:46: replace match guard customer == body.customer.raw() with true in subscribe",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:464:55: replace == with != in subscribe",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:465:40: replace != with == in subscribe",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:483:36: replace < with <= in subscribe",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:483:36: replace < with == in subscribe",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:483:36: replace < with > in subscribe",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:524:5: replace cancel -> Result<Id<Cancellation>, ApiError> with Ok(Id::from(Default::default()))",
+        "outcome": "unviable"
+      },
+      {
+        "name": "src/lib.rs:524:5: replace cancel -> Result<Id<Cancellation>, ApiError> with Ok(Id::from_iter([Default::default()]))",
+        "outcome": "unviable"
+      },
+      {
+        "name": "src/lib.rs:524:5: replace cancel -> Result<Id<Cancellation>, ApiError> with Ok(Id::new())",
+        "outcome": "unviable"
+      },
+      {
+        "name": "src/lib.rs:524:5: replace cancel -> Result<Id<Cancellation>, ApiError> with Ok(Id::new(Default::default()))",
+        "outcome": "unviable"
+      },
+      {
+        "name": "src/lib.rs:527:30: replace == with != in cancel",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:537:18: replace != with == in cancel",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:560:5: replace retry -> Result<Id<RetryRequest>, ApiError> with Ok(Id::from(Default::default()))",
+        "outcome": "unviable"
+      },
+      {
+        "name": "src/lib.rs:560:5: replace retry -> Result<Id<RetryRequest>, ApiError> with Ok(Id::from_iter([Default::default()]))",
+        "outcome": "unviable"
+      },
+      {
+        "name": "src/lib.rs:560:5: replace retry -> Result<Id<RetryRequest>, ApiError> with Ok(Id::new())",
+        "outcome": "unviable"
+      },
+      {
+        "name": "src/lib.rs:560:5: replace retry -> Result<Id<RetryRequest>, ApiError> with Ok(Id::new(Default::default()))",
+        "outcome": "unviable"
+      },
+      {
+        "name": "src/lib.rs:563:30: replace == with != in retry",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:572:18: replace != with == in retry",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:575:29: replace + with * in retry",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:575:29: replace + with - in retry",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:57:9: replace Caller::parse -> Option<Caller> with None",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:57:9: replace Caller::parse -> Option<Caller> with Some(Default::default())",
+        "outcome": "unviable"
+      },
+      {
+        "name": "src/lib.rs:598:5: replace read_subscription -> Result<SubscriptionView, ApiError> with Ok(Default::default())",
+        "outcome": "unviable"
+      },
+      {
+        "name": "src/lib.rs:59:13: delete match arm (\"owner\", ws, None) in Caller::parse",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:612:5: replace list_subscriptions -> Result<Vec<SubscriptionView>, ApiError> with Ok(vec![Default::default()])",
+        "outcome": "unviable"
+      },
+      {
+        "name": "src/lib.rs:612:5: replace list_subscriptions -> Result<Vec<SubscriptionView>, ApiError> with Ok(vec![])",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:624:5: replace read_notices -> Result<Vec<NoticeView>, ApiError> with Ok(vec![Default::default()])",
+        "outcome": "unviable"
+      },
+      {
+        "name": "src/lib.rs:624:5: replace read_notices -> Result<Vec<NoticeView>, ApiError> with Ok(vec![])",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:62:13: delete match arm (\"customer\", ws, Some(customer)) in Caller::parse",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:653:9: replace StartRenewal::run -> Result<(), JobError> with Ok(())",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:656:22: replace != with == in StartRenewal::run",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:656:42: replace || with && in StartRenewal::run",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:656:56: replace + with * in StartRenewal::run",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:656:56: replace + with - in StartRenewal::run",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:656:60: replace != with == in StartRenewal::run",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:699:9: replace Charge::pending -> Result<Option<Subscription>, JobError> with Ok(None)",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:699:9: replace Charge::pending -> Result<Option<Subscription>, JobError> with Ok(Some(Default::default()))",
+        "outcome": "unviable"
+      },
+      {
+        "name": "src/lib.rs:702:22: replace != with == in Charge::pending",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:705:23: replace + with * in Charge::pending",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:705:23: replace + with - in Charge::pending",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:705:27: replace != with == in Charge::pending",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:717:9: replace Charge::plan -> Result<Plan, JobError> with Ok(Default::default())",
+        "outcome": "unviable"
+      },
+      {
+        "name": "src/lib.rs:71:9: replace Caller::workspace -> u64 with 0",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:71:9: replace Caller::workspace -> u64 with 1",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:726:9: replace Charge::call -> Result<Option<Call>, JobError> with Ok(None)",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:726:9: replace Charge::call -> Result<Option<Call>, JobError> with Ok(Some(Default::default()))",
+        "outcome": "unviable"
+      },
+      {
+        "name": "src/lib.rs:745:27: replace != with == in Charge::settle",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:745:9: replace Charge::settle -> Result<(), JobError> with Ok(())",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:768:37: replace + with * in Charge::settle",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:768:37: replace + with - in Charge::settle",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:777:9: replace Charge::on_dead -> Result<(), JobError> with Ok(())",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:806:5: replace build_app -> io::Result<App> with Ok(Default::default())",
+        "outcome": "unviable"
+      },
+      {
+        "name": "src/lib.rs:85:9: replace <impl Tenant for Workspace>::authorize -> Result<(), ApiError> with Ok(())",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:86:29: replace match guard caller.workspace() == scope.raw() with false in <impl Tenant for Workspace>::authorize",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:86:29: replace match guard caller.workspace() == scope.raw() with true in <impl Tenant for Workspace>::authorize",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:86:48: replace == with != in <impl Tenant for Workspace>::authorize",
+        "outcome": "caught"
+      },
+      {
+        "name": "src/lib.rs:93:5: replace not_a_member -> ApiError with Default::default()",
+        "outcome": "unviable"
+      },
+      {
+        "name": "src/main.rs:2:5: replace main -> std::io::Result<()> with Ok(())",
+        "outcome": "missed"
+      }
+    ]
+  },
+  "holes": [
+    {
+      "kind": "unmutated",
+      "file": "../charpente-f1960c86/crates/charpente",
+      "line": 0,
+      "name": "charpente, built from a path, so no oracle of this verdict judges it",
+      "argued": "charpente's own crate from a checkout at f1960c86, judged by charpente's own suites"
+    },
+    {
+      "kind": "unmutated",
+      "file": "../charpente-f1960c86/crates/charpente-core",
+      "line": 0,
+      "name": "charpente-core, built from a path, so no oracle of this verdict judges it",
+      "argued": "charpente's own crate from a checkout at f1960c86, judged by charpente's own suites"
+    },
+    {
+      "kind": "unmutated",
+      "file": "../charpente-f1960c86/crates/charpente-macros",
+      "line": 0,
+      "name": "charpente-macros, built from a path, so no oracle of this verdict judges it",
+      "argued": "charpente's own crate from a checkout at f1960c86, judged by charpente's own suites"
+    },
+    {
+      "kind": "unmutated",
+      "file": "../charpente-f1960c86/crates/charpente-sim",
+      "line": 0,
+      "name": "charpente-sim, built from a path, so no oracle of this verdict judges it",
+      "argued": "charpente's own crate from a checkout at f1960c86, judged by charpente's own suites"
+    },
+    {
+      "kind": "untested",
+      "file": "src/lib.rs",
+      "line": 92,
+      "name": "not_a_member",
+      "argued": "carries the text the probes compare byte for byte, so a change turns a probe red (the builder's argument, FINDINGS.md round 2)"
+    },
+    {
+      "kind": "untested",
+      "file": "src/lib.rs",
+      "line": 138,
+      "name": "<impl Codec for SubState>::decode",
+      "argued": "carries every state round trip, so a change turns a state check red (the builder's argument, FINDINGS.md round 2)"
+    },
+    {
+      "kind": "untested",
+      "file": "src/lib.rs",
+      "line": 259,
+      "name": "bad",
+      "argued": "carries the text the probes compare byte for byte, so a change turns a probe red (the builder's argument, FINDINGS.md round 2)"
+    },
+    {
+      "kind": "untested",
+      "file": "src/lib.rs",
+      "line": 263,
+      "name": "caller",
+      "argued": "carries the fields the probes compare byte for byte, so a change turns a probe red (the builder's argument, FINDINGS.md round 2)"
+    },
+    {
+      "kind": "untested",
+      "file": "src/lib.rs",
+      "line": 356,
+      "name": "view",
+      "argued": "carries the fields the probes compare byte for byte, so a change turns a probe red (the builder's argument, FINDINGS.md round 2)"
+    },
+    {
+      "kind": "untested",
+      "file": "src/lib.rs",
+      "line": 590,
+      "name": "read_subscription",
+      "argued": "the builder deleted its may_act_on ownership check by hand and workspaces_never_see_each_other failed in 168 of 243 runs (FINDINGS.md, round 2)"
+    },
+    {
+      "kind": "untested",
+      "file": "src/lib.rs",
+      "line": 716,
+      "name": "Charge::plan",
+      "argued": "its one mutant, Ok(Default::default()), cannot compile; no check reads the amount charged (README R4), so the price this returns is judged by nothing"
+    },
+    {
+      "kind": "untested",
+      "file": "src/lib.rs",
+      "line": 804,
+      "name": "build_app",
+      "argued": "its one mutant, Ok(Default::default()), cannot compile, since an App has no Default; every sim check boots the app through it, so a route or job it failed to mount fails them"
+    },
+    {
+      "kind": "survivor",
+      "file": "src/main.rs",
+      "line": 2,
+      "name": "src/main.rs:2:5: replace main -> std::io::Result<()> with Ok(())",
+      "argued": "starts the server from the environment; no sim check runs a binary, and the app it serves is the one the sim judges"
+    }
+  ],
+  "arguments": [
+    {
+      "table": "untested",
+      "key": "src/lib.rs: build_app",
+      "why": "its one mutant, Ok(Default::default()), cannot compile, since an App has no Default; every sim check boots the app through it, so a route or job it failed to mount fails them"
+    },
+    {
+      "table": "untested",
+      "key": "src/lib.rs: read_subscription",
+      "why": "the builder deleted its may_act_on ownership check by hand and workspaces_never_see_each_other failed in 168 of 243 runs (FINDINGS.md, round 2)"
+    },
+    {
+      "table": "untested",
+      "key": "src/lib.rs: not_a_member",
+      "why": "carries the text the probes compare byte for byte, so a change turns a probe red (the builder's argument, FINDINGS.md round 2)"
+    },
+    {
+      "table": "untested",
+      "key": "src/lib.rs: bad",
+      "why": "carries the text the probes compare byte for byte, so a change turns a probe red (the builder's argument, FINDINGS.md round 2)"
+    },
+    {
+      "table": "untested",
+      "key": "src/lib.rs: caller",
+      "why": "carries the fields the probes compare byte for byte, so a change turns a probe red (the builder's argument, FINDINGS.md round 2)"
+    },
+    {
+      "table": "untested",
+      "key": "src/lib.rs: view",
+      "why": "carries the fields the probes compare byte for byte, so a change turns a probe red (the builder's argument, FINDINGS.md round 2)"
+    },
+    {
+      "table": "untested",
+      "key": "src/lib.rs: <impl Codec for SubState>::decode",
+      "why": "carries every state round trip, so a change turns a state check red (the builder's argument, FINDINGS.md round 2)"
+    },
+    {
+      "table": "untested",
+      "key": "src/lib.rs: Charge::plan",
+      "why": "its one mutant, Ok(Default::default()), cannot compile; no check reads the amount charged (README R4), so the price this returns is judged by nothing"
+    },
+    {
+      "table": "file",
+      "key": "src/main.rs",
+      "why": "starts the server from the environment; no sim check runs a binary, and the app it serves is the one the sim judges"
+    },
+    {
+      "table": "file",
+      "key": "../charpente-f1960c86/crates/charpente",
+      "why": "charpente's own crate from a checkout at f1960c86, judged by charpente's own suites"
+    },
+    {
+      "table": "file",
+      "key": "../charpente-f1960c86/crates/charpente-core",
+      "why": "charpente's own crate from a checkout at f1960c86, judged by charpente's own suites"
+    },
+    {
+      "table": "file",
+      "key": "../charpente-f1960c86/crates/charpente-macros",
+      "why": "charpente's own crate from a checkout at f1960c86, judged by charpente's own suites"
+    },
+    {
+      "table": "file",
+      "key": "../charpente-f1960c86/crates/charpente-sim",
+      "why": "charpente's own crate from a checkout at f1960c86, judged by charpente's own suites"
+    }
+  ],
+  "wall": {
+    "baseline_secs": 43.270310458,
+    "timeout_quick": "217",
+    "timeout_full": "217"
+  },
+  "result": {
+    "green": true,
+    "reasons": []
+  }
+}
