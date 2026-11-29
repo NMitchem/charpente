@@ -2565,6 +2565,51 @@ fn a_build_that_needs_a_dropped_variable_is_refused_naming_it_and_the_fix() {
     assert!(!note.contains("=1"), "names only, never values: {note}");
 }
 
+/// R74: a red clippy is the one red result a dropped variable can cause while
+/// the baseline compiles (here release-only code reads one with `env!`), so
+/// the report carries the same note a failed build's refusal does: every
+/// dropped variable, by name, and where to set the one the build needs.
+#[test]
+#[allow(clippy::disallowed_methods)] // test scaffolding drops the stand-in's binary
+fn a_red_clippy_names_the_dropped_variables_and_the_fix() {
+    let app = stand_in("clippy-env", Some(RED_REPORT), 1);
+    std::fs::remove_file(app.join("src/main.rs")).unwrap();
+    let mut lib = read(&app.join("src/lib.rs"));
+    lib.push_str(
+        "\n#[cfg(not(debug_assertions))]\npub const BUILT_WITH: &str = env!(\"STAND_IN_RELEASE_VAR\");\n",
+    );
+    write(&app, "src/lib.rs", &lib);
+    commit(&app);
+    let r = shimmed_with(&app, &[("STAND_IN_RELEASE_VAR", "secret-value")]);
+    assert_eq!(r.code, 1, "{}{}", r.stdout, r.stderr);
+    let record: Value =
+        serde_json::from_str(&read(&app.parent().unwrap().join("verdict.json"))).unwrap();
+    assert!(
+        reasons(&record).contains(&"clippy with charpente's fence forced: src/lib.rs:6: environment variable `STAND_IN_RELEASE_VAR` not defined at compile time".to_string()),
+        "{:?}",
+        reasons(&record)
+    );
+    let note = r
+        .stdout
+        .lines()
+        .find(|l| {
+            l.starts_with("The verdict builds with a fixed environment (GUIDE §8), which dropped ")
+        })
+        .unwrap_or_else(|| panic!("no note:\n{}", r.stdout));
+    assert!(
+        note.split([' ', ',']).any(|w| w == "STAND_IN_RELEASE_VAR"),
+        "{note}"
+    );
+    assert!(
+        note.ends_with(". Fix: if the build needs one of these, set it in the app's .cargo/config.toml [env], where the verdict lists it to argue."),
+        "{note}"
+    );
+    assert!(
+        !r.stdout.contains("secret-value"),
+        "names only, never values"
+    );
+}
+
 /// R66 (p6): a package named like one of charpente's own crates, built from
 /// a path, is a hole named by its directory, so logic moved into it cannot
 /// read as judged; R69 (b): one from a checkout git does not track is

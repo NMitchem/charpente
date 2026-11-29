@@ -202,10 +202,10 @@ fn dropped_line(dropped: &[String]) -> Option<String> {
     })
 }
 
-/// What a refusal for a build that failed ends with: every variable the fixed
-/// environment dropped, by name, and where a build that needs one sets it.
-fn build_note() -> String {
-    let names = dropped();
+/// What a refusal for a build that failed, or a report whose clippy failed,
+/// ends with: every variable the fixed environment dropped (`names`), by name,
+/// and where a build that needs one sets it.
+fn build_note(names: &[String]) -> String {
     if names.is_empty() {
         return String::new();
     }
@@ -475,7 +475,7 @@ pub fn judge(app: &App, master_seed: u64, opts: &RunOpts) -> Result<Record, i32>
     let root = app.root.to_string_lossy().into_owned();
     let baseline =
         mutants::full_count_baseline(&root, &build, &names, master_seed, &report_dir, spawn)
-            .map_err(|e| fail(e + &build_note()))?;
+            .map_err(|e| fail(e + &build_note(&dropped())))?;
     let sim = reports(app, &report_dir, master_seed).map_err(fail)?;
 
     let (mutation, timeout_quick, timeout_full) = if baseline.green {
@@ -501,7 +501,7 @@ pub fn judge(app: &App, master_seed: u64, opts: &RunOpts) -> Result<Record, i32>
             spawn,
         };
         let done = mutants::execute(&mopts, &[]).inspect_err(|_| {
-            let note = build_note();
+            let note = build_note(&dropped());
             if !note.is_empty() {
                 eprintln!("{}", note.trim_start());
             }
@@ -1022,7 +1022,7 @@ fn binaries(app: &App, build: &Path) -> Result<Vec<Binary>, String> {
             "charpente verdict: `{command}` failed in {}: {}. Fix: repair what cargo names and rerun; the sim and clippy compiled this code, so look for a difference the release profile makes.{}",
             app.root.display(),
             String::from_utf8_lossy(&out.stderr).trim(),
-            build_note()
+            build_note(&dropped())
         ));
     }
     let mut found = Vec::new();
@@ -1167,6 +1167,11 @@ fn human(r: &Record, out: &Path, dir: &Path, dropped: &[String]) -> String {
     for e in &r.clippy.errors {
         lines.push(format!("  {e}"));
     }
+    // R74: a compile error clippy met may be a variable the build needed.
+    let note = build_note(dropped);
+    if !r.clippy.passed && !note.is_empty() {
+        lines.push(note.trim_start().to_string());
+    }
     let m = &r.mutation;
     lines.push(if m.ran {
         format!(
@@ -1234,6 +1239,10 @@ fn fence_only(dir: &Path) -> i32 {
     let fence = app::resolve(dir).and_then(|app| fence::check(&app, &scratch_dir(&app)));
     match fence {
         Ok((holes, clippy, _)) => {
+            let note = build_note(&dropped());
+            if !clippy.passed && !note.is_empty() {
+                eprintln!("{}", note.trim_start());
+            }
             let clean = clippy.passed && holes.is_empty();
             let json = serde_json::json!({ "holes": holes, "clippy": clippy });
             println!(

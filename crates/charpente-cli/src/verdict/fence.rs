@@ -388,7 +388,7 @@ pub fn forced_clippy(app: &App, scratch: &Path) -> Result<Forced, String> {
             return Err(format!(
                 "charpente verdict: `{command}` failed in {dir} before clippy judged any code: {}. Fix: repair what cargo names (the manifest, a cargo config, or the toolchain) and rerun.{}",
                 stderr.trim(),
-                super::build_note()
+                super::build_note(&super::dropped())
             ));
         }
         passed &= out.status.success();

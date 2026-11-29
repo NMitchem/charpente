@@ -6341,7 +6341,10 @@ The record does not carry it. A build that needs a dropped variable (a native
 dependency reading `CC`, `PKG_CONFIG_PATH` or `OPENSSL_DIR`, say) fails, and
 the refusal names every variable dropped, names only, with the fix: set the one
 it needs in the app's `.cargo/config.toml` `[env]`, where the verdict lists it
-as a fence hole to argue.
+as a fence hole to argue. When the build that fails is the fence's clippy (code
+only the release profile compiles reads one with `env!`, say), the verdict is
+red rather than refused, and its report carries the same note under clippy's
+errors.
 
 The verdict's own builds (the fence's clippy, the baseline and the release
 build) go to `<cargo's target directory>/charpente/<package>/build/<key>`,
