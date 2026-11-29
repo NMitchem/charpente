@@ -106,23 +106,25 @@ const ITEM_KEYWORDS: &[&str] = &[
     "fn", "impl", "struct", "enum", "trait", "mod", "static", "const", "type", "union", "use",
 ];
 
-/// Whether `tokens`, at any depth, hold an item keyword; an ident just after
-/// a `'` is a lifetime (`'static`).
+/// Whether `tokens`, at any depth, begin an item with a keyword: one followed
+/// by a name (or a template's `$name`), or `impl` by `<`. An ident just after
+/// a `'` is a lifetime (`'static`), and `type="checkbox"`, `fn(u32)` or
+/// `const { 4 }` begins none.
 fn defines_items(tokens: proc_macro2::TokenStream) -> bool {
-    let mut quote = false;
-    tokens.into_iter().any(|t| {
-        let after_quote = std::mem::take(&mut quote);
-        match t {
-            proc_macro2::TokenTree::Ident(i) => {
-                !after_quote && ITEM_KEYWORDS.iter().any(|k| i == k)
-            }
-            proc_macro2::TokenTree::Group(g) => defines_items(g.stream()),
-            proc_macro2::TokenTree::Punct(p) => {
-                quote = p.as_char() == '\'';
-                false
-            }
-            proc_macro2::TokenTree::Literal(_) => false,
+    use proc_macro2::TokenTree::{Group, Ident, Punct};
+    let tokens: Vec<proc_macro2::TokenTree> = tokens.into_iter().collect();
+    tokens.iter().enumerate().any(|(n, t)| match t {
+        Group(g) => defines_items(g.stream()),
+        Ident(i) => {
+            let lifetime = n > 0 && matches!(&tokens[n - 1], Punct(p) if p.as_char() == '\'');
+            let begins = match tokens.get(n + 1) {
+                Some(Ident(_)) => true,
+                Some(Punct(p)) => p.as_char() == '$' || (i == "impl" && p.as_char() == '<'),
+                _ => false,
+            };
+            !lifetime && begins && ITEM_KEYWORDS.iter().any(|k| i == k)
         }
+        _ => false,
     })
 }
 
@@ -261,6 +263,24 @@ impl<'ast> syn::visit::Visit<'ast> for Walk {
 
     fn visit_foreign_item_macro(&mut self, m: &'ast syn::ForeignItemMacro) {
         self.item_call(&m.attrs, &m.mac);
+    }
+
+    // A test-gated initialiser's macro calls are test code, but cargo-mutants
+    // 27.1.0 mutates the fns in it, so those stay sites.
+    fn visit_item_const(&mut self, i: &'ast syn::ItemConst) {
+        let calls = self.calls.len();
+        syn::visit::visit_item_const(self, i);
+        if is_test(&i.attrs) {
+            self.calls.truncate(calls);
+        }
+    }
+
+    fn visit_item_static(&mut self, i: &'ast syn::ItemStatic) {
+        let calls = self.calls.len();
+        syn::visit::visit_item_static(self, i);
+        if is_test(&i.attrs) {
+            self.calls.truncate(calls);
+        }
     }
 
     fn visit_item_fn(&mut self, f: &'ast syn::ItemFn) {
@@ -1152,6 +1172,50 @@ mod tests {
                 (4, "other::methods!".to_string()),
             ]
         );
+    }
+
+    /// A4: an item keyword counts only where it begins an item: followed by a
+    /// name or a template's `$name`, or `impl` by `<`. An HTML attribute, a fn
+    /// pointer type, an inline const, a method named like a keyword and a
+    /// `use<..>` bound begin none.
+    #[test]
+    fn an_item_keyword_counts_only_where_it_begins_an_item() {
+        let source = r#"pub fn page(a: S, b: S) -> u32 {
+    let _ = maud::html! { input type="checkbox" name="done"; };
+    assert_eq!(std::mem::size_of::<fn(u32) -> u32>(), 8);
+    let _ = vec![0u8; const { 4 }];
+    assert_eq!(a.union(&b).count(), 3);
+    let _ = other::bound!(T: Copy + use<'a>);
+    other::make! { impl<T> Tr for T {} }
+    0
+}
+
+macro_rules! named_fn {
+    ($n:ident) => { fn $n() {} };
+}
+"#;
+        assert_eq!(
+            macro_names(source),
+            [
+                (11, "macro_rules! named_fn".to_string()),
+                (7, "other::make!".to_string()),
+            ]
+        );
+    }
+
+    /// A5: a `#[cfg(test)]` const or static initialiser is test code, so its
+    /// macro calls are no hole; cargo-mutants 27.1.0 still lists the fns in
+    /// one, so they stay sites.
+    #[test]
+    fn a_test_gated_initialisers_macros_are_test_code_and_its_fns_stay_sites() {
+        let source = "#[cfg(test)]\nconst _: () = {\n    other::passthrough! { impl S { fn t() {} } }\n    fn in_test_const() -> u32 {\n        2\n    }\n};\n\n#[cfg(test)]\nstatic S: u32 = other::make! { fn x() -> u32 { 1 } };\n";
+        assert_eq!(macro_names(source), Vec::<(u32, String)>::new());
+        let names: Vec<String> = functions(source)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(names, ["in_test_const"]);
     }
 
     /// R72 (C): the seven repo apps and the four agent-built ones call every

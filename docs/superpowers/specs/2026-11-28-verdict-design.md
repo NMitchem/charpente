@@ -305,7 +305,9 @@ rules above are replaced where they conflict:
   a re-check on a clean machine is what catches one that changes results.
 
 The same stance sets three holes. A macro is judged by its structure, never its name: a call
-where an item goes, a call whose input holds an item keyword, and a `macro_rules!` whose
-template does are holes, and every other call is judged with the code around it. A package named like one
+where an item goes, a call whose input begins an item with a keyword, and a `macro_rules!`
+whose template does are holes, and every other call is judged with the code around it. A
+macro from another crate that expands input with no keyword into fns is judged with its
+caller, and nothing names those fns: the cost of reading the input, never the expansion. A package named like one
 of charpente's crates that the app builds from a path is a hole named by its directory. A
 `[[bin]]` is a hole only when it needs a feature off by default.

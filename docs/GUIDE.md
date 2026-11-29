@@ -6282,19 +6282,26 @@ default is built, judged and hashed like any other. The run, in order:
    `<path>!`, once per file and path, at its first call's line, since the
    items it expands to are in no listing. Every other call (in a fn body, a
    `const` or `static` initialiser, a type or an attribute's value) is judged
-   with the code around it, unless its input holds an item keyword (`fn`,
-   `impl`, `struct`, `enum`, `trait`, `mod`, `static`, `const`, `type`,
-   `union` or `use`) at any depth, since the items it defines would be in no
-   body cargo-mutants mutates: the `define! { impl ... }` in
+   with the code around it, unless its input, at any depth, begins an item
+   with a keyword (`fn`, `impl`, `struct`, `enum`, `trait`, `mod`, `static`,
+   `const`, `type`, `union` or `use`): one followed by a name, or by a
+   template's `$name`, or `impl` followed by `<`. The items it defines would
+   be in no body cargo-mutants mutates: the `define! { impl ... }` in
    `const _: () = { define! { impl ... } };` is a hole. An ident after `'` is
-   a lifetime, so `&'static str` is none. A
-   `macro_rules!` whose transcriber holds an item keyword is one hole at its
+   a lifetime, so `&'static str` is none, and `type="checkbox"` in an HTML
+   macro, `fn(u32) -> u32`, `const { 4 }` and `a.union(&b)` begin no item. A
+   `macro_rules!` whose transcriber begins an item is one hole at its
    definition, `macro_rules! <name>`, and its calls add none.
    `tracing::info!("{}", a * 10)` and `serde_json::json!({...})` in a fn,
    `pub const VERSION: &str = env!("CARGO_PKG_VERSION");`,
    `const _: () = assert!(N > 0);`, `#![doc = include_str!("../README.md")]`
-   and an expression-only local `macro_rules!` are no hole. Test code is left
-   out. `[[untested]] function = "<file>: <name>"` or `[[file]]`
+   and an expression-only local `macro_rules!` are no hole. The rule reads
+   the call's input, never what the macro does with it, so a macro from
+   another crate that expands input with no keyword (`define_handlers!(Charge)`)
+   into fns is judged with its caller, and nothing names those fns. Test code
+   is left out, a `#[cfg(test)]` const or static initialiser's macro calls
+   among it; cargo-mutants still mutates a fn defined in one, so the walk
+   keeps it. `[[untested]] function = "<file>: <name>"` or `[[file]]`
    argues one. The files are read from rustc's own dep-info for those
    units in step 2's clippy run (not cargo's, which `build.dep-info-basedir`
    rewrites and which lists a build script's files too). The mutants are judged by every test of the judged
