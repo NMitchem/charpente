@@ -507,7 +507,9 @@ fn leaves(prefix: String, value: &toml::Value, out: &mut Vec<String>) {
 
 /// One config file and every file it includes: a key outside `ALLOWED_CONFIG`
 /// is a fence hole when the file lies in `top`, the app's git work tree, and
-/// is recorded as `machine` state when it does not.
+/// is recorded as `machine` state when it does not. `path` is the one cargo
+/// reads: a committed symlink out of the tree is the app's, named and hashed
+/// at the link, and an include is relative to the link, as cargo reads it.
 fn read_config(
     app: &App,
     top: &Path,
@@ -539,11 +541,12 @@ fn read_config(
     {
         leaves(key(k), v, &mut keys);
     }
-    if real.starts_with(top) {
-        let file = super::relative(&app.root, &real);
+    let at = if real.starts_with(top) { &real } else { path };
+    if at.starts_with(top) {
+        let file = super::relative(&app.root, at);
         out.holes
             .extend(keys.into_iter().map(|k| fence_hole(&file, 0, k)));
-        out.files.push(real.clone());
+        out.files.push(at.to_path_buf());
     } else if !keys.is_empty() {
         out.machine.push(Machine {
             file: real.display().to_string(),
@@ -559,7 +562,7 @@ fn read_config(
             .collect(),
         _ => Vec::new(),
     };
-    let here = real.parent().expect("a config file sits in a directory");
+    let here = path.parent().expect("a config file sits in a directory");
     for i in includes {
         read_config(app, top, &here.join(i), seen, out)?;
     }
@@ -936,6 +939,46 @@ git-fetch-with-cli = true
         assert!(
             !json.contains("secret-value") && !json.contains("/shared"),
             "{json}"
+        );
+    }
+
+    /// D1: the path cargo reads decides whose a config is, so a committed
+    /// `.cargo/config.toml` that links out of the work tree is the app's: its
+    /// keys are holes at the link, its content is hashed through it, and its
+    /// include is read beside the link, as cargo reads it.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // test scaffolding links a config out of the tree
+    fn a_config_linked_out_of_the_work_tree_is_the_apps_at_the_link() {
+        let cfg = "include = [\"more.toml\"]\n\n[build]\nrustflags = [\"--cfg\", \"probe_flag\"]\n";
+        let dir = scratch_configs(
+            "linked",
+            &[
+                ("outside/cfg.toml", cfg),
+                ("outside/more.toml", "[alias]\nwrong = \"x\"\n"),
+                (
+                    "repo/ws/app/.cargo/more.toml",
+                    "[alias]\nhi = \"version\"\n",
+                ),
+            ],
+        );
+        let link = dir.join("repo/ws/app/.cargo/config.toml");
+        std::os::unix::fs::symlink(dir.join("outside/cfg.toml"), &link).unwrap();
+        let c = configs_of(&dir);
+        assert_eq!(
+            names(&c, "app/.cargo/config.toml"),
+            ["build.rustflags", "include"]
+        );
+        assert_eq!(names(&c, "app/.cargo/more.toml"), ["alias.hi"]);
+        assert_eq!(c.holes.len(), 3, "{:?}", c.holes);
+        assert!(c.machine.is_empty(), "{:?}", c.machine);
+        assert_eq!(
+            c.files,
+            [link.clone(), dir.join("repo/ws/app/.cargo/more.toml")]
+        );
+        assert_eq!(
+            std::fs::read_to_string(&link).unwrap(),
+            cfg,
+            "hashed through the link"
         );
     }
 

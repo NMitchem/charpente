@@ -808,6 +808,10 @@ fn every_way_to_switch_the_fence_off_is_red_or_listed() {
     }
 }
 
+/// How the build note, after the dropped variables, says to set one a build
+/// needs: in `[env]`, or in cargo's own key for a variable cargo reads (A1).
+const NOTE_FIX: &str = ". Fix: if the build needs one of these, set it in the app's .cargo/config.toml, where the verdict lists it as a hole to argue: a variable the code, a build script or a test reads in [env], and one cargo reads itself in its config key (RUSTFLAGS or CARGO_ENCODED_RUSTFLAGS in build.rustflags, RUSTDOCFLAGS in build.rustdocflags, RUSTC in build.rustc, RUSTC_WRAPPER in build.rustc-wrapper, CARGO_<TABLE>_<KEY> in <table>.<key>).";
+
 /// Whether `text` holds the line saying the verdict builds with a fixed
 /// environment, and it names `name` among the variables dropped.
 fn dropped_line_names(text: &str, name: &str) -> bool {
@@ -890,6 +894,64 @@ fn every_key_an_apps_cargo_config_sets_outside_the_allowed_tables_is_a_hole() {
             "../.cargo/config.toml".to_string(),
             0,
             "alias.xtask".to_string()
+        )]
+    );
+}
+
+/// A1: cargo never reads its own settings from `[env]`, so the build note
+/// names the config key for a variable cargo reads itself: with RUSTFLAGS
+/// exported, a build that needs it fails and the note says `build.rustflags`,
+/// and that key, committed, builds and is a hole to argue.
+#[test]
+fn a_variable_cargo_reads_itself_goes_in_its_config_key() {
+    let dir = scratch("needs-flag").join("app");
+    base(&dir);
+    edit(
+        &dir,
+        "Cargo.toml",
+        "[lints.clippy]",
+        "[lints.rust]\nunexpected_cfgs = { level = \"warn\", check-cfg = [\"cfg(needs_flag)\"] }\n\n[lints.clippy]",
+    );
+    write(
+        &dir,
+        "src/lib.rs",
+        "#[cfg(not(needs_flag))]\ncompile_error!(\"build with --cfg needs_flag\");\n\npub fn two() -> u32 {\n    2\n}\n",
+    );
+    commit(&dir);
+    let fence = fence_with(&dir, &[("RUSTFLAGS", "--cfg needs_flag")]);
+    assert_eq!(
+        (fence.passed, fence.errors.clone()),
+        (
+            false,
+            vec!["src/lib.rs:2: build with --cfg needs_flag".to_string()]
+        )
+    );
+    let note = fence
+        .stderr
+        .lines()
+        .find(|l| {
+            l.starts_with("The verdict builds with a fixed environment (GUIDE §8), which dropped ")
+        })
+        .unwrap_or_else(|| panic!("no note:\n{}", fence.stderr));
+    assert!(note.split([' ', ',']).any(|w| w == "RUSTFLAGS"), "{note}");
+    assert!(note.ends_with(NOTE_FIX), "{note}");
+    // R79: the note names every dropped variable, so the line is not repeated.
+    assert!(
+        !dropped_line_names(&fence.stderr, "RUSTFLAGS"),
+        "{}",
+        fence.stderr
+    );
+
+    config(&dir, "[build]\nrustflags = [\"--cfg\", \"needs_flag\"]\n");
+    commit(&dir);
+    let fence = fence_only(&dir);
+    assert!(fence.passed, "{:?}\n{}", fence.errors, fence.stderr);
+    assert_eq!(
+        fence.holes,
+        [(
+            ".cargo/config.toml".to_string(),
+            0,
+            "build.rustflags".to_string()
         )]
     );
 }
@@ -2343,34 +2405,41 @@ fn a_path_package_outside_the_workspace_is_refused_before_anything_is_built() {
 /// record. The stand-in honours both variables as `sim_tests!` does.
 #[test]
 fn a_forced_env_seed_or_quick_pass_is_refused_naming_the_variable() {
-    for (var, value, want) in [
+    // A3: the verdict sets the seed, so only a forced one reaches the batch,
+    // and it removes CHARPENTE_SIM_FIRST_RUNS, so a plain [env] one does.
+    for (var, setting, want, how) in [
         (
             "CHARPENTE_SIM_MASTER_SEED",
-            "0x1",
+            "{ value = \"0x1\", force = true }",
             "stand-in's sim batch ran on master seed 0x1, not on the master seed",
+            "a cargo config's [env] with force = true can set it past the seed the verdict sets.",
         ),
         (
             "CHARPENTE_SIM_FIRST_RUNS",
-            "1",
+            "\"1\"",
             "stand-in's sim batch was a quick pass ({\"first_runs\":1,\"full_runs\":256})",
+            "a cargo config's [env] can set it.",
         ),
     ] {
-        let app = harness_like(&format!("forced-{value}"));
+        let app = harness_like(&format!("forced-{var}"));
         write(
             &app,
             ".cargo/config.toml",
-            &format!("[env]\n{var} = {{ value = \"{value}\", force = true }}\n"),
+            &format!("[env]\n{var} = {setting}\n"),
         );
         commit(&app);
         let r = shimmed(&app);
         assert_eq!(r.code, 2, "{var}: {}", r.stderr);
         for w in [
             want,
-            "a cargo config's [env] (with force = true) or the environment can set it",
-            &format!("Fix: remove {var} from every cargo config the build reads ([env])"),
+            how,
+            &format!(
+                "Fix: remove {var} from every cargo config the build reads ([env]), and rerun."
+            ),
         ] {
             assert!(r.stderr.contains(w), "{var}: {w}\n{}", r.stderr);
         }
+        assert!(!r.stderr.contains("the environment"), "{var}: {}", r.stderr);
         assert!(
             !app.parent().unwrap().join("verdict.json").exists(),
             "{var}: no record"
@@ -2531,6 +2600,36 @@ fn jobs_above_one_with_a_configured_target_dir_is_refused_even_argued() {
             .exists(),
         "nothing was built"
     );
+
+    // T1: the key in a machine config, `$CARGO_HOME`'s, shares that directory as much.
+    let app = stand_in("shared-jobs-machine", Some(RED_REPORT), 1);
+    let root = app.parent().unwrap();
+    let home = root.join("home");
+    write(
+        &home,
+        "config.toml",
+        &format!(
+            "[build]\ntarget-dir = {:?}\n",
+            root.join("machine-target").display().to_string()
+        ),
+    );
+    let r = run(verdict()
+        .arg("--dir")
+        .arg(&app)
+        .arg("--out")
+        .arg(root.join("verdict.json"))
+        .args(["--jobs", "2"])
+        .env("PATH", mutants_shim(root, 0))
+        .env("CARGO_HOME", &home));
+    assert_eq!(r.code, 2, "{}", r.stderr);
+    #[allow(clippy::disallowed_methods)] // the verdict names the file canonically
+    let file = std::fs::canonicalize(home.join("config.toml")).unwrap();
+    let want = format!(
+        "charpente verdict: --jobs 2 is refused, because {} sets build.target-dir",
+        file.display()
+    );
+    assert!(r.stderr.contains(&want), "{want}\n{}", r.stderr);
+    assert!(!root.join("verdict.json").exists(), "no record");
 }
 
 /// A (the controller's addition): a build that fails because it needs a
@@ -2558,10 +2657,7 @@ fn a_build_that_needs_a_dropped_variable_is_refused_naming_it_and_the_fix() {
         note.split([' ', ',']).any(|w| w == "STAND_IN_NEEDS"),
         "{note}"
     );
-    assert!(
-        note.ends_with(". Fix: if the build needs one of these, set it in the app's .cargo/config.toml [env], where the verdict lists it to argue."),
-        "{note}"
-    );
+    assert!(note.ends_with(NOTE_FIX), "{note}");
     assert!(!note.contains("=1"), "names only, never values: {note}");
 }
 
@@ -2600,14 +2696,50 @@ fn a_red_clippy_names_the_dropped_variables_and_the_fix() {
         note.split([' ', ',']).any(|w| w == "STAND_IN_RELEASE_VAR"),
         "{note}"
     );
-    assert!(
-        note.ends_with(". Fix: if the build needs one of these, set it in the app's .cargo/config.toml [env], where the verdict lists it to argue."),
-        "{note}"
-    );
+    assert!(note.ends_with(NOTE_FIX), "{note}");
     assert!(
         !r.stdout.contains("secret-value"),
         "names only, never values"
     );
+}
+
+/// A2: a red baseline is the other red result a dropped variable can cause
+/// (here a unit test reads one), so its report carries the note too.
+#[test]
+fn a_red_baseline_names_the_dropped_variables_and_the_fix() {
+    let app = stand_in("test-env", Some(GREEN_REPORT), 0);
+    edit(
+        &app,
+        "src/lib.rs",
+        "    1\n}\n",
+        "    1\n}\n\n#[test]\nfn reads_its_variable() {\n    assert_eq!(std::env::var(\"STAND_IN_TEST_VAR\").as_deref(), Ok(\"secret-value\"));\n}\n",
+    );
+    commit(&app);
+    let r = shimmed_with(&app, &[("STAND_IN_TEST_VAR", "secret-value")]);
+    assert_eq!(r.code, 1, "{}{}", r.stdout, r.stderr);
+    let record: Value =
+        serde_json::from_str(&read(&app.parent().unwrap().join("verdict.json"))).unwrap();
+    assert_eq!(
+        (
+            record["clippy"]["passed"].clone(),
+            record["mutation"]["ran"].clone()
+        ),
+        (Value::from(true), Value::from(false))
+    );
+    let note = r
+        .stdout
+        .lines()
+        .find(|l| {
+            l.starts_with("The verdict builds with a fixed environment (GUIDE §8), which dropped ")
+        })
+        .unwrap_or_else(|| panic!("no note:\n{}", r.stdout));
+    assert!(
+        note.split([' ', ',']).any(|w| w == "STAND_IN_TEST_VAR"),
+        "{note}"
+    );
+    assert!(note.ends_with(NOTE_FIX), "{note}");
+    // The failing test prints the value itself; the note never does.
+    assert!(!note.contains("secret-value"), "names only, never values");
 }
 
 /// R66 (p6): a package named like one of charpente's own crates, built from

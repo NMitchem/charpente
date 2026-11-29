@@ -891,6 +891,21 @@ pub(crate) mod tests {
             format!("{head}+dirty"),
             "a deleted workspace config"
         );
+        // D1: a committed config that links out of the repository is the
+        // app's, hashed through the link, so editing its target moves the source.
+        let outside = root.with_extension("outside.toml");
+        std::fs::write(&outside, "[build]\njobs = 2\n").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join(".cargo/config.toml")).unwrap();
+        let head = commit_all(&root, "a config linked out of the repository");
+        let linked = identity(&app, &out);
+        assert_eq!(linked.commit, head);
+        std::fs::write(&outside, "[build]\njobs = 3\n").unwrap();
+        assert_ne!(
+            identity(&app, &out).source,
+            linked.source,
+            "the link's target is hashed"
+        );
+        let _ = std::fs::remove_file(&outside);
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -299,7 +299,7 @@ rules above are replaced where they conflict:
   above 1 when a cargo config sets `build.target-dir`, argued or not.
 - **The config allowlist replaces §4 step 2's list of keys.** A cargo config may set `[net]`,
   `[http]`, `[registries]`, `[registry]`, `[term]` and `[cargo-new]`. Inside the app's git
-  work tree, every other key is a fence hole named by its dotted path. Outside it (above the
+  work tree, by the path cargo reads, every other key is a fence hole named by its dotted path. Outside it (above the
   work tree, `$CARGO_HOME`) a config is the machine's: its other keys are recorded by name in
   the record's `machine` section, never a value, never red, never compared by `--check`, and
   a re-check on a clean machine is what catches one that changes results.

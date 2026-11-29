@@ -6238,8 +6238,11 @@ default is built, judged and hashed like any other. The run, in order:
    `env.FOO`, `env.BAR.force`, `source.crates-io.replace-with`,
    `target.'cfg(unix)'.runner`, `alias.xtask`, `include`), however harmless,
    since a key the verdict has no reading of could change what is compiled or
-   run. A config outside the work tree, above it or in `$CARGO_HOME`, belongs to
-   the machine, not the app: its keys outside those tables go to the record's
+   run. A config is the app's by the path cargo reads it at, so a committed
+   `.cargo/config.toml` that is a symlink out of the work tree is the app's,
+   named and hashed at the link, and a file it `include`s is read beside the
+   link, as cargo reads it. A config outside the work tree, above it or in
+   `$CARGO_HOME`, belongs to the machine, not the app: its keys outside those tables go to the record's
    `machine` section by name (never a value, so a secret in an `[env]` stays
    out of the record), and the report prints them, but they are never red,
    never refused, and never compared by `--check`. A re-check on a clean
@@ -6253,10 +6256,10 @@ default is built, judged and hashed like any other. The run, in order:
    A package with a harness that writes no report is refused by name, and so
    is a report of a weaker batch than the one the record would name: run on
    another master seed than the drawn one, as a replay, as a quick pass, or at
-   fewer runs than the full 256. A machine config's `[env]` with `force = true`
-   reaches the harness past the variables the verdict sets, so the refusal
-   names the variable (`CHARPENTE_SIM_MASTER_SEED`, `CHARPENTE_SIM_FIRST_RUNS`)
-   and where it can be set.
+   fewer runs than the full 256. A machine config's `[env]` reaches the
+   harness: `CHARPENTE_SIM_FIRST_RUNS` as it is, since the verdict removes that
+   variable, and `CHARPENTE_SIM_MASTER_SEED` with `force = true`, past the seed
+   the verdict sets. So the refusal names the variable and where it can be set.
 4. **Mutation**, when every test in that baseline passed. The machinery of
    `charpente test --mutants` runs over the files cargo-mutants itself walks
    for the judged packages' lib and bin targets (`cargo mutants --list-files`),
@@ -6344,11 +6347,16 @@ environment: the verdict builds with a fixed environment (GUIDE §8), so these n
 The record does not carry it. A build that needs a dropped variable (a native
 dependency reading `CC`, `PKG_CONFIG_PATH` or `OPENSSL_DIR`, say) fails, and
 the refusal names every variable dropped, names only, with the fix: set the one
-it needs in the app's `.cargo/config.toml` `[env]`, where the verdict lists it
-as a fence hole to argue. When the build that fails is the fence's clippy (code
-only the release profile compiles reads one with `env!`, say), the verdict is
-red rather than refused, and its report carries the same note under clippy's
-errors.
+it needs in the app's `.cargo/config.toml`, where the verdict lists it as a
+fence hole to argue. A variable the code, a build script or a test reads goes
+in `[env]`. cargo never reads its own settings from `[env]`, so one it reads
+itself goes in its config key: `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS` in
+`build.rustflags`, `RUSTDOCFLAGS` in `build.rustdocflags`, `RUSTC` in
+`build.rustc`, `RUSTC_WRAPPER` in `build.rustc-wrapper`, and
+`CARGO_<TABLE>_<KEY>` in `<table>.<key>`. When the build that fails is the
+fence's clippy (code only the release profile compiles reads one with `env!`,
+say), or a test of the baseline fails (one reads a variable), the verdict is
+red rather than refused, and its report carries the same note.
 
 The verdict's own builds (the fence's clippy, the baseline and the release
 build) go to `<cargo's target directory>/charpente/<package>/build/<key>`,

@@ -205,15 +205,16 @@ fn dropped_line(dropped: &[String]) -> Option<String> {
     })
 }
 
-/// What a refusal for a build that failed, or a report whose clippy failed,
-/// ends with: every variable the fixed environment dropped (`names`), by name,
-/// and where a build that needs one sets it.
+/// What a refusal for a build that failed, or a report whose build or tests
+/// failed, ends with: every variable the fixed environment dropped (`names`),
+/// by name, and where a build that needs one sets it. cargo never reads its
+/// own settings from `[env]`, so those go in their config keys.
 fn build_note(names: &[String]) -> String {
     if names.is_empty() {
         return String::new();
     }
     format!(
-        "\nThe verdict builds with a fixed environment (GUIDE §8), which dropped {}. Fix: if the build needs one of these, set it in the app's .cargo/config.toml [env], where the verdict lists it to argue.",
+        "\nThe verdict builds with a fixed environment (GUIDE §8), which dropped {}. Fix: if the build needs one of these, set it in the app's .cargo/config.toml, where the verdict lists it as a hole to argue: a variable the code, a build script or a test reads in [env], and one cargo reads itself in its config key (RUSTFLAGS or CARGO_ENCODED_RUSTFLAGS in build.rustflags, RUSTDOCFLAGS in build.rustdocflags, RUSTC in build.rustc, RUSTC_WRAPPER in build.rustc-wrapper, CARGO_<TABLE>_<KEY> in <table>.<key>).",
         names.join(", ")
     )
 }
@@ -743,11 +744,10 @@ const SIM_DEFAULT_RUNS: u64 = 256;
 /// R54: the refusal for a report of a batch weaker than the one the record
 /// names: run on a seed the verdict did not draw, at a count short of the full
 /// one, or as a quick pass, which judges failed runs only. A cargo config's
-/// `[env]` with `force = true` reaches the harness past the variables the
-/// verdict sets, so this reads what the batch says it ran.
+/// `[env]` reaches the harness, past the seed the verdict sets with `force =
+/// true`, so this reads what the batch says it ran.
 fn weaker_batch(package: &str, report: &serde_json::Value, master_seed: u64) -> Option<String> {
     let seed = format!("{master_seed:#x}");
-    let set = "a cargo config's [env] (with force = true) or the environment can set it";
     if report["master_seed"].as_str() != Some(seed.as_str()) {
         let ran = match (report["master_seed"].as_str(), report["seed"].as_str()) {
             (Some(other), _) => format!("master seed {other}"),
@@ -755,12 +755,12 @@ fn weaker_batch(package: &str, report: &serde_json::Value, master_seed: u64) -> 
             (None, None) => "no master seed it names".to_string(),
         };
         return Some(format!(
-            "charpente verdict: {package}'s sim batch ran on {ran}, not on the master seed {seed} this verdict drew and records, so a seed someone chose would be judged as the drawn one. CHARPENTE_SIM_MASTER_SEED picks it, and {set}. Fix: remove CHARPENTE_SIM_MASTER_SEED from every cargo config the build reads ([env]) and from the environment, and rerun."
+            "charpente verdict: {package}'s sim batch ran on {ran}, not on the master seed {seed} this verdict drew and records, so a seed someone chose would be judged as the drawn one. CHARPENTE_SIM_MASTER_SEED picks it, and a cargo config's [env] with force = true can set it past the seed the verdict sets. Fix: remove CHARPENTE_SIM_MASTER_SEED from every cargo config the build reads ([env]), and rerun."
         ));
     }
     if let Some(quick) = report.get("quick_pass") {
         return Some(format!(
-            "charpente verdict: {package}'s sim batch was a quick pass ({quick}), which judges failed runs only, not the full-count batch a verdict judges. CHARPENTE_SIM_FIRST_RUNS makes one, and {set}. Fix: remove CHARPENTE_SIM_FIRST_RUNS from every cargo config the build reads ([env]) and from the environment, and rerun."
+            "charpente verdict: {package}'s sim batch was a quick pass ({quick}), which judges failed runs only, not the full-count batch a verdict judges. CHARPENTE_SIM_FIRST_RUNS makes one, and a cargo config's [env] can set it. Fix: remove CHARPENTE_SIM_FIRST_RUNS from every cargo config the build reads ([env]), and rerun."
         ));
     }
     if report["runs"].as_u64() != Some(SIM_DEFAULT_RUNS) {
@@ -1170,11 +1170,6 @@ fn human(r: &Record, out: &Path, dir: &Path, dropped: &[String]) -> String {
     for e in &r.clippy.errors {
         lines.push(format!("  {e}"));
     }
-    // R74: a compile error clippy met may be a variable the build needed.
-    let note = build_note(dropped);
-    if !r.clippy.passed && !note.is_empty() {
-        lines.push(note.trim_start().to_string());
-    }
     let m = &r.mutation;
     lines.push(if m.ran {
         format!(
@@ -1193,6 +1188,12 @@ fn human(r: &Record, out: &Path, dir: &Path, dropped: &[String]) -> String {
     } else {
         "mutation: not run, since the sim batch it would judge against is red".into()
     });
+    // R74, A2: a build or a test that failed may have needed a dropped
+    // variable. `ran` is false exactly when the baseline, every test, was red.
+    let note = build_note(dropped);
+    if (!r.clippy.passed || !m.ran) && !note.is_empty() {
+        lines.push(note.trim_start().to_string());
+    }
     let argued = r
         .holes
         .iter()
@@ -1236,16 +1237,21 @@ fn human(r: &Record, out: &Path, dir: &Path, dropped: &[String]) -> String {
 /// clippy run as JSON, exit 0 when both are clean, 1 when not, 2 when it could
 /// not run.
 fn fence_only(dir: &Path) -> i32 {
-    if let Some(line) = dropped_line(&dropped()) {
+    let fence = app::resolve(dir).and_then(|app| fence::check(&app, &scratch_dir(&app)));
+    // R79: the note names every dropped variable, so where it prints the line would repeat it.
+    let note = build_note(&dropped());
+    let line = match &fence {
+        Ok((_, clippy, _)) if !clippy.passed && !note.is_empty() => {
+            Some(note.trim_start().to_string())
+        }
+        Err(e) if !note.is_empty() && e.ends_with(&note) => None,
+        _ => dropped_line(&dropped()),
+    };
+    if let Some(line) = line {
         eprintln!("{line}");
     }
-    let fence = app::resolve(dir).and_then(|app| fence::check(&app, &scratch_dir(&app)));
     match fence {
         Ok((holes, clippy, _)) => {
-            let note = build_note(&dropped());
-            if !clippy.passed && !note.is_empty() {
-                eprintln!("{}", note.trim_start());
-            }
             let clean = clippy.passed && holes.is_empty();
             let json = serde_json::json!({ "holes": holes, "clippy": clippy });
             println!(
@@ -1599,15 +1605,13 @@ mod tests {
             .unwrap()
         };
         assert_eq!(weaker_batch("app", &report(""), 0x5eed), None);
-        let set = "a cargo config's [env] (with force = true) or the environment can set it";
         let cases: [(serde_json::Value, &[&str]); 4] = [
             (
                 report(""),
                 &[
                     "charpente verdict: app's sim batch ran on master seed 0x5eed, not on the master seed 0x1 this verdict drew and records",
-                    "CHARPENTE_SIM_MASTER_SEED picks it",
-                    set,
-                    "Fix: remove CHARPENTE_SIM_MASTER_SEED from every cargo config the build reads ([env]) and from the environment",
+                    "CHARPENTE_SIM_MASTER_SEED picks it, and a cargo config's [env] with force = true can set it past the seed the verdict sets.",
+                    "Fix: remove CHARPENTE_SIM_MASTER_SEED from every cargo config the build reads ([env]), and rerun.",
                 ],
             ),
             (
@@ -1618,9 +1622,8 @@ mod tests {
                 report(r#","quick_pass":{"first_runs":1,"full_runs":256}"#),
                 &[
                     "charpente verdict: app's sim batch was a quick pass ({\"first_runs\":1,\"full_runs\":256}), which judges failed runs only",
-                    "CHARPENTE_SIM_FIRST_RUNS makes one",
-                    set,
-                    "Fix: remove CHARPENTE_SIM_FIRST_RUNS",
+                    "CHARPENTE_SIM_FIRST_RUNS makes one, and a cargo config's [env] can set it.",
+                    "Fix: remove CHARPENTE_SIM_FIRST_RUNS from every cargo config the build reads ([env]), and rerun.",
                 ],
             ),
             (
@@ -1645,6 +1648,8 @@ mod tests {
             for want in *wants {
                 assert!(err.contains(want), "case {i}: {want}\n{err}");
             }
+            // A3: the verdict's own environment never reaches the batch.
+            assert!(!err.contains("the environment"), "case {i}: {err}");
         }
     }
 
