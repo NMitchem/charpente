@@ -139,7 +139,8 @@ rows marked "In 1.0" are 1.0 work.
   binaries' hashes. It writes one record to `--out`, default
   `<cargo's target directory>/charpente/verdict.json`, deleting only an earlier record
   there. Exit 0 green, 1 red (a failure, or a hole `verdict.toml` does not argue), 2 usage,
-  refusal or infrastructure, which leaves no record. It draws its own master seed and refuses `--master-seed`. Dogfood target
+  refusal or infrastructure, which leaves no record. It draws its own master seed and refuses `--master-seed`. `charpente verdict --check FILE` re-runs a record on its seed against
+  the same code: exit 0 same, 1 differs, 2 refusal or a mutant too slow here (GUIDE §8). Dogfood target
   `cargo run -p charpente-cli -- verdict --dir crates/sim-fixture`.
 - Editing docs/GUIDE.md can break the build: `crates/guide-examples`'s build.rs extracts
   and compiles every ```rust block. `cargo build -p guide-examples` checks it alone. A

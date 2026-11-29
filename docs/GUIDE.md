@@ -6368,6 +6368,31 @@ code, never on a record being there: a run that fails before it resolves the app
 (no `Cargo.toml` at `--dir`, say) does not know where the default `--out` is, so
 it cannot remove an earlier record there.
 
+**Re-checking a record.** `charpente verdict --check FILE [--dir PATH]` runs
+the verdict again on the master seed the record names, against the code at
+`--dir`, and says whether it gets the same record. Anyone with the commit and
+the toolchain can do it, which is what makes a green verdict more than the
+author's word. It first refuses, exit 2 and before anything is built, a record
+that does not parse, one whose `format` is not 1, and an identity that differs:
+the record's `charpente`, `rustc_release`, `rustc_commit`, `cargo`, `packages`,
+`source`, `lock`, `checks` or `arguments` is not this checkout's, each refused
+by name with both values, since a re-check judges the same code. Then it runs
+everything a fresh verdict runs, and compares the sim batches (each package's
+whole report), clippy's result and errors, the holes, every mutant's outcome
+and the result. It never compares `wall`, `host`, `identity.binaries` or
+clippy's `command`, which holds a path: a binary whose hash differs here is
+printed as a note. Exit 0 means the same, 1 means it differs, each difference
+named (`sim: <package>`, `clippy`, `holes`, `mutation: <mutant> caught ->
+missed`, `result`). A record committed inside the package is fine: its own path
+is left out of the source hash, as the original run left out its `--out`, so
+check it from the path it was written to. `--check` writes no record, so
+`--out` is refused with it, and it needs cargo-mutants like a fresh run. **Too
+slow** is a mutant the record has `caught` or `missed` that timed out here:
+the derived timeout is five times the baseline's wall time on this machine, and
+a slower one can time out what the recorded machine finished. That is no
+difference and no match, so it exits 2, naming each mutant and the rerun with
+`--timeout` set to twice the record's own.
+
 ### A note on the edge harness (platform dev tooling, not app surface)
 
 The repo also carries `crates/edge-harness`, which drives real built binaries

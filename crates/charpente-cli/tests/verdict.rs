@@ -1060,6 +1060,11 @@ fn each_usage_error_names_the_flag_and_the_fix() {
             &["--fence-only", "--out", "x"][..],
             "--fence-only takes --dir alone",
         ),
+        (
+            &["--check", "a.json", "--out", "b.json"][..],
+            "--out is refused alongside --check",
+        ),
+        (&["--check"][..], "--check needs a value"),
     ] {
         let r = run(verdict().args(args));
         assert_eq!(r.code, 2, "{args:?}");
@@ -1067,14 +1072,6 @@ fn each_usage_error_names_the_flag_and_the_fix() {
         assert!(r.stderr.contains("Fix:"), "{args:?}: {}", r.stderr);
         assert!(r.stderr.contains(usage), "{args:?}: {}", r.stderr);
     }
-    let r = run(verdict().args(["--check", "verdict.json"]));
-    assert_eq!(r.code, 2);
-    assert!(
-        r.stderr
-            .contains("--check is not built in this charpente yet"),
-        "{}",
-        r.stderr
-    );
 }
 
 /// Task 2's red arm of the full-count baseline: a sim batch that fails is a
@@ -1823,5 +1820,159 @@ fn a_constructor_is_unmutated_and_named() {
         )),
         "{stdout}"
     );
+    let _ = std::fs::remove_dir_all(app.parent().unwrap());
+}
+
+/// `--check` reads the record before anything else, so these need no app.
+fn check_of(dir: &Path, file: &Path) -> Run {
+    run(verdict().arg("--check").arg(file).current_dir(dir))
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)] // test scaffolding writes a record of another format
+fn a_record_of_another_format_is_refused_naming_the_one_read() {
+    let dir = scratch("check-format");
+    let file = dir.join("verdict.json");
+    std::fs::write(&file, r#"{"format":2,"identity":{}}"#).unwrap();
+    let r = check_of(&dir, &file);
+    assert_eq!(r.code, 2, "{}", r.stderr);
+    let want = format!(
+        "--check: {} is format 2; this charpente reads format 1",
+        file.display()
+    );
+    assert!(r.stderr.contains(&want), "{}", r.stderr);
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)] // test scaffolding writes records that do not parse
+fn a_record_that_does_not_parse_is_refused() {
+    let dir = scratch("check-parse");
+    let file = dir.join("verdict.json");
+    for (text, why) in [
+        ("{ not json", "it does not parse"),
+        ("{}", "it has no \"format\" number"),
+        (r#"{"format":1}"#, "its fields do not read"),
+    ] {
+        std::fs::write(&file, text).unwrap();
+        let r = check_of(&dir, &file);
+        assert_eq!(r.code, 2, "{text}: {}", r.stderr);
+        for want in [
+            "--check:",
+            "is not a verdict record",
+            why,
+            "Fix: pass the JSON file",
+        ] {
+            assert!(r.stderr.contains(want), "{text}: {want}: {}", r.stderr);
+        }
+    }
+    let r = check_of(&dir, &dir.join("absent.json"));
+    assert_eq!(r.code, 2);
+    assert!(r.stderr.contains("--check: cannot read"), "{}", r.stderr);
+}
+
+#[test]
+fn a_check_refuses_out_because_it_writes_no_record() {
+    let dir = scratch("check-out");
+    let r = run(verdict()
+        .args(["--check", "a.json", "--out", "b.json"])
+        .current_dir(&dir));
+    assert_eq!(r.code, 2);
+    for want in [
+        "--out is refused alongside --check",
+        "writes no record of its own",
+        "Fix: drop --out",
+    ] {
+        assert!(r.stderr.contains(want), "{want}: {}", r.stderr);
+    }
+}
+
+/// The record a `--check` reads may sit in the package, tracked: the re-run's
+/// source hash excludes that path as the original run excluded its `--out`, so
+/// committing the record never moves the hash it is checked against. A red
+/// stand-in verdict records without a mutation run, so this needs no
+/// cargo-mutants; the refusal for a changed byte is the same call, `source`.
+#[test]
+#[allow(clippy::disallowed_methods)] // test scaffolding edits and commits the stand-in
+fn a_record_committed_inside_the_package_rechecks_against_its_own_hash() {
+    let app = stand_in("check-inside", Some(RED_REPORT), 1);
+    let target = app.parent().unwrap().join("target");
+    let shim = mutants_shim(app.parent().unwrap(), 0);
+    let out = app.join("verdict.json");
+    let r = run(verdict()
+        .arg("--dir")
+        .arg(&app)
+        .arg("--out")
+        .arg(&out)
+        .env("PATH", &shim)
+        .env("CARGO_TARGET_DIR", &target));
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    sh(&app, "git", &["add", "-A"]);
+    sh(
+        &app,
+        "git",
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "record",
+        ],
+    );
+    let check = |app: &Path| {
+        run(verdict()
+            .arg("--check")
+            .arg(&out)
+            .arg("--dir")
+            .arg(app)
+            .env("PATH", &shim)
+            .env("CARGO_TARGET_DIR", &target))
+    };
+    let r = check(&app);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(
+        r.stdout.contains("verdict --check: the same"),
+        "{}",
+        r.stdout
+    );
+    edit(&app, "src/lib.rs", "    1\n", "    2\n");
+    let r = check(&app);
+    assert_eq!(r.code, 2, "{}", r.stderr);
+    for want in [
+        "--check: the record's source is sha256:",
+        "check out the commit the record names",
+    ] {
+        assert!(r.stderr.contains(want), "{want}: {}", r.stderr);
+    }
+}
+
+/// Task 8's `templates/verdict.toml` is written by `patched_scaffold`; the
+/// record this test re-checks is a green one over a real mutation run.
+#[test]
+#[ignore = "runs cargo-mutants 27.1.0 over a scaffold twice: \
+            cargo test -p charpente-cli --test verdict -- --ignored a_fresh_scaffold_is_green"]
+#[allow(clippy::disallowed_methods)] // test scaffolding removes its scratch scaffold
+fn a_fresh_scaffold_is_green_and_its_record_rechecks() {
+    let app = patched_scaffold("recheck");
+    let (code, _, _) = verdict_of(&app);
+    assert_eq!(code, 0);
+    let out = app.parent().unwrap().join("verdict.json");
+    let check = || {
+        run(verdict()
+            .arg("--check")
+            .arg(&out)
+            .arg("--dir")
+            .arg(&app)
+            .env("CARGO_TARGET_DIR", target_dir()))
+    };
+    let r = check();
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    edit(&app, "src/lib.rs", "pub fn build_app", "pub  fn build_app");
+    let r = check();
+    assert_eq!(r.code, 2, "{}", r.stderr);
+    assert!(r.stderr.contains("the record's source is"), "{}", r.stderr);
     let _ = std::fs::remove_dir_all(app.parent().unwrap());
 }

@@ -3,6 +3,7 @@
 //! every hole is argued (docs/superpowers/specs/2026-11-28-verdict-design.md).
 
 mod app;
+mod check;
 mod fence;
 mod holes;
 mod identity;
@@ -24,7 +25,8 @@ pub const USAGE: &str = "usage: charpente verdict [--dir PATH] [--out FILE] [--j
 clippy with charpente's fence forced, a mutation run over every source file, and its release \
 binaries. Writes one record (default: <cargo's target directory>/charpente/verdict.json) and exits \
 0 green, 1 red, 2 when it could not run. The master seed is drawn fresh and recorded; only --check \
-replays a record's.
+replays a record's. --check re-runs the record on its seed and exits 0 when this checkout gives the \
+same record, 1 when it differs, 2 when it could not run or a mutant timed out here; it writes no record.
        --jobs N        cargo-mutants' parallelism; refused above 1 when CARGO_TARGET_DIR is inherited
        --timeout SECS  each mutant's test timeout (default: 5x the baseline's wall time)";
 
@@ -90,6 +92,11 @@ fn parse(args: &[String]) -> Result<Flags, String> {
         }
     }
     let others = f.out.is_some() || f.jobs.is_some() || f.timeout.is_some() || f.check.is_some();
+    if f.check.is_some() && f.out.is_some() {
+        return Err(format!(
+            "charpente verdict: --out is refused alongside --check: a re-check writes no record of its own, only the exit code and what differs. Fix: drop --out.\n\n{USAGE}"
+        ));
+    }
     if f.fence_only && others {
         return Err(format!(
             "charpente verdict: --fence-only takes --dir alone. Fix: drop the other flags.\n\n{USAGE}"
@@ -109,13 +116,151 @@ pub fn run(args: &[String]) -> i32 {
     if flags.fence_only {
         return fence_only(&flags.dir);
     }
-    if flags.check.is_some() {
-        eprintln!(
-            "charpente verdict: --check is not built in this charpente yet, so no record can be re-checked. Fix: run a fresh verdict, without --check."
-        );
-        return 2;
+    if let Some(file) = &flags.check {
+        return recheck(file, &flags);
     }
     fresh(&flags)
+}
+
+/// The same environment judgement the fresh path applies, so a re-check runs
+/// under the conditions a verdict does.
+fn refuse_environment() -> Option<String> {
+    let env = std::env::vars_os().map(|(k, v)| {
+        (
+            k.to_string_lossy().into_owned(),
+            v.to_string_lossy().into_owned(),
+        )
+    });
+    app::environment_refusal(env)
+}
+
+/// `--check FILE`: read the record, refuse what cannot be re-run, run
+/// `judge` on the record's seed, and compare. 0 the same, 1 it differs, 2 it
+/// could not run or this machine timed out a mutant the record judged. The
+/// record's own path is excluded from the source hash, as the original run
+/// excluded its `--out`, so a record committed inside the package does not move
+/// the hash it is checked against.
+fn recheck(file: &Path, flags: &Flags) -> i32 {
+    let fail = |e: String| {
+        eprintln!("{e}");
+        2
+    };
+    #[allow(clippy::disallowed_methods)] // edge tooling reads the record it re-checks
+    let bytes = match std::fs::read(file) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            return fail(format!(
+                "charpente verdict: --check: cannot read {}: {e}. Fix: pass the record a verdict wrote (its --out, or <target>/charpente/verdict.json).",
+                file.display()
+            ));
+        }
+    };
+    let unreadable = |why: String| {
+        format!(
+            "charpente verdict: --check: {} is not a verdict record ({why}). Fix: pass the JSON file `charpente verdict` wrote.",
+            file.display()
+        )
+    };
+    let value: serde_json::Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(e) => return fail(unreadable(format!("it does not parse: {e}"))),
+    };
+    let Some(format) = value["format"].as_u64() else {
+        return fail(unreadable("it has no \"format\" number".into()));
+    };
+    if format != u64::from(record::FORMAT) {
+        return fail(format!(
+            "charpente verdict: --check: {} is format {format}; this charpente reads format {}. Fix: re-check it with the charpente that wrote it, or run a fresh verdict.",
+            file.display(),
+            record::FORMAT
+        ));
+    }
+    let recorded: Record = match serde_json::from_value(value) {
+        Ok(r) => r,
+        Err(e) => return fail(unreadable(format!("its fields do not read: {e}"))),
+    };
+    let seed = recorded
+        .identity
+        .master_seed
+        .strip_prefix("0x")
+        .and_then(|h| u64::from_str_radix(h, 16).ok());
+    let Some(seed) = seed else {
+        return fail(unreadable(format!(
+            "its master seed {} is not 0x followed by hex",
+            recorded.identity.master_seed
+        )));
+    };
+    let record_path = match std::path::absolute(file) {
+        Ok(p) => p,
+        Err(e) => {
+            return fail(format!(
+                "charpente verdict: --check: cannot resolve {} to an absolute path: {e}. Fix: pass an absolute path.",
+                file.display()
+            ));
+        }
+    };
+    let app = match app::resolve(&flags.dir) {
+        Ok(app) => app,
+        Err(e) => return fail(e),
+    };
+    if let Some(refusal) = refuse_environment() {
+        return fail(refusal);
+    }
+    if let Err(how) = mutants::mutants_installed(&app.root) {
+        return fail(format!(
+            "charpente verdict: cargo-mutants is not installed (`cargo mutants --version` {how}), \
+             and the verdict's mutation run needs it. Fix: cargo install cargo-mutants --version \
+             27.1.0 --locked"
+        ));
+    }
+    // Before the fence's clippy and the baseline, which take minutes.
+    let now = match identity::identify(&app, &record_path, seed) {
+        Ok(now) => now,
+        Err(e) => return fail(e),
+    };
+    if let Err(e) = check::compare_identity(&recorded.identity, &now) {
+        return fail(e);
+    }
+    println!(
+        "verdict: re-checking {} on its master seed {}",
+        file.display(),
+        recorded.identity.master_seed
+    );
+    let opts = RunOpts {
+        out: record_path,
+        jobs: flags.jobs.clone(),
+        timeout: flags.timeout.clone(),
+    };
+    let again = match judge(&app, seed, &opts) {
+        Ok(record) => record,
+        Err(code) => return code,
+    };
+    for note in check::binary_notes(&recorded.identity, &again.identity) {
+        println!("{note}");
+    }
+    match check::compare(&recorded, &again) {
+        check::Comparison::Same => {
+            println!(
+                "verdict --check: the same: this checkout judged on seed {} gives the record's sim, clippy, holes, mutation outcomes and result",
+                recorded.identity.master_seed
+            );
+            0
+        }
+        check::Comparison::Differs(what) => {
+            eprintln!("verdict --check: DIFFERS from the record:");
+            for w in what {
+                eprintln!("  {w}");
+            }
+            1
+        }
+        check::Comparison::TooSlow(what) => {
+            for w in what {
+                eprintln!("  {w}");
+            }
+            eprintln!("verdict --check: could not decide: see above");
+            2
+        }
+    }
 }
 
 /// A fresh verdict: the old record goes first, so a run that stops leaves
@@ -156,15 +301,7 @@ fn fresh(flags: &Flags) -> i32 {
             out
         }
     };
-    // Every variable, by name, however it is spelled: `std::env::vars` panics
-    // on one that is not Unicode.
-    let env = std::env::vars_os().map(|(k, v)| {
-        (
-            k.to_string_lossy().into_owned(),
-            v.to_string_lossy().into_owned(),
-        )
-    });
-    if let Some(refusal) = app::environment_refusal(env) {
+    if let Some(refusal) = refuse_environment() {
         return fail(refusal);
     }
     // Before the fence's clippy and the baseline, which take minutes, as
