@@ -122,16 +122,96 @@ pub fn run(args: &[String]) -> i32 {
     fresh(&flags)
 }
 
-/// The same environment judgement the fresh path applies, so a re-check runs
-/// under the conditions a verdict does.
-fn refuse_environment() -> Option<String> {
-    let env = std::env::vars_os().map(|(k, v)| {
-        (
-            k.to_string_lossy().into_owned(),
-            v.to_string_lossy().into_owned(),
+/// Passed to every process the verdict starts (`*` any run): where the tools are and what a fetch needs, never what changes a build.
+const PASSED_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
+    "TERM",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "RUSTUP_TOOLCHAIN",
+    "http_proxy",
+    "https_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "no_proxy",
+    "NO_PROXY",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "SSH_AUTH_SOCK",
+    "CARGO_REGISTRY_TOKEN",
+    "CARGO_REGISTRIES_*_TOKEN",
+    "CARGO_NET_*",
+    "CARGO_HTTP_*",
+    "CARGO_TERM_*",
+];
+
+fn passes(name: &str) -> bool {
+    PASSED_ENV.iter().any(|p| match p.split_once('*') {
+        Some((head, tail)) => {
+            name.len() >= head.len() + tail.len() && name.starts_with(head) && name.ends_with(tail)
+        }
+        None => name == *p,
+    })
+}
+
+/// `program` under the verdict's fixed environment: what `PASSED_ENV` names,
+/// as the verdict inherited it, and nothing else. Every process the verdict
+/// starts is made here; each caller sets what the verdict sets itself.
+pub(crate) fn spawn(program: &str) -> Command {
+    #[allow(clippy::disallowed_methods)] // edge tooling: the verdict's one spawn site
+    let mut c = Command::new(program);
+    c.env_clear()
+        .envs(std::env::vars_os().filter(|(k, _)| k.to_str().is_some_and(passes)));
+    c
+}
+
+/// Every variable of the verdict's own environment that `spawn` drops, sorted.
+fn dropped() -> Vec<String> {
+    let mut names: Vec<String> = std::env::vars_os()
+        .map(|(k, _)| k.to_string_lossy().into_owned())
+        .filter(|k| !passes(k))
+        .collect();
+    names.sort();
+    names
+}
+
+/// The report's line naming the dropped variables a reader would expect to
+/// reach the build, or none.
+fn dropped_line(dropped: &[String]) -> Option<String> {
+    let named: Vec<&str> = dropped
+        .iter()
+        .map(String::as_str)
+        .filter(|n| {
+            ["CARGO_", "RUST", "CLIPPY_", "CHARPENTE_"]
+                .iter()
+                .any(|p| n.starts_with(p))
+        })
+        .collect();
+    (!named.is_empty()).then(|| {
+        format!(
+            "environment: the verdict builds with a fixed environment (GUIDE §8), so these never reached it: {}",
+            named.join(", ")
         )
-    });
-    app::environment_refusal(env)
+    })
+}
+
+/// What a refusal for a build that failed ends with: every variable the fixed
+/// environment dropped, by name, and where a build that needs one sets it.
+fn build_note() -> String {
+    let names = dropped();
+    if names.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\nThe verdict builds with a fixed environment (GUIDE §8), which dropped {}. Fix: if the build needs one of these, set it in the app's .cargo/config.toml [env], where the verdict lists it to argue.",
+        names.join(", ")
+    )
 }
 
 /// `--check FILE`: read the record, refuse what cannot be re-run, run
@@ -203,10 +283,7 @@ fn recheck(file: &Path, flags: &Flags) -> i32 {
         Ok(app) => app,
         Err(e) => return fail(e),
     };
-    if let Some(refusal) = refuse_environment() {
-        return fail(refusal);
-    }
-    if let Err(how) = mutants::mutants_installed(&app.root) {
+    if let Err(how) = mutants::mutants_installed(&app.root, spawn) {
         return fail(format!(
             "charpente verdict: cargo-mutants is not installed (`cargo mutants --version` {how}), \
              and the verdict's mutation run needs it. Fix: cargo install cargo-mutants --version \
@@ -226,6 +303,9 @@ fn recheck(file: &Path, flags: &Flags) -> i32 {
         file.display(),
         recorded.identity.master_seed
     );
+    if let Some(line) = dropped_line(&dropped()) {
+        println!("{line}");
+    }
     let opts = RunOpts {
         out: record_path,
         jobs: flags.jobs.clone(),
@@ -264,11 +344,8 @@ fn recheck(file: &Path, flags: &Flags) -> i32 {
 }
 
 /// A fresh verdict: the old record goes first, so a run that stops leaves
-/// none to be read as its own, then the app resolves, the environment is
-/// judged, the seed is drawn, and `judge` runs. `resolve` comes before the
-/// environment check because the default `--out` lies under cargo's target
-/// directory, which only `cargo metadata` can name; that compiles nothing and
-/// runs no rustc, so no refused variable reaches anything.
+/// none to be read as its own, then the app resolves, the seed is drawn, and
+/// `judge` runs.
 fn fresh(flags: &Flags) -> i32 {
     let fail = |e: String| {
         eprintln!("{e}");
@@ -301,14 +378,11 @@ fn fresh(flags: &Flags) -> i32 {
             out
         }
     };
-    if let Some(refusal) = refuse_environment() {
-        return fail(refusal);
-    }
     // Before the fence's clippy and the baseline, which take minutes, as
     // `charpente test --mutants` does. Here and not in `judge`, which unit tests
     // call on machines without the tool, so a re-check must probe before its
     // `judge` the same way.
-    if let Err(how) = mutants::mutants_installed(&app.root) {
+    if let Err(how) = mutants::mutants_installed(&app.root, spawn) {
         return fail(format!(
             "charpente verdict: cargo-mutants is not installed (`cargo mutants --version` {how}), \
              and the verdict's mutation run needs it. Fix: cargo install cargo-mutants --version \
@@ -332,7 +406,7 @@ fn fresh(flags: &Flags) -> i32 {
     if let Err(e) = record::write_atomically(&out, &text) {
         return fail(e);
     }
-    print!("{}", human(&record, &out, &app.dir));
+    print!("{}", human(&record, &out, &app.dir, &dropped()));
     if record.result.green { 0 } else { 1 }
 }
 
@@ -380,8 +454,9 @@ pub fn judge(app: &App, master_seed: u64, opts: &RunOpts) -> Result<Record, i32>
     let report_dir = scratch.join("sim-reports");
     clear(&report_dir).map_err(fail)?;
     let root = app.root.to_string_lossy().into_owned();
-    let baseline = mutants::full_count_baseline(&root, &build, &names, master_seed, &report_dir)
-        .map_err(fail)?;
+    let baseline =
+        mutants::full_count_baseline(&root, &build, &names, master_seed, &report_dir, spawn)
+            .map_err(|e| fail(e + &build_note()))?;
     let sim = reports(app, &report_dir, master_seed).map_err(fail)?;
 
     let (mutation, timeout_quick, timeout_full) = if baseline.green {
@@ -404,8 +479,14 @@ pub fn judge(app: &App, master_seed: u64, opts: &RunOpts) -> Result<Record, i32>
             packages: names.clone(),
             out_dir: Some(scratch.join("mutants")),
             target_dir: Some(build.clone()),
+            spawn,
         };
-        let done = mutants::execute(&mopts, &[])?;
+        let done = mutants::execute(&mopts, &[]).inspect_err(|_| {
+            let note = build_note();
+            if !note.is_empty() {
+                eprintln!("{}", note.trim_start());
+            }
+        })?;
         let two = done.first_runs.is_some();
         // Pass 2's `--iterate` moves pass 1's run directory aside.
         let listing = scratch.join(if done.second.is_some() {
@@ -740,8 +821,7 @@ fn mutant_files(app: &App, packaged: &BTreeSet<PathBuf>) -> Result<Vec<String>, 
         args.extend(["--package", &p.name]);
     }
     let command = format!("cargo {}", args.join(" "));
-    #[allow(clippy::disallowed_methods)] // edge tooling: cargo-mutants is a process spawn
-    let out = Command::new("cargo")
+    let out = spawn("cargo")
         .args(&args)
         .current_dir(&app.root)
         .output()
@@ -860,8 +940,7 @@ fn binaries(app: &App, build: &Path) -> Result<Vec<Binary>, String> {
     }
     let command = format!("cargo {}", args.join(" "));
     println!("verdict: running `{command}`, to hash the binaries");
-    #[allow(clippy::disallowed_methods)] // edge tooling: the build is a process spawn
-    let out = Command::new("cargo")
+    let out = spawn("cargo")
         .args(&args)
         .current_dir(&app.root)
         .env("CARGO_TARGET_DIR", build)
@@ -873,9 +952,10 @@ fn binaries(app: &App, build: &Path) -> Result<Vec<Binary>, String> {
         })?;
     if !out.status.success() {
         return Err(format!(
-            "charpente verdict: `{command}` failed in {}: {}. Fix: repair what cargo names and rerun; the sim and clippy compiled this code, so look for a difference the release profile makes.",
+            "charpente verdict: `{command}` failed in {}: {}. Fix: repair what cargo names and rerun; the sim and clippy compiled this code, so look for a difference the release profile makes.{}",
             app.root.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
+            String::from_utf8_lossy(&out.stderr).trim(),
+            build_note()
         ));
     }
     let mut found = Vec::new();
@@ -926,10 +1006,11 @@ fn binaries(app: &App, build: &Path) -> Result<Vec<Binary>, String> {
     Ok(found)
 }
 
-/// The human report: what was judged, each sim check, clippy, the mutation
-/// totals, every hole with its argument or UNARGUED, and the result with each
-/// reason; its last line re-checks the record.
-fn human(r: &Record, out: &Path, dir: &Path) -> String {
+/// The human report: what was judged, under what environment, each sim
+/// check, clippy, the mutation totals, every hole with its argument or
+/// UNARGUED, and the result with each reason; its last line re-checks the
+/// record.
+fn human(r: &Record, out: &Path, dir: &Path, dropped: &[String]) -> String {
     let id = &r.identity;
     let dir_word = mutants::shell_word(&dir.to_string_lossy());
     let mut lines = vec![
@@ -959,6 +1040,7 @@ fn human(r: &Record, out: &Path, dir: &Path) -> String {
             b.package, b.name, b.sha256
         ));
     }
+    lines.extend(dropped_line(dropped));
     let text = |v: &serde_json::Value| match v {
         serde_json::Value::String(s) => s.clone(),
         other => other.to_string(),
@@ -1072,6 +1154,9 @@ fn human(r: &Record, out: &Path, dir: &Path) -> String {
 /// clippy run as JSON, exit 0 when both are clean, 1 when not, 2 when it could
 /// not run.
 fn fence_only(dir: &Path) -> i32 {
+    if let Some(line) = dropped_line(&dropped()) {
+        eprintln!("{line}");
+    }
     let fence = app::resolve(dir).and_then(|app| fence::check(&app, &scratch_dir(&app)));
     match fence {
         Ok((holes, clippy, _)) => {
@@ -1477,6 +1562,68 @@ mod tests {
         }
     }
 
+    /// A: a process the verdict starts sees exactly the variables `PASSED_ENV`
+    /// names that the verdict has, plus what its caller sets; the rest, the
+    /// variables cargo sets for this test among them, never reach it.
+    #[test]
+    fn a_spawned_process_sees_only_the_passed_variables_and_what_the_verdict_sets() {
+        let out = spawn("env")
+            .arg("-0")
+            .env("CHARPENTE_SIM_MASTER_SEED", "0x1")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let seen: BTreeSet<String> = out
+            .stdout
+            .split(|b| *b == 0)
+            .filter_map(|r| r.iter().position(|b| *b == b'=').map(|i| &r[..i]))
+            .map(|k| String::from_utf8_lossy(k).into_owned())
+            .collect();
+        let mut want: BTreeSet<String> = std::env::vars_os()
+            .filter_map(|(k, _)| k.into_string().ok())
+            .filter(|k| passes(k))
+            .collect();
+        want.insert("CHARPENTE_SIM_MASTER_SEED".into());
+        assert!(
+            dropped().iter().any(|n| n == "CARGO_MANIFEST_DIR") && want.contains("PATH"),
+            "the oracle can fire: cargo sets CARGO_MANIFEST_DIR for a test, and PATH passes"
+        );
+        assert_eq!(seen, want);
+        for (name, passed) in [
+            ("CARGO_REGISTRIES_MINE_TOKEN", true),
+            ("CARGO_NET_OFFLINE", true),
+            ("CARGO_HTTP_TIMEOUT", true),
+            ("CARGO_TERM_COLOR", true),
+            ("CARGO_REGISTRIES_MINE_INDEX", false),
+            ("CARGO_TARGET_DIR", false),
+            ("CARGO_MUTANTS_JOBS", false),
+            ("RUSTFLAGS", false),
+            ("CHARPENTE_SEED", false),
+            ("PATHS", false),
+        ] {
+            assert_eq!(passes(name), passed, "{name}");
+        }
+    }
+
+    /// A: the report's line names the dropped variables that start `CARGO_`,
+    /// `RUST`, `CLIPPY_` or `CHARPENTE_`, sorted, and no other.
+    #[test]
+    fn the_dropped_line_names_the_build_variables_and_no_other() {
+        let names: Vec<String> = [
+            "CARGO_MUTANTS_JOBS",
+            "CHARPENTE_SEED",
+            "OPENSSL_DIR",
+            "RUSTFLAGS",
+        ]
+        .map(String::from)
+        .to_vec();
+        assert_eq!(
+            dropped_line(&names).unwrap(),
+            "environment: the verdict builds with a fixed environment (GUIDE §8), so these never reached it: CARGO_MUTANTS_JOBS, CHARPENTE_SEED, RUSTFLAGS"
+        );
+        assert_eq!(dropped_line(&["OPENSSL_DIR".into()]), None);
+    }
+
     /// R53: the report names the platform's hash when charpente's crates came
     /// from a path, and says nothing of it when they came from the registry.
     #[test]
@@ -1484,9 +1631,9 @@ mod tests {
         let mut r = record::tests::green();
         let line = "  charpente's own crates, from a path: sha256:p\n";
         let out = Path::new("/w/verdict.json");
-        assert!(!human(&r, out, Path::new("/w")).contains("charpente's own crates"));
+        assert!(!human(&r, out, Path::new("/w"), &[]).contains("charpente's own crates"));
         r.identity.platform = Some("sha256:p".into());
-        assert!(human(&r, out, Path::new("/w")).contains(line));
+        assert!(human(&r, out, Path::new("/w"), &[]).contains(line));
     }
 
     /// R58: a hashed input that differs between a run's first identity and its

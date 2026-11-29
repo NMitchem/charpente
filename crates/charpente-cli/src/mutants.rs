@@ -54,6 +54,17 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::Command;
 
+/// How a process the verb starts is made: `inherited` under
+/// `charpente test --mutants`, the verdict's fixed environment under its run.
+pub(crate) type Spawn = fn(&str) -> Command;
+
+/// `program` under the verb's own environment.
+// Process spawning is edge tooling (DESIGN.md §1).
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn inherited(program: &str) -> Command {
+    Command::new(program)
+}
+
 /// Flags this verb recognizes. Every one takes exactly one value, which is
 /// what lets a plain linear scan tell flags from values (`sim.rs`'s rule).
 /// `--file` and `--re` may repeat; the rest are last-wins.
@@ -281,10 +292,9 @@ fn shared_target_dir_refusal(
 }
 
 /// `cargo mutants --version` in `dir`, or how it failed (`exited 101`, `could
-/// not run: …`). Process spawning is edge tooling (DESIGN.md §1).
-pub(crate) fn mutants_installed(dir: &std::path::Path) -> Result<(), String> {
-    #[allow(clippy::disallowed_methods)]
-    let probe = Command::new("cargo")
+/// not run: …`).
+pub(crate) fn mutants_installed(dir: &std::path::Path, spawn: Spawn) -> Result<(), String> {
+    let probe = spawn("cargo")
         .args(["mutants", "--version"])
         .current_dir(dir)
         .output();
@@ -386,9 +396,8 @@ fn unrewritten_path_refusal(
 /// `cargo metadata --no-deps` for the tree `dir` belongs to, or `None` when
 /// cargo cannot say: the next cargo command, the verb's own timing run or
 /// cargo-mutants itself, then fails with cargo's own error.
-fn workspace_metadata(dir: &str) -> Option<serde_json::Value> {
-    #[allow(clippy::disallowed_methods)]
-    let out = Command::new("cargo")
+fn workspace_metadata(dir: &str, spawn: Spawn) -> Option<serde_json::Value> {
+    let out = spawn("cargo")
         .args(["metadata", "--no-deps", "--format-version", "1"])
         .current_dir(dir)
         .output()
@@ -731,7 +740,7 @@ pub(crate) fn execute(opts: &Opts, args: &[String]) -> Result<Executed, i32> {
         return Err(2);
     }
 
-    let meta = workspace_metadata(&opts.dir);
+    let meta = workspace_metadata(&opts.dir, opts.spawn);
     if let Some(refusal) = meta.as_ref().and_then(unrewritten_path_refusal_in) {
         eprintln!("{refusal}");
         return Err(2);
@@ -747,7 +756,7 @@ pub(crate) fn execute(opts: &Opts, args: &[String]) -> Result<Executed, i32> {
     // The tool is checked for before anything that takes time: the timing run
     // below can take minutes, and a machine without cargo-mutants should
     // learn that first.
-    if let Err(how) = mutants_installed(std::path::Path::new(&opts.dir)) {
+    if let Err(how) = mutants_installed(std::path::Path::new(&opts.dir), opts.spawn) {
         eprintln!(
             "error: cargo-mutants is not installed (`cargo mutants --version` {how}) — install \
              the pinned version with\n  cargo install cargo-mutants --version 27.1.0 --locked"
@@ -835,9 +844,7 @@ pub(crate) fn execute(opts: &Opts, args: &[String]) -> Result<Executed, i32> {
     let secs = match opts.baseline_secs {
         Some(secs) => secs,
         None => time_the_package_set(
-            &opts.dir,
-            opts.target_dir.as_deref(),
-            &opts.test_packages,
+            opts,
             &property_args(opts.property.as_deref()),
             master_seed,
             None,
@@ -1003,15 +1010,12 @@ fn record_start(path: &std::path::Path) -> Option<String> {
 }
 
 /// One cargo-mutants pass: `argv`, then `extra` (pass 2's `--iterate`), the
-/// pass's timeout and `--jobs`, under the pass's environment. With
-/// `opts.target_dir` set, the pass inherits no target directory, so each job
-/// builds in its scratch copy's own `target/` and no mutant's build can stand
-/// in for another's or for the verb's own. `Ok` carries the tool's exit code,
-/// which `read_pass` reads only when it left no record.
-// Process spawning is edge tooling here, outside the deterministic core
-// (DESIGN.md §1) — this shells out to cargo-mutants, which patches a scratch
-// copy of the tree; nothing inside the core spawns processes.
-#[allow(clippy::disallowed_methods)]
+/// pass's timeout and `--jobs`, under the pass's environment. Under the
+/// verdict's fixed environment (`opts.spawn`) the pass inherits no target
+/// directory, so each job builds in its scratch copy's own `target/` and no
+/// mutant's build can stand in for another's or for the verb's own. `Ok`
+/// carries the tool's exit code, which `read_pass` reads only when it left no
+/// record.
 fn mutants_pass(
     opts: &Opts,
     argv: &[String],
@@ -1020,18 +1024,13 @@ fn mutants_pass(
     master_seed: u64,
     first_runs: Option<u64>,
 ) -> Result<Option<i32>, i32> {
-    let mut command = Command::new("cargo");
+    let mut command = (opts.spawn)("cargo");
     command.args(argv).args(extra);
     if let Some(t) = timeout {
         command.args(["--timeout", t]);
     }
     if let Some(j) = &opts.jobs {
         command.args(["--jobs", j]);
-    }
-    if opts.target_dir.is_some() {
-        command
-            .env_remove("CARGO_TARGET_DIR")
-            .env_remove("CARGO_BUILD_TARGET_DIR");
     }
     match sim_env(&mut command, master_seed, first_runs)
         .current_dir(&opts.dir)
@@ -1066,9 +1065,7 @@ fn pass_timeout(
     let timed = match (first_runs, opts.baseline_secs) {
         (None, Some(secs)) => Ok(secs),
         _ => time_the_package_set(
-            &opts.dir,
-            opts.target_dir.as_deref(),
-            &opts.test_packages,
+            opts,
             &[],
             master_seed,
             first_runs,
@@ -1185,23 +1182,22 @@ fn derived_timeout(secs: f64) -> u64 {
 /// `why` says what the run is for, in that line and in the error for any other
 /// red.
 fn time_the_package_set(
-    dir: &str,
-    target: Option<&std::path::Path>,
-    packages: &[String],
+    opts: &Opts,
     tail: &[&str],
     master_seed: u64,
     first_runs: Option<u64>,
     why: &str,
 ) -> Result<f64, String> {
     let timed = test_the_package_set(
-        dir,
-        target,
-        packages,
+        &opts.dir,
+        opts.target_dir.as_deref(),
+        &opts.test_packages,
         tail,
         master_seed,
         first_runs,
         None,
         why,
+        opts.spawn,
     )?;
     timed.red.map_or(Ok(timed.secs), Err)
 }
@@ -1226,6 +1222,7 @@ pub(crate) fn full_count_baseline(
     packages: &[String],
     master_seed: u64,
     report_dir: &std::path::Path,
+    spawn: Spawn,
 ) -> Result<Baseline, String> {
     let timed = test_the_package_set(
         dir,
@@ -1236,6 +1233,7 @@ pub(crate) fn full_count_baseline(
         None,
         Some(report_dir),
         "at the full count, the sim batch and the baseline the mutation run judges against",
+        spawn,
     )?;
     Ok(Baseline {
         secs: timed.secs,
@@ -1255,8 +1253,8 @@ struct Timed {
 /// on the timed run when `report_dir` is given. `Err` is a build that failed
 /// or a run that did not start; a red run is `Ok`, its output printed and its
 /// error in `red`.
-// Spawning cargo and reading the wall clock are edge tooling, outside the
-// deterministic core (DESIGN.md §1).
+// Reading the wall clock is edge tooling, outside the deterministic core
+// (DESIGN.md §1).
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 #[allow(clippy::too_many_arguments)] // one spawn's whole environment, each part a caller's
 fn test_the_package_set(
@@ -1268,6 +1266,7 @@ fn test_the_package_set(
     first_runs: Option<u64>,
     report_dir: Option<&std::path::Path>,
     why: &str,
+    spawn: Spawn,
 ) -> Result<Timed, String> {
     let mut args: Vec<&str> = vec!["test"];
     for pkg in packages {
@@ -1277,7 +1276,7 @@ fn test_the_package_set(
     let build = [&args[..1], &["--no-run"], &args[1..]].concat();
     args.extend(tail);
     let cargo = |args: &[&str]| {
-        let mut command = Command::new("cargo");
+        let mut command = spawn("cargo");
         command.args(args).current_dir(dir);
         if let Some(target) = target {
             command.env("CARGO_TARGET_DIR", target);
@@ -1885,10 +1884,12 @@ pub(crate) struct Opts {
     /// (`output_dir`). No flag sets it.
     pub(crate) out_dir: Option<PathBuf>,
     /// Where the verb's own `cargo test` runs build, when the caller keeps a
-    /// target directory of its own: cargo-mutants then runs with no
-    /// `CARGO_TARGET_DIR` (`mutants_pass`), and so with no `--jobs` refusal.
-    /// `None` for the inherited environment. No flag sets it.
+    /// target directory of its own and runs cargo-mutants under a fixed
+    /// environment without one (`spawn`), so with no `--jobs` refusal. `None`
+    /// for the inherited environment. No flag sets it.
     pub(crate) target_dir: Option<PathBuf>,
+    /// How each process the verb starts is made. No flag sets it.
+    pub(crate) spawn: Spawn,
 }
 
 fn parse(args: &[String]) -> Result<Opts, i32> {
@@ -1981,6 +1982,7 @@ fn parse(args: &[String]) -> Result<Opts, i32> {
         packages: Vec::new(),
         out_dir: None,
         target_dir: None,
+        spawn: inherited,
     })
 }
 
@@ -2748,7 +2750,8 @@ mod tests {
         let packages = ["green".to_string()];
         let target = root.join("own-target");
         let green =
-            full_count_baseline(&display(&dir), &target, &packages, 0x1, &reports).expect("ran");
+            full_count_baseline(&display(&dir), &target, &packages, 0x1, &reports, inherited)
+                .expect("ran");
         assert!(green.green && green.secs > 0.0);
         assert!(
             reports.join("green.json").exists(),
@@ -2759,7 +2762,7 @@ mod tests {
             "it built in the target it was given"
         );
         let nowhere = display(&root.join("nowhere"));
-        let err = full_count_baseline(&nowhere, &target, &packages, 0x1, &reports)
+        let err = full_count_baseline(&nowhere, &target, &packages, 0x1, &reports, inherited)
             .err()
             .expect("cargo that cannot start is not a red run");
         assert!(

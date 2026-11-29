@@ -4,7 +4,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// Packages the platform ships; a verdict judges an app, not charpente.
 pub const PLATFORM_CRATES: &[&str] = &[
@@ -14,30 +13,6 @@ pub const PLATFORM_CRATES: &[&str] = &[
     "charpente-sim",
     "charpente-tsgen",
     "charpente-cli",
-];
-
-/// Variables that change what cargo compiles without changing a file the
-/// verdict hashes.
-pub const REFUSED_ENV: &[&str] = &[
-    "RUSTFLAGS",
-    "CARGO_ENCODED_RUSTFLAGS",
-    "CARGO_BUILD_RUSTFLAGS",
-    "CLIPPY_CONF_DIR",
-    "RUSTC",
-    "RUSTC_WRAPPER",
-    "RUSTC_WORKSPACE_WRAPPER",
-    "CARGO_BUILD_RUSTC_WRAPPER",
-];
-
-/// Variables `run_universes!` reads in every test that calls it, each with
-/// what it does to that suite's batch; either also skips every coverage
-/// requirement (`require:`, `floor:`, `ceiling:`).
-pub const SEED_ENV: &[(&str, &str)] = &[
-    (
-        "CHARPENTE_SEED",
-        "replays one universe instead of its batch",
-    ),
-    ("CHARPENTE_BASE_SEED", "re-bases its batch on another seed"),
 ];
 
 #[derive(Debug, Clone)]
@@ -76,46 +51,6 @@ pub struct App {
     /// own workspace, or a `[patch]` to a checkout): no registry checksum pins
     /// them, so the identity hashes their files.
     pub platform: Vec<Package>,
-}
-
-/// The refusal for the first build-altering variable in `env`, or `None`:
-/// every `REFUSED_ENV` name, `CARGO_BUILD_RUSTC`, `CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER`,
-/// `CARGO_ALIAS_CLIPPY` (an alias shadows cargo-clippy, so the fence's clippy run
-/// would run whatever it names), per-target `CARGO_TARGET_<triple>_RUSTFLAGS` and
-/// `_RUNNER` (a runner wraps the test binaries and could fake a pass), and every
-/// `SEED_ENV` name (it shrinks what an app's `run_universes!` suites judge).
-pub fn environment_refusal(env: impl IntoIterator<Item = (String, String)>) -> Option<String> {
-    let seed = |n: &str| {
-        SEED_ENV
-            .iter()
-            .find(|(name, _)| *name == n)
-            .map(|(_, does)| *does)
-    };
-    let refused = |n: &str| {
-        seed(n).is_some()
-            || REFUSED_ENV.contains(&n)
-            || matches!(
-                n,
-                "CARGO_BUILD_RUSTC" | "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER" | "CARGO_ALIAS_CLIPPY"
-            )
-            || (n.starts_with("CARGO_TARGET_")
-                && (n.ends_with("_RUSTFLAGS") || n.ends_with("_RUNNER")))
-    };
-    env.into_iter().map(|(n, _)| n).filter(|n| refused(n)).min().map(|n| {
-        if let Some(does) = seed(&n) {
-            return format!(
-                "charpente verdict: {n} is set, and every run_universes! suite under it {does}, \
-                 skipping every coverage requirement, so the verdict would judge less than its \
-                 record says. Fix: unset it (`env -u {n} charpente verdict ...`): a verdict judges \
-                 the full batch."
-            );
-        }
-        format!(
-            "charpente verdict: {n} is set, and it changes what is compiled or run without changing any \
-             file the verdict hashes, so the record could not say what it judged. Fix: unset it \
-             (`env -u {n} charpente verdict ...`)."
-        )
-    })
 }
 
 fn package_of(p: &serde_json::Value) -> Option<Package> {
@@ -181,8 +116,7 @@ pub fn stale_lock(dir: &Path, command: &str) -> String {
 /// the call is for, in the refusal when cargo fails.
 fn metadata(dir: &Path, args: &[&str], what: &str) -> Result<serde_json::Value, String> {
     let command = format!("cargo metadata {} --format-version 1", args.join(" "));
-    #[allow(clippy::disallowed_methods)] // edge tooling: resolving the tree is a process spawn
-    let out = Command::new("cargo")
+    let out = super::spawn("cargo")
         .arg("metadata")
         .args(args)
         .args(["--format-version", "1"])
@@ -414,49 +348,7 @@ pub fn resolve(dir: &Path) -> Result<App, String> {
 mod tests {
     use super::*;
     use crate::verdict::identity::tests::scratch_package;
-
-    #[test]
-    fn each_refused_variable_is_named_with_the_fix() {
-        let extra = [
-            "CARGO_BUILD_RUSTC",
-            "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
-            "CARGO_ALIAS_CLIPPY",
-            "CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS",
-            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER",
-        ];
-        for name in REFUSED_ENV.iter().chain(&extra) {
-            let msg = environment_refusal([(name.to_string(), "x".to_string())]).unwrap();
-            assert!(msg.contains(name), "{msg}");
-            assert!(msg.contains("changes what is compiled"), "{msg}");
-            assert!(msg.contains("unset it"), "{msg}");
-        }
-        for (name, why) in [
-            (
-                "CHARPENTE_SEED",
-                "replays one universe instead of its batch",
-            ),
-            ("CHARPENTE_BASE_SEED", "re-bases its batch on another seed"),
-        ] {
-            let msg = environment_refusal([(name.to_string(), "0x1".to_string())]).unwrap();
-            for want in [
-                &format!("{name} is set"),
-                why,
-                "skipping every coverage requirement",
-                &format!("Fix: unset it (`env -u {name} charpente verdict ...`)"),
-                "a verdict judges the full batch",
-            ] {
-                assert!(msg.contains(want), "{want}: {msg}");
-            }
-        }
-        let benign = [
-            ("PATH", "/bin"),
-            ("CARGO_TARGET_DIR", "t"),
-            ("CARGO_HOME", "h"),
-        ]
-        .map(|(k, v)| (k.to_string(), v.to_string()));
-        assert_eq!(environment_refusal(benign), None);
-        assert_eq!(environment_refusal([]), None);
-    }
+    use std::process::Command;
 
     /// A scratch tree of `files`, its lockfile generated in `lock_in`, canonical.
     #[allow(clippy::disallowed_methods)] // test scaffolding builds a scratch tree

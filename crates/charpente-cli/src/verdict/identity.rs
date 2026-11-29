@@ -7,7 +7,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Binary {
@@ -43,10 +42,8 @@ pub struct Identity {
     pub binaries: Vec<Binary>,
 }
 
-// Edge tooling: the identity names the toolchain a run's directory selects.
-#[allow(clippy::disallowed_methods)]
 fn run_in(dir: &Path, program: &str, args: &[&str]) -> Result<String, String> {
-    let out = Command::new(program)
+    let out = super::spawn(program)
         .args(args)
         .current_dir(dir)
         .output()
@@ -84,8 +81,7 @@ pub fn package_files(pkg: &Package) -> Result<Vec<PathBuf>, String> {
 /// git refusing the checkout (another user owns it), or the manifest untracked.
 fn tracked(pkg: &Package) -> Result<(), String> {
     let dir = pkg.dir.display();
-    #[allow(clippy::disallowed_methods)] // edge tooling asks git about the tree it hashes
-    let probe = Command::new("git")
+    let probe = super::spawn("git")
         .args(["ls-files", "--error-unmatch", "Cargo.toml"])
         .current_dir(&pkg.dir)
         .output()
@@ -206,8 +202,7 @@ fn git(dir: &Path, args: &[&std::ffi::OsStr]) -> Result<Vec<u8>, String> {
         .map(|a| a.to_string_lossy())
         .collect::<Vec<_>>()
         .join(" ");
-    #[allow(clippy::disallowed_methods)] // edge tooling compares the tree with its commit
-    let out = Command::new("git")
+    let out = super::spawn("git")
         .args(args)
         .current_dir(dir)
         .output()
@@ -454,6 +449,7 @@ pub fn identify(app: &App, out: &Path, master_seed: u64) -> Result<Identity, Str
 pub(crate) mod tests {
     use super::*;
     use crate::verdict::app::resolve;
+    use std::process::Command;
 
     #[allow(clippy::disallowed_methods)] // test scaffolding builds a scratch package
     pub(crate) fn scratch_package(test: &str) -> PathBuf {

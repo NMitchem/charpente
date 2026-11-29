@@ -106,6 +106,7 @@ struct Fence {
     errors: Vec<String>,
     /// (file, line, name), as the record spells them.
     holes: Vec<(String, u64, String)>,
+    stderr: String,
 }
 
 impl Fence {
@@ -116,13 +117,18 @@ impl Fence {
     }
 }
 
+fn fence_only(dir: &Path) -> Fence {
+    fence_with(dir, &[])
+}
+
+/// `fence_only` with `env` set on the verdict.
 // Drives the built binary as a user would (edge tooling, DESIGN.md §1).
 #[allow(clippy::disallowed_methods)]
-fn fence_only(dir: &Path, target: &Path) -> Fence {
+fn fence_with(dir: &Path, env: &[(&str, &str)]) -> Fence {
     let out = Command::new(env!("CARGO_BIN_EXE_charpente"))
         .args(["verdict", "--fence-only", "--dir"])
         .arg(dir)
-        .env("CARGO_TARGET_DIR", target)
+        .envs(env.iter().copied())
         .output()
         .unwrap();
     let json: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
@@ -168,6 +174,7 @@ fn fence_only(dir: &Path, target: &Path) -> Fence {
                 )
             })
             .collect(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
     }
 }
 
@@ -682,7 +689,7 @@ fn every_way_to_switch_the_fence_off_is_red_or_listed() {
     let dir = scratch.join("unweakened");
     base(&dir);
     commit(&dir);
-    let fence = fence_only(&dir, &target);
+    let fence = fence_only(&dir);
     let at = |file: &str, line, name: &str| (file.to_string(), line, name.to_string());
     assert_eq!(
         fence.holes,
@@ -698,7 +705,7 @@ fn every_way_to_switch_the_fence_off_is_red_or_listed() {
     base(&dir);
     write(&dir, "src/lib.rs", "pub fn now() -> u64 {\n    0\n}\n");
     commit(&dir);
-    let fence = fence_only(&dir, &target);
+    let fence = fence_only(&dir);
     assert!(fence.passed && fence.errors.is_empty() && fence.holes.is_empty());
     assert_eq!(fence.exit, 0);
 
@@ -712,7 +719,7 @@ fn every_way_to_switch_the_fence_off_is_red_or_listed() {
     write(&dir, "Cargo.toml", &MANIFEST.replace("\n[workspace]\n", ""));
     write(&dir, "src/lib.rs", "pub fn now() -> u64 {\n    0\n}\n");
     commit(&root);
-    let fence = fence_only(&dir, &target);
+    let fence = fence_only(&dir);
     assert!(fence.passed && fence.holes.is_empty(), "{:?}", fence.holes);
     assert_eq!(fence.exit, 0);
 
@@ -721,7 +728,7 @@ fn every_way_to_switch_the_fence_off_is_red_or_listed() {
     base(&dir);
     write(&dir, "src/lib.rs", "pub fn f() -> u8 {\n    \"x\"\n}\n");
     commit(&dir);
-    let fence = fence_only(&dir, &target);
+    let fence = fence_only(&dir);
     assert!(!fence.passed && fence.exit == 1, "{:?}", fence.errors);
     assert_eq!(fence.errors, ["src/lib.rs:2: mismatched types"]);
 
@@ -739,7 +746,7 @@ fn every_way_to_switch_the_fence_off_is_red_or_listed() {
         base(&dir);
         (w.apply)(&dir, &scratch);
         commit(&dir);
-        let fence = fence_only(&dir, &target);
+        let fence = fence_only(&dir);
         let missing: Vec<_> = w.holes.iter().filter(|h| !fence.lists(h)).collect();
         let live = w.beats_the_app_fence && beats_the_app_fence(&dir, &target);
         println!(
@@ -769,23 +776,55 @@ fn every_way_to_switch_the_fence_off_is_red_or_listed() {
         }
     }
     assert!(slipped.is_empty(), "not listed:\n{}", slipped.join("\n"));
+
+    // A (R71): a variable that would change the build or the batch never
+    // reaches it: the result is the unweakened crate's, and a line names it.
+    for (name, value) in [
+        ("RUSTFLAGS", "-A clippy::disallowed_methods"),
+        ("CHARPENTE_SEED", "0x1"),
+        ("CHARPENTE_SIM_FIRST_RUNS", "1"),
+        ("CARGO_MUTANTS_JOBS", "4"),
+    ] {
+        let dir = scratch.join(format!("env-{name}"));
+        base(&dir);
+        commit(&dir);
+        let fence = fence_with(&dir, &[(name, value)]);
+        assert_eq!(
+            (fence.exit, fence.holes.clone()),
+            (
+                1,
+                vec![
+                    at("src/lib.rs", 2, "std::time::SystemTime"),
+                    at("src/lib.rs", 2, NOW)
+                ]
+            ),
+            "{name}"
+        );
+        assert!(
+            dropped_line_names(&fence.stderr, name),
+            "{name}: {}",
+            fence.stderr
+        );
+    }
 }
 
-/// `charpente verdict` as a user runs it, with the variables a mutation run
-/// exports removed, so the batches below run as a plain verdict's do.
+/// Whether `text` holds the line saying the verdict builds with a fixed
+/// environment, and it names `name` among the variables dropped.
+fn dropped_line_names(text: &str, name: &str) -> bool {
+    text.lines().any(|l| {
+        l.strip_prefix(
+            "environment: the verdict builds with a fixed environment (GUIDE §8), so these never reached it: ",
+        )
+        .is_some_and(|names| names.split(", ").any(|n| n == name))
+    })
+}
+
+/// `charpente verdict` as a user runs it.
 // Drives the built binary as a user would (edge tooling, DESIGN.md §1).
 #[allow(clippy::disallowed_methods)]
 fn verdict() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_charpente"));
-    command
-        .arg("verdict")
-        .env_remove("CHARPENTE_SIM_NO_SHRINK")
-        .env_remove("CHARPENTE_SIM_MASTER_SEED")
-        .env_remove("CHARPENTE_SIM_FIRST_RUNS")
-        .env_remove("CHARPENTE_SIM_REPORT_DIR")
-        .env_remove("CHARPENTE_SEED")
-        .env_remove("CHARPENTE_BASE_SEED")
-        .env_remove("CARGO_MUTANTS_JOBS");
+    command.arg("verdict");
     command
 }
 
@@ -975,30 +1014,6 @@ fn an_out_that_is_not_a_record_is_refused_and_kept() {
     }
 }
 
-/// R32: CHARPENTE_SEED collapses a `run_universes!` suite to one universe and
-/// CHARPENTE_BASE_SEED re-bases it, each skipping every coverage requirement,
-/// so either inherited would judge less than the record says.
-#[test]
-fn a_refused_environment_exits_2_before_building() {
-    let app = stand_in("refused-env", Some(RED_REPORT), 1);
-    for (name, value, why) in [
-        ("RUSTFLAGS", "-Awarnings", "changes what is compiled"),
-        ("CHARPENTE_SEED", "0x1", "replays one universe"),
-        ("CHARPENTE_BASE_SEED", "0x1", "re-bases its batch"),
-    ] {
-        let r = run(verdict()
-            .arg("--dir")
-            .arg(&app)
-            .env(name, value)
-            .env_remove("CARGO_TARGET_DIR"));
-        assert_eq!(r.code, 2, "{name}: {}", r.stderr);
-        for want in [&format!("{name} is set"), why, "unset it"] {
-            assert!(r.stderr.contains(want), "{name}: {want}: {}", r.stderr);
-        }
-        assert!(!app.join("target").exists(), "{name}: nothing was built");
-    }
-}
-
 /// R35: a machine without cargo-mutants learns that before the fence's clippy
 /// and the baseline, which take minutes, as `charpente test --mutants` does.
 #[test]
@@ -1010,8 +1025,7 @@ fn a_machine_without_cargo_mutants_learns_that_before_anything_is_built() {
         .arg(&app)
         .arg("--out")
         .arg(&out)
-        .env("PATH", mutants_shim(app.parent().unwrap(), 101))
-        .env_remove("CARGO_TARGET_DIR"));
+        .env("PATH", mutants_shim(app.parent().unwrap(), 101)));
     assert_eq!(r.code, 2, "{}", r.stderr);
     for want in [
         "charpente verdict: cargo-mutants is not installed (`cargo mutants --version` exited 101)",
@@ -1139,12 +1153,15 @@ fn a_red_sim_batch_is_a_red_verdict_with_mutation_not_run() {
     );
     assert_eq!(record["arguments"][0]["table"], "fence");
     assert_eq!(record["clippy"]["passed"], true);
-    // R56: built in the verdict's own target directory, never the shared one.
+    // A: an inherited CARGO_TARGET_DIR never reaches the build, and the report
+    // says so; R56: the build is the verdict's own, under cargo's target.
+    assert!(!target.exists(), "nothing built in the inherited target");
     assert!(
-        !target.join("release").exists(),
-        "nothing built in the shared target"
+        dropped_line_names(&r.stdout, "CARGO_TARGET_DIR"),
+        "{}",
+        r.stdout
     );
-    let bin = std::fs::read(own_build(&target, &app).join("release/stand-in")).unwrap();
+    let bin = std::fs::read(own_build(&app.join("target"), &app).join("release/stand-in")).unwrap();
     assert_eq!(
         record["identity"]["binaries"],
         serde_json::json!([{ "package": "stand-in", "name": "stand-in", "sha256": format!("{:x}", sha2::Sha256::digest(&bin)) }])
@@ -1205,8 +1222,7 @@ fn a_failing_unit_test_is_red_and_the_sim_batch_still_reports() {
         .arg(&app)
         .arg("--out")
         .arg(&out)
-        .env("PATH", mutants_shim(app.parent().unwrap(), 0))
-        .env("CARGO_TARGET_DIR", app.parent().unwrap().join("target")));
+        .env("PATH", mutants_shim(app.parent().unwrap(), 0)));
     assert_eq!(r.code, 1, "{}", r.stderr);
     let record: Value = serde_json::from_str(&read(&out)).unwrap();
     assert_eq!(
@@ -1236,22 +1252,30 @@ const ONE_IS_ONE: &str = r#"fn main() {
 "#;
 
 /// cargo's artifact hash does not vary by a tree's path or its bytes, so in a
-/// shared CARGO_TARGET_DIR a build another tree left (a mutant's copy, or
+/// shared target directory a build another tree left (a mutant's copy, or
 /// another checkout of the same app) looks fresh to the real tree. The
 /// verdict's baseline must judge the bytes on disk, never such a build: R56
 /// builds in a directory keyed by the workspace root's path, which nothing
 /// but a verdict of that checkout writes. The copy here passes where the real
-/// source fails.
+/// source fails. Both trees share the target through `build.target-dir`, the
+/// one way left to share one (A).
 #[test]
 #[allow(clippy::disallowed_methods)] // test scaffolding builds a second tree
 fn a_build_another_tree_left_in_a_shared_target_is_never_what_the_baseline_runs() {
     let app = stand_in("shared-target", None, 0);
+    let target = app.parent().unwrap().join("target");
     write(&app, "tests/sim.rs", ONE_IS_ONE);
     edit(&app, "src/lib.rs", "    1\n", "    2\n");
+    share_target(&app, &target);
     commit(&app);
-    let target = app.parent().unwrap().join("target");
     let copy = app.parent().unwrap().join("copy");
-    for file in ["Cargo.toml", "Cargo.lock", "src/main.rs", "tests/sim.rs"] {
+    for file in [
+        "Cargo.toml",
+        "Cargo.lock",
+        "src/main.rs",
+        "tests/sim.rs",
+        ".cargo/config.toml",
+    ] {
         write(&copy, file, &read(&app.join(file)));
     }
     write(&copy, "src/lib.rs", "pub fn one() -> u32 {\n    1\n}\n");
@@ -1284,8 +1308,7 @@ fn a_build_another_tree_left_in_a_shared_target_is_never_what_the_baseline_runs(
         .arg(&copy)
         .arg("--out")
         .arg(app.parent().unwrap().join("copy.json"))
-        .env("PATH", mutants_shim(app.parent().unwrap(), 0))
-        .env("CARGO_TARGET_DIR", &target));
+        .env("PATH", mutants_shim(app.parent().unwrap(), 0)));
     assert!(
         r.code == 2 && r.stderr.contains("shim: this test runs no mutation"),
         "the copy's run reached its mutation stage: {}",
@@ -1297,8 +1320,7 @@ fn a_build_another_tree_left_in_a_shared_target_is_never_what_the_baseline_runs(
         .arg(&app)
         .arg("--out")
         .arg(&out)
-        .env("PATH", mutants_shim(app.parent().unwrap(), 0))
-        .env("CARGO_TARGET_DIR", &target));
+        .env("PATH", mutants_shim(app.parent().unwrap(), 0)));
     assert_eq!(r.code, 1, "{}", r.stderr);
     let record: Value = serde_json::from_str(&read(&out)).unwrap();
     assert_eq!(
@@ -1321,8 +1343,7 @@ fn a_sim_harness_that_writes_no_report_is_refused_by_name() {
         .arg(&app)
         .arg("--out")
         .arg(&out)
-        .env("PATH", mutants_shim(app.parent().unwrap(), 0))
-        .env("CARGO_TARGET_DIR", app.parent().unwrap().join("target")));
+        .env("PATH", mutants_shim(app.parent().unwrap(), 0)));
     assert_eq!(r.code, 2, "{}", r.stderr);
     for want in [
         "stand-in has a sim harness",
@@ -1358,16 +1379,10 @@ fn a_package_that_ships_none_of_the_source_it_compiles_is_refused_by_name() {
     std::fs::remove_dir_all(app.join("src")).unwrap();
     commit(&app);
     let out = app.parent().unwrap().join("verdict.json");
-    let r = run(verdict()
-        .arg("--dir")
-        .arg(&app)
-        .arg("--out")
-        .arg(&out)
-        .env(
-            "PATH",
-            mutants_shim_listing(app.parent().unwrap(), 0, Some("[]")),
-        )
-        .env("CARGO_TARGET_DIR", app.parent().unwrap().join("target")));
+    let r = run(verdict().arg("--dir").arg(&app).arg("--out").arg(&out).env(
+        "PATH",
+        mutants_shim_listing(app.parent().unwrap(), 0, Some("[]")),
+    ));
     assert_eq!(r.code, 2, "{}", r.stderr);
     for want in [
         "charpente verdict: cargo-mutants finds no file in the lib and bin targets of stand-in that `cargo package` ships for it",
@@ -1662,26 +1677,14 @@ fn dep_info_basedir_changes_nothing_the_verdict_judges() {
     let _ = std::fs::remove_dir_all(app.parent().unwrap());
 }
 
-/// The ignored tests share one `CARGO_TARGET_DIR` and each runs cargo-mutants,
-/// whose jobs and builds would contend for the machine, and the timing a
-/// mutant's timeout is derived from with them. Each holds this for its whole
-/// body; a poisoned lock is taken anyway, so one failure does not turn the
-/// rest red.
+/// The ignored tests each run cargo-mutants, whose jobs and builds would
+/// contend for the machine, and the timing a mutant's timeout is derived from
+/// with them. Each holds this for its whole body; a poisoned lock is taken
+/// anyway, so one failure does not turn the rest red.
 fn serial() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// The workspace's target directory, from the binary under test. The verdict
-/// builds in a directory of its own under it (`own_build`), so a scaffold's
-/// later verdicts reuse its dependency graph.
-fn target_dir() -> PathBuf {
-    Path::new(env!("CARGO_BIN_EXE_charpente"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("the binary lives at <target>/<profile>/charpente")
-        .to_path_buf()
 }
 
 /// `charpente new <name>`, built against this workspace (`[patch.crates-io]`
@@ -1710,6 +1713,15 @@ fn patched_scaffold(name: &str) -> PathBuf {
     app
 }
 
+/// An app's own `.cargo/config.toml` pointing its builds at `target`.
+fn share_target(app: &Path, target: &Path) {
+    write(
+        app,
+        ".cargo/config.toml",
+        &format!("[build]\ntarget-dir = {:?}\n", target.display().to_string()),
+    );
+}
+
 /// A verdict over `app` into `<app>/../verdict.json`: its exit, its record and
 /// its stdout.
 fn verdict_of(app: &Path) -> (i32, Value, String) {
@@ -1724,8 +1736,7 @@ fn verdict_with(app: &Path, env: &[(&str, &str)]) -> (i32, Value, String) {
         .arg(app)
         .arg("--out")
         .arg(&out)
-        .envs(env.iter().copied())
-        .env("CARGO_TARGET_DIR", target_dir()));
+        .envs(env.iter().copied()));
     assert!(r.code == 0 || r.code == 1, "the verdict ran: {}", r.stderr);
     (r.code, serde_json::from_str(&read(&out)).unwrap(), r.stdout)
 }
@@ -1949,7 +1960,6 @@ fn a_check_refuses_out_because_it_writes_no_record() {
 #[allow(clippy::disallowed_methods)] // test scaffolding edits and commits the stand-in
 fn a_record_committed_inside_the_package_rechecks_against_its_own_hash() {
     let app = stand_in("check-inside", Some(RED_REPORT), 1);
-    let target = app.parent().unwrap().join("target");
     let shim = mutants_shim(app.parent().unwrap(), 0);
     let out = app.join("verdict.json");
     let r = run(verdict()
@@ -1957,8 +1967,7 @@ fn a_record_committed_inside_the_package_rechecks_against_its_own_hash() {
         .arg(&app)
         .arg("--out")
         .arg(&out)
-        .env("PATH", &shim)
-        .env("CARGO_TARGET_DIR", &target));
+        .env("PATH", &shim));
     assert_eq!(r.code, 1, "{}", r.stderr);
     sh(&app, "git", &["add", "-A"]);
     sh(
@@ -1982,8 +1991,7 @@ fn a_record_committed_inside_the_package_rechecks_against_its_own_hash() {
             .arg(&out)
             .arg("--dir")
             .arg(app)
-            .env("PATH", &shim)
-            .env("CARGO_TARGET_DIR", &target))
+            .env("PATH", &shim))
     };
     let r = check(&app);
     assert_eq!(r.code, 0, "{}", r.stderr);
@@ -2026,14 +2034,7 @@ fn a_fresh_scaffold_is_green_and_its_record_rechecks() {
     }
     println!("recorded timeouts: {}", record["wall"]);
     let out = app.parent().unwrap().join("verdict.json");
-    let check = || {
-        run(verdict()
-            .arg("--check")
-            .arg(&out)
-            .arg("--dir")
-            .arg(&app)
-            .env("CARGO_TARGET_DIR", target_dir()))
-    };
+    let check = || run(verdict().arg("--check").arg(&out).arg("--dir").arg(&app));
     let r = check();
     assert_eq!(r.code, 0, "{}", r.stderr);
     edit(&app, "src/lib.rs", "pub fn build_app", "pub  fn build_app");
@@ -2114,8 +2115,13 @@ fn harness_like(test: &str) -> PathBuf {
 }
 
 /// `charpente verdict --dir app --out <app>/../verdict.json` under the
-/// cargo-mutants stand-in, built in `<app>/../target`.
+/// cargo-mutants stand-in.
 fn shimmed(app: &Path) -> Run {
+    shimmed_with(app, &[])
+}
+
+/// `shimmed` with `env` set on the verdict.
+fn shimmed_with(app: &Path, env: &[(&str, &str)]) -> Run {
     let root = app.parent().unwrap();
     run(verdict()
         .arg("--dir")
@@ -2123,7 +2129,7 @@ fn shimmed(app: &Path) -> Run {
         .arg("--out")
         .arg(root.join("verdict.json"))
         .env("PATH", mutants_shim(root, 0))
-        .env("CARGO_TARGET_DIR", root.join("target")))
+        .envs(env.iter().copied()))
 }
 
 /// R53 (C1, probe1): a package the app builds from a path that its workspace
@@ -2197,10 +2203,7 @@ fn a_path_package_outside_the_workspace_is_refused_before_anything_is_built() {
         ] {
             assert!(r.stderr.contains(want), "{what}: {want}\n{}", r.stderr);
         }
-        assert!(
-            !app.parent().unwrap().join("target").exists(),
-            "{what}: nothing was built"
-        );
+        assert!(!app.join("target").exists(), "{what}: nothing was built");
     }
 }
 
@@ -2257,6 +2260,8 @@ fn a_verdict_deletes_nothing_another_package_built_in_a_shared_target() {
     let app = stand_in("shared-clean", Some(RED_REPORT), 1);
     let root = app.parent().unwrap();
     let target = root.join("target");
+    share_target(&app, &target);
+    commit(&app);
     let other = root.join("other");
     write(
         &other,
@@ -2293,6 +2298,38 @@ fn a_verdict_deletes_nothing_another_package_built_in_a_shared_target() {
         own_build(&target, &app).join("release/stand-in").is_file(),
         "it built in its own directory"
     );
+}
+
+/// A (the controller's addition): a build that fails because it needs a
+/// variable the fixed environment dropped is refused naming every dropped
+/// variable, and where to set the one it needs.
+#[test]
+fn a_build_that_needs_a_dropped_variable_is_refused_naming_it_and_the_fix() {
+    let app = stand_in("needs-var", Some(RED_REPORT), 1);
+    write(
+        &app,
+        "build.rs",
+        "fn main() {\n    println!(\"cargo::rerun-if-env-changed=STAND_IN_NEEDS\");\n    std::env::var(\"STAND_IN_NEEDS\").expect(\"set STAND_IN_NEEDS\");\n}\n",
+    );
+    commit(&app);
+    let r = shimmed_with(&app, &[("STAND_IN_NEEDS", "1")]);
+    assert_eq!(r.code, 2, "{}", r.stderr);
+    let note = r
+        .stderr
+        .lines()
+        .find(|l| {
+            l.starts_with("The verdict builds with a fixed environment (GUIDE §8), which dropped ")
+        })
+        .unwrap_or_else(|| panic!("no note:\n{}", r.stderr));
+    assert!(
+        note.split([' ', ',']).any(|w| w == "STAND_IN_NEEDS"),
+        "{note}"
+    );
+    assert!(
+        note.ends_with(". Fix: if the build needs one of these, set it in the app's .cargo/config.toml [env], where the verdict lists it to argue."),
+        "{note}"
+    );
+    assert!(!note.contains("=1"), "names only, never values: {note}");
 }
 
 /// R58 (I3): each stage reads the tree when it runs, so an app edited while
@@ -2342,7 +2379,7 @@ fn a_build_scripts_output_is_one_hole_named_by_out_dir() {
         "include!(concat!(env!(\"OUT_DIR\"), \"/table.rs\"));\n",
     );
     commit(&dir);
-    let fence = fence_only(&dir, &scratch.join("target"));
+    let fence = fence_only(&dir);
     let generated: Vec<&(String, u64, String)> = fence
         .holes
         .iter()
@@ -2454,8 +2491,7 @@ fn a_git_that_is_missing_or_refuses_the_checkout_is_named_with_its_fix() {
             .arg(&app)
             .arg("--out")
             .arg(root.join("verdict.json"))
-            .env("PATH", &bin)
-            .env("CARGO_TARGET_DIR", root.join("target")))
+            .env("PATH", &bin))
     };
     let r = with_path();
     assert_eq!(r.code, 2, "{}", r.stderr);
@@ -2496,15 +2532,13 @@ fn a_record_copied_over_a_committed_one_cannot_be_rechecked() {
     let app = stand_in("check-copied", Some(RED_REPORT), 1);
     let root = app.parent().unwrap();
     let shim = mutants_shim(root, 0);
-    let target = root.join("target");
     let fresh = |out: &Path| {
         let r = run(verdict()
             .arg("--dir")
             .arg(&app)
             .arg("--out")
             .arg(out)
-            .env("PATH", &shim)
-            .env("CARGO_TARGET_DIR", &target));
+            .env("PATH", &shim));
         assert_eq!(r.code, 1, "{}", r.stderr);
     };
     let check = |file: &Path| {
@@ -2513,8 +2547,7 @@ fn a_record_copied_over_a_committed_one_cannot_be_rechecked() {
             .arg(file)
             .arg("--dir")
             .arg(&app)
-            .env("PATH", &shim)
-            .env("CARGO_TARGET_DIR", &target))
+            .env("PATH", &shim))
     };
     let kept = app.join("records/verdict.json");
     fresh(&kept);
@@ -2541,7 +2574,9 @@ fn a_record_copied_over_a_committed_one_cannot_be_rechecked() {
 /// R63: every way found to put code, or a weaker batch, out of the verdict's
 /// reach, each end to end through the verb with cargo-mutants itself: each
 /// is refused by name, or red with the hole that names it. Against a control
-/// the same stand-in passes, so a red row is its plant's doing.
+/// the same stand-in passes, so a red row is its plant's doing. A variable
+/// that would weaken the build or the batch never reaches it (A): the run is
+/// the control's, green, and its report names the variable dropped.
 #[test]
 #[ignore = "runs cargo-mutants 27.1.0 over stand-ins: \
             cargo test -p charpente-cli --test verdict -- --ignored every_way_to_put"]
@@ -2551,9 +2586,18 @@ fn every_way_to_put_code_or_a_weaker_batch_out_of_reach_is_refused_or_listed() {
     enum Want {
         Refused(&'static str),
         Listed(&'static str),
+        Green,
     }
     type Plant = fn(&Path);
-    let routes: [(&str, Plant, Want); 7] = [
+    type Route = (
+        &'static str,
+        Plant,
+        &'static [(&'static str, &'static str)],
+        Want,
+    );
+    let unplanted: Plant = |_| {};
+    let none: &[(&str, &str)] = &[];
+    let routes: Vec<Route> = vec![
         (
             "a path package outside the workspace",
             |app| {
@@ -2580,6 +2624,7 @@ fn every_way_to_put_code_or_a_weaker_batch_out_of_reach_is_refused_or_listed() {
                     "pub fn add(a: u32, b: u32) -> u32 {\n    logic::charge(a, b)\n}\n",
                 );
             },
+            none,
             Want::Refused("charpente verdict: logic 0.1.0 ("),
         ),
         (
@@ -2608,6 +2653,7 @@ fn every_way_to_put_code_or_a_weaker_batch_out_of_reach_is_refused_or_listed() {
                     "pub fn add(a: u32, b: u32) -> u32 {\n    itoa::add(a, b)\n}\n",
                 );
             },
+            none,
             Want::Refused("charpente verdict: itoa 1.0.99 ("),
         ),
         (
@@ -2619,6 +2665,7 @@ fn every_way_to_put_code_or_a_weaker_batch_out_of_reach_is_refused_or_listed() {
                     "[env]\nCHARPENTE_SIM_MASTER_SEED = { value = \"0x1\", force = true }\n",
                 )
             },
+            none,
             Want::Refused("stand-in's sim batch ran on master seed 0x1, not on the master seed"),
         ),
         (
@@ -2630,6 +2677,7 @@ fn every_way_to_put_code_or_a_weaker_batch_out_of_reach_is_refused_or_listed() {
                     "[env]\nCHARPENTE_SIM_FIRST_RUNS = { value = \"1\", force = true }\n",
                 )
             },
+            none,
             Want::Refused("stand-in's sim batch was a quick pass"),
         ),
         (
@@ -2641,6 +2689,7 @@ fn every_way_to_put_code_or_a_weaker_batch_out_of_reach_is_refused_or_listed() {
                     "macro_rules! define {\n    ($($i:item)*) => { $($i)* };\n}\n\ndefine! {\n    pub fn charge(amount: u32, fee: u32) -> u32 {\n        amount + fee\n    }\n}\n\npub fn add(a: u32, b: u32) -> u32 {\n    a + b\n}\n",
                 )
             },
+            none,
             Want::Listed(
                 "unmutated src/lib.rs:5 define!: unargued (argue it in verdict.toml, or close it)",
             ),
@@ -2662,6 +2711,7 @@ fn every_way_to_put_code_or_a_weaker_batch_out_of_reach_is_refused_or_listed() {
                 arguments.push_str("\n[[fence]]\nat = \"build.rs\"\nwhy = \"the build script writes the table the lib includes\"\n");
                 write(app, "verdict.toml", &arguments);
             },
+            none,
             Want::Listed(
                 "fence $OUT_DIR/table.rs:0 written by stand-in's build script, so the source hash does not cover it: unargued (argue it in verdict.toml, or close it)",
             ),
@@ -2675,33 +2725,61 @@ fn every_way_to_put_code_or_a_weaker_batch_out_of_reach_is_refused_or_listed() {
                     "macro_rules! define {\n    ($($i:item)*) => { $($i)* };\n}\n\npub struct Charge;\n\nconst _: () = {\n    define! {\n        impl Charge {\n            pub fn total(amount: u32, fee: u32) -> u32 {\n                amount + fee\n            }\n        }\n    }\n};\n\npub fn add(a: u32, b: u32) -> u32 {\n    a + b\n}\n",
                 )
             },
+            none,
             Want::Listed(
                 "unmutated src/lib.rs:8 define!: unargued (argue it in verdict.toml, or close it)",
             ),
         ),
+        (
+            "RUSTFLAGS -A clippy::disallowed_methods",
+            unplanted,
+            &[("RUSTFLAGS", "-A clippy::disallowed_methods")],
+            Want::Green,
+        ),
+        (
+            "CHARPENTE_SEED replays one universe",
+            unplanted,
+            &[("CHARPENTE_SEED", "0x1")],
+            Want::Green,
+        ),
+        (
+            "CHARPENTE_SIM_FIRST_RUNS makes a quick pass",
+            unplanted,
+            &[("CHARPENTE_SIM_FIRST_RUNS", "1")],
+            Want::Green,
+        ),
+        (
+            "CARGO_MUTANTS_JOBS shares a target",
+            unplanted,
+            &[("CARGO_MUTANTS_JOBS", "4")],
+            Want::Green,
+        ),
     ];
-    let verdict_in = |app: &Path| {
+    let verdict_in = |app: &Path, env: &[(&str, &str)]| {
         let root = app.parent().unwrap();
         run(verdict()
             .arg("--dir")
             .arg(app)
             .arg("--out")
             .arg(root.join("verdict.json"))
-            .env("CARGO_TARGET_DIR", root.join("target")))
+            .envs(env.iter().copied()))
     };
 
     // The control: the stand-in unplanted is green, every mutant of `add` caught.
     let control = harness_like("route-control");
-    let r = verdict_in(&control);
+    let r = verdict_in(&control, none);
     assert_eq!(r.code, 0, "the control is green:\n{}{}", r.stdout, r.stderr);
     let _ = std::fs::remove_dir_all(control.parent().unwrap());
 
     let mut slipped = Vec::new();
-    for (i, (name, plant, want)) in routes.into_iter().enumerate() {
+    for (i, (name, plant, env, want)) in routes.into_iter().enumerate() {
         let app = harness_like(&format!("route-{i}"));
         plant(&app);
-        commit(&app);
-        let r = verdict_in(&app);
+        // A variable's row plants nothing, so nothing is left to commit.
+        if env.is_empty() {
+            commit(&app);
+        }
+        let r = verdict_in(&app, env);
         let record = app.parent().unwrap().join("verdict.json");
         let ok = match want {
             Want::Refused(text) => r.code == 2 && r.stderr.contains(text) && !record.exists(),
@@ -2709,6 +2787,12 @@ fn every_way_to_put_code_or_a_weaker_batch_out_of_reach_is_refused_or_listed() {
                 r.code == 1
                     && serde_json::from_str::<Value>(&read(&record))
                         .is_ok_and(|v| reasons(&v).iter().any(|x| x == reason))
+            }
+            Want::Green => {
+                r.code == 0
+                    && env
+                        .iter()
+                        .all(|(var, _)| dropped_line_names(&r.stdout, var))
             }
         };
         println!(

@@ -11,7 +11,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// charpente's own deny-list for apps, which the forced run reads instead of
 /// the app's clippy.toml.
@@ -343,9 +342,8 @@ pub fn forced_clippy(app: &App, scratch: &Path) -> Result<Forced, String> {
             conf.display(),
             args.iter().map(|a| shell(a)).collect::<Vec<_>>().join(" ")
         );
-        #[allow(clippy::disallowed_methods)] // edge tooling: clippy is a process spawn
         // From the root, as every cargo command the verdict runs (identity's toolchain too).
-        let out = Command::new("cargo")
+        let out = super::spawn("cargo")
             .args(&args)
             .current_dir(&app.root)
             .env("CLIPPY_CONF_DIR", &conf)
@@ -370,8 +368,9 @@ pub fn forced_clippy(app: &App, scratch: &Path) -> Result<Forced, String> {
                 ));
             }
             return Err(format!(
-                "charpente verdict: `{command}` failed in {dir} before clippy judged any code: {}. Fix: repair what cargo names (the manifest, a cargo config, or the toolchain) and rerun.",
-                stderr.trim()
+                "charpente verdict: `{command}` failed in {dir} before clippy judged any code: {}. Fix: repair what cargo names (the manifest, a cargo config, or the toolchain) and rerun.{}",
+                stderr.trim(),
+                super::build_note()
             ));
         }
         passed &= out.status.success();
