@@ -26,6 +26,10 @@ pub struct Identity {
     pub lock: String,
     pub checks: String,
     pub arguments: Option<String>,
+    /// `git rev-parse HEAD` of the repo holding the `--dir` package, `+dirty` when a
+    /// packaged file differs from it. Never compared by `--check`: the source
+    /// hash is the comparison, this is where to find that source.
+    pub commit: String,
     pub master_seed: String,
     pub binaries: Vec<Binary>,
 }
@@ -131,6 +135,40 @@ fn labelled(
         .collect())
 }
 
+/// The commit the app is judged from, `+dirty` when `git status` lists any of
+/// the `packaged` files (the ones the hashes cover), untracked ones included.
+fn commit_of<'a>(dir: &Path, packaged: impl Iterator<Item = &'a Path>) -> Result<String, String> {
+    let head = run_in(dir, "git", &["rev-parse", "HEAD"]).map_err(|e| {
+        format!("{e} Fix: commit the app (git add -A, git commit); a verdict names the commit it judged.")
+    })?;
+    let top = run_in(dir, "git", &["rev-parse", "--show-toplevel"])?;
+    // Not `run_in`, which trims: the first entry may start with a space.
+    #[allow(clippy::disallowed_methods)] // edge tooling asks git about the tree it hashes
+    let status = Command::new("git")
+        .args(["status", "--porcelain", "-uall", "-z"])
+        .current_dir(dir)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .ok_or_else(|| {
+            format!(
+                "charpente verdict: `git status` failed in {}. Fix: run it there and repair what it names.",
+                dir.display()
+            )
+        })?;
+    // `-z`: entries are `XY path`, a rename's origin a separate entry.
+    #[allow(clippy::disallowed_methods)] // edge tooling resolves a path
+    let top = std::fs::canonicalize(&top).unwrap_or_else(|_| PathBuf::from(top));
+    let changed: Vec<PathBuf> = status
+        .split('\0')
+        .filter(|e| e.len() > 3)
+        .map(|e| top.join(&e[3..]))
+        .collect();
+    let dirty = packaged.into_iter().any(|p| changed.iter().any(|c| c == p));
+    Ok(if dirty { format!("{head}+dirty") } else { head })
+}
+
 pub fn identify(app: &App, out: &Path, master_seed: u64) -> Result<Identity, String> {
     let lock = app.root.join("Cargo.lock");
     if !lock.is_file() {
@@ -176,6 +214,10 @@ pub fn identify(app: &App, out: &Path, master_seed: u64) -> Result<Identity, Str
         checks.extend(labelled(p, &out, false)?);
     }
     let args = app.dir.join("verdict.toml");
+    let commit = commit_of(
+        &app.dir,
+        source.iter().chain(&checks).map(|(_, p)| p.as_path()),
+    )?;
     Ok(Identity {
         charpente: env!("CARGO_PKG_VERSION").to_string(),
         rustc_release: field("release:")?,
@@ -191,6 +233,7 @@ pub fn identify(app: &App, out: &Path, master_seed: u64) -> Result<Identity, Str
         } else {
             None
         },
+        commit,
         master_seed: format!("{master_seed:#x}"),
         binaries: Vec::new(),
     })
@@ -231,6 +274,20 @@ pub(crate) mod tests {
         sh("git", &["init", "-q"]);
         sh("cargo", &["generate-lockfile"]);
         sh("git", &["add", "-A"]);
+        sh(
+            "git",
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "app",
+            ],
+        );
         dir
     }
 
@@ -271,6 +328,41 @@ pub(crate) mod tests {
         assert_eq!(identity(&dir, &out).source, untracked);
         std::fs::write(dir.join("src/lib.rs"), "pub fn g() {}\n").unwrap();
         assert_ne!(identity(&dir, &out).source, untracked);
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // test scaffolding edits and reads a scratch repo
+    fn the_commit_is_head_and_dirty_only_when_a_packaged_file_is() {
+        let dir = scratch_package("commit");
+        let out = dir.join("verdict.json");
+        let git = |args: &[&str]| {
+            let o = Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{args:?}");
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        let head = git(&["rev-parse", "HEAD"]);
+        assert_eq!(identity(&dir, &out).commit, head);
+        std::fs::write(&out, "{}").unwrap();
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        std::fs::write(dir.join("data/store.redb"), "x").unwrap();
+        assert_eq!(
+            identity(&dir, &out).commit,
+            head,
+            "the record and an unpackaged file are not the source"
+        );
+        std::fs::write(dir.join("src/lib.rs"), "pub fn g() {}\n").unwrap();
+        assert_eq!(identity(&dir, &out).commit, format!("{head}+dirty"));
+        std::fs::write(dir.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+        std::fs::write(dir.join("src/extra.rs"), "// x\n").unwrap();
+        assert_eq!(
+            identity(&dir, &out).commit,
+            format!("{head}+dirty"),
+            "untracked packaged file"
+        );
     }
 
     #[test]

@@ -48,7 +48,8 @@ pub fn compare_identity(recorded: &Identity, now: &Identity) -> Result<(), Strin
     match fields.iter().find(|(_, a, b)| a != b) {
         None => Ok(()),
         Some((field, a, b)) => Err(format!(
-            "charpente verdict: --check: the record's {field} is {a}, this checkout's is {b}: a re-check judges the same code, so check out the commit the record names (or rebuild with its toolchain)"
+            "charpente verdict: --check: the record's {field} is {a}, this checkout's is {b}: a re-check judges the same code, so check out the commit the record names ({}, or rebuild with its toolchain)",
+            recorded.commit
         )),
     }
 }
@@ -74,94 +75,199 @@ pub fn binary_notes(recorded: &Identity, now: &Identity) -> Vec<String> {
     notes
 }
 
-/// `wall` and `identity` are not compared here; `compare_identity` judged the
-/// identity before the re-run started.
-pub fn compare(recorded: &Record, now: &Record) -> Comparison {
-    let mut other = Vec::new();
-    for s in &recorded.sim {
-        if now.sim.iter().find(|n| n.package == s.package) != Some(s) {
-            other.push(format!("sim: {}", s.package));
-        }
+/// The record's fields no two runs of one source on one seed need agree on:
+/// `wall`, the machine (`host`), the built binaries, `commit` (where to find
+/// the source; the source hash is the comparison) and clippy's `command`,
+/// which holds an absolute path.
+fn comparable(r: &Record) -> serde_json::Value {
+    let mut v = serde_json::to_value(r).expect("a record serializes");
+    let o = v.as_object_mut().expect("a record is an object");
+    o.remove("wall");
+    for k in ["host", "binaries", "commit"] {
+        o["identity"]
+            .as_object_mut()
+            .expect("identity is an object")
+            .remove(k);
     }
-    for s in now
-        .sim
-        .iter()
-        .filter(|n| !recorded.sim.iter().any(|s| s.package == n.package))
-    {
-        other.push(format!("sim: {}", s.package));
-    }
-    // Never `clippy.command`: it holds an absolute path of the machine that ran it.
-    if recorded.clippy.passed != now.clippy.passed || recorded.clippy.errors != now.clippy.errors {
-        other.push("clippy".into());
-    }
+    o["clippy"]
+        .as_object_mut()
+        .expect("clippy is an object")
+        .remove("command");
+    v
+}
 
-    let mut mutation = Vec::new();
-    let mut slow = Vec::new();
-    if recorded.mutation.ran != now.mutation.ran {
-        mutation.push(format!(
-            "mutation: ran {} -> {}",
-            recorded.mutation.ran, now.mutation.ran
-        ));
-    }
-    let index = |m: &[MutantOutcome]| -> BTreeMap<String, String> {
-        m.iter()
-            .map(|x| (x.name.clone(), x.outcome.clone()))
-            .collect()
-    };
-    let (was, is) = (
-        index(&recorded.mutation.mutants),
-        index(&now.mutation.mutants),
+/// Every section that differs, named, in the record's field order: a changed
+/// mutant by name, any other key of `mutation` by key, a package's sim batch
+/// by package, the rest by section. A field no one listed is still compared.
+fn differences(recorded: &Record, now: &Record) -> Vec<String> {
+    let (a, b) = (comparable(recorded), comparable(now));
+    let (a, b) = (a.as_object().unwrap(), b.as_object().unwrap());
+    let mut out = Vec::new();
+    const ORDER: [&str; 8] = [
+        "format",
+        "identity",
+        "sim",
+        "clippy",
+        "mutation",
+        "holes",
+        "arguments",
+        "result",
+    ];
+    let mut keys: Vec<&str> = ORDER.to_vec();
+    keys.extend(
+        a.keys()
+            .chain(b.keys())
+            .map(String::as_str)
+            .filter(|k| !ORDER.contains(k)),
     );
-    let names: std::collections::BTreeSet<&String> = was.keys().chain(is.keys()).collect();
-    for name in names {
-        let a = was.get(name).map_or("absent", String::as_str);
-        let b = is.get(name).map_or("absent", String::as_str);
-        if a == b {
+    for key in keys {
+        let null = serde_json::Value::Null;
+        let (x, y) = (a.get(key).unwrap_or(&null), b.get(key).unwrap_or(&null));
+        if x == y {
             continue;
         }
-        if b == "timeout" && matches!(a, "caught" | "missed") {
-            slow.push((name.clone(), a.to_string()));
-        } else {
-            mutation.push(format!("mutation: {name} {a} -> {b}"));
+        match key {
+            "sim" => {
+                for s in &recorded.sim {
+                    if now.sim.iter().find(|n| n.package == s.package) != Some(s) {
+                        out.push(format!("sim: {}", s.package));
+                    }
+                }
+                for s in now
+                    .sim
+                    .iter()
+                    .filter(|n| !recorded.sim.iter().any(|s| s.package == n.package))
+                {
+                    out.push(format!("sim: {}", s.package));
+                }
+            }
+            "mutation" => {
+                let (x, y) = (x.as_object().unwrap(), y.as_object().unwrap());
+                for k in x.keys().filter(|k| *k != "mutants" && x[*k] != y[*k]) {
+                    out.push(format!(
+                        "mutation: {k} is {} in the record and {} here",
+                        x[k], y[k]
+                    ));
+                }
+                let index = |m: &[MutantOutcome]| -> BTreeMap<String, String> {
+                    m.iter()
+                        .map(|m| (m.name.clone(), m.outcome.clone()))
+                        .collect()
+                };
+                let (was, is) = (
+                    index(&recorded.mutation.mutants),
+                    index(&now.mutation.mutants),
+                );
+                let names: std::collections::BTreeSet<&String> =
+                    was.keys().chain(is.keys()).collect();
+                for name in names {
+                    let a = was.get(name).map_or("absent", String::as_str);
+                    let b = is.get(name).map_or("absent", String::as_str);
+                    if a != b {
+                        out.push(format!("mutation: {name} {a} -> {b}"));
+                    }
+                }
+                if recorded.mutation.mutants.len() != was.len()
+                    || now.mutation.mutants.len() != is.len()
+                {
+                    out.push("mutation: a mutant is listed twice".into());
+                }
+            }
+            other => out.push(other.to_string()),
         }
     }
+    out
+}
 
-    // A mutant that timed out here and was judged there moves a hole (its
-    // survivor hole goes, a timed-out one comes) and the verdict's reasons
-    // with it; those moves are the timeout's, so they are not differences.
-    let slow_names: Vec<&str> = slow.iter().map(|(n, _)| n.as_str()).collect();
-    let hole_moved = |h: &super::holes::Hole| {
-        !(matches!(h.kind, HoleKind::Survivor | HoleKind::TimedOut)
-            && slow_names.contains(&h.name.as_str()))
-    };
-    let holes_differ = recorded
-        .holes
+/// Same, or what differs. A mutant the record has `caught` or `missed` that
+/// timed out here is too slow, not different, when that is all: the counters it
+/// moves, its survivor or timed-out hole and the reasons that hole gives are
+/// what a timeout implies, so they are set aside, and anything else that differs
+/// is a difference. The identity was judged by `compare_identity` before the
+/// re-run started.
+pub fn compare(recorded: &Record, now: &Record) -> Comparison {
+    let was: BTreeMap<&str, &str> = recorded
+        .mutation
+        .mutants
         .iter()
-        .any(|h| !now.holes.contains(h) && hole_moved(h))
-        || now
-            .holes
-            .iter()
-            .any(|h| !recorded.holes.contains(h) && hole_moved(h));
-    if holes_differ {
-        other.push("holes".into());
-    }
-    other.extend(mutation);
-    if slow.is_empty() && recorded.result != now.result {
-        other.push("result".into());
+        .map(|m| (m.name.as_str(), m.outcome.as_str()))
+        .collect();
+    let slow: Vec<(String, String)> = now
+        .mutation
+        .mutants
+        .iter()
+        .filter(|m| m.outcome == "timeout")
+        .filter_map(|m| match was.get(m.name.as_str()) {
+            Some(&a @ ("caught" | "missed")) => Some((m.name.clone(), a.to_string())),
+            _ => None,
+        })
+        .collect();
+    if slow.is_empty() {
+        let d = differences(recorded, now);
+        return if d.is_empty() {
+            Comparison::Same
+        } else {
+            Comparison::Differs(d)
+        };
     }
 
-    if !other.is_empty() {
-        return Comparison::Differs(other);
+    // The record as this run would have written it had only those mutants
+    // timed out.
+    let slow_name = |n: &str| slow.iter().any(|(s, _)| s == n);
+    let mut expected = recorded.clone();
+    for m in &mut expected.mutation.mutants {
+        if slow_name(&m.name) {
+            m.outcome = "timeout".into();
+        }
     }
-    if slow.is_empty() {
-        return Comparison::Same;
+    for (_, outcome) in &slow {
+        let counter = if outcome == "caught" {
+            &mut expected.mutation.caught
+        } else {
+            &mut expected.mutation.missed
+        };
+        *counter = counter.saturating_sub(1);
+        expected.mutation.timed_out += 1;
     }
-    let rerun = recorded
-        .wall
-        .timeout_full
-        .as_deref()
-        .and_then(|t| t.parse::<f64>().ok())
-        .map_or("a larger value".to_string(), |t| format!("{}", t * 2.0));
+    let implied = |h: &super::holes::Hole| {
+        matches!(h.kind, HoleKind::Survivor | HoleKind::TimedOut) && slow_name(&h.name)
+    };
+    let mut now_cmp = now.clone();
+    expected.holes.retain(|h| !implied(h));
+    now_cmp.holes.retain(|h| !implied(h));
+    let moved: Vec<&String> = recorded
+        .result
+        .reasons
+        .iter()
+        .filter(|r| !now.result.reasons.contains(r))
+        .chain(
+            now.result
+                .reasons
+                .iter()
+                .filter(|r| !recorded.result.reasons.contains(r)),
+        )
+        .collect();
+    if moved
+        .iter()
+        .all(|r| slow.iter().any(|(s, _)| r.contains(s.as_str())))
+    {
+        expected.result = now.result.clone();
+    }
+    let d = differences(&expected, &now_cmp);
+    if !d.is_empty() {
+        return Comparison::Differs(d);
+    }
+
+    let timeout = |r: &Record| {
+        r.wall
+            .timeout_full
+            .as_deref()
+            .and_then(|t| t.parse::<f64>().ok())
+    };
+    let rerun = match (timeout(recorded), timeout(now)) {
+        (None, None) => format!("{}", (now.wall.baseline_secs * 10.0).ceil()),
+        (a, b) => format!("{}", a.into_iter().chain(b).fold(0.0, f64::max) * 2.0),
+    };
     Comparison::TooSlow(
         slow.into_iter()
             .map(|(name, outcome)| {
@@ -176,7 +282,8 @@ pub fn compare(recorded: &Record, now: &Record) -> Comparison {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::verdict::record::tests::green;
+    use crate::verdict::holes::Hole;
+    use crate::verdict::record::{self, tests::green};
 
     #[test]
     fn each_identity_field_that_must_match_is_named() {
@@ -210,29 +317,126 @@ mod tests {
         assert_eq!(compare_identity(&base, &now), Ok(()));
     }
 
+    /// `rec` as a slower machine would record it: mutant `i` timed out, so its
+    /// counter moves, its survivor hole (if any) becomes an unargued timed-out
+    /// one, and `decide` gives the result.
+    fn slowed(rec: &Record, i: usize) -> Record {
+        let mut now = rec.clone();
+        let m = &mut now.mutation.mutants[i];
+        let was = std::mem::replace(&mut m.outcome, "timeout".into());
+        let name = m.name.clone();
+        match was.as_str() {
+            "caught" => now.mutation.caught -= 1,
+            _ => now.mutation.missed -= 1,
+        }
+        now.mutation.timed_out += 1;
+        now.holes.retain(|h| h.name != name);
+        let (file, line) = name
+            .split_once(':')
+            .map(|(f, r)| (f, r.split(':').next().unwrap()))
+            .unwrap();
+        now.holes.push(Hole {
+            kind: HoleKind::TimedOut,
+            file: file.into(),
+            line: line.parse().unwrap(),
+            name,
+            argued: None,
+        });
+        record::sort_holes(&mut now.holes);
+        now.result = record::decide(&now, &[]);
+        now
+    }
+
     #[test]
     fn a_timeout_where_the_record_has_a_result_is_too_slow_not_a_difference() {
-        let rec = green();
+        let mut rec = green();
+        rec.result = record::decide(&rec, &[]);
+        assert!(rec.result.green);
         for (i, was) in ["caught", "missed"].into_iter().enumerate() {
-            let mut now = rec.clone();
-            now.mutation.mutants[i].outcome = "timeout".into();
-            let name = rec.mutation.mutants[i].name.clone();
+            let now = slowed(&rec, i);
             assert_eq!(rec.mutation.mutants[i].outcome, was);
+            assert!(
+                !now.result.green,
+                "{was}: the timeout turned the result red"
+            );
+            let name = &rec.mutation.mutants[i].name;
             assert_eq!(
                 compare(&rec, &now),
                 Comparison::TooSlow(vec![format!(
                     "{name} timed out here and was {was} in the record: this machine is too slow for the derived timeout; rerun with --timeout 40"
-                )])
+                )]),
+                "{was}"
             );
+            // What a timeout does not imply still shows.
+            let mut other = now.clone();
+            other.clippy.passed = false;
+            assert_eq!(
+                compare(&rec, &other),
+                Comparison::Differs(vec!["clippy".into()])
+            );
+            let mut other = now.clone();
+            other.result.reasons.push("something else".into());
+            assert_eq!(
+                compare(&rec, &other),
+                Comparison::Differs(vec!["result".into()])
+            );
+            let mut other = now.clone();
+            other.mutation.timed_out += 1;
+            assert!(matches!(compare(&rec, &other), Comparison::Differs(_)));
         }
-        // Its other differences still show.
-        let mut now = rec.clone();
-        now.mutation.mutants[0].outcome = "timeout".into();
-        now.clippy.passed = false;
-        assert_eq!(
-            compare(&rec, &now),
-            Comparison::Differs(vec!["clippy".into()])
-        );
+    }
+
+    #[test]
+    fn every_part_of_a_record_outside_the_exempt_list_is_compared() {
+        let rec = green();
+        type Edit = (&'static str, fn(&mut Record));
+        let edits: [Edit; 9] = [
+            ("arguments", |r| {
+                r.arguments[0].why = "another reason".into()
+            }),
+            ("mutation: total", |r| r.mutation.total = 12),
+            ("mutation: caught", |r| r.mutation.caught = 12),
+            ("mutation: two_passes", |r| r.mutation.two_passes = false),
+            ("format", |r| r.format = 2),
+            ("holes", |r| r.holes[0].argued = None),
+            ("holes", |r| r.holes.push(r.holes[0].clone())),
+            ("identity", |r| r.identity.source = "sha256:other".into()),
+            ("clippy", |r| r.clippy.errors.push("src/lib.rs:1: x".into())),
+        ];
+        for (section, edit) in edits {
+            let mut now = rec.clone();
+            edit(&mut now);
+            match compare(&rec, &now) {
+                Comparison::Differs(d) => {
+                    assert!(d.iter().any(|x| x.starts_with(section)), "{section}: {d:?}")
+                }
+                other => panic!("{section}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_timeout_advice_always_names_a_number() {
+        let rec = green();
+        let advice = |rec: &Record, now: &Record| match compare(rec, now) {
+            Comparison::TooSlow(v) => v[0].rsplit("--timeout ").next().unwrap().to_string(),
+            other => panic!("{other:?}"),
+        };
+        // The record's own timeout, none passed here: twice it.
+        let mut now = slowed(&rec, 0);
+        now.wall.timeout_full = None;
+        assert_eq!(advice(&rec, &now), "40");
+        // This run's own is larger: twice that, so following the advice moves on.
+        let mut now = slowed(&rec, 0);
+        now.wall.timeout_full = Some("50".into());
+        assert_eq!(advice(&rec, &now), "100");
+        // Neither run was given one: ten times this run's baseline, rounded up.
+        let mut rec = green();
+        rec.wall.timeout_full = None;
+        let mut now = slowed(&rec, 0);
+        now.wall.timeout_full = None;
+        now.wall.baseline_secs = 2.04;
+        assert_eq!(advice(&rec, &now), "21");
     }
 
     #[test]

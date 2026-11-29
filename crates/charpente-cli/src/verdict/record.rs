@@ -270,6 +270,7 @@ pub(crate) mod tests {
                 lock: "sha256:l".into(),
                 checks: "sha256:c".into(),
                 arguments: Some("sha256:a".into()),
+                commit: "d".repeat(40),
                 master_seed: "0x1".into(),
                 binaries: vec![Binary {
                     package: "app".into(),
