@@ -243,11 +243,11 @@ fn commit_of(dir: &Path, specs: &[PathBuf], covered: &[PathBuf]) -> Result<Strin
     let top = real(Path::new(String::from_utf8_lossy(&top).trim()));
     // A path outside this repository (charpente's own crates from another
     // checkout) is named by its hash alone.
-    let within = |p: &PathBuf| real(p).strip_prefix(&top).ok().map(Path::to_path_buf);
+    let within = |p: PathBuf| p.strip_prefix(&top).ok().map(Path::to_path_buf);
     // git refuses an empty pathspec; the repository's root is `.`.
-    let specs: Vec<PathBuf> = specs
+    let mut specs: Vec<PathBuf> = specs
         .iter()
-        .filter_map(within)
+        .filter_map(|p| within(real(p)))
         .map(|s| {
             if s.as_os_str().is_empty() {
                 ".".into()
@@ -256,7 +256,28 @@ fn commit_of(dir: &Path, specs: &[PathBuf], covered: &[PathBuf]) -> Result<Strin
             }
         })
         .collect();
-    let covered: BTreeSet<PathBuf> = covered.iter().filter_map(within).collect();
+    // A covered file is compared at its own path and at the file it resolves
+    // to: git tracks a symlink as the link, and the hash reads the bytes it
+    // points at, which can lie outside every package (charpente's GUIDE.md).
+    let covered: BTreeSet<PathBuf> = covered
+        .iter()
+        .flat_map(|p| {
+            let link = p.parent().zip(p.file_name()).map(|(d, f)| real(d).join(f));
+            [link, Some(real(p))]
+        })
+        .flatten()
+        .filter_map(within)
+        .collect();
+    let outside: Vec<PathBuf> = covered
+        .iter()
+        .filter(|c| {
+            !specs
+                .iter()
+                .any(|s| s.as_os_str() == "." || c.starts_with(s))
+        })
+        .cloned()
+        .collect();
+    specs.extend(outside);
     if specs.is_empty() {
         return Ok(head);
     }
@@ -704,6 +725,16 @@ pub(crate) mod tests {
             format!("{head}+dirty"),
             "a deleted verdict.toml"
         );
+        git_in(&dir, &["checkout", "--", "verdict.toml"]);
+        assert_eq!(identity(&dir, &out).commit, head);
+        // A link pointed at other bytes is the link git tracks changed.
+        std::fs::remove_file(dir.join("src/link.rs")).unwrap();
+        std::os::unix::fs::symlink("gone.rs", dir.join("src/link.rs")).unwrap();
+        assert_eq!(
+            identity(&dir, &out).commit,
+            format!("{head}+dirty"),
+            "a retargeted link"
+        );
     }
 
     /// R57: a member's build reads the workspace root's `Cargo.toml` and every
@@ -765,6 +796,22 @@ pub(crate) mod tests {
             }
             assert_eq!(identity(&app, &out), base, "{file} restored");
         }
+        // A packaged symlink to a file outside the package (as charpente's
+        // GUIDE.md is): clean on a clean tree, dirty when its target changes.
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/notes.md"), "notes\n").unwrap();
+        std::os::unix::fs::symlink("../../docs/notes.md", app.join("notes.md")).unwrap();
+        let head = commit_all(&root, "a link out of the package");
+        let linked = identity(&app, &out);
+        assert_eq!(linked.commit, head, "a link out of the package is clean");
+        std::fs::write(root.join("docs/notes.md"), "edited\n").unwrap();
+        let edited = identity(&app, &out);
+        assert_ne!(
+            edited.source, linked.source,
+            "the hash reads the link's target"
+        );
+        assert_eq!(edited.commit, format!("{head}+dirty"), "its target edited");
+        git_in(&root, &["checkout", "--", "docs/notes.md"]);
         std::fs::create_dir_all(root.join(".cargo")).unwrap();
         std::fs::write(root.join(".cargo/config.toml"), "[build]\njobs = 2\n").unwrap();
         let head = commit_all(&root, "a config");

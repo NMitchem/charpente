@@ -6317,7 +6317,9 @@ by name and kept. Its fields, in order:
   the worktree, over the files the hashes read, finds a covered file whose
   content differs, a file deleted, or a covered file HEAD does not have; a
   staged-only or mode-only change is not dirty, and a symlink or an
-  `eol=crlf` file reads as clean on a clean tree), the `master_seed`, and
+  `eol=crlf` file reads as clean on a clean tree; a symlink is compared as
+  the link and as the file it points to, wherever that is in the repository),
+  the `master_seed`, and
   `binaries`, each `{package, name, sha256}`.
 - `sim`: each judged package's batch, `{package, report}`, with every key and
   value its harness wrote (a JSON reader sees the keys sorted).
