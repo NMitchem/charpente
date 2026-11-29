@@ -468,6 +468,7 @@ pub fn judge(app: &App, master_seed: u64, opts: &RunOpts) -> Result<Record, i32>
     );
     let (mut holes, clippy, sources) = fence::check(app, &scratch).map_err(fail)?;
     holes.extend(gated_bins(app));
+    holes.extend(platform_holes(app));
 
     let report_dir = scratch.join("sim-reports");
     clear(&report_dir).map_err(fail)?;
@@ -672,8 +673,28 @@ fn shared_target(jobs: Option<&str>, configs: &fence::Configs) -> Result<(), Str
     }
 }
 
-/// I5: each `[[bin]]` with `required-features` as a hole: the release build
-/// and the tests are default-features builds, so none of them contains it.
+/// R66: each of charpente's own crates the app builds from a path, as a hole
+/// named by its directory: the verdict hashes its files as `platform`, and no
+/// stage judges its code.
+fn platform_holes(app: &App) -> Vec<holes::Hole> {
+    app.platform
+        .iter()
+        .map(|p| holes::Hole {
+            kind: holes::HoleKind::Unmutated,
+            file: relative(&app.root, &p.dir),
+            line: 0,
+            name: format!(
+                "{}, built from a path, so no oracle of this verdict judges it",
+                p.name
+            ),
+            argued: None,
+        })
+        .collect()
+}
+
+/// I5: each `[[bin]]` that needs a feature off by default as a hole: the
+/// release build and the tests are default-features builds, so none of them
+/// contains it.
 fn gated_bins(app: &App) -> Vec<holes::Hole> {
     app.packages
         .iter()
@@ -966,8 +987,8 @@ fn canonical(path: PathBuf) -> PathBuf {
 
 /// `cargo build --release --locked --bins` over the judged packages that have
 /// binaries, in `build`, and each binary's sha256, so a deploy can be matched
-/// to its verdict. A bin with `required-features` is in no such build, and
-/// `gated_bins` lists it as a hole instead.
+/// to its verdict. A bin that needs a feature off by default is in no such
+/// build, and `gated_bins` lists it as a hole instead.
 fn binaries(app: &App, build: &Path) -> Result<Vec<Binary>, String> {
     let with_bins: Vec<&app::Package> =
         app.packages.iter().filter(|p| !p.bins.is_empty()).collect();

@@ -1,0 +1,22 @@
+# What `charpente verdict` may leave unjudged in this app, each with why
+# (GUIDE §8, "Accepting a change: charpente verdict"). Every entry is copied
+# into the record, and one that matches nothing fails the verdict.
+#
+# This app builds charpente's own crates from this workspace, so each is a
+# hole of the verdict's (R66): no oracle of a verdict of this app judges them.
+
+[[file]]
+path = "crates/charpente"
+why = "charpente itself, from this checkout: judged by its own suites (cargo test -p charpente) and the mutation runs scripts/mutants.sh makes, not by this app's verdict"
+
+[[file]]
+path = "crates/charpente-core"
+why = "charpente's deterministic core, from this checkout: judged by its own suites (cargo test -p charpente-core) and scripts/mutants.sh's default target set, not by this app's verdict"
+
+[[file]]
+path = "crates/charpente-macros"
+why = "charpente's macros, from this checkout: judged by their own suites (cargo test -p charpente-macros, its trybuild pins), not by this app's verdict"
+
+[[file]]
+path = "crates/charpente-sim"
+why = "charpente's simulator, the dev-dependency this app's sim batch runs on, from this checkout: judged by its own suites (cargo test -p charpente-sim) and scripts/mutants.sh's default target set, not by this app's verdict"

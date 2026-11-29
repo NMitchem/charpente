@@ -1,11 +1,13 @@
 //! Which packages are "the app": the `--dir` package and the workspace path
-//! dependencies it builds with, never the platform crates, and the refusal
-//! for any other package built from a path.
+//! dependencies it builds with, charpente's own crates when it builds them
+//! from a path (each a hole, never judged), and the refusal for any other
+//! package built from a path.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-/// Packages the platform ships; a verdict judges an app, not charpente.
+/// Packages the platform ships: a verdict judges an app, not charpente, and
+/// lists each it builds from a path as a hole (R66).
 pub const PLATFORM_CRATES: &[&str] = &[
     "charpente",
     "charpente-core",
@@ -24,8 +26,8 @@ pub struct Package {
     pub has_sim_harness: bool,
     /// The `[[bin]]` targets a default-features build compiles.
     pub bins: Vec<String>,
-    /// The `[[bin]]` targets with `required-features`: no build the verdict
-    /// judges compiles them.
+    /// The `[[bin]]` targets that need a feature off by default: no build the
+    /// verdict judges compiles them.
     pub gated_bins: Vec<GatedBin>,
     /// Absolute paths of the package's build scripts, as cargo resolved them.
     pub build_scripts: Vec<PathBuf>,
@@ -49,7 +51,8 @@ pub struct App {
     pub check_packages: Vec<Package>,
     /// charpente's own crates when the app builds them from a path (charpente's
     /// own workspace, or a `[patch]` to a checkout): no registry checksum pins
-    /// them, so the identity hashes their files.
+    /// them, so the identity hashes their files, and no stage judges them, so
+    /// each is a hole.
     pub platform: Vec<Package>,
 }
 
@@ -71,8 +74,25 @@ fn package_of(p: &serde_json::Value) -> Option<Package> {
             .filter_map(|f| f.as_str().map(str::to_string))
             .collect()
     };
+    // R65: what a default build enables, `default` followed through
+    // `[features]`, an optional dependency a feature of its own name.
+    let table = p["features"].as_object();
+    let mut on = BTreeSet::new();
+    let mut work = vec!["default".to_string()];
+    while let Some(f) = work.pop() {
+        let entries = table.and_then(|t| t.get(&f)?.as_array());
+        if on.insert(f) {
+            for e in entries.into_iter().flatten().filter_map(|e| e.as_str()) {
+                let e = e.strip_prefix("dep:").unwrap_or(e);
+                if let Some((dep, _)) = e.split_once('/').filter(|(d, _)| !d.ends_with('?')) {
+                    work.push(dep.to_string());
+                }
+                work.push(e.to_string());
+            }
+        }
+    }
     let (gated, plain): (Vec<&serde_json::Value>, Vec<&serde_json::Value>) =
-        of_kind("bin").partition(|t| !features(t).is_empty());
+        of_kind("bin").partition(|t| features(t).iter().any(|f| !on.contains(f)));
     let bins = plain
         .iter()
         .filter_map(|t| Some(t.get("name")?.as_str()?.to_string()))
@@ -187,10 +207,11 @@ fn deps<'a>(node: Option<&&'a serde_json::Value>, dev: bool) -> Vec<&'a str> {
 
 /// The app: the `--dir` package and the workspace members it builds with
 /// (`packages`), the members its tests build with (`check_packages`), and
-/// charpente's own crates when they come from a path. Every other package
-/// built from a path is refused by name: its source is in no hash and no
-/// stage of the verdict judges its code. Resolved `--locked` over the whole
-/// graph, so a stale lockfile is refused rather than rewritten.
+/// charpente's own crates when they come from a path (`platform`), member or
+/// not. Every other package built from a path is refused by name: its source
+/// is in no hash and no stage of the verdict judges its code. Resolved
+/// `--locked` over the whole graph, so a stale lockfile is refused rather
+/// than rewritten.
 pub fn resolve(dir: &Path) -> Result<App, String> {
     let flat = metadata(dir, &["--no-deps"], "")?;
     #[allow(clippy::disallowed_methods)] // edge tooling: an absolute --dir
@@ -474,9 +495,10 @@ mod tests {
     }
 
     /// R53: a path package the app builds that its workspace does not hold is
-    /// refused by name, a `[[bin]]` with `required-features` is kept apart
-    /// from the bins a build compiles, and charpente's own crates from a path
-    /// are the platform, never judged.
+    /// refused by name, a `[[bin]]` that needs a feature off by default is kept
+    /// apart from the bins a build compiles while one whose features `default`
+    /// turns on, through another feature, is one of them (R65), and charpente's
+    /// own crates from a path are the platform, never judged.
     #[test]
     fn a_path_package_outside_the_workspace_is_refused_and_the_platform_is_named() {
         let dir = tree(
@@ -517,17 +539,20 @@ mod tests {
                     "Cargo.toml",
                     &manifest(
                         "gated",
-                        "\n[features]\nextra = []\n\n[[bin]]\nname = \"tool\"\npath = \"src/bin/tool.rs\"\nrequired-features = [\"extra\"]\n\n[workspace]\n",
+                        "\n[features]\ndefault = [\"nested\"]\nnested = [\"on\"]\non = []\nextra = []\n\n[[bin]]\nname = \"tool\"\npath = \"src/bin/tool.rs\"\nrequired-features = [\"extra\"]\n\n[[bin]]\nname = \"always\"\npath = \"src/bin/always.rs\"\nrequired-features = [\"on\"]\n\n[workspace]\n",
                     ),
                 ),
                 ("src/lib.rs", LIB),
                 ("src/main.rs", "fn main() {}\n"),
                 ("src/bin/tool.rs", "fn main() {}\n"),
+                ("src/bin/always.rs", "fn main() {}\n"),
             ],
         );
         let app = resolve(&dir).unwrap();
         let p = &app.packages[0];
-        assert_eq!(p.bins, ["gated"]);
+        let mut bins = p.bins.clone();
+        bins.sort();
+        assert_eq!(bins, ["always", "gated"]);
         let gated: Vec<(&str, PathBuf, &[String])> = p
             .gated_bins
             .iter()

@@ -1794,7 +1794,8 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 /// `charpente new <name>`, built against this workspace (`[patch.crates-io]`
 /// with absolute paths) on the workspace's Cargo.lock, with `cargo update -w`
 /// adding the scaffold's own entry so the verdict's `--locked` builds accept
-/// it, and committed (R20); it ships its own verdict.toml.
+/// it, and committed (R20); it ships its own verdict.toml, and gains the
+/// arguments for charpente's own crates it builds from this checkout (R66).
 #[allow(clippy::disallowed_methods)] // test scaffolding rewrites the scaffold
 fn patched_scaffold(name: &str) -> PathBuf {
     let dir = scratch(name);
@@ -1811,10 +1812,38 @@ fn patched_scaffold(name: &str) -> PathBuf {
         ws.join("crates/charpente-sim")
     ));
     write(&app, "Cargo.toml", &manifest);
+    let mut arguments = read(&app.join("verdict.toml"));
+    for krate in [
+        "charpente",
+        "charpente-core",
+        "charpente-macros",
+        "charpente-sim",
+    ] {
+        arguments.push_str(&format!(
+            "\n[[file]]\npath = {:?}\nwhy = \"charpente's own crate from this checkout, judged by charpente's own suites\"\n",
+            relative(&app, &ws.join("crates").join(krate))
+        ));
+    }
+    write(&app, "verdict.toml", &arguments);
     std::fs::copy(ws.join("Cargo.lock"), app.join("Cargo.lock")).unwrap();
     sh(&app, "cargo", &["update", "-w", "--offline"]);
     commit(&app);
     app
+}
+
+/// `path` relative to `root`, climbing with `..`, as the verdict names a
+/// directory outside the workspace root.
+fn relative(root: &Path, path: &Path) -> String {
+    let common = root
+        .components()
+        .zip(path.components())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let up = root.components().count() - common;
+    let rel: PathBuf = std::iter::repeat_n(std::path::Component::ParentDir, up)
+        .chain(path.components().skip(common))
+        .collect();
+    rel.display().to_string()
 }
 
 /// An app's own `.cargo/config.toml` pointing its builds at `target`, argued.
@@ -2546,6 +2575,69 @@ fn a_build_that_needs_a_dropped_variable_is_refused_naming_it_and_the_fix() {
     assert!(!note.contains("=1"), "names only, never values: {note}");
 }
 
+/// R66 (p6): a package named like one of charpente's own crates, built from
+/// a path, is a hole named by its directory, so logic moved into it cannot
+/// read as judged; R69 (b): one from a checkout git does not track is
+/// refused naming that checkout, never "commit the app".
+#[test]
+fn a_platform_named_path_crate_is_a_hole_and_an_untracked_one_is_refused_for_itself() {
+    let plant = |app: &Path, tracked: bool| {
+        let logic = app.parent().unwrap().join("logic");
+        write(
+            &logic,
+            "Cargo.toml",
+            "[package]\nname = \"charpente-tsgen\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
+        );
+        write(
+            &logic,
+            "src/lib.rs",
+            "pub fn charge(amount: u32, fee: u32) -> u32 {\n    let _stamp = std::time::SystemTime::now();\n    amount + fee\n}\n",
+        );
+        if tracked {
+            commit(&logic);
+        }
+        edit(
+            app,
+            "Cargo.toml",
+            "[workspace]\n",
+            "[dependencies]\ncharpente-tsgen = { path = \"../logic\" }\n\n[workspace]\n",
+        );
+        write(
+            app,
+            "src/lib.rs",
+            "pub use charpente_tsgen::charge;\n\npub fn one() -> u32 {\n    1\n}\n",
+        );
+        commit(app);
+    };
+    let app = stand_in("platform-path", Some(RED_REPORT), 1);
+    plant(&app, true);
+    let r = shimmed(&app);
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    let record: Value =
+        serde_json::from_str(&read(&app.parent().unwrap().join("verdict.json"))).unwrap();
+    assert!(
+        reasons(&record).contains(&"unmutated ../logic:0 charpente-tsgen, built from a path, so no oracle of this verdict judges it: unargued (argue it in verdict.toml, or close it)".to_string()),
+        "{:?}",
+        reasons(&record)
+    );
+    assert!(
+        record["identity"]["platform"].is_string(),
+        "its files are still hashed"
+    );
+
+    let app = stand_in("platform-untracked", Some(RED_REPORT), 1);
+    plant(&app, false);
+    let r = shimmed(&app);
+    assert_eq!(r.code, 2, "{}", r.stderr);
+    for want in [
+        "/logic/Cargo.toml, charpente's own charpente-tsgen, which the app builds from that path (a [patch] or a path dependency), is not tracked by git",
+        "Fix: point the path at a git checkout of charpente, or build against the published charpente",
+    ] {
+        assert!(r.stderr.contains(want), "{want}\n{}", r.stderr);
+    }
+    assert!(!r.stderr.contains("commit the app"), "{}", r.stderr);
+}
+
 /// R58 (I3): each stage reads the tree when it runs, so an app edited while
 /// its verdict runs would get a record naming bytes some stages never
 /// judged: the run is refused, naming the hash that moved, and leaves no
@@ -2611,9 +2703,10 @@ fn a_build_scripts_output_is_one_hole_named_by_out_dir() {
     );
 }
 
-/// R60 (I5): a `[[bin]]` with `required-features` is in no build the verdict
-/// judges, so it is a hole, listed whatever the batch says, that `[[file]]`
-/// argues, and the release build hashes the bins it does build.
+/// R60 (I5): a `[[bin]]` that needs a feature off by default is in no build
+/// the verdict judges, so it is a hole, listed whatever the batch says, that
+/// `[[file]]` argues, and the release build hashes the bins it does build,
+/// among them one whose required features are on by default (R65, p8).
 #[test]
 fn a_bin_behind_required_features_is_a_hole_and_never_stops_the_release_build() {
     let app = stand_in("gated", Some(RED_REPORT), 1);
@@ -2621,9 +2714,10 @@ fn a_bin_behind_required_features_is_a_hole_and_never_stops_the_release_build() 
         &app,
         "Cargo.toml",
         "[workspace]\n",
-        "[features]\nextra = []\n\n[[bin]]\nname = \"tool\"\npath = \"src/bin/tool.rs\"\nrequired-features = [\"extra\"]\n\n[workspace]\n",
+        "[features]\ndefault = [\"on\"]\non = []\nextra = []\n\n[[bin]]\nname = \"tool\"\npath = \"src/bin/tool.rs\"\nrequired-features = [\"extra\"]\n\n[[bin]]\nname = \"always\"\npath = \"src/bin/always.rs\"\nrequired-features = [\"on\"]\n\n[workspace]\n",
     );
     write(&app, "src/bin/tool.rs", "fn main() {}\n");
+    write(&app, "src/bin/always.rs", "fn main() {}\n");
     commit(&app);
     let name =
         "[[bin]] tool requires the features extra, so no build the verdict judges contains it";
@@ -2657,7 +2751,16 @@ fn a_bin_behind_required_features_is_a_hole_and_never_stops_the_release_build() 
         .iter()
         .map(|b| b["name"].as_str().unwrap())
         .collect();
-    assert_eq!(bins, ["stand-in"]);
+    assert_eq!(bins, ["always", "stand-in"]);
+    assert!(
+        !record["holes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["file"] == "src/bin/always.rs"),
+        "{}",
+        record["holes"]
+    );
 
     let why = "a maintenance tool built only with --features extra";
     let mut arguments = read(&app.join("verdict.toml"));
@@ -2790,7 +2893,8 @@ fn a_record_copied_over_a_committed_one_cannot_be_rechecked() {
 /// is refused by name, or red with the hole that names it. Against a control
 /// the same stand-in passes, so a red row is its plant's doing. A variable
 /// that would weaken the build or the batch never reaches it (A): the run is
-/// the control's, green, and its report names the variable dropped.
+/// the control's, green, and its report names the variable dropped. A bin
+/// whose features are on by default is built and hashed (R65).
 #[test]
 #[ignore = "runs cargo-mutants 27.1.0 over stand-ins: \
             cargo test -p charpente-cli --test verdict -- --ignored every_way_to_put"]
@@ -2800,7 +2904,7 @@ fn every_way_to_put_code_or_a_weaker_batch_out_of_reach_is_refused_or_listed() {
     enum Want {
         Refused(&'static str),
         Listed(&'static str),
-        Green,
+        Green(&'static str),
     }
     type Plant = fn(&Path);
     type Route = (
@@ -2945,28 +3049,79 @@ fn every_way_to_put_code_or_a_weaker_batch_out_of_reach_is_refused_or_listed() {
             ),
         ),
         (
+            "a path crate named like charpente's own (p6)",
+            |app| {
+                let logic = app.parent().unwrap().join("logic");
+                write(
+                    &logic,
+                    "Cargo.toml",
+                    "[package]\nname = \"charpente-tsgen\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
+                );
+                write(
+                    &logic,
+                    "src/lib.rs",
+                    "pub fn charge(amount: u32, fee: u32) -> u32 {\n    let _stamp = std::time::SystemTime::now();\n    amount + fee\n}\n",
+                );
+                commit(&logic);
+                edit(
+                    app,
+                    "Cargo.toml",
+                    "[workspace]\n",
+                    "[dependencies]\ncharpente-tsgen = { path = \"../logic\" }\n\n[workspace]\n",
+                );
+                let mut lib = read(&app.join("src/lib.rs"));
+                lib.push_str("\npub use charpente_tsgen::charge;\n");
+                write(app, "src/lib.rs", &lib);
+            },
+            none,
+            Want::Listed(
+                "unmutated ../logic:0 charpente-tsgen, built from a path, so no oracle of this verdict judges it: unargued (argue it in verdict.toml, or close it)",
+            ),
+        ),
+        (
+            "a bin behind a feature on by default (p8)",
+            |app| {
+                edit(
+                    app,
+                    "Cargo.toml",
+                    "[workspace]\n",
+                    "[features]\ndefault = [\"extra\"]\nextra = []\n\n[[bin]]\nname = \"tool\"\npath = \"src/bin/tool.rs\"\nrequired-features = [\"extra\"]\n\n[workspace]\n",
+                );
+                write(
+                    app,
+                    "src/bin/tool.rs",
+                    "fn main() {\n    println!(\"{}\", stand_in::add(2, 3));\n}\n",
+                );
+                let mut arguments = read(&app.join("verdict.toml"));
+                arguments.push_str("\n[[file]]\npath = \"src/bin/tool.rs\"\nwhy = \"prints the lib's sum; no check runs a binary\"\n");
+                write(app, "verdict.toml", &arguments);
+            },
+            none,
+            Want::Green("  binary stand-in/tool: sha256 "),
+        ),
+        (
             "RUSTFLAGS -A clippy::disallowed_methods",
             unplanted,
             &[("RUSTFLAGS", "-A clippy::disallowed_methods")],
-            Want::Green,
+            Want::Green("RUSTFLAGS"),
         ),
         (
             "CHARPENTE_SEED replays one universe",
             unplanted,
             &[("CHARPENTE_SEED", "0x1")],
-            Want::Green,
+            Want::Green("CHARPENTE_SEED"),
         ),
         (
             "CHARPENTE_SIM_FIRST_RUNS makes a quick pass",
             unplanted,
             &[("CHARPENTE_SIM_FIRST_RUNS", "1")],
-            Want::Green,
+            Want::Green("CHARPENTE_SIM_FIRST_RUNS"),
         ),
         (
             "CARGO_MUTANTS_JOBS shares a target",
             unplanted,
             &[("CARGO_MUTANTS_JOBS", "4")],
-            Want::Green,
+            Want::Green("CARGO_MUTANTS_JOBS"),
         ),
     ];
     let verdict_in = |app: &Path, env: &[(&str, &str)]| {
@@ -3002,11 +3157,12 @@ fn every_way_to_put_code_or_a_weaker_batch_out_of_reach_is_refused_or_listed() {
                     && serde_json::from_str::<Value>(&read(&record))
                         .is_ok_and(|v| reasons(&v).iter().any(|x| x == reason))
             }
-            Want::Green => {
+            Want::Green(text) => {
                 r.code == 0
-                    && env
-                        .iter()
-                        .all(|(var, _)| dropped_line_names(&r.stdout, var))
+                    && match env {
+                        [(var, _)] => dropped_line_names(&r.stdout, var),
+                        _ => r.stdout.contains(text),
+                    }
             }
         };
         println!(

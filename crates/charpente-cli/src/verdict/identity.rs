@@ -5,7 +5,7 @@
 use super::app::{App, Package};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -69,9 +69,11 @@ fn run_in(dir: &Path, program: &str, args: &[&str]) -> Result<String, String> {
 /// Files `cargo package --list` prints that exist under the package, relative
 /// and sorted, minus the two files cargo generates. Refuses a package whose
 /// Cargo.toml git does not track: cargo then walks the directory (ignored files
-/// in, dotfiles out) instead of listing through git.
-pub fn package_files(pkg: &Package) -> Result<Vec<PathBuf>, String> {
-    Ok(listed_files(pkg)?
+/// in, dotfiles out) instead of listing through git. `platform` says the
+/// package is one of charpente's own crates from a path, whose refusal names
+/// that checkout rather than the app.
+pub fn package_files(pkg: &Package, platform: bool) -> Result<Vec<PathBuf>, String> {
+    Ok(listed_files(pkg, platform)?
         .into_iter()
         .filter(|f| pkg.dir.join(f).is_file())
         .collect())
@@ -79,7 +81,7 @@ pub fn package_files(pkg: &Package) -> Result<Vec<PathBuf>, String> {
 
 /// Whether git tracks the package's `Cargo.toml`, or the refusal: git missing,
 /// git refusing the checkout (another user owns it), or the manifest untracked.
-fn tracked(pkg: &Package) -> Result<(), String> {
+fn tracked(pkg: &Package, platform: bool) -> Result<(), String> {
     let dir = pkg.dir.display();
     let probe = super::spawn("git")
         .args(["ls-files", "--error-unmatch", "Cargo.toml"])
@@ -99,6 +101,14 @@ fn tracked(pkg: &Package) -> Result<(), String> {
             "charpente verdict: git refuses the repository holding {dir}, which another user owns: {stderr}\nFix: run the verdict as the user that owns the checkout, or mark the repository safe as git says (`git config --global --add safe.directory <repository>`)."
         ));
     }
+    if platform
+        && (stderr.contains("did not match any file") || stderr.contains("not a git repository"))
+    {
+        return Err(format!(
+            "charpente verdict: {dir}/Cargo.toml, charpente's own {}, which the app builds from that path (a [patch] or a path dependency), is not tracked by git, so cargo would list it by walking the directory and the identity's platform hash would not name what a re-checker checks out. Fix: point the path at a git checkout of charpente, or build against the published charpente (drop the [patch] or the path).",
+            pkg.name
+        ));
+    }
     if stderr.contains("did not match any file") || stderr.contains("not a git repository") {
         return Err(format!(
             "charpente verdict: {dir}/Cargo.toml is not tracked by git, so cargo would list this package by walking the directory (ignored files in, dotfiles out) and the source hash would not name what a re-checker checks out. Fix: commit the app (git init, git add -A, git commit) and rerun."
@@ -112,8 +122,8 @@ fn tracked(pkg: &Package) -> Result<(), String> {
 /// Every file `cargo package --list` names for the package, relative and
 /// sorted, minus the two files cargo generates, whether or not it is still on
 /// disk: cargo lists a tracked file deleted from the worktree too.
-fn listed_files(pkg: &Package) -> Result<Vec<PathBuf>, String> {
-    tracked(pkg)?;
+fn listed_files(pkg: &Package, platform: bool) -> Result<Vec<PathBuf>, String> {
+    tracked(pkg, platform)?;
     let listing = run_in(
         &pkg.dir,
         "cargo",
@@ -161,8 +171,9 @@ fn labelled(
     pkg: &Package,
     exclude: &Path,
     only_tests: bool,
+    platform: bool,
 ) -> Result<Vec<(String, PathBuf)>, String> {
-    Ok(package_files(pkg)?
+    Ok(package_files(pkg, platform)?
         .into_iter()
         .filter(|f| !only_tests || f.starts_with("tests"))
         .map(|f| (format!("{}/{}", pkg.name, f.display()), pkg.dir.join(f)))
@@ -301,19 +312,48 @@ fn commit_of(
         let (added, deleted, path) = (parts.next()?, parts.next()?, parts.next()?);
         Some((added != b"0" || deleted != b"0", path_of(path)))
     });
-    let in_head: BTreeSet<PathBuf> = records(&run(&[
+    // Each record is `<mode> blob <id>\t<path>`.
+    let in_head: BTreeMap<PathBuf, Vec<u8>> = records(&run(&[
         "--literal-pathspecs",
         "ls-tree",
         "-r",
-        "--name-only",
         "-z",
         "HEAD",
     ])?)
-    .map(path_of)
+    .filter_map(|r| {
+        let (meta, path) = r.split_at(r.iter().position(|b| *b == b'\t')?);
+        Some((
+            path_of(&path[1..]),
+            meta.rsplit(|b| *b == b' ').next()?.to_vec(),
+        ))
+    })
     .collect();
-    let mut dirty = covered.iter().any(|p| !in_head.contains(p));
+    let mut dirty = covered.iter().any(|p| !in_head.contains_key(p));
     for (lines, path) in changed {
         dirty |= top.join(&path).symlink_metadata().is_err() || (lines && covered.contains(&path));
+    }
+    // R69: git's diff trusts the index for a file flagged assume-unchanged (a
+    // lower-case tag) or skip-worktree (`S`), so such a covered file is hashed
+    // as git would store it and compared with HEAD's blob.
+    let flagged: Vec<PathBuf> = records(&run(&["--literal-pathspecs", "ls-files", "-v", "-z"])?)
+        .filter(|r| {
+            r.first()
+                .is_some_and(|t| t.is_ascii_lowercase() || *t == b'S')
+        })
+        .filter_map(|r| r.get(2..).map(path_of))
+        .filter(|p| covered.contains(p))
+        .collect();
+    for path in &flagged {
+        dirty |= match top.join(path).symlink_metadata() {
+            Err(_) => true,
+            Ok(_) => {
+                let id = git(
+                    top,
+                    &["hash-object".as_ref(), "--".as_ref(), path.as_os_str()],
+                )?;
+                in_head.get(path).map(Vec::as_slice) != Some(id.trim_ascii_end())
+            }
+        };
     }
     Ok(if dirty { format!("{head}+dirty") } else { head })
 }
@@ -381,14 +421,14 @@ pub fn identify(app: &App, out: &Path, master_seed: u64) -> Result<Identity, Str
     let mut checks = Vec::new();
     let mut platform = Vec::new();
     for p in &app.packages {
-        source.extend(labelled(p, &out, false)?);
-        checks.extend(labelled(p, &out, true)?);
+        source.extend(labelled(p, &out, false, false)?);
+        checks.extend(labelled(p, &out, true, false)?);
     }
     for p in &app.check_packages {
-        checks.extend(labelled(p, &out, false)?);
+        checks.extend(labelled(p, &out, false, false)?);
     }
     for p in &app.platform {
-        platform.extend(labelled(p, &out, false)?);
+        platform.extend(labelled(p, &out, false, true)?);
     }
     let top = work_tree(&app.dir)?;
     // The app's own cargo configs, included files too, and the root manifest.
@@ -701,7 +741,7 @@ pub(crate) mod tests {
         std::fs::write(dir.join("src/gone.rs"), "pub fn g() {}\n").unwrap();
         std::fs::write(dir.join("verdict.toml"), "").unwrap();
         let head = commit_all(&dir, "links, crlf");
-        let listed = package_files(&resolve(&dir).unwrap().packages[0]).unwrap();
+        let listed = package_files(&resolve(&dir).unwrap().packages[0], false).unwrap();
         for f in ["src/link.rs", "notes.txt"] {
             assert!(
                 listed.contains(&PathBuf::from(f)),
@@ -738,6 +778,32 @@ pub(crate) mod tests {
             format!("{head}+dirty"),
             "a retargeted link"
         );
+    }
+
+    /// R69 (a): git's diff trusts the index for a file flagged assume-unchanged
+    /// or skip-worktree, so a covered file under either flag is compared with
+    /// HEAD's blob: edited, it reads `+dirty`, and unedited, clean.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // test scaffolding edits a scratch repo
+    fn an_edited_file_git_is_told_to_ignore_still_reads_dirty() {
+        let dir = scratch_package("dirty-flags");
+        let out = dir.join("verdict.json");
+        let head = git_in(&dir, &["rev-parse", "HEAD"]);
+        for (flag, unflag) in [
+            ("--assume-unchanged", "--no-assume-unchanged"),
+            ("--skip-worktree", "--no-skip-worktree"),
+        ] {
+            git_in(&dir, &["update-index", flag, "src/lib.rs"]);
+            assert_eq!(identity(&dir, &out).commit, head, "{flag}: unedited");
+            std::fs::write(dir.join("src/lib.rs"), "pub fn g() {}\n").unwrap();
+            assert_eq!(
+                identity(&dir, &out).commit,
+                format!("{head}+dirty"),
+                "{flag}: edited"
+            );
+            std::fs::write(dir.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+            git_in(&dir, &["update-index", unflag, "src/lib.rs"]);
+        }
     }
 
     /// R57: a member's build reads the workspace root's `Cargo.toml` and every

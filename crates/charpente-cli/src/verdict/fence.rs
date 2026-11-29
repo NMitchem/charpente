@@ -609,7 +609,7 @@ pub fn check(app: &App, scratch: &Path) -> Result<(Vec<Hole>, Clippy, Sources), 
     let mut holes = Vec::new();
     let mut packaged = BTreeSet::new();
     for pkg in &app.packages {
-        for f in package_files(pkg)? {
+        for f in package_files(pkg, false)? {
             packaged.insert(real(&pkg.dir.join(f)));
         }
         // A build script's `cargo::rustc-env=CLIPPY_CONF_DIR=…` reaches the
