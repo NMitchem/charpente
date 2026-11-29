@@ -1502,6 +1502,67 @@ fn cargo_mutants_own_files_are_judged_and_every_other_compiled_file_shows() {
     let _ = std::fs::remove_dir_all(app.parent().unwrap());
 }
 
+/// R43: a file the lib compiles that cargo-mutants never walks is a hole
+/// whatever its name: code `include!`d from `gen/table.in` (an untested `tax`)
+/// is red until argued, and so is a data file read by `include_str!`, which a
+/// `[[file]]` entry with a why argues.
+#[test]
+#[ignore = "runs cargo-mutants 27.1.0 over a stand-in twice: \
+            cargo test -p charpente-cli --test verdict -- --ignored an_included_file"]
+#[allow(clippy::disallowed_methods)] // removes its scratch app
+fn an_included_file_of_any_name_is_a_hole_until_argued() {
+    let app = stand_in("included", Some(GREEN_REPORT), 0);
+    write(
+        &app,
+        "src/lib.rs",
+        "include!(\"../gen/table.in\");\n\npub const SCHEMA: &str = include_str!(\"schema.sql\");\n\npub fn one() -> u32 {\n    1\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn one_is_one() {\n        assert_eq!(super::one(), 1);\n    }\n}\n",
+    );
+    write(
+        &app,
+        "gen/table.in",
+        "pub fn tax(x: u32) -> u32 {\n    x * 3\n}\n",
+    );
+    write(&app, "src/schema.sql", "create table notes (body text);\n");
+    let mut arguments = read(&app.join("verdict.toml"));
+    arguments.push_str("\n[[file]]\npath = \"src/main.rs\"\nwhy = \"prints the lib's value\"\n");
+    write(&app, "verdict.toml", &arguments);
+    commit(&app);
+    let unwalked = |file: &str| {
+        format!(
+            "unmutated {file}:0 compiled but cargo-mutants does not mutate it: unargued (argue it in verdict.toml, or close it)"
+        )
+    };
+    let (code, record, stdout) = verdict_of(&app);
+    assert_eq!(
+        (code, reasons(&record)),
+        (
+            1,
+            vec![unwalked("gen/table.in"), unwalked("src/schema.sql")]
+        ),
+        "{stdout}"
+    );
+
+    let why = "the schema the store is created with; the sim reads every row it defines";
+    arguments.push_str(&format!(
+        "\n[[file]]\npath = \"src/schema.sql\"\nwhy = {why:?}\n"
+    ));
+    write(&app, "verdict.toml", &arguments);
+    commit(&app);
+    let (code, record, stdout) = verdict_of(&app);
+    assert_eq!(
+        (code, reasons(&record)),
+        (1, vec![unwalked("gen/table.in")]),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "  unmutated src/schema.sql:0 compiled but cargo-mutants does not mutate it: argued: {why}\n"
+        )),
+        "{stdout}"
+    );
+    let _ = std::fs::remove_dir_all(app.parent().unwrap());
+}
+
 /// R42 (N1): `build.dep-info-basedir`, in a cargo config or inherited from
 /// the environment, rewrites cargo's own dep-info and nothing the verdict reads:
 /// the record's reasons, the lib's survivors among them, are the same.

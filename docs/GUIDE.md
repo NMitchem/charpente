@@ -6226,12 +6226,15 @@ judges it. The run, in order:
    `src/../gen/x.rs`), each `src/bin/*.rs`. A build script, the files it
    watches and a `#[cfg(test)] mod tests;` file are in no such walk. A walked
    file its package does not ship is left to the fence, and a package with no
-   walked file it ships is refused by name. Each `.rs` file the lib and bin
-   units compiled that the walk does not reach, an `include!`d one for one, is
-   an `unmutated` hole named `compiled but cargo-mutants does not mutate it`,
-   read from rustc's own dep-info for those units in step 2's clippy run (not
-   cargo's, which `build.dep-info-basedir` rewrites and which lists a build
-   script's files too). The mutants are judged by every test of the judged
+   walked file it ships is refused by name. Every file the lib and bin units
+   compiled that the walk does not reach is an `unmutated` hole named
+   `compiled but cargo-mutants does not mutate it`, whatever its name: code
+   `include!`d from `gen/table.in` as much as an `include!`d `.rs` file, and
+   data read by `include_str!` or `include_bytes!` too, since no reading of a
+   file can tell every `include!` of it. Argue a data file with a `[[file]]`
+   entry and its why. The files are read from rustc's own dep-info for those
+   units in step 2's clippy run (not cargo's, which `build.dep-info-basedir`
+   rewrites and which lists a build script's files too). The mutants are judged by every test of the judged
    packages, with `--no-config`, so an app's `.cargo/mutants.toml` hides
    nothing. The two passes, the derived timeout and the refusals are the ones
    above; `--jobs N` and `--timeout SECS` are passed on. Its run directory,
@@ -6292,7 +6295,9 @@ workspace-root-relative, as cargo-mutants spells files. There are five kinds:
 - `unmutated`: a function cargo-mutants made no mutant of at all, such as a
   method named `new` that returns `Self`, whose validation it never sees, or
   a whole file the lib and bin targets compile that cargo-mutants never walks
-  (line 0, `compiled but cargo-mutants does not mutate it`).
+  (line 0, `compiled but cargo-mutants does not mutate it`): `include!`d code
+  under any name, or a data file an `include_str!` or `include_bytes!` reads,
+  which `[[file]]` argues.
 - `fence`: one of step 2's findings: a deny-listed call, named by the path
   clippy reports, a `cfg(clippy)` predicate, a manifest `check-cfg` list that
   names `clippy`, a cargo config setting or a build script. A file rustc compiled that `cargo package` does not ship is one too,
@@ -6323,7 +6328,8 @@ why = "starts the server from the environment; no sim check runs a binary"
 `"<file>: <function>"`. `[[survivor]]` argues a `survivor` or `timedout` one by
 the mutant's whole name, as the report prints it. `[[fence]]` argues every
 fence hole in one file, and `[[file]]` every hole of any kind in one file, for a
-binary that only starts the server or a test double. The file is hashed into the
+binary that only starts the server, a test double, or a data file the lib reads
+with `include_str!`. The file is hashed into the
 identity and every entry is copied into the record, so an argued hole always
 shows. An entry that matches no hole the run found is a red reason by name, so
 an argument cannot outlive its hole, and so is an entry whose `why` is blank.

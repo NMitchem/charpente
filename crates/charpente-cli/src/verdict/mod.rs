@@ -608,19 +608,21 @@ fn discovered(
 }
 
 /// The name of a hole for a file a lib or bin unit compiled that cargo-mutants
-/// never walks, so never mutates (an `include!`d one, for one).
+/// never walks, so never mutates: code `include!`d under any name, or data an
+/// `include_str!` or `include_bytes!` reads (argued with `[[file]]`).
 const NOT_WALKED: &str = "compiled but cargo-mutants does not mutate it";
 
-/// Each `.rs` file a judged package ships that its non-test lib and bin units
+/// Each file a judged package ships that its non-test lib and bin units
 /// compiled (rustc's per-unit dep-info, from the fence's clippy run) and that
 /// cargo-mutants' walk (`files`) does not reach, as a hole: it shows, rather
-/// than reading as judged.
+/// than reading as judged. Whatever its name, since `include!` takes code from
+/// any file and no reading of a file's text can tell every such use.
 fn not_mutated(app: &App, sources: &fence::Sources, files: &[String]) -> Vec<holes::Hole> {
     let walked: BTreeSet<PathBuf> = files.iter().map(|f| canonical(app.root.join(f))).collect();
     sources
         .units
         .intersection(&sources.packaged)
-        .filter(|f| f.extension().is_some_and(|e| e == "rs") && !walked.contains(*f))
+        .filter(|f| !walked.contains(*f))
         .map(|f| holes::Hole {
             kind: holes::HoleKind::Unmutated,
             file: f.strip_prefix(&app.root).unwrap_or(f).display().to_string(),
@@ -1116,10 +1118,12 @@ mod tests {
                 ),
                 (
                     "src/lib.rs",
-                    "#[path = \"../gen/extra.rs\"]\nmod extra;\ninclude!(\"inc.rs\");\n#[cfg(test)]\nmod tests;\n\npub fn double(x: u32) -> u32 {\n    extra::two() * x + inc()\n}\n",
+                    "#[path = \"../gen/extra.rs\"]\nmod extra;\ninclude!(\"inc.rs\");\ninclude!(\"../gen/table.in\");\n#[cfg(test)]\nmod tests;\n\npub const SCHEMA: &str = include_str!(\"schema.sql\");\n\npub fn double(x: u32) -> u32 {\n    extra::two() * x + inc() + tax(0)\n}\n",
                 ),
                 ("gen/extra.rs", "pub fn two() -> u32 {\n    2\n}\n"),
                 ("src/inc.rs", "fn inc() -> u32 {\n    0\n}\n"),
+                ("gen/table.in", "fn tax(x: u32) -> u32 {\n    x * 3\n}\n"),
+                ("src/schema.sql", "create table notes (body text);\n"),
                 (
                     "src/tests.rs",
                     "fn helper() -> u32 {\n    1\n}\n\n#[test]\nfn helps() {\n    assert_eq!(helper(), 1);\n}\n",
@@ -1135,10 +1139,12 @@ mod tests {
         let app = app::resolve(&dir).unwrap();
         let want = [
             "gen/extra.rs",
+            "gen/table.in",
             "src/bin/tool.rs",
             "src/inc.rs",
             "src/lib.rs",
             "src/main.rs",
+            "src/schema.sql",
         ];
         assert_eq!(unit_sources(&app), want, "plain");
         std::fs::create_dir_all(dir.join(".cargo")).unwrap();
@@ -1171,16 +1177,22 @@ mod tests {
             ],
             "cargo-mutants' own spelling, judged packages only"
         );
-        let holes = not_mutated(&app, &sources, &files);
+        // R43: whatever its name, a file the lib compiles and cargo-mutants never
+        // walks is a hole: code `include!`d from `table.in`, data read by
+        // `include_str!`.
+        let holes: Vec<(String, u32, String)> = not_mutated(&app, &sources, &files)
+            .into_iter()
+            .inspect(|h| assert_eq!((&h.kind, &h.argued), (&holes::HoleKind::Unmutated, &None)))
+            .map(|h| (h.file, h.line, h.name))
+            .collect();
+        let hole = |f: &str| (f.to_string(), 0, NOT_WALKED.to_string());
         assert_eq!(
             holes,
-            [holes::Hole {
-                kind: holes::HoleKind::Unmutated,
-                file: "src/inc.rs".into(),
-                line: 0,
-                name: NOT_WALKED.into(),
-                argued: None,
-            }]
+            [
+                hole("gen/table.in"),
+                hole("src/inc.rs"),
+                hole("src/schema.sql")
+            ]
         );
         // A walk that ships nothing is a refusal by name; a listing in another
         // shape is refused, never read as listing nothing.
