@@ -1,7 +1,7 @@
 //! The record a verdict writes: what it judged, how, every hole and whether
 //! it is argued, and the one decision that makes the whole green or red.
 
-use super::fence::Clippy;
+use super::fence::{Clippy, Machine};
 use super::holes::{Hole, HoleKind};
 use super::identity::Identity;
 use serde::{Deserialize, Serialize};
@@ -15,6 +15,10 @@ pub const FORMAT: u32 = 1;
 pub struct Record {
     pub format: u32,
     pub identity: Identity,
+    /// Each cargo config outside the app's git work tree that sets a key the
+    /// verdict does not allow, with those keys' names: machine state, recorded
+    /// and never judged, so `--check` skips it.
+    pub machine: Vec<Machine>,
     pub sim: Vec<SimSection>,
     pub clippy: Clippy,
     pub mutation: Mutation,
@@ -279,6 +283,7 @@ pub(crate) mod tests {
                     sha256: "b".repeat(64),
                 }],
             },
+            machine: Vec::new(),
             sim: vec![SimSection {
                 package: "app".into(),
                 report: json!({ "master_seed": "0x1", "checks": [check("c", "ok")], "result": "ok", "exit": 0 }),
@@ -485,6 +490,7 @@ pub(crate) mod tests {
         let order: Vec<usize> = [
             "format",
             "identity",
+            "machine",
             "sim",
             "clippy",
             "mutation",

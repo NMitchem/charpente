@@ -27,7 +27,8 @@ binaries. Writes one record (default: <cargo's target directory>/charpente/verdi
 0 green, 1 red, 2 when it could not run. The master seed is drawn fresh and recorded; only --check \
 replays a record's. --check re-runs the record on its seed and exits 0 when this checkout gives the \
 same record, 1 when it differs, 2 when it could not run or a mutant timed out here; it writes no record.
-       --jobs N        cargo-mutants' parallelism (each job builds in its own copy's target/)
+       --jobs N        cargo-mutants' parallelism (each job builds in its own copy's target/;
+                       refused above 1 when a cargo config sets build.target-dir)
        --timeout SECS  each mutant's test timeout (default: 5x the baseline's wall time)";
 
 const MASTER_SEED_REFUSAL: &str = "charpente verdict: --master-seed is refused: a fresh verdict draws its own seed and records it, so a check that fails a few runs in a batch cannot be made green by trying seeds, each try costing a whole verdict instead. Only `charpente verdict --check FILE` replays a seed, the one its record names. Fix: drop --master-seed.";
@@ -212,6 +213,21 @@ fn build_note() -> String {
         "\nThe verdict builds with a fixed environment (GUIDE §8), which dropped {}. Fix: if the build needs one of these, set it in the app's .cargo/config.toml [env], where the verdict lists it to argue.",
         names.join(", ")
     )
+}
+
+/// `path` relative to `root`, climbing with `..` when it lies outside, so a
+/// name holds in any checkout with the same layout.
+fn relative(root: &Path, path: &Path) -> String {
+    let common = root
+        .components()
+        .zip(path.components())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let up = root.components().count() - common;
+    let rel: PathBuf = std::iter::repeat_n(std::path::Component::ParentDir, up)
+        .chain(path.components().skip(common))
+        .collect();
+    rel.display().to_string()
 }
 
 /// `--check FILE`: read the record, refuse what cannot be re-run, run
@@ -442,6 +458,8 @@ pub fn judge(app: &App, master_seed: u64, opts: &RunOpts) -> Result<Record, i32>
     let mut identity = identity::identify(app, &opts.out, master_seed).map_err(fail)?;
     // Read now, so a verdict.toml that does not parse costs no run.
     let arguments = holes::read_arguments(&app.dir).map_err(fail)?;
+    let configs = fence::configs(app).map_err(fail)?;
+    shared_target(opts.jobs.as_deref(), &configs).map_err(fail)?;
     let scratch = scratch_dir(app);
     let build = fence::build_dir(app, &scratch);
     println!(
@@ -577,6 +595,7 @@ pub fn judge(app: &App, master_seed: u64, opts: &RunOpts) -> Result<Record, i32>
     let mut record = Record {
         format: record::FORMAT,
         identity,
+        machine: configs.machine,
         sim,
         clippy,
         mutation,
@@ -623,6 +642,33 @@ fn moved(first: &identity::Identity, last: &identity::Identity) -> Result<(), St
         Some((field, a, b)) => Err(format!(
             "charpente verdict: the app's {field} hash moved during the run, from {a} to {b}, so its stages judged different bytes and no record could say which. Fix: let nothing edit the app (its source, tests, Cargo.lock or verdict.toml) while a verdict runs, and rerun."
         )),
+    }
+}
+
+/// R68: `--jobs` above 1 when a cargo config sets `build.target-dir`, argued
+/// or not, is refused: every cargo-mutants job would build in that one
+/// directory.
+fn shared_target(jobs: Option<&str>, configs: &fence::Configs) -> Result<(), String> {
+    let n = jobs.and_then(|j| j.parse::<u64>().ok()).unwrap_or(1);
+    let key = "build.target-dir";
+    let file = configs
+        .holes
+        .iter()
+        .filter(|h| h.name == key)
+        .map(|h| h.file.as_str())
+        .chain(
+            configs
+                .machine
+                .iter()
+                .filter(|m| m.keys.iter().any(|k| k == key))
+                .map(|m| m.file.as_str()),
+        )
+        .next();
+    match file {
+        Some(file) if n > 1 => Err(format!(
+            "charpente verdict: --jobs {n} is refused, because {file} sets {key}: every cargo-mutants job would build in that one directory, where cargo names an artifact the same whichever mutant it was built from, so one mutant's tests could run against another's build and a missed mutant read as caught. Fix: run with --jobs 1 (the default), or remove {key} from {file}."
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -1006,10 +1052,10 @@ fn binaries(app: &App, build: &Path) -> Result<Vec<Binary>, String> {
     Ok(found)
 }
 
-/// The human report: what was judged, under what environment, each sim
-/// check, clippy, the mutation totals, every hole with its argument or
-/// UNARGUED, and the result with each reason; its last line re-checks the
-/// record.
+/// The human report: what was judged, under what environment and machine
+/// config, each sim check, clippy, the mutation totals, every hole with its
+/// argument or UNARGUED, and the result with each reason; its last line
+/// re-checks the record.
 fn human(r: &Record, out: &Path, dir: &Path, dropped: &[String]) -> String {
     let id = &r.identity;
     let dir_word = mutants::shell_word(&dir.to_string_lossy());
@@ -1041,6 +1087,13 @@ fn human(r: &Record, out: &Path, dir: &Path, dropped: &[String]) -> String {
         ));
     }
     lines.extend(dropped_line(dropped));
+    for m in &r.machine {
+        lines.push(format!(
+            "machine: {} sets {}, outside the app's repository: recorded, not judged (a re-check on a clean machine is what shows one that changes results)",
+            m.file,
+            m.keys.join(", ")
+        ));
+    }
     let text = |v: &serde_json::Value| match v {
         serde_json::Value::String(s) => s.clone(),
         other => other.to_string(),
@@ -1622,6 +1675,24 @@ mod tests {
             "environment: the verdict builds with a fixed environment (GUIDE §8), so these never reached it: CARGO_MUTANTS_JOBS, CHARPENTE_SEED, RUSTFLAGS"
         );
         assert_eq!(dropped_line(&["OPENSSL_DIR".into()]), None);
+    }
+
+    /// A config above the workspace root, or a crate outside it, is named
+    /// relative to the root, climbing with `..`.
+    #[test]
+    fn a_path_outside_the_root_is_named_climbing_from_it() {
+        assert_eq!(
+            relative(Path::new("/r/ws"), Path::new("/r/ws/crates/a")),
+            "crates/a"
+        );
+        assert_eq!(
+            relative(Path::new("/r/ws"), Path::new("/r/.cargo/config.toml")),
+            "../.cargo/config.toml"
+        );
+        assert_eq!(
+            relative(Path::new("/r/ws"), Path::new("/o/logic")),
+            "../../o/logic"
+        );
     }
 
     /// R53: the report names the platform's hash when charpente's crates came

@@ -346,7 +346,7 @@ fn weakenings() -> Vec<Weakening> {
                     ),
                 );
             },
-            holes: &[(".cargo/config.toml", 0, "[env] CLIPPY_CONF_DIR")],
+            holes: &[(".cargo/config.toml", 0, "env.CLIPPY_CONF_DIR.value")],
             beats_the_app_fence: false,
         },
         Weakening {
@@ -396,7 +396,7 @@ fn weakenings() -> Vec<Weakening> {
                 );
                 config(d, "[env]\nCLIPPY_ARGS = { value = \"\", force = true }\n");
             },
-            holes: &[(".cargo/config.toml", 0, "[env] CLIPPY_ARGS")],
+            holes: &[(".cargo/config.toml", 0, "env.CLIPPY_ARGS.value")],
             beats_the_app_fence: false,
         },
         Weakening {
@@ -409,7 +409,7 @@ fn weakenings() -> Vec<Weakening> {
             },
             holes: &[
                 ("src/lib.rs", 2, NOW),
-                (".cargo/config.toml", 0, "[env] RUSTC_BOOTSTRAP"),
+                (".cargo/config.toml", 0, "env.RUSTC_BOOTSTRAP"),
             ],
             beats_the_app_fence: false,
         },
@@ -817,6 +817,102 @@ fn dropped_line_names(text: &str, name: &str) -> bool {
         )
         .is_some_and(|names| names.split(", ").any(|n| n == name))
     })
+}
+
+/// B (R71, R72): every key a cargo config inside the app's git work tree
+/// sets outside `[net]`, `[http]`, `[registries]`, `[registry]`, `[term]` and
+/// `[cargo-new]` is a fence hole at that file, by its dotted path, also when
+/// the file sits above the workspace root; an allowed key is none.
+#[test]
+fn every_key_an_apps_cargo_config_sets_outside_the_allowed_tables_is_a_hole() {
+    let scratch = scratch("config-keys");
+    write(
+        &scratch,
+        "itoa/Cargo.toml",
+        "[package]\nname = \"itoa\"\nversion = \"1.0.99\"\nedition = \"2024\"\n",
+    );
+    write(&scratch, "itoa/src/lib.rs", "");
+    write(&scratch, "vendor/.keep", "");
+    let clean = |dir: &Path| {
+        base(dir);
+        write(dir, "src/lib.rs", "pub fn now() -> u64 {\n    0\n}\n");
+    };
+    let dir = scratch.join("inside");
+    clean(&dir);
+    config(
+        &dir,
+        &format!(
+            "[build]\ntarget-dir = \"{}\"\n\n[source.crates-io]\nreplace-with = \"vendored\"\n\n[source.vendored]\ndirectory = \"{}\"\n\n[patch.crates-io]\nitoa = {{ path = \"{}\" }}\n\n[target.x86_64-unknown-linux-gnu]\nlinker = \"clang\"\n\n[alias]\nxtask = \"run --package xtask --\"\n\n[env]\nFOO = \"bar\"\n\n[net]\ngit-fetch-with-cli = true\n",
+            scratch.join("shared-target").display(),
+            scratch.join("vendor").display(),
+            scratch.join("itoa").display()
+        ),
+    );
+    commit(&dir);
+    let fence = fence_only(&dir);
+    let at = |name: &str| (".cargo/config.toml".to_string(), 0, name.to_string());
+    assert_eq!(
+        fence.holes,
+        [
+            at("alias.xtask"),
+            at("build.target-dir"),
+            at("env.FOO"),
+            at("patch.crates-io.itoa.path"),
+            at("source.crates-io.replace-with"),
+            at("source.vendored.directory"),
+            at("target.x86_64-unknown-linux-gnu.linker"),
+        ],
+        "{}",
+        fence.stderr
+    );
+    assert_eq!(fence.exit, 1);
+
+    // An allowed key passes silently.
+    let dir = scratch.join("net");
+    clean(&dir);
+    config(&dir, "[net]\ngit-fetch-with-cli = true\n");
+    commit(&dir);
+    let fence = fence_only(&dir);
+    assert_eq!((fence.exit, fence.holes.len()), (0, 0), "{:?}", fence.holes);
+
+    // R72: the boundary is the git work tree, not the workspace root.
+    let top = scratch.join("repo");
+    let dir = top.join("ws");
+    clean(&dir);
+    write(&top, ".cargo/config.toml", "[alias]\nxtask = \"run\"\n");
+    write(&top, ".gitignore", "target/\n");
+    sh(&dir, "cargo", &["generate-lockfile"]);
+    commit_tree(&top);
+    let fence = fence_only(&dir);
+    assert_eq!(
+        fence.holes,
+        [(
+            "../.cargo/config.toml".to_string(),
+            0,
+            "alias.xtask".to_string()
+        )]
+    );
+}
+
+/// `git init` and one commit of everything under `dir`.
+fn commit_tree(dir: &Path) {
+    sh(dir, "git", &["init", "-q"]);
+    sh(dir, "git", &["add", "-A"]);
+    sh(
+        dir,
+        "git",
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "tree",
+        ],
+    );
 }
 
 /// `charpente verdict` as a user runs it.
@@ -1257,8 +1353,8 @@ const ONE_IS_ONE: &str = r#"fn main() {
 /// verdict's baseline must judge the bytes on disk, never such a build: R56
 /// builds in a directory keyed by the workspace root's path, which nothing
 /// but a verdict of that checkout writes. The copy here passes where the real
-/// source fails. Both trees share the target through `build.target-dir`, the
-/// one way left to share one (A).
+/// source fails. Both trees share the target through an argued
+/// `build.target-dir`, the one way left to share one (A).
 #[test]
 #[allow(clippy::disallowed_methods)] // test scaffolding builds a second tree
 fn a_build_another_tree_left_in_a_shared_target_is_never_what_the_baseline_runs() {
@@ -1659,6 +1755,13 @@ fn dep_info_basedir_changes_nothing_the_verdict_judges() {
         ".cargo/config.toml",
         "[build]\ndep-info-basedir = \"src\"\n",
     );
+    write(
+        &app,
+        "verdict.toml",
+        &format!(
+            "{arguments}\n[[fence]]\nat = \".cargo/config.toml\"\nwhy = \"dep-info-basedir rewrites cargo's dep-info alone\"\n"
+        ),
+    );
     commit(&app);
     let (code, record, stdout) = verdict_of(&app);
     assert_eq!(
@@ -1667,6 +1770,7 @@ fn dep_info_basedir_changes_nothing_the_verdict_judges() {
         "config: {stdout}"
     );
     std::fs::remove_dir_all(app.join(".cargo")).unwrap();
+    write(&app, "verdict.toml", &arguments);
     commit(&app);
     let base = app.join("src");
     let (code, record, stdout) = verdict_with(
@@ -1713,13 +1817,18 @@ fn patched_scaffold(name: &str) -> PathBuf {
     app
 }
 
-/// An app's own `.cargo/config.toml` pointing its builds at `target`.
+/// An app's own `.cargo/config.toml` pointing its builds at `target`, argued.
 fn share_target(app: &Path, target: &Path) {
     write(
         app,
         ".cargo/config.toml",
         &format!("[build]\ntarget-dir = {:?}\n", target.display().to_string()),
     );
+    let mut arguments = read(&app.join("verdict.toml"));
+    arguments.push_str(
+        "\n[[fence]]\nat = \".cargo/config.toml\"\nwhy = \"a target directory shared with another tree\"\n",
+    );
+    write(app, "verdict.toml", &arguments);
 }
 
 /// A verdict over `app` into `<app>/../verdict.json`: its exit, its record and
@@ -2297,6 +2406,111 @@ fn a_verdict_deletes_nothing_another_package_built_in_a_shared_target() {
     assert!(
         own_build(&target, &app).join("release/stand-in").is_file(),
         "it built in its own directory"
+    );
+}
+
+/// R72 (B): a cargo config outside the app's git work tree, `$CARGO_HOME`'s
+/// here, is machine state: its keys are in the record's `machine` section by
+/// name, never a value, the result is the one an empty `$CARGO_HOME` gives,
+/// and `--check` without that config gives the same record.
+#[test]
+#[allow(clippy::disallowed_methods)] // test scaffolding writes a scratch CARGO_HOME
+fn a_machine_config_is_recorded_by_key_and_changes_nothing_judged() {
+    let app = stand_in("machine", Some(RED_REPORT), 1);
+    let root = app.parent().unwrap();
+    let (bare, home) = (root.join("bare-home"), root.join("home"));
+    std::fs::create_dir_all(&bare).unwrap();
+    std::fs::create_dir_all(root.join("vendor")).unwrap();
+    write(
+        &home,
+        "config.toml",
+        &format!(
+            "[build]\ntarget-dir = {:?}\n\n[source.crates-io]\nreplace-with = \"vendored\"\n\n[source.vendored]\ndirectory = {:?}\n\n[target.x86_64-unknown-linux-gnu]\nlinker = \"clang\"\n\n[alias]\nxtask = \"run\"\n\n[env]\nMACHINE_SECRET = \"hunter2-value\"\n\n[net]\ngit-fetch-with-cli = true\n",
+            root.join("machine-target").display().to_string(),
+            root.join("vendor").display().to_string()
+        ),
+    );
+    let at = |name: &str| root.join(name);
+    let judged = |r: &Value| (r["result"].clone(), r["holes"].clone());
+    let r = shimmed_with(&app, &[("CARGO_HOME", bare.to_str().unwrap())]);
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    let plain: Value = serde_json::from_str(&read(&at("verdict.json"))).unwrap();
+    assert_eq!(plain["machine"], serde_json::json!([]));
+    std::fs::rename(at("verdict.json"), at("plain.json")).unwrap();
+    let r = shimmed_with(&app, &[("CARGO_HOME", home.to_str().unwrap())]);
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    let text = read(&at("verdict.json"));
+    let record: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        record["machine"],
+        serde_json::json!([{
+            "file": std::fs::canonicalize(home.join("config.toml")).unwrap(),
+            "keys": [
+                "alias.xtask",
+                "build.target-dir",
+                "env.MACHINE_SECRET",
+                "source.crates-io.replace-with",
+                "source.vendored.directory",
+                "target.x86_64-unknown-linux-gnu.linker"
+            ]
+        }])
+    );
+    assert!(
+        !text.contains("hunter2-value"),
+        "no value of a machine [env]"
+    );
+    assert_eq!(judged(&record), judged(&plain), "nothing judged moved");
+    assert!(
+        r.stdout.contains("machine: ") && r.stdout.contains("sets alias.xtask, build.target-dir"),
+        "{}",
+        r.stdout
+    );
+    let r = run(verdict()
+        .arg("--check")
+        .arg(at("verdict.json"))
+        .arg("--dir")
+        .arg(&app)
+        .env("PATH", mutants_shim(root, 0))
+        .env("CARGO_HOME", &bare));
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(
+        r.stdout.contains("verdict --check: the same"),
+        "{}",
+        r.stdout
+    );
+}
+
+/// R68: `--jobs` above 1 when a cargo config sets `build.target-dir`, argued
+/// or not, is refused before anything is built: cargo-mutants' jobs would
+/// share that one directory and could read a missed mutant as caught.
+#[test]
+fn jobs_above_one_with_a_configured_target_dir_is_refused_even_argued() {
+    let app = stand_in("shared-jobs", Some(RED_REPORT), 1);
+    let target = app.parent().unwrap().join("configured");
+    share_target(&app, &target);
+    commit(&app);
+    let r = run(verdict()
+        .arg("--dir")
+        .arg(&app)
+        .arg("--out")
+        .arg(app.parent().unwrap().join("verdict.json"))
+        .args(["--jobs", "2"])
+        .env("PATH", mutants_shim(app.parent().unwrap(), 0)));
+    assert_eq!(r.code, 2, "{}", r.stderr);
+    for want in [
+        "charpente verdict: --jobs 2 is refused, because .cargo/config.toml sets build.target-dir: every cargo-mutants job would build in that one directory",
+        "a missed mutant read as caught",
+        "Fix: run with --jobs 1 (the default), or remove build.target-dir from .cargo/config.toml.",
+    ] {
+        assert!(r.stderr.contains(want), "{want}\n{}", r.stderr);
+    }
+    assert!(
+        !target
+            .join("charpente")
+            .join("stand-in")
+            .join("build")
+            .exists(),
+        "nothing was built"
     );
 }
 

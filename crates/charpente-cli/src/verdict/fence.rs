@@ -1,8 +1,8 @@
 //! The fence: clippy run with charpente's deny-list and lint levels forced
 //! from outside the app, in both profiles the verdict builds, listing every
 //! disallowed use it sees at the line that makes it, every compiled file the
-//! package does not ship, and every cargo setting or build script that could
-//! keep that run from seeing a use at all.
+//! package does not ship, every build script, and every cargo config key the
+//! verdict does not allow.
 
 use super::app::App;
 use super::holes::{Hole, HoleKind};
@@ -50,12 +50,30 @@ const FORCED: &[&str] = &[
     "cfg(clippy,values(\"charpente-verdict\"))",
 ];
 
-/// rustflags that keep clippy from linting at all (`--cap-lints allow`), reach
-/// an unstable option rustc would otherwise refuse, or declare cfgs: a
-/// `--check-cfg` naming clippy makes `cfg(clippy)` expected, which silences the
-/// forced run's report of code only a build without clippy compiles. A level
-/// flag (`-A`, `-W`) is none of these: `--force-warn` outranks it.
-const FENCE_FLAGS: &[&str] = &["--cap-lints", "-Z", "--check-cfg"];
+/// The top-level tables of a cargo config a verdict accepts unlisted: how
+/// cargo reaches the network and registries, prints, and scaffolds, none of
+/// which changes what is built or run.
+const ALLOWED_CONFIG: &[&str] = &["net", "http", "registries", "registry", "term", "cargo-new"];
+
+/// A cargo config outside the app's git work tree that sets a key the verdict
+/// does not allow: its path and those keys' names, never their values, which a
+/// machine's `[env]` can hold secrets in.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Machine {
+    pub file: String,
+    pub keys: Vec<String>,
+}
+
+/// Every cargo config the build reads, judged by `ALLOWED_CONFIG`.
+#[derive(Debug, Default)]
+pub struct Configs {
+    /// Each key outside it in a file inside the app's git work tree.
+    pub holes: Vec<Hole>,
+    /// Each file outside the work tree that sets such a key, sorted.
+    pub machine: Vec<Machine>,
+    /// Every config file inside the work tree, canonical, for the identity.
+    pub files: Vec<PathBuf>,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Clippy {
@@ -464,32 +482,6 @@ fn check_cfg_holes(app: &App, manifest: &Path, table: &str) -> Result<Vec<Hole>,
     })
 }
 
-/// The path a hole names for a config file: workspace-root-relative when it
-/// lies under the root, so a re-checker in another checkout names it the same.
-fn config_name(app: &App, path: &Path) -> String {
-    path.strip_prefix(&app.root)
-        .unwrap_or(path)
-        .display()
-        .to_string()
-}
-
-/// rustflags as cargo reads them: an array of flags, or one string it splits
-/// at whitespace.
-fn hides_from_clippy(flags: &toml::Value) -> bool {
-    let flags: Vec<&str> = match flags {
-        toml::Value::String(s) => s.split_whitespace().collect(),
-        v => v
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(toml::Value::as_str)
-            .collect(),
-    };
-    flags
-        .iter()
-        .any(|f| FENCE_FLAGS.iter().any(|l| f.starts_with(l)))
-}
-
 /// A TOML key as a config file would spell it, quoted when it is not bare.
 fn key(k: &str) -> String {
     if k.chars()
@@ -501,75 +493,63 @@ fn key(k: &str) -> String {
     }
 }
 
-fn config_holes(
+/// Each dotted path from `prefix` to a value that is not a table.
+fn leaves(prefix: String, value: &toml::Value, out: &mut Vec<String>) {
+    match value.as_table() {
+        Some(t) => {
+            for (k, v) in t {
+                leaves(format!("{prefix}.{}", key(k)), v, out);
+            }
+        }
+        None => out.push(prefix),
+    }
+}
+
+/// One config file and every file it includes: a key outside `ALLOWED_CONFIG`
+/// is a fence hole when the file lies in `top`, the app's git work tree, and
+/// is recorded as `machine` state when it does not.
+fn read_config(
     app: &App,
+    top: &Path,
     path: &Path,
     seen: &mut BTreeSet<PathBuf>,
-    holes: &mut Vec<Hole>,
+    out: &mut Configs,
 ) -> Result<(), String> {
-    #[allow(clippy::disallowed_methods)] // edge tooling: which config files cargo would read
-    let Ok(real) = std::fs::canonicalize(path) else {
-        return Ok(());
-    };
-    if !real.is_file() || !seen.insert(real) {
+    let real = real(path);
+    if !real.is_file() || !seen.insert(real.clone()) {
         return Ok(());
     }
-    let file = config_name(app, path);
     #[allow(clippy::disallowed_methods)] // edge tooling reads the config cargo reads
-    let text = std::fs::read_to_string(path).map_err(|e| {
+    let text = std::fs::read_to_string(&real).map_err(|e| {
         format!(
-            "charpente verdict: cannot read the cargo config {file}: {e}. Fix: make it readable, or remove it."
+            "charpente verdict: cannot read the cargo config {}: {e}. Fix: make it readable, or remove it.",
+            real.display()
         )
     })?;
     let doc: toml::Table = text.parse().map_err(|e| {
         format!(
-            "charpente verdict: the cargo config {file} is not valid TOML: {e}. Fix: repair it (cargo would refuse it too)."
+            "charpente verdict: the cargo config {} is not valid TOML: {e}. Fix: repair it (cargo would refuse it too).",
+            real.display()
         )
     })?;
-    let table = |name: &str| doc.get(name).and_then(toml::Value::as_table);
-    let mut names = Vec::new();
-    // `[env]` reaches clippy-driver itself: CLIPPY_CONF_DIR swaps the deny-list,
-    // CLIPPY_ARGS drops the forced levels, RUSTC_BOOTSTRAP unlocks `-Z` on stable.
-    // It reaches every test binary too, and `force = true` beats the variable
-    // the verdict sets: a CHARPENTE_ entry can pick the batch's seed, shrink it
-    // to a quick pass, or collapse a `run_universes!` suite to one universe.
-    if let Some(env) = table("env") {
-        names.extend(
-            env.keys()
-                .filter(|k| {
-                    k.starts_with("CLIPPY_")
-                        || k.starts_with("CHARPENTE_")
-                        || *k == "RUSTC_BOOTSTRAP"
-                })
-                .map(|k| format!("[env] {k}")),
-        );
+    let mut keys = Vec::new();
+    for (k, v) in doc
+        .iter()
+        .filter(|(k, _)| !ALLOWED_CONFIG.contains(&k.as_str()))
+    {
+        leaves(key(k), v, &mut keys);
     }
-    if let Some(build) = table("build") {
-        for k in ["rustc", "rustc-wrapper", "rustc-workspace-wrapper"] {
-            if build.contains_key(k) {
-                names.push(format!("build.{k}"));
-            }
-        }
-        if build.get("rustflags").is_some_and(hides_from_clippy) {
-            names.push("build.rustflags".into());
-        }
+    if real.starts_with(top) {
+        let file = super::relative(&app.root, &real);
+        out.holes
+            .extend(keys.into_iter().map(|k| fence_hole(&file, 0, k)));
+        out.files.push(real.clone());
+    } else if !keys.is_empty() {
+        out.machine.push(Machine {
+            file: real.display().to_string(),
+            keys,
+        });
     }
-    if let Some(targets) = table("target") {
-        for (t, body) in targets {
-            if body.get("rustflags").is_some_and(hides_from_clippy) {
-                names.push(format!("target.{}.rustflags", key(t)));
-            }
-            // A runner wraps the test binaries, so it could fake a sim pass.
-            if body.get("runner").is_some() {
-                names.push(format!("target.{}.runner", key(t)));
-            }
-        }
-    }
-    // An alias named clippy shadows cargo-clippy, so `cargo clippy` runs whatever it says.
-    if table("alias").is_some_and(|a| a.contains_key("clippy")) {
-        names.push("alias.clippy".into());
-    }
-    holes.extend(names.into_iter().map(|n| fence_hole(&file, 0, n)));
     // cargo reads an included file as if it were written here, relative to this file.
     let includes = match doc.get("include") {
         Some(toml::Value::String(s)) => vec![s.as_str()],
@@ -579,42 +559,51 @@ fn config_holes(
             .collect(),
         _ => Vec::new(),
     };
-    let here = path.parent().expect("a config file sits in a directory");
+    let here = real.parent().expect("a config file sits in a directory");
     for i in includes {
-        config_holes(app, &here.join(i), seen, holes)?;
+        read_config(app, top, &here.join(i), seen, out)?;
     }
     Ok(())
 }
 
-/// Every setting in a cargo config the forced run would read that could switch
-/// the fence off: each `.cargo/config.toml` and `.cargo/config` from `app.dir`
-/// up to the filesystem root, then `$CARGO_HOME`'s (default `~/.cargo`), and
-/// every file those include.
-pub fn cargo_config_holes(app: &App) -> Result<Vec<Hole>, String> {
+/// Every cargo config the build reads, judged by allowlist: each
+/// `.cargo/config.toml` and `.cargo/config` from `app.dir` up to the
+/// filesystem root, then `home`'s (`$CARGO_HOME`), and every file those
+/// include. `top` is the app's git work tree, the boundary between the app's
+/// configs and the machine's.
+pub fn read_configs(app: &App, top: &Path, home: Option<PathBuf>) -> Result<Configs, String> {
     let mut files: Vec<PathBuf> = app
         .dir
         .ancestors()
         .flat_map(|d| [d.join(".cargo/config.toml"), d.join(".cargo/config")])
         .collect();
-    let home = std::env::var_os("CARGO_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")));
     if let Some(home) = home {
         files.extend([home.join("config.toml"), home.join("config")]);
     }
     let mut seen = BTreeSet::new();
-    let mut holes = Vec::new();
+    let mut out = Configs::default();
     for f in files {
-        config_holes(app, &f, &mut seen, &mut holes)?;
+        read_config(app, top, &f, &mut seen, &mut out)?;
     }
-    Ok(holes)
+    out.machine.sort_by(|a, b| a.file.cmp(&b.file));
+    Ok(out)
+}
+
+/// `read_configs` for this machine: the work tree git names for `app.dir`,
+/// and `$CARGO_HOME` (default `~/.cargo`).
+pub fn configs(app: &App) -> Result<Configs, String> {
+    let top = super::identity::work_tree(&app.dir)?;
+    let home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")));
+    read_configs(app, &top, home)
 }
 
 /// The fence stage: the forced clippy runs' uses and `cfg(clippy)` predicates,
 /// every file they compiled that no judged package ships (a build script's
 /// output named under `$OUT_DIR`, once for both profiles), each build script,
-/// each manifest check-cfg naming clippy, and the cargo configs the run reads;
-/// sorted by file, line and name. The forced deny-list lands in
+/// each manifest check-cfg naming clippy, and each key the app's own cargo
+/// configs set that the verdict does not allow; sorted by file, line and name. The forced deny-list lands in
 /// `<scratch>/clippy`, and the builds in `build_dir`.
 pub fn check(app: &App, scratch: &Path) -> Result<(Vec<Hole>, Clippy, Sources), String> {
     let mut holes = Vec::new();
@@ -635,7 +624,7 @@ pub fn check(app: &App, scratch: &Path) -> Result<(Vec<Hole>, Clippy, Sources), 
         &app.root.join("Cargo.toml"),
         "workspace.lints",
     )?);
-    holes.extend(cargo_config_holes(app)?);
+    holes.extend(configs(app)?.holes);
     let forced = forced_clippy(app, scratch)?;
     holes.extend(forced.uses);
     for f in forced.compiled.difference(&packaged) {
@@ -662,8 +651,6 @@ mod tests {
     use super::*;
     use crate::verdict::app::{App, Package, resolve};
     use crate::verdict::identity::tests::scratch_package;
-
-    const CONFIG: &str = ".cargo/config.toml";
 
     fn app_at(root: &str) -> App {
         App {
@@ -805,146 +792,162 @@ Cargo.toml:
         );
     }
 
-    // Test scaffolding writes a scratch cargo config (DESIGN.md §1 edge tooling).
+    // Test scaffolding writes a scratch tree of cargo configs (DESIGN.md §1 edge tooling).
     #[allow(clippy::disallowed_methods)]
-    fn scratch_config(test: &str, config: &str) -> App {
+    fn scratch_configs(test: &str, files: &[(&str, &str)]) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "charpente-verdict-config-{test}-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join(".cargo")).unwrap();
-        std::fs::write(dir.join(".cargo/config.toml"), config).unwrap();
-        let dir = std::fs::canonicalize(&dir).unwrap();
-        App {
-            root: dir.clone(),
-            target_dir: dir.join("target"),
-            dir,
-            packages: Vec::new(),
-            check_packages: Vec::new(),
-            platform: Vec::new(),
+        for (file, text) in files {
+            let path = dir.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
         }
+        std::fs::create_dir_all(dir.join("repo/ws/app")).unwrap();
+        std::fs::canonicalize(&dir).unwrap()
     }
 
-    /// The names of the holes in one of the scratch app's own config files,
-    /// sorted: configs above it on this machine are none of this test's business.
-    fn own_holes(app: &App, file: &str) -> Vec<String> {
-        let mut names: Vec<String> = cargo_config_holes(app)
-            .unwrap()
-            .into_iter()
+    /// The app at `<dir>/repo/ws/app` in the workspace `<dir>/repo/ws`, whose
+    /// git work tree is `<dir>/repo` and whose `$CARGO_HOME` is `<dir>/home`.
+    fn configs_of(dir: &Path) -> Configs {
+        let mut app = app_at(dir.join("repo/ws").to_str().unwrap());
+        app.dir = dir.join("repo/ws/app");
+        read_configs(&app, &dir.join("repo"), Some(dir.join("home"))).unwrap()
+    }
+
+    fn names(c: &Configs, file: &str) -> Vec<String> {
+        c.holes
+            .iter()
             .filter(|h| h.file == file)
-            .inspect(|h| {
-                assert_eq!(h.kind, HoleKind::Fence);
-                assert_eq!(h.line, 0);
-            })
-            .map(|h| h.name)
-            .collect();
-        names.sort();
-        names
+            .inspect(|h| assert_eq!((&h.kind, h.line), (&HoleKind::Fence, 0)))
+            .map(|h| h.name.clone())
+            .collect()
     }
 
-    #[test]
-    fn a_cargo_config_that_switches_the_fence_off_is_named() {
-        let app = scratch_config(
-            "named",
-            "[build]
-rustflags = [\"-A\", \"clippy::disallowed_methods\"]
-rustc-wrapper = \"w\"
-
-[env]
-CLIPPY_CONF_DIR = { value = \"x\", force = true }
-CHARPENTE_SIM_MASTER_SEED = { value = \"0x1\", force = true }
-CHARPENTE_SIM_FIRST_RUNS = \"1\"
-CHARPENTE_SEED = \"0x2\"
-
-[target.'cfg(all())']
-runner = \"r\"
-",
-        );
-        // `-A` is no hole: the forced run's `--force-warn` outranks it. R54: a
-        // CHARPENTE_ entry reaches the sim batch, past the seed the verdict sets.
-        assert_eq!(
-            own_holes(&app, CONFIG),
-            [
-                "[env] CHARPENTE_SEED",
-                "[env] CHARPENTE_SIM_FIRST_RUNS",
-                "[env] CHARPENTE_SIM_MASTER_SEED",
-                "[env] CLIPPY_CONF_DIR",
-                "build.rustc-wrapper",
-                "target.'cfg(all())'.runner",
-            ]
-        );
-    }
-
-    #[test]
-    #[allow(clippy::disallowed_methods)] // test scaffolding writes the included config
-    fn every_other_config_form_around_the_fence_is_named_and_includes_are_followed() {
-        let app = scratch_config(
-            "forms",
-            "include = [\"more.toml\", { path = \"absent.toml\", optional = true }]
+    const EVERY_FORM: &str =
+        "include = [\"more.toml\", { path = \"absent.toml\", optional = true }]
 
 [build]
-rustflags = \"--cap-lints allow\"
+target-dir = \"/shared\"
 
-[env]
-CLIPPY_ARGS = { value = \"\", force = true }
-RUSTC_BOOTSTRAP = \"1\"
+[source.crates-io]
+replace-with = \"vendored\"
 
-[alias]
-clippy = \"check\"
-
-[target.aarch64-apple-darwin]
-rustflags = [\"-Zcrate-attr=allow(clippy::all)\"]
-
-[target.'cfg(unix)']
-rustflags = [\"--check-cfg\", \"cfg(clippy)\"]
-",
-        );
-        // An include cycle ends: config.toml is not read twice.
-        std::fs::write(
-            app.dir.join(".cargo/more.toml"),
-            "include = [\"config.toml\"]\n\n[build]\nrustc = \"fake-rustc\"\n",
-        )
-        .unwrap();
-        assert_eq!(
-            own_holes(&app, CONFIG),
-            [
-                "[env] CLIPPY_ARGS",
-                "[env] RUSTC_BOOTSTRAP",
-                "alias.clippy",
-                "build.rustflags",
-                "target.'cfg(unix)'.rustflags",
-                "target.aarch64-apple-darwin.rustflags",
-            ]
-        );
-        assert_eq!(own_holes(&app, ".cargo/more.toml"), ["build.rustc"]);
-    }
-
-    #[test]
-    fn a_config_that_leaves_the_fence_alone_names_nothing() {
-        let app = scratch_config(
-            "benign",
-            "[build]
-rustflags = [\"-D\", \"warnings\", \"-A\", \"dead_code\", \"-Wmissing_docs\", \"--force-warn\", \"unused\", \"--cfg\", \"tokio_unstable\", \"-C\", \"target-cpu=native\"]
-jobs = 4
-
-[env]
-RUST_LOG = \"info\"
+[patch.crates-io]
+itoa = { path = \"../itoa\" }
 
 [target.x86_64-unknown-linux-gnu]
 linker = \"clang\"
 
+[target.'cfg(unix)']
+runner = \"r\"
+
 [alias]
-t = \"test\"
-",
+xtask = \"run --package xtask --\"
+
+[env]
+FOO = \"secret-value\"
+BAR = { value = \"x\", force = true }
+
+[net]
+git-fetch-with-cli = true
+";
+
+    /// B: every key outside `[net]`, `[http]`, `[registries]`, `[registry]`,
+    /// `[term]` and `[cargo-new]` in a config inside the app's work tree is a
+    /// fence hole at that file, named by its dotted path, a target quoted as a
+    /// config spells it; an included file's keys are its own holes, and an
+    /// include cycle ends.
+    #[test]
+    fn every_key_outside_the_allowed_tables_in_the_apps_configs_is_a_hole() {
+        let dir = scratch_configs(
+            "app",
+            &[
+                ("repo/ws/app/.cargo/config.toml", EVERY_FORM),
+                (
+                    "repo/ws/app/.cargo/more.toml",
+                    "include = [\"config.toml\"]\n\n[build]\nrustc = \"fake-rustc\"\n",
+                ),
+            ],
         );
-        assert_eq!(own_holes(&app, CONFIG), Vec::<String>::new());
+        let c = configs_of(&dir);
+        assert_eq!(
+            names(&c, "app/.cargo/config.toml"),
+            [
+                "alias.xtask",
+                "build.target-dir",
+                "env.BAR.force",
+                "env.BAR.value",
+                "env.FOO",
+                "include",
+                "patch.crates-io.itoa.path",
+                "source.crates-io.replace-with",
+                "target.'cfg(unix)'.runner",
+                "target.x86_64-unknown-linux-gnu.linker",
+            ]
+        );
+        assert_eq!(
+            names(&c, "app/.cargo/more.toml"),
+            ["build.rustc", "include"]
+        );
+        assert_eq!(c.files.len(), 2);
+        assert!(c.machine.is_empty());
+    }
+
+    /// B, with R72's boundary: a config between the workspace root and the
+    /// git work tree's top is the app's, named from the root; the allowed
+    /// tables name nothing.
+    #[test]
+    fn a_config_above_the_workspace_inside_the_work_tree_is_the_apps() {
+        let dir = scratch_configs(
+            "between",
+            &[
+                ("repo/.cargo/config.toml", "[alias]\nxtask = \"run\"\n"),
+                (
+                    "repo/ws/.cargo/config",
+                    "[net]\ngit-fetch-with-cli = true\n\n[http]\ntimeout = 30\n\n[registries.mine]\nindex = \"sparse+https://r.example/\"\n\n[registry]\ndefault = \"mine\"\n\n[term]\ncolor = \"never\"\n\n[cargo-new]\nvcs = \"none\"\n",
+                ),
+            ],
+        );
+        let c = configs_of(&dir);
+        assert_eq!(names(&c, "../.cargo/config.toml"), ["alias.xtask"]);
+        assert_eq!(c.holes.len(), 1, "{:?}", c.holes);
+        assert_eq!(c.files.len(), 2, "both are the app's, hashed");
+    }
+
+    /// R72: a config outside the work tree, `$CARGO_HOME`'s here, is the
+    /// machine's: its keys are recorded by name, never its values, and are no
+    /// hole.
+    #[test]
+    fn a_config_outside_the_work_tree_is_machine_state_named_by_its_keys() {
+        let dir = scratch_configs("machine", &[("home/config.toml", EVERY_FORM)]);
+        let c = configs_of(&dir);
+        assert!(c.holes.is_empty() && c.files.is_empty(), "{:?}", c.holes);
+        assert_eq!(c.machine.len(), 1);
+        assert_eq!(
+            c.machine[0].file,
+            dir.join("home/config.toml").display().to_string()
+        );
+        assert!(c.machine[0].keys.contains(&"env.FOO".to_string()));
+        assert!(c.machine[0].keys.contains(&"build.target-dir".to_string()));
+        let json = serde_json::to_string(&c.machine).unwrap();
+        assert!(
+            !json.contains("secret-value") && !json.contains("/shared"),
+            "{json}"
+        );
     }
 
     #[test]
     fn a_config_that_does_not_parse_is_refused_with_the_file_and_the_fix() {
-        let app = scratch_config("unparsable", "[build\n");
-        let err = cargo_config_holes(&app).unwrap_err();
+        let dir = scratch_configs(
+            "unparsable",
+            &[("repo/ws/app/.cargo/config.toml", "[build\n")],
+        );
+        let mut app = app_at(dir.join("repo/ws").to_str().unwrap());
+        app.dir = dir.join("repo/ws/app");
+        let err = read_configs(&app, &dir.join("repo"), None).unwrap_err();
         for want in [".cargo/config.toml", "is not valid TOML", "Fix:"] {
             assert!(err.contains(want), "{err}");
         }

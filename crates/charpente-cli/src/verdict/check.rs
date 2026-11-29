@@ -82,14 +82,16 @@ pub fn binary_notes(recorded: &Identity, now: &Identity) -> Vec<String> {
 }
 
 /// `record` without the fields no two runs of one source on one seed need agree
-/// on: `wall`, the machine (`host`), the built binaries, `commit` (where to find
-/// the source; the source hash is the comparison) and clippy's `command`, which
-/// holds an absolute path. Everything else stays, in order, with its duplicates
-/// and any key this charpente's `Record` does not know.
+/// on: `wall`, the machine (`host`, and the cargo configs outside the app,
+/// `machine`), the built binaries, `commit` (where to find the source; the
+/// source hash is the comparison) and clippy's `command`, which holds an
+/// absolute path. Everything else stays, in order, with its duplicates and any
+/// key this charpente's `Record` does not know.
 fn comparable(record: &serde_json::Value) -> serde_json::Value {
     let mut v = record.clone();
     if let Some(o) = v.as_object_mut() {
         o.remove("wall");
+        o.remove("machine");
         for (section, keys) in [
             ("identity", &["host", "binaries", "commit"][..]),
             ("clippy", &["command"][..]),
@@ -539,7 +541,7 @@ mod tests {
     }
 
     #[test]
-    fn wall_never_differs() {
+    fn wall_and_the_machine_never_differ() {
         let rec = green();
         let mut now = rec.clone();
         now.wall.baseline_secs = 99.0;
@@ -547,6 +549,10 @@ mod tests {
         now.wall.timeout_full = Some("1".into());
         now.clippy.command = "/elsewhere/cargo clippy".into();
         now.identity.binaries.clear();
+        now.machine.push(crate::verdict::fence::Machine {
+            file: "/home/u/.cargo/config.toml".into(),
+            keys: vec!["build.target-dir".into()],
+        });
         assert_eq!(compare_records(&rec, &now), Comparison::Same);
         assert_eq!(binary_notes(&rec.identity, &now.identity).len(), 1);
     }

@@ -33,10 +33,10 @@ pub struct Identity {
     pub platform: Option<String>,
     /// `git rev-parse HEAD` of the repo holding the `--dir` package, `+dirty` when
     /// a file the hashes cover (the packages' files, `Cargo.lock`,
-    /// `verdict.toml`, the workspace manifest and cargo configs) has bytes that
-    /// differ from HEAD's, is not in HEAD, or was deleted. Never compared by
-    /// `--check`: the source hash is the comparison, this is where to find that
-    /// source.
+    /// `verdict.toml`, the workspace manifest and the cargo configs in the work
+    /// tree) has bytes that differ from HEAD's, is not in HEAD, or was deleted.
+    /// Never compared by `--check`: the source hash is the comparison, this is
+    /// where to find that source.
     pub commit: String,
     pub master_seed: String,
     pub binaries: Vec<Binary>,
@@ -230,15 +230,18 @@ fn git(dir: &Path, args: &[&std::ffi::OsStr]) -> Result<Vec<u8>, String> {
 /// file read as the source they are, and the paths are read as bytes. A
 /// difference of mode alone, staged or not, changes no line, so `--numstat`
 /// counts none for it.
-fn commit_of(dir: &Path, specs: &[PathBuf], covered: &[PathBuf]) -> Result<String, String> {
+fn commit_of(
+    dir: &Path,
+    top: &Path,
+    specs: &[PathBuf],
+    covered: &[PathBuf],
+) -> Result<String, String> {
     let head = run_in(dir, "git", &["rev-parse", "HEAD"]).map_err(|e| {
         format!("{e} Fix: commit the app (git add -A, git commit); a verdict names the commit it judged.")
     })?;
-    let top = git(dir, &["rev-parse".as_ref(), "--show-toplevel".as_ref()])?;
-    let top = real(Path::new(String::from_utf8_lossy(&top).trim()));
     // A path outside this repository (charpente's own crates from another
     // checkout) is named by its hash alone.
-    let within = |p: PathBuf| p.strip_prefix(&top).ok().map(Path::to_path_buf);
+    let within = |p: PathBuf| p.strip_prefix(top).ok().map(Path::to_path_buf);
     // git refuses an empty pathspec; the repository's root is `.`.
     let mut specs: Vec<PathBuf> = specs
         .iter()
@@ -280,7 +283,7 @@ fn commit_of(dir: &Path, specs: &[PathBuf], covered: &[PathBuf]) -> Result<Strin
         let mut args: Vec<&std::ffi::OsStr> = front.iter().map(|a| a.as_ref()).collect();
         args.push("--".as_ref());
         args.extend(specs.iter().map(|s| s.as_os_str()));
-        git(&top, &args)
+        git(top, &args)
     };
     let numstat = run(&[
         "--literal-pathspecs",
@@ -315,38 +318,28 @@ fn commit_of(dir: &Path, specs: &[PathBuf], covered: &[PathBuf]) -> Result<Strin
     Ok(if dirty { format!("{head}+dirty") } else { head })
 }
 
+/// The git work tree holding `dir`, canonical: the line between an app's own
+/// cargo configs and the machine's.
+pub fn work_tree(dir: &Path) -> Result<PathBuf, String> {
+    let top = git(dir, &["rev-parse".as_ref(), "--show-toplevel".as_ref()])?;
+    Ok(real(Path::new(String::from_utf8_lossy(&top).trim())))
+}
+
 /// Where the workspace-level files a member's build reads, and its package
 /// does not ship, can be: the root `Cargo.toml` (profiles, `[patch]`,
 /// `[workspace.dependencies]`) when `--dir` is not the root, and a
 /// `.cargo/config.toml` and `.cargo/config` in each directory from `--dir` up
-/// to the root. Configs above the root and in `$CARGO_HOME` are the
-/// machine's. Each is a path git compares, so deleting one reads `+dirty`.
-fn workspace_paths(app: &App) -> Vec<PathBuf> {
+/// to `top`, the git work tree. Configs outside it are the machine's. Each is
+/// a path git compares, so deleting one reads `+dirty`.
+fn workspace_paths(app: &App, top: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     if app.dir != app.root {
         files.push(app.root.join("Cargo.toml"));
     }
-    for d in app.dir.ancestors().take_while(|d| d.starts_with(&app.root)) {
+    for d in app.dir.ancestors().take_while(|d| d.starts_with(top)) {
         files.extend([d.join(".cargo/config.toml"), d.join(".cargo/config")]);
     }
     files
-}
-
-/// The `workspace_paths` that hold a file, labelled by their path under the
-/// root.
-fn workspace_files(app: &App) -> Vec<(String, PathBuf)> {
-    workspace_paths(app)
-        .into_iter()
-        .filter(|f| f.is_file())
-        .map(|f| {
-            let rel = f
-                .strip_prefix(&app.root)
-                .unwrap_or(&f)
-                .display()
-                .to_string();
-            (format!("workspace:{rel}"), f)
-        })
-        .collect()
 }
 
 pub fn identify(app: &App, out: &Path, master_seed: u64) -> Result<Identity, String> {
@@ -391,13 +384,26 @@ pub fn identify(app: &App, out: &Path, master_seed: u64) -> Result<Identity, Str
         source.extend(labelled(p, &out, false)?);
         checks.extend(labelled(p, &out, true)?);
     }
-    source.extend(workspace_files(app));
     for p in &app.check_packages {
         checks.extend(labelled(p, &out, false)?);
     }
     for p in &app.platform {
         platform.extend(labelled(p, &out, false)?);
     }
+    let top = work_tree(&app.dir)?;
+    // The app's own cargo configs, included files too, and the root manifest.
+    let mut workspace: BTreeSet<PathBuf> = super::fence::configs(app)?.files.into_iter().collect();
+    workspace.extend(
+        (app.dir != app.root)
+            .then(|| app.root.join("Cargo.toml"))
+            .filter(|m| m.is_file()),
+    );
+    source.extend(workspace.iter().map(|f| {
+        (
+            format!("workspace:{}", super::relative(&app.root, f)),
+            f.clone(),
+        )
+    }));
     let args = app.dir.join("verdict.toml");
     let mut specs: Vec<PathBuf> = app
         .packages
@@ -407,7 +413,8 @@ pub fn identify(app: &App, out: &Path, master_seed: u64) -> Result<Identity, Str
         .map(|p| p.dir.clone())
         .collect();
     specs.extend([lock.clone(), args.clone()]);
-    specs.extend(workspace_paths(app));
+    specs.extend(workspace_paths(app, &top));
+    specs.extend(workspace);
     let mut covered: Vec<PathBuf> = source
         .iter()
         .chain(&checks)
@@ -418,7 +425,7 @@ pub fn identify(app: &App, out: &Path, master_seed: u64) -> Result<Identity, Str
     if args.is_file() {
         covered.push(args.clone());
     }
-    let commit = commit_of(&app.dir, &specs, &covered)?;
+    let commit = commit_of(&app.dir, &top, &specs, &covered)?;
     Ok(Identity {
         charpente: env!("CARGO_PKG_VERSION").to_string(),
         rustc_release: field("release:")?,
