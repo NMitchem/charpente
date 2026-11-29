@@ -10561,3 +10561,42 @@ plan `565aacab`. No product code changed.
   mutants caught and `holes: 4, 4 argued`. `machine` is empty, and the commit reads clean.
 - **Commits.** 39844583 (A1, A2, A3, D1, T1), 712bed62 (A4, A5, G1), 0b6200b6 (O1, O2),
   babb90e5 (R79), and this entry.
+
+## 2026-11-29 — the verdict's fix round 3 (R80, R81)
+
+- **F1.** `verdict.toml`'s parse error now says each entry is a `[[table]]` line, with its
+  key and its `why` on the lines under it. An entry pasted on one line, as a red reason
+  prints it, is answered with how to lay it out. The reason's format is unchanged.
+- **F2.** "Alone" is gone from GUIDE and from `entry`'s doc. A `[[fence]]` entry argues
+  every fence hole in its file.
+- **F4.** The note sends a `CARGO_<TABLE>_<KEY>` variable to the key cargo's config
+  reference gives it: `target.<triple>` with the triple as rustc spells it, and dashes in a
+  key. A literal `[target.aarch64_apple_darwin]` is ignored with no warning.
+- **F5.** A `#[cfg(test)]` const in an impl or a trait is test code, like an item const or
+  static. One helper, `unless_test`, drops the calls that all four visitors find.
+- **The mutation line.** When the sim batch passed and another test failed, the report now
+  says "mutation: not run, since a test of <packages> outside the sim batch failed at the
+  full count", as the reason does.
+- **Known limits (R81).**
+  - A keyword that begins a type rather than an item still counts, so `*const u8`,
+    `&raw const x` and `impl Display` in a macro's input are holes that the printed entry
+    argues.
+  - A `compile_error!` at module level is a macro hole, as any call where an item goes is.
+  - A relative `include` in an in-tree config that climbs out of the tree breaks in
+    cargo-mutants' temp copy, and the cause shows only in cargo-mutants' log.
+  - `#[cfg(all(test, …))]` is not test code to the walk, so a macro call under it can be a
+    hole and a fn under it a site.
+- **Red on bdc7407c**, in a scratch worktree with its own target directory, since removed:
+  - The unit tests failed: F1's new test (the old fix line), and F5's cases
+    (`left: [(14, "other::make!")]`).
+  - The verb tests failed: the four note tests (the old ending), and the mutation line in
+    `a_red_baseline_names_the_dropped_variables_and_the_fix`.
+- **The gate** on c47e0cf3:
+  - fmt and workspace clippy are clean.
+  - `--no-fail-fast` gave charpente-cli 16 of 16 (unit 171, verdict 32), guide-examples 11
+    of 11, and sim-fixture 2 of 2, on sim seed `0xa2bc3a3c2cd7f93d`.
+  - All 8 ignored verdict tests and the names test passed. Their seeds are in
+    final-fix2-report.md.
+- **Dogfood** on c47e0cf3: `verdict: GREEN`, master seed `0x4d40cc18a828ed35`, with 3 of 3
+  mutants caught and `holes: 4, 4 argued`. `machine` is empty, and the commit reads clean.
+- **Commits.** c47e0cf3 and this entry.
