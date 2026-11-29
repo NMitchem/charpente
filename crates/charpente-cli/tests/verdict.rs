@@ -793,15 +793,23 @@ fn verdict() -> Command {
 /// `dir`, that answers the verdict's install probe (`cargo mutants --version`)
 /// with `version_exit` and fails by name on any other call. CI installs no
 /// cargo-mutants, and the tests that use it never reach a mutation run.
-#[allow(clippy::disallowed_methods)] // test scaffolding writes the stand-in and reads PATH
 fn mutants_shim(dir: &Path, version_exit: i32) -> String {
+    mutants_shim_listing(dir, version_exit, None)
+}
+
+/// `mutants_shim`, answering `cargo mutants --list-files` with `listing` too.
+#[allow(clippy::disallowed_methods)] // test scaffolding writes the stand-in and reads PATH
+fn mutants_shim_listing(dir: &Path, version_exit: i32, listing: Option<&str>) -> String {
     use std::os::unix::fs::PermissionsExt;
     let bin = dir.join("shim-bin");
+    let list = listing.map_or(String::new(), |l| {
+        format!("if [ \"$2\" = --list-files ]; then printf '%s' '{l}'; exit 0; fi\n")
+    });
     write(
         &bin,
         "cargo-mutants",
         &format!(
-            "#!/bin/sh\nif [ \"$2\" = --version ]; then echo 'cargo-mutants 27.1.0'; exit {version_exit}; fi\necho \"shim: this test runs no mutation, but got: cargo mutants $*\" >&2\nexit 2\n"
+            "#!/bin/sh\nif [ \"$2\" = --version ]; then echo 'cargo-mutants 27.1.0'; exit {version_exit}; fi\n{list}echo \"shim: this test runs no mutation, but got: cargo mutants $*\" >&2\nexit 2\n"
         ),
     );
     std::fs::set_permissions(
@@ -1298,7 +1306,9 @@ const GREEN_REPORT: &str = r#"{"master_seed":"0x1","runs":4,"checks":[{"check":"
 
 /// R38: a package whose lib and bin targets compile no file it ships, here a
 /// lib at a path outside the package, leaves the mutation run nothing to
-/// judge: a refusal by name, never a panic.
+/// judge: a refusal by name, never a panic. cargo-mutants 27.1.0 walks no
+/// file outside the tree (`[]`, what it prints for this app), and CI has no
+/// cargo-mutants, so the stand-in answers its listing.
 #[test]
 #[allow(clippy::disallowed_methods)] // test scaffolding moves the stand-in's source
 fn a_package_that_ships_none_of_the_source_it_compiles_is_refused_by_name() {
@@ -1319,11 +1329,14 @@ fn a_package_that_ships_none_of_the_source_it_compiles_is_refused_by_name() {
         .arg(&app)
         .arg("--out")
         .arg(&out)
-        .env("PATH", mutants_shim(app.parent().unwrap(), 0))
+        .env(
+            "PATH",
+            mutants_shim_listing(app.parent().unwrap(), 0, Some("[]")),
+        )
         .env("CARGO_TARGET_DIR", app.parent().unwrap().join("target")));
     assert_eq!(r.code, 2, "{}", r.stderr);
     for want in [
-        "charpente verdict: the release build of stand-in compiled no .rs file that `cargo package` ships for it",
+        "charpente verdict: cargo-mutants finds no file in the lib and bin targets of stand-in that `cargo package` ships for it",
         "Fix: keep each lib and bin target's source inside its package",
     ] {
         assert!(r.stderr.contains(want), "{want}: {}", r.stderr);
@@ -1401,6 +1414,137 @@ fn code_outside_src_is_mutated_and_a_test_module_is_not() {
     let _ = std::fs::remove_dir_all(app.parent().unwrap());
 }
 
+/// R42: the mutated set is cargo-mutants' own file walk, in its own spelling,
+/// so `#[path = "../gen/extra.rs"]` from `src/lib.rs` is mutated. A build
+/// script, its `#[path]` helper and the files it watches (one a template that
+/// is not Rust) are in no lib or bin unit and give no hole, nor block the run;
+/// a `#[cfg(test)]` module's file gives none either. An `include!`d file, which
+/// the lib compiles and cargo-mutants never walks, is named as such.
+#[test]
+#[ignore = "runs cargo-mutants 27.1.0 over a stand-in: \
+            cargo test -p charpente-cli --test verdict -- --ignored cargo_mutants_own_files"]
+#[allow(clippy::disallowed_methods)] // removes its scratch app
+fn cargo_mutants_own_files_are_judged_and_every_other_compiled_file_shows() {
+    let app = stand_in("own-files", Some(GREEN_REPORT), 0);
+    write(
+        &app,
+        "build.rs",
+        "#[path = \"buildhelp/h.rs\"]\nmod h;\n\nfn main() {\n    h::say();\n    println!(\"cargo:rerun-if-changed=build.rs\");\n    println!(\"cargo:rerun-if-changed=src/watched.rs\");\n    println!(\"cargo:rerun-if-changed=templates/route.rs\");\n}\n",
+    );
+    write(&app, "buildhelp/h.rs", "pub fn say() {}\n");
+    write(&app, "src/watched.rs", "fn watched() -> u32 {\n    5\n}\n");
+    write(
+        &app,
+        "templates/route.rs",
+        "pub fn {{name}}() -> u32 {\n    {{value}}\n}\n",
+    );
+    write(
+        &app,
+        "src/lib.rs",
+        "#[path = \"../gen/extra.rs\"]\nmod extra;\ninclude!(\"inc.rs\");\n#[cfg(test)]\nmod tests;\n\npub fn one() -> u32 {\n    extra::two() - 1 + inc()\n}\n",
+    );
+    write(&app, "gen/extra.rs", "pub fn two() -> u32 {\n    2\n}\n");
+    write(&app, "src/inc.rs", "fn inc() -> u32 {\n    0\n}\n");
+    write(
+        &app,
+        "src/tests.rs",
+        "fn helper() -> u32 {\n    1\n}\n\n#[test]\nfn helps() {\n    assert_eq!(helper(), 1);\n}\n",
+    );
+    let mut arguments = read(&app.join("verdict.toml"));
+    arguments.push_str(
+        "\n[[fence]]\nat = \"build.rs\"\nwhy = \"the build script only watches files\"\n",
+    );
+    write(&app, "verdict.toml", &arguments);
+    commit(&app);
+    let (code, record, stdout) = verdict_of(&app);
+    assert_eq!(code, 1, "{stdout}");
+    let mutants: Vec<&str> = record["mutation"]["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        mutants
+            .iter()
+            .any(|m| m.starts_with("src/../gen/extra.rs:") && m.contains("two")),
+        "the `..` module is mutated, in cargo-mutants' spelling: {mutants:?}"
+    );
+    let holes = record["holes"].as_array().unwrap();
+    assert!(
+        holes.iter().any(|h| h["kind"] == "unmutated"
+            && h["file"] == "src/inc.rs"
+            && h["line"] == 0
+            && h["name"] == "compiled but cargo-mutants does not mutate it"),
+        "the include!d file is named:\n{stdout}"
+    );
+    for file in [
+        "buildhelp/h.rs",
+        "src/watched.rs",
+        "templates/route.rs",
+        "src/tests.rs",
+        "gen/extra.rs",
+    ] {
+        assert!(
+            !holes.iter().any(|h| h["file"] == file),
+            "{file} gives no hole:\n{stdout}"
+        );
+    }
+    let build_rs: Vec<&Value> = holes.iter().filter(|h| h["file"] == "build.rs").collect();
+    assert_eq!(build_rs.len(), 1, "only its fence hole:\n{stdout}");
+    assert_eq!(build_rs[0]["kind"], "fence");
+    assert!(
+        !holes
+            .iter()
+            .any(|h| h["kind"] == "unmutated" && h["name"] == "two"),
+        "two is judged, not unmutated:\n{stdout}"
+    );
+    let _ = std::fs::remove_dir_all(app.parent().unwrap());
+}
+
+/// R42 (N1): `build.dep-info-basedir`, in a cargo config or inherited from
+/// the environment, rewrites cargo's own dep-info and nothing the verdict reads:
+/// the record's reasons, the lib's survivors among them, are the same.
+#[test]
+#[ignore = "runs cargo-mutants 27.1.0 over a stand-in three times: \
+            cargo test -p charpente-cli --test verdict -- --ignored dep_info_basedir"]
+#[allow(clippy::disallowed_methods)] // test scaffolding drops the config and removes its scratch app
+fn dep_info_basedir_changes_nothing_the_verdict_judges() {
+    let app = stand_in("basedir", Some(GREEN_REPORT), 0);
+    let mut arguments = read(&app.join("verdict.toml"));
+    arguments.push_str("\n[[file]]\npath = \"src/main.rs\"\nwhy = \"prints the lib's value\"\n");
+    write(&app, "verdict.toml", &arguments);
+    commit(&app);
+    let (code, plain, _) = verdict_of(&app);
+    assert_eq!(code, 1);
+    let want = reasons(&plain);
+    assert!(
+        !want.is_empty() && want.iter().all(|r| r.starts_with("survivor src/lib.rs:")),
+        "the lib's survivors: {want:?}"
+    );
+    write(
+        &app,
+        ".cargo/config.toml",
+        "[build]\ndep-info-basedir = \"src\"\n",
+    );
+    commit(&app);
+    let (code, record, stdout) = verdict_of(&app);
+    assert_eq!(
+        (code, reasons(&record)),
+        (1, want.clone()),
+        "config: {stdout}"
+    );
+    std::fs::remove_dir_all(app.join(".cargo")).unwrap();
+    commit(&app);
+    let base = app.join("src");
+    let (code, record, stdout) = verdict_with(
+        &app,
+        &[("CARGO_BUILD_DEP_INFO_BASEDIR", base.to_str().unwrap())],
+    );
+    assert_eq!((code, reasons(&record)), (1, want), "environment: {stdout}");
+    let _ = std::fs::remove_dir_all(app.parent().unwrap());
+}
+
 /// Task 8's `templates/verdict.toml`, written by each scaffold test until Task
 /// 8 ships it (ruling R3), and what Task 8's rule adds to it: the one hole no
 /// property can reach.
@@ -1459,12 +1603,18 @@ fn patched_scaffold(name: &str) -> PathBuf {
 /// A verdict over `app` into `<app>/../verdict.json`: its exit, its record and
 /// its stdout.
 fn verdict_of(app: &Path) -> (i32, Value, String) {
+    verdict_with(app, &[])
+}
+
+/// `verdict_of` with `env` set on the verdict.
+fn verdict_with(app: &Path, env: &[(&str, &str)]) -> (i32, Value, String) {
     let out = app.parent().unwrap().join("verdict.json");
     let r = run(verdict()
         .arg("--dir")
         .arg(app)
         .arg("--out")
         .arg(&out)
+        .envs(env.iter().copied())
         .env("CARGO_TARGET_DIR", target_dir()));
     assert!(r.code == 0 || r.code == 1, "the verdict ran: {}", r.stderr);
     (r.code, serde_json::from_str(&read(&out)).unwrap(), r.stdout)

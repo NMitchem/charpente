@@ -67,6 +67,17 @@ pub struct Forced {
     pub clippy: Clippy,
     pub uses: Vec<Hole>,
     pub compiled: BTreeSet<PathBuf>,
+    /// What the non-test lib and bin units compiled, from rustc's own per-unit
+    /// dep-info: never a build script's files, the files it watches, or a path
+    /// dependency's, which cargo's uplifted dep-info lists too.
+    pub units: BTreeSet<PathBuf>,
+}
+
+/// The files the verdict's mutation run is checked against: every file a
+/// judged package ships, and what its non-test lib and bin units compiled.
+pub struct Sources {
+    pub packaged: BTreeSet<PathBuf>,
+    pub units: BTreeSet<PathBuf>,
 }
 
 fn fence_hole(file: &str, line: u32, name: String) -> Hole {
@@ -127,13 +138,14 @@ fn about_clippy(message: &Value) -> bool {
 /// Reads one run's `--message-format=json` stdout: each disallowed use and each
 /// `cfg(clippy)` predicate into `uses`, each error into `errors`, and the
 /// artifacts it built for the judged packages (not their build scripts) into
-/// `artifacts`. Lines that are not cargo's JSON are not clippy's and are skipped.
+/// `artifacts`, each marked when it is a non-test lib or bin unit. Lines that
+/// are not cargo's JSON are not clippy's and are skipped.
 fn read_run(
     stdout: &str,
     app: &App,
     uses: &mut Vec<Hole>,
     errors: &mut BTreeSet<String>,
-    artifacts: &mut Vec<PathBuf>,
+    artifacts: &mut Vec<(PathBuf, bool)>,
 ) {
     let judged: BTreeSet<PathBuf> = app
         .packages
@@ -180,13 +192,18 @@ fn read_run(
                         .as_array()
                         .is_some_and(|k| k.iter().any(|k| k == "custom-build")) =>
             {
+                let kinds = j["target"]["kind"].as_array().cloned().unwrap_or_default();
+                let unit = j["profile"]["test"] == false
+                    && !kinds
+                        .iter()
+                        .any(|k| k == "test" || k == "bench" || k == "example");
                 artifacts.extend(
                     j["filenames"]
                         .as_array()
                         .into_iter()
                         .flatten()
                         .filter_map(Value::as_str)
-                        .map(PathBuf::from),
+                        .map(|f| (PathBuf::from(f), unit)),
                 );
             }
             _ => {}
@@ -334,7 +351,8 @@ pub fn forced_clippy(app: &App, scratch: &Path) -> Result<Forced, String> {
         real(&app.root.join("Cargo.toml")),
     ];
     let mut compiled = BTreeSet::new();
-    for artifact in artifacts {
+    let mut units = BTreeSet::new();
+    for (artifact, unit) in artifacts {
         let dep_info = dep_info_of(&artifact)?;
         #[allow(clippy::disallowed_methods)] // edge tooling reads what rustc compiled
         let text = std::fs::read_to_string(&dep_info).map_err(|e| {
@@ -346,6 +364,9 @@ pub fn forced_clippy(app: &App, scratch: &Path) -> Result<Forced, String> {
         for source in dep_info_sources(&text) {
             let source = real(&app.root.join(source));
             if !not_sources.contains(&source) {
+                if unit {
+                    units.insert(source.clone());
+                }
                 compiled.insert(source);
             }
         }
@@ -359,6 +380,7 @@ pub fn forced_clippy(app: &App, scratch: &Path) -> Result<Forced, String> {
         },
         uses,
         compiled,
+        units,
     })
 }
 
@@ -543,7 +565,7 @@ pub fn cargo_config_holes(app: &App) -> Result<Vec<Hole>, String> {
 /// every file they compiled that no judged package ships, each build script,
 /// each manifest check-cfg naming clippy, and the cargo configs the run reads;
 /// sorted by file, line and name. The forced deny-list lands in `<scratch>/clippy`.
-pub fn check(app: &App, scratch: &Path) -> Result<(Vec<Hole>, Clippy), String> {
+pub fn check(app: &App, scratch: &Path) -> Result<(Vec<Hole>, Clippy, Sources), String> {
     let mut holes = Vec::new();
     let mut packaged = BTreeSet::new();
     for pkg in &app.packages {
@@ -569,7 +591,11 @@ pub fn check(app: &App, scratch: &Path) -> Result<(Vec<Hole>, Clippy), String> {
         holes.push(fence_hole(&rel(app, f), 0, UNPACKAGED.into()));
     }
     sort_holes(&mut holes);
-    Ok((holes, forced.clippy))
+    let sources = Sources {
+        packaged,
+        units: forced.units,
+    };
+    Ok((holes, forced.clippy, sources))
 }
 
 #[cfg(test)]
@@ -606,7 +632,8 @@ mod tests {
         let other_cfg = r##"{"reason":"compiler-message","message":{"message":"unexpected `cfg` condition name: `clipy`","code":{"code":"unexpected_cfgs"},"level":"warning","children":[{"message":"there is a config with a similar name: `clippy`","children":[],"spans":[]}],"spans":[{"file_name":"src/lib.rs","line_start":2,"is_primary":true,"text":[{"text":"#[cfg(clipy)]","highlight_start":7,"highlight_end":12}],"expansion":null}]}}"##;
         let error = r##"{"reason":"compiler-message","message":{"message":"mismatched types","code":{"code":"E0308"},"level":"error","spans":[{"file_name":"src/lib.rs","line_start":9,"is_primary":true,"expansion":null}]}}"##;
         let aborting = r##"{"reason":"compiler-message","message":{"message":"aborting due to 1 previous error","code":null,"level":"error","spans":[]}}"##;
-        let artifact = r##"{"reason":"compiler-artifact","manifest_path":"/w/Cargo.toml","target":{"kind":["lib"]},"filenames":["/t/debug/deps/libapp-1.rmeta"]}"##;
+        let artifact = r##"{"reason":"compiler-artifact","manifest_path":"/w/Cargo.toml","target":{"kind":["lib"]},"profile":{"test":false},"filenames":["/t/debug/deps/libapp-1.rmeta"]}"##;
+        let test_unit = r##"{"reason":"compiler-artifact","manifest_path":"/w/Cargo.toml","target":{"kind":["lib"]},"profile":{"test":true},"filenames":["/t/debug/deps/libapp-4.rmeta"]}"##;
         let build_script = r##"{"reason":"compiler-artifact","manifest_path":"/w/Cargo.toml","target":{"kind":["custom-build"]},"filenames":["/t/debug/build/app-2/build_script_build-2"]}"##;
         let dependency = r##"{"reason":"compiler-artifact","manifest_path":"/registry/dep/Cargo.toml","target":{"kind":["lib"]},"filenames":["/t/debug/deps/libdep-3.rmeta"]}"##;
         let stdout = [
@@ -618,6 +645,7 @@ mod tests {
             error,
             aborting,
             artifact,
+            test_unit,
             build_script,
             dependency,
             "not cargo's JSON",
@@ -652,7 +680,13 @@ mod tests {
             errors.into_iter().collect::<Vec<_>>(),
             ["src/lib.rs:9: mismatched types"]
         );
-        assert_eq!(artifacts, [PathBuf::from("/t/debug/deps/libapp-1.rmeta")]);
+        assert_eq!(
+            artifacts,
+            [
+                (PathBuf::from("/t/debug/deps/libapp-1.rmeta"), true),
+                (PathBuf::from("/t/debug/deps/libapp-4.rmeta"), false),
+            ]
+        );
     }
 
     #[test]

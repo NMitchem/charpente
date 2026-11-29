@@ -6218,18 +6218,20 @@ judges it. The run, in order:
    harness writes its batch's JSON ("Reading a batch" above) where the verdict
    reads it, so the batch runs once and its report is the record's sim section.
    A package with a harness that writes no report is refused by name.
-4. **The release build.** `cargo build --release --locked` over the judged
-   packages, so each lib and bin as it ships, and each binary's sha256, so a
-   deploy can be matched to its verdict. The dep-info cargo writes beside each
-   artifact names every file those targets compiled, which is what step 5
-   mutates.
-5. **Mutation**, when every test in that baseline passed. The machinery of
-   `charpente test --mutants` runs over every `.rs` file a judged package ships
-   that its lib and bin targets compiled in step 4, wherever it lives: a lib
-   outside `src/`, a `#[path]` module, each `src/bin/*.rs`. A file only a test
-   build compiles, such as the one behind `#[cfg(test)] mod tests;`, is not
-   judged, and a package whose targets compile none of the files it ships is
-   refused by name. The mutants are judged by every test of the judged
+4. **Mutation**, when every test in that baseline passed. The machinery of
+   `charpente test --mutants` runs over the files cargo-mutants itself walks
+   for the judged packages' lib and bin targets (`cargo mutants --list-files`),
+   wherever they live: a lib outside `src/`, a `#[path]` module, even one that
+   climbs out of `src/` (spelled as cargo-mutants spells it,
+   `src/../gen/x.rs`), each `src/bin/*.rs`. A build script, the files it
+   watches and a `#[cfg(test)] mod tests;` file are in no such walk. A walked
+   file its package does not ship is left to the fence, and a package with no
+   walked file it ships is refused by name. Each `.rs` file the lib and bin
+   units compiled that the walk does not reach, an `include!`d one for one, is
+   an `unmutated` hole named `compiled but cargo-mutants does not mutate it`,
+   read from rustc's own dep-info for those units in step 2's clippy run (not
+   cargo's, which `build.dep-info-basedir` rewrites and which lists a build
+   script's files too). The mutants are judged by every test of the judged
    packages, with `--no-config`, so an app's `.cargo/mutants.toml` hides
    nothing. The two passes, the derived timeout and the refusals are the ones
    above; `--jobs N` and `--timeout SECS` are passed on. Its run directory,
@@ -6240,6 +6242,8 @@ judges it. The run, in order:
    count still adds up, and the verdict refuses that run, naming both counts.
    It needs cargo-mutants 27.1.0, and a machine without it is refused before
    anything is built.
+5. **Binaries.** `cargo build --release --locked --bins`, and each binary's
+   sha256, so a deploy can be matched to its verdict.
 6. **Arguments and the result**, below.
 
 The verdict runs `cargo clean -p` for each judged package before the baseline
@@ -6286,7 +6290,9 @@ workspace-root-relative, as cargo-mutants spells files. There are five kinds:
 - `untested`: a function whose every mutant was unviable, so the run says
   nothing about it.
 - `unmutated`: a function cargo-mutants made no mutant of at all, such as a
-  method named `new` that returns `Self`, whose validation it never sees.
+  method named `new` that returns `Self`, whose validation it never sees, or
+  a whole file the lib and bin targets compile that cargo-mutants never walks
+  (line 0, `compiled but cargo-mutants does not mutate it`).
 - `fence`: one of step 2's findings: a deny-listed call, named by the path
   clippy reports, a `cfg(clippy)` predicate, a manifest `check-cfg` list that
   names `clippy`, a cargo config setting or a build script. A file rustc compiled that `cargo package` does not ship is one too,

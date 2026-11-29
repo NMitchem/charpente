@@ -235,7 +235,7 @@ pub fn judge(app: &App, master_seed: u64, opts: &RunOpts) -> Result<Record, i32>
         "verdict: the fence: clippy over {} with charpente's deny-list and lint levels forced, dev and release",
         names.join(", ")
     );
-    let (mut holes, clippy) = fence::check(app, &scratch).map_err(fail)?;
+    let (mut holes, clippy, sources) = fence::check(app, &scratch).map_err(fail)?;
 
     clean(app).map_err(fail)?;
     let report_dir = scratch.join("sim-reports");
@@ -244,11 +244,10 @@ pub fn judge(app: &App, master_seed: u64, opts: &RunOpts) -> Result<Record, i32>
     let baseline =
         mutants::full_count_baseline(&root, &names, master_seed, &report_dir).map_err(fail)?;
     let sim = reports(app, &report_dir).map_err(fail)?;
-    let (binaries, compiled) = release_build(app).map_err(fail)?;
-    identity.binaries = binaries;
 
     let (mutation, timeout_quick, timeout_full) = if baseline.green {
-        let files = sources(app, &compiled).map_err(fail)?;
+        let files = mutant_files(app, &sources.packaged).map_err(fail)?;
+        holes.extend(not_mutated(app, &sources, &files));
         let mopts = mutants::Opts {
             dir: root,
             files: files.clone(),
@@ -350,6 +349,7 @@ pub fn judge(app: &App, master_seed: u64, opts: &RunOpts) -> Result<Record, i32>
         (mutation, None, None)
     };
 
+    identity.binaries = binaries(app).map_err(fail)?;
     let stale = holes::argue(&mut holes, &arguments);
     record::sort_holes(&mut holes);
     let mut record = Record {
@@ -531,28 +531,75 @@ fn reports(app: &App, dir: &Path) -> Result<Vec<SimSection>, String> {
     Ok(sections)
 }
 
-/// The files the mutation run judges: each `.rs` file a judged package ships
-/// (`cargo package --list`) that its lib and bin targets compiled in the
-/// release build, workspace-root-relative, wherever it lives: a lib outside
-/// `src/`, a `#[path]` module, each `src/bin/*.rs`. A file only a test build
-/// compiles (`#[cfg(test)] mod tests;`) is in no such build, and a compiled file
-/// the package does not ship is already a fence hole.
-fn sources(app: &App, compiled: &BTreeSet<PathBuf>) -> Result<Vec<String>, String> {
-    let mut files = Vec::new();
+/// The files the mutation run judges: cargo-mutants' own walk of the judged
+/// packages' lib and bin targets (`cargo mutants --list-files`), in its own
+/// spelling (`src/../gen/x.rs` for a `#[path]` that climbs), so `--file`
+/// matches what it walks and `unmutated` reads exactly the files it mutated.
+/// A walked file its package does not ship is left out: the fence names it.
+fn mutant_files(app: &App, packaged: &BTreeSet<PathBuf>) -> Result<Vec<String>, String> {
+    let mut args = vec!["mutants", "--list-files", "--json", "--no-config"];
     for p in &app.packages {
-        let at = p.dir.strip_prefix(&app.root).unwrap_or(&p.dir);
-        for f in identity::package_files(p)? {
-            if f.extension().is_some_and(|e| e == "rs")
-                && compiled.contains(&canonical(p.dir.join(&f)))
-            {
-                files.push(at.join(f).to_string_lossy().into_owned());
-            }
-        }
+        args.extend(["--package", &p.name]);
     }
+    let command = format!("cargo {}", args.join(" "));
+    #[allow(clippy::disallowed_methods)] // edge tooling: cargo-mutants is a process spawn
+    let out = Command::new("cargo")
+        .args(&args)
+        .current_dir(&app.root)
+        .output()
+        .map_err(|e| {
+            format!(
+                "charpente verdict: cannot run `{command}`: {e}. Fix: install the Rust toolchain."
+            )
+        })?;
+    if !out.status.success() {
+        return Err(format!(
+            "charpente verdict: `{command}` failed in {}: {}. Fix: install the pinned version with `cargo install cargo-mutants --version 27.1.0 --locked`, and rerun.",
+            app.root.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    discovered(
+        &String::from_utf8_lossy(&out.stdout),
+        app,
+        packaged,
+        &command,
+    )
+}
+
+/// `cargo mutants --list-files --json`'s files of the judged packages that
+/// they ship, as cargo-mutants spells them; none is a refusal by name.
+fn discovered(
+    listing: &str,
+    app: &App,
+    packaged: &BTreeSet<PathBuf>,
+    command: &str,
+) -> Result<Vec<String>, String> {
+    let entries: Vec<(String, String)> = serde_json::from_str::<serde_json::Value>(listing)
+        .ok()
+        .and_then(|v| {
+            v.as_array()?
+                .iter()
+                .map(|f| Some((f["package"].as_str()?.to_string(), f["path"].as_str()?.to_string())))
+                .collect()
+        })
+        .ok_or_else(|| {
+            format!(
+                "charpente verdict: `{command}` printed no list of files in cargo-mutants 27.1.0's shape, so the verdict cannot tell which files the mutation run judges. Fix: install the pinned version with `cargo install cargo-mutants --version 27.1.0 --locked`, and rerun."
+            )
+        })?;
+    let files: Vec<String> = entries
+        .into_iter()
+        .filter(|(package, path)| {
+            app.packages.iter().any(|p| &p.name == package)
+                && packaged.contains(&canonical(app.root.join(path)))
+        })
+        .map(|(_, path)| path)
+        .collect();
     if files.is_empty() {
         let names: Vec<&str> = app.packages.iter().map(|p| p.name.as_str()).collect();
         return Err(format!(
-            "charpente verdict: the release build of {} compiled no .rs file that `cargo package` ships for {}, so the mutation run would judge nothing and the record could not say what the app does. Fix: keep each lib and bin target's source inside its package and committed to git (a target path outside the package, or a file git ignores, is not shipped).",
+            "charpente verdict: cargo-mutants finds no file in the lib and bin targets of {} that `cargo package` ships for {}, so the mutation run would judge nothing and the record could not say what the app does. Fix: keep each lib and bin target's source inside its package and committed to git (a target path outside the package, or a file git ignores, is not shipped).",
             names.join(", "),
             if names.len() == 1 { "it" } else { "them" }
         ));
@@ -560,59 +607,58 @@ fn sources(app: &App, compiled: &BTreeSet<PathBuf>) -> Result<Vec<String>, Strin
     Ok(files)
 }
 
-/// `path` with every symlink and `..` resolved, so cargo's paths and the
-/// package's compare; as given when it cannot be (it is then in no set).
+/// The name of a hole for a file a lib or bin unit compiled that cargo-mutants
+/// never walks, so never mutates (an `include!`d one, for one).
+const NOT_WALKED: &str = "compiled but cargo-mutants does not mutate it";
+
+/// Each `.rs` file a judged package ships that its non-test lib and bin units
+/// compiled (rustc's per-unit dep-info, from the fence's clippy run) and that
+/// cargo-mutants' walk (`files`) does not reach, as a hole: it shows, rather
+/// than reading as judged.
+fn not_mutated(app: &App, sources: &fence::Sources, files: &[String]) -> Vec<holes::Hole> {
+    let walked: BTreeSet<PathBuf> = files.iter().map(|f| canonical(app.root.join(f))).collect();
+    sources
+        .units
+        .intersection(&sources.packaged)
+        .filter(|f| f.extension().is_some_and(|e| e == "rs") && !walked.contains(*f))
+        .map(|f| holes::Hole {
+            kind: holes::HoleKind::Unmutated,
+            file: f.strip_prefix(&app.root).unwrap_or(f).display().to_string(),
+            line: 0,
+            name: NOT_WALKED.into(),
+            argued: None,
+        })
+        .collect()
+}
+
+/// `path` with every symlink and `..` resolved, so cargo-mutants' spelling and
+/// the package's compare; as given when it cannot be (it is then in no set).
 fn canonical(path: PathBuf) -> PathBuf {
     #[allow(clippy::disallowed_methods)] // edge tooling resolves a path
     std::fs::canonicalize(&path).unwrap_or(path)
 }
 
-/// The sources cargo's dep-info names (`target: dep dep …`, make syntax, a
-/// space in a path escaped as `\ `), relative ones (under
-/// `build.dep-info-basedir`) taken from the workspace root.
-fn dep_info_paths(text: &str, root: &Path) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    for line in text.lines() {
-        let Some((_, deps)) = line.split_once(": ") else {
-            continue;
-        };
-        let mut path = String::new();
-        let mut chars = deps.chars().peekable();
-        loop {
-            match chars.next() {
-                Some('\\') if chars.peek() == Some(&' ') => {
-                    chars.next();
-                    path.push(' ');
-                }
-                Some(c) if c != ' ' => path.push(c),
-                end => {
-                    if !path.is_empty() {
-                        paths.push(root.join(std::mem::take(&mut path)));
-                    }
-                    if end.is_none() {
-                        break;
-                    }
-                }
-            }
-        }
+/// `cargo build --release --locked --bins` over the judged packages that have
+/// binaries, and each binary's sha256, so a deploy can be matched to its
+/// verdict.
+fn binaries(app: &App) -> Result<Vec<Binary>, String> {
+    let with_bins: Vec<&app::Package> =
+        app.packages.iter().filter(|p| !p.bins.is_empty()).collect();
+    if with_bins.is_empty() {
+        return Ok(Vec::new());
     }
-    paths
-}
-
-/// The release build, `cargo build --release --locked` over every judged
-/// package: cargo's default targets, each lib and bin as it ships. It returns
-/// each binary with its sha256, so a deploy can be matched to its verdict, and
-/// every source file those targets compiled, read from the dep-info cargo
-/// writes beside each artifact: what the mutation run judges, so it runs first.
-fn release_build(app: &App) -> Result<(Vec<Binary>, BTreeSet<PathBuf>), String> {
-    let mut args = vec!["build", "--release", "--locked", "--message-format=json"];
-    for p in &app.packages {
+    let mut args = vec![
+        "build",
+        "--release",
+        "--locked",
+        "--bins",
+        "--message-format=json",
+    ];
+    for p in &with_bins {
         args.extend(["-p", &p.name]);
     }
     let command = format!("cargo {}", args.join(" "));
-    println!(
-        "verdict: running `{command}`, to hash the binaries and name every file the lib and bin targets compile"
-    );
+    println!("verdict: running `{command}`, to hash the binaries");
     #[allow(clippy::disallowed_methods)] // edge tooling: the build is a process spawn
     let out = Command::new("cargo")
         .args(&args)
@@ -631,55 +677,21 @@ fn release_build(app: &App) -> Result<(Vec<Binary>, BTreeSet<PathBuf>), String> 
         ));
     }
     let mut found = Vec::new();
-    let mut compiled = BTreeSet::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let Ok(j) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
-        let manifest = Path::new(j["manifest_path"].as_str().unwrap_or_default());
-        let kind = |k: &str| {
-            j["target"]["kind"]
-                .as_array()
-                .is_some_and(|ks| ks.iter().any(|x| x == k))
-        };
-        let Some(pkg) = app
-            .packages
-            .iter()
-            .find(|p| p.dir.join("Cargo.toml") == manifest)
-        else {
-            continue;
-        };
-        if j["reason"] != "compiler-artifact" || kind("custom-build") {
-            continue;
-        }
-        // cargo's own dep-info lies beside the artifact it uplifted
-        // (`release/app.d`, `release/libapp.d`), with absolute paths.
-        let filenames: Vec<PathBuf> = j["filenames"]
+        let is_bin = j["target"]["kind"]
             .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|f| f.as_str().map(PathBuf::from))
-            .collect();
-        let dep_info = filenames
-            .iter()
-            .map(|f| f.with_extension("d"))
-            .find(|d| d.is_file())
-            .ok_or_else(|| {
-                format!(
-                    "charpente verdict: `{command}` built {} for {} but wrote no dep-info beside it, so the verdict cannot tell which files the mutation run must judge. Fix: `cargo clean` that target directory and rerun.",
-                    filenames.first().map_or("an artifact".into(), |f| f.display().to_string()),
-                    pkg.name
-                )
-            })?;
-        #[allow(clippy::disallowed_methods)] // edge tooling reads cargo's dep-info
-        let text = std::fs::read_to_string(&dep_info).map_err(|e| {
-            format!(
-                "charpente verdict: cannot read {}, the dep-info cargo just wrote: {e}. Fix: rerun; nothing else should write the target directory meanwhile.",
-                dep_info.display()
-            )
-        })?;
-        compiled.extend(dep_info_paths(&text, &app.root).into_iter().map(canonical));
-        let (Some(exe), true) = (j["executable"].as_str(), kind("bin")) else {
+            .is_some_and(|k| k.iter().any(|k| k == "bin"));
+        let manifest = Path::new(j["manifest_path"].as_str().unwrap_or_default());
+        let (Some(exe), Some(pkg), true) = (
+            j["executable"].as_str(),
+            with_bins
+                .iter()
+                .find(|p| p.dir.join("Cargo.toml") == manifest),
+            j["reason"] == "compiler-artifact" && is_bin,
+        ) else {
             continue;
         };
         #[allow(clippy::disallowed_methods)] // edge tooling reads the binary it hashes
@@ -695,8 +707,7 @@ fn release_build(app: &App) -> Result<(Vec<Binary>, BTreeSet<PathBuf>), String> 
         });
     }
     found.sort_by(|a, b| (&a.package, &a.name).cmp(&(&b.package, &b.name)));
-    let mut want: Vec<(&str, &str)> = app
-        .packages
+    let mut want: Vec<(&str, &str)> = with_bins
         .iter()
         .flat_map(|p| p.bins.iter().map(|b| (p.name.as_str(), b.as_str())))
         .collect();
@@ -710,7 +721,7 @@ fn release_build(app: &App) -> Result<(Vec<Binary>, BTreeSet<PathBuf>), String> 
             "charpente verdict: `{command}` reported binaries {got:?}, not the {want:?} the manifests declare, so the record could not name them all. Fix: rerun; if it recurs, report it with cargo's version."
         ));
     }
-    Ok((found, compiled))
+    Ok(found)
 }
 
 /// The human report: what was judged, each sim check, clippy, the mutation
@@ -858,7 +869,7 @@ fn human(r: &Record, out: &Path, dir: &Path) -> String {
 fn fence_only(dir: &Path) -> i32 {
     let fence = app::resolve(dir).and_then(|app| fence::check(&app, &scratch_dir(&app)));
     match fence {
-        Ok((holes, clippy)) => {
+        Ok((holes, clippy, _)) => {
             let clean = clippy.passed && holes.is_empty();
             let json = serde_json::json!({ "holes": holes, "clippy": clippy });
             println!(
@@ -1018,13 +1029,31 @@ mod tests {
         std::fs::canonicalize(dir).unwrap()
     }
 
-    /// R38: the mutation run judges what the lib and bin targets compile in a
-    /// non-test build, where they live: a lib outside `src/`, the `#[path]`
-    /// module it declares and each `src/bin/*.rs`, and never the file of a
-    /// `#[cfg(test)] mod tests;`, which only a test build compiles.
+    /// The lib and bin units' own sources, workspace-root-relative, as the fence
+    /// read them from rustc's per-unit dep-info, less what the package ships not.
+    fn unit_sources(app: &App) -> Vec<String> {
+        let scratch = std::env::temp_dir().join(format!(
+            "charpente-verdict-units-{}-{}",
+            app.packages[0].name,
+            std::process::id()
+        ));
+        let (_, _, sources) = fence::check(app, &scratch).unwrap();
+        let mut files: Vec<String> = sources
+            .units
+            .intersection(&sources.packaged)
+            .map(|f| f.strip_prefix(&app.root).unwrap().display().to_string())
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// R38: the mutation run is checked against what the lib and bin units
+    /// compile in a non-test build, where they live: a lib outside `src/`, the
+    /// `#[path]` module it declares and each `src/bin/*.rs`, and never the file
+    /// of a `#[cfg(test)] mod tests;`, which only a test build compiles.
     #[test]
     #[allow(clippy::disallowed_methods)] // removes its scratch app
-    fn the_mutated_files_are_what_the_lib_and_bins_compile() {
+    fn the_lib_and_bin_units_compile_a_lib_outside_src_and_no_test_module() {
         let dir = committed(
             "compiled",
             &[
@@ -1041,29 +1070,135 @@ mod tests {
                     "src/main.rs",
                     "#[cfg(test)]\nmod tests;\n\nfn main() {\n    println!(\"{}\", dx::double(2));\n}\n",
                 ),
-                ("src/tests.rs", "fn helper() -> u32 {\n    1\n}\n"),
+                (
+                    "src/tests.rs",
+                    "fn helper() -> u32 {\n    1\n}\n\n#[test]\nfn helps() {\n    assert_eq!(helper(), 1);\n}\n",
+                ),
                 ("src/bin/tool.rs", "fn main() {}\n"),
                 (".gitignore", "/target\n"),
             ],
         );
         let app = app::resolve(&dir).unwrap();
-        let (binaries, compiled) = release_build(&app).unwrap();
-        let mut files = sources(&app, &compiled).unwrap();
-        files.sort();
-        assert_eq!(binaries.len(), 2, "dx and tool");
-        // Nothing compiled is nothing to judge: a refusal by name.
-        let err = sources(&app, &BTreeSet::new()).unwrap_err();
-        assert!(
-            err.contains(
-                "the release build of dx compiled no .rs file that `cargo package` ships for it"
-            ),
-            "{err}"
-        );
+        let files = unit_sources(&app);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(
             files,
             ["gen/extra.rs", "lib.rs", "src/bin/tool.rs", "src/main.rs"]
         );
+    }
+
+    /// R42: the units' own dep-info, unlike cargo's uplifted file, holds no
+    /// build script, no `#[path]` helper of one, no file it watches and no
+    /// `#[cfg(test)]` module's file, whatever `build.dep-info-basedir` says; a
+    /// `..` module and an `include!`d file are in it. Fed cargo-mutants' own
+    /// listing of this app (27.1.0, verbatim), the mutated set is that listing
+    /// in its spelling, and the `include!`d file, which it never walks, is the
+    /// one hole.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // writes a cargo config and removes its scratch app
+    fn the_mutated_set_is_cargo_mutants_walk_and_an_unwalked_compiled_file_shows() {
+        let dir = committed(
+            "walk",
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"px\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
+                ),
+                (
+                    "build.rs",
+                    "#[path = \"buildhelp/h.rs\"]\nmod h;\n\nfn main() {\n    h::say();\n    println!(\"cargo:rerun-if-changed=build.rs\");\n    println!(\"cargo:rerun-if-changed=src/watched.rs\");\n    println!(\"cargo:rerun-if-changed=templates/route.rs\");\n}\n",
+                ),
+                ("buildhelp/h.rs", "pub fn say() {}\n"),
+                ("src/watched.rs", "fn watched() -> u32 {\n    5\n}\n"),
+                (
+                    "templates/route.rs",
+                    "pub fn {{name}}() -> u32 {\n    {{value}}\n}\n",
+                ),
+                (
+                    "src/lib.rs",
+                    "#[path = \"../gen/extra.rs\"]\nmod extra;\ninclude!(\"inc.rs\");\n#[cfg(test)]\nmod tests;\n\npub fn double(x: u32) -> u32 {\n    extra::two() * x + inc()\n}\n",
+                ),
+                ("gen/extra.rs", "pub fn two() -> u32 {\n    2\n}\n"),
+                ("src/inc.rs", "fn inc() -> u32 {\n    0\n}\n"),
+                (
+                    "src/tests.rs",
+                    "fn helper() -> u32 {\n    1\n}\n\n#[test]\nfn helps() {\n    assert_eq!(helper(), 1);\n}\n",
+                ),
+                (
+                    "src/main.rs",
+                    "fn main() {\n    println!(\"{}\", px::double(2));\n}\n",
+                ),
+                ("src/bin/tool.rs", "fn main() {}\n"),
+                (".gitignore", "/target\n"),
+            ],
+        );
+        let app = app::resolve(&dir).unwrap();
+        let want = [
+            "gen/extra.rs",
+            "src/bin/tool.rs",
+            "src/inc.rs",
+            "src/lib.rs",
+            "src/main.rs",
+        ];
+        assert_eq!(unit_sources(&app), want, "plain");
+        std::fs::create_dir_all(dir.join(".cargo")).unwrap();
+        std::fs::write(
+            dir.join(".cargo/config.toml"),
+            "[build]\ndep-info-basedir = \"src\"\n",
+        )
+        .unwrap();
+        assert_eq!(unit_sources(&app), want, "under dep-info-basedir");
+        std::fs::remove_dir_all(dir.join(".cargo")).unwrap();
+
+        let listing = r#"[{"package":"px","path":"src/bin/tool.rs"},{"package":"px","path":"src/lib.rs"},{"package":"px","path":"src/main.rs"},{"package":"px","path":"src/../gen/extra.rs"},{"package":"other","path":"other/src/lib.rs"}]"#;
+        let scratch =
+            std::env::temp_dir().join(format!("charpente-verdict-walk-{}", std::process::id()));
+        let (_, _, sources) = fence::check(&app, &scratch).unwrap();
+        let files = discovered(
+            listing,
+            &app,
+            &sources.packaged,
+            "cargo mutants --list-files",
+        )
+        .unwrap();
+        assert_eq!(
+            files,
+            [
+                "src/bin/tool.rs",
+                "src/lib.rs",
+                "src/main.rs",
+                "src/../gen/extra.rs"
+            ],
+            "cargo-mutants' own spelling, judged packages only"
+        );
+        let holes = not_mutated(&app, &sources, &files);
+        assert_eq!(
+            holes,
+            [holes::Hole {
+                kind: holes::HoleKind::Unmutated,
+                file: "src/inc.rs".into(),
+                line: 0,
+                name: NOT_WALKED.into(),
+                argued: None,
+            }]
+        );
+        // A walk that ships nothing is a refusal by name; a listing in another
+        // shape is refused, never read as listing nothing.
+        let err = discovered(
+            r#"[{"package":"px","path":"../out/lib.rs"}]"#,
+            &app,
+            &sources.packaged,
+            "cargo mutants --list-files",
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("charpente verdict: cargo-mutants finds no file in the lib and bin targets of px that `cargo package` ships for it"),
+            "{err}"
+        );
+        let err =
+            discovered("{}", &app, &sources.packaged, "cargo mutants --list-files").unwrap_err();
+        assert!(err.contains("cargo mutants --list-files"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// R41: a run that judged fewer mutants than cargo-mutants listed for it (a
