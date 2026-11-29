@@ -860,7 +860,9 @@ pub(crate) fn execute(opts: &Opts, args: &[String]) -> Result<Executed, i32> {
         Some(derived.to_string())
     } else {
         println!("mutants: `cargo test` over {over} is green ({secs:.1} s of wall time)");
-        opts.timeout.clone()
+        opts.timeout
+            .clone()
+            .or_else(|| opts.baseline_secs.map(auto_timeout))
     };
     let quick_timeout = pass_timeout(opts, differs, master_seed, Some(first_runs), "pass 1: ")?;
     println!(
@@ -1045,7 +1047,7 @@ fn pass_timeout(
         return Ok(Some(t.clone()));
     }
     if !differs {
-        return Ok(None);
+        return Ok(opts.baseline_secs.map(auto_timeout));
     }
     let timed = match (first_runs, opts.baseline_secs) {
         (None, Some(secs)) => Ok(secs),
@@ -1135,6 +1137,13 @@ fn package_of(dir: &str, file: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// cargo-mutants' own auto-timeout rule made explicit (5x its baseline, never
+/// under its 20 s floor), for a caller that measured the baseline itself and
+/// must record the timeout every mutant ran under.
+fn auto_timeout(secs: f64) -> String {
+    derived_timeout(secs).max(20).to_string()
 }
 
 /// Five times the measured wall time, rounded up to whole seconds: the
@@ -2646,7 +2655,22 @@ mod tests {
             pass_timeout(&opts, true, 0x1, None, ""),
             Ok(Some("68".to_string()))
         );
+        // Where cargo-mutants would pick its own, a caller that measured the
+        // baseline gets cargo-mutants' rule made explicit (5x, never under its
+        // 20 s floor), so the record names the timeout every mutant ran under;
+        // one that did not measure it is left to cargo-mutants.
+        assert_eq!(
+            pass_timeout(&opts, false, 0x1, None, ""),
+            Ok(Some("68".to_string()))
+        );
+        opts.baseline_secs = Some(1.36);
+        assert_eq!(
+            pass_timeout(&opts, false, 0x1, None, ""),
+            Ok(Some("20".to_string()))
+        );
+        opts.baseline_secs = None;
         assert_eq!(pass_timeout(&opts, false, 0x1, None, ""), Ok(None));
+        opts.baseline_secs = Some(13.5);
         assert_eq!(pass_timeout(&opts, true, 0x1, Some(32), "pass 1: "), Err(2));
         opts.timeout = Some("600".to_string());
         assert_eq!(

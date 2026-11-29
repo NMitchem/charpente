@@ -135,37 +135,33 @@ fn labelled(
         .collect())
 }
 
-/// The commit the app is judged from, `+dirty` when `git status` lists any of
-/// the `packaged` files (the ones the hashes cover), untracked ones included.
-fn commit_of<'a>(dir: &Path, packaged: impl Iterator<Item = &'a Path>) -> Result<String, String> {
+/// The commit the app is judged from, `+dirty` when any of the `covered` files
+/// (what the hashes cover) has bytes that differ from HEAD's, or is not in HEAD.
+/// Bytes, not `git status`: a staged-only change or a mode change is the same
+/// source, and no path's spelling can fail a parse.
+fn commit_of<'a>(dir: &Path, covered: impl Iterator<Item = &'a Path>) -> Result<String, String> {
     let head = run_in(dir, "git", &["rev-parse", "HEAD"]).map_err(|e| {
         format!("{e} Fix: commit the app (git add -A, git commit); a verdict names the commit it judged.")
     })?;
-    let top = run_in(dir, "git", &["rev-parse", "--show-toplevel"])?;
-    // Not `run_in`, which trims: the first entry may start with a space.
-    #[allow(clippy::disallowed_methods)] // edge tooling asks git about the tree it hashes
-    let status = Command::new("git")
-        .args(["status", "--porcelain", "-uall", "-z"])
-        .current_dir(dir)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .ok_or_else(|| {
-            format!(
-                "charpente verdict: `git status` failed in {}. Fix: run it there and repair what it names.",
-                dir.display()
-            )
-        })?;
-    // `-z`: entries are `XY path`, a rename's origin a separate entry.
-    #[allow(clippy::disallowed_methods)] // edge tooling resolves a path
-    let top = std::fs::canonicalize(&top).unwrap_or_else(|_| PathBuf::from(top));
-    let changed: Vec<PathBuf> = status
-        .split('\0')
-        .filter(|e| e.len() > 3)
-        .map(|e| top.join(&e[3..]))
-        .collect();
-    let dirty = packaged.into_iter().any(|p| changed.iter().any(|c| c == p));
+    let dirty = covered.into_iter().any(|path| {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return true;
+        };
+        let mut spec = std::ffi::OsString::from("HEAD:./");
+        spec.push(name);
+        #[allow(clippy::disallowed_methods)] // edge tooling compares the tree with its commit
+        let committed = Command::new("git")
+            .arg("show")
+            .arg(spec)
+            .current_dir(parent)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| o.stdout);
+        #[allow(clippy::disallowed_methods)] // edge tooling reads what the hashes cover
+        let now = std::fs::read(path).ok();
+        committed.is_none() || committed != now
+    });
     Ok(if dirty { format!("{head}+dirty") } else { head })
 }
 
@@ -216,7 +212,12 @@ pub fn identify(app: &App, out: &Path, master_seed: u64) -> Result<Identity, Str
     let args = app.dir.join("verdict.toml");
     let commit = commit_of(
         &app.dir,
-        source.iter().chain(&checks).map(|(_, p)| p.as_path()),
+        source
+            .iter()
+            .chain(&checks)
+            .map(|(_, p)| p.as_path())
+            .chain([lock.as_path()])
+            .chain(args.is_file().then_some(args.as_path())),
     )?;
     Ok(Identity {
         charpente: env!("CARGO_PKG_VERSION").to_string(),
@@ -362,6 +363,77 @@ pub(crate) mod tests {
             identity(&dir, &out).commit,
             format!("{head}+dirty"),
             "untracked packaged file"
+        );
+    }
+
+    /// R49: `+dirty` is bytes differing from HEAD's in a file the hashes
+    /// cover, and no path's spelling can fail it.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // test scaffolding edits and reads a scratch repo
+    fn dirty_is_a_byte_difference_in_a_covered_file_whatever_the_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_package("dirty-bytes");
+        let out = dir.join("verdict.json");
+        let git = |args: &[&str]| {
+            let o = Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(
+                o.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        let commit = |what: &str| {
+            git(&["add", "-A"]);
+            git(&[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                what,
+            ]);
+            git(&["rev-parse", "HEAD"])
+        };
+        // A staged rename of a non-ASCII name: a value, not a panic.
+        std::fs::write(dir.join("a\u{65e5}.txt"), "x").unwrap();
+        let head = commit("add");
+        assert_eq!(identity(&dir, &out).commit, head);
+        git(&["mv", "a\u{65e5}.txt", "b.txt"]);
+        assert_eq!(identity(&dir, &out).commit, format!("{head}+dirty"));
+        let head = commit("rename");
+        // A mode-only change is the same source.
+        std::fs::set_permissions(
+            dir.join("src/lib.rs"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        assert_eq!(identity(&dir, &out).commit, head, "mode only");
+        // So is an index-only one: staged, then the file put back.
+        std::fs::write(dir.join("src/lib.rs"), "pub fn g() {}\n").unwrap();
+        git(&["add", "src/lib.rs"]);
+        std::fs::write(dir.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+        assert_eq!(identity(&dir, &out).commit, head, "index only");
+        // The lock actually hashed counts, and so does an unpackaged verdict.toml.
+        let lock = dir.join("Cargo.lock");
+        let text = std::fs::read_to_string(&lock).unwrap();
+        std::fs::write(&lock, format!("{text}# edited\n")).unwrap();
+        assert_eq!(identity(&dir, &out).commit, format!("{head}+dirty"), "lock");
+        std::fs::write(&lock, text).unwrap();
+        std::fs::write(dir.join("verdict.toml"), "").unwrap();
+        let head = commit("arguments");
+        std::fs::write(dir.join("verdict.toml"), "# edited\n").unwrap();
+        assert_eq!(
+            identity(&dir, &out).commit,
+            format!("{head}+dirty"),
+            "verdict.toml"
         );
     }
 

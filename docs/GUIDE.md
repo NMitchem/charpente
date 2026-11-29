@@ -6272,7 +6272,9 @@ by name and kept. Its fields, in order:
 - `format`: `1`.
 - `identity`: step 1's versions and hashes, the judged `packages`, the `commit`
   (`git rev-parse HEAD` of the repo holding the `--dir` package, with `+dirty`
-  added when a file the hashes cover differs from it), the `master_seed`, and
+  added when a file the hashes cover, the `Cargo.lock` and `verdict.toml`
+  included, has bytes that differ from HEAD's; a staged-only or mode-only
+  change is not dirty), the `master_seed`, and
   `binaries`, each `{package, name, sha256}`.
 - `sim`: each judged package's batch, `{package, report}`, with every key and
   value its harness wrote (a JSON reader sees the keys sorted).
@@ -6283,7 +6285,9 @@ by name and kept. Its fields, in order:
   `ran` is false and the rest is empty.
 - `holes`: each `{kind, file, line, name, argued}`, below.
 - `arguments`: every `verdict.toml` entry, `{table, key, why}`.
-- `wall`: the baseline's wall time and the timeouts the passes ran under. Two
+- `wall`: the baseline's wall time and the timeouts the passes ran under (the
+  verdict always passes cargo-mutants one: yours, the one derived from the
+  test set's wall time, or five times the baseline's, at least 20 s). Two
   runs of one commit on one seed disagree on these fields alone.
 - `result`: `{green, reasons}`.
 
@@ -6381,7 +6385,8 @@ the record's `charpente`, `rustc_release`, `rustc_commit`, `cargo`, `packages`,
 by name with both values and the record's `commit`, since a re-check judges the
 same code. (`commit` is where to find the source, and is never compared: the
 `source` hash is the comparison.) Then it runs everything a fresh verdict runs
-and compares the whole record, section by section: the sim batches (each
+and compares the record file's JSON as written (array order, duplicates and
+any key this charpente does not know all count), section by section: the sim batches (each
 package's whole report), clippy's result and errors, the mutation counters and
 every mutant's outcome, the holes (the sorted list, each hole's argument
 included), the `verdict.toml` entries and the result. It never compares `wall`,
@@ -6399,8 +6404,8 @@ counters they move and the survivor or timed-out holes and result reasons that
 follow from them: this machine's timeout was too short for it. That is no
 difference and no match, so it exits 2, naming each mutant and the rerun with a
 `--timeout` of twice the larger of this run's per-mutant timeout and the
-record's, or, when neither run was given one, ten times this run's baseline
-seconds, rounded up.
+record's. Both name one, since a verdict always passes cargo-mutants its
+timeout.
 
 ### A note on the edge harness (platform dev tooling, not app surface)
 

@@ -175,7 +175,7 @@ fn recheck(file: &Path, flags: &Flags) -> i32 {
             record::FORMAT
         ));
     }
-    let recorded: Record = match serde_json::from_value(value) {
+    let recorded: Record = match serde_json::from_value(value.clone()) {
         Ok(r) => r,
         Err(e) => return fail(unreadable(format!("its fields do not read: {e}"))),
     };
@@ -238,7 +238,7 @@ fn recheck(file: &Path, flags: &Flags) -> i32 {
     for note in check::binary_notes(&recorded.identity, &again.identity) {
         println!("{note}");
     }
-    match check::compare(&recorded, &again) {
+    match check::compare(&value, &recorded, &again) {
         check::Comparison::Same => {
             println!(
                 "verdict --check: the same: this checkout judged on seed {} gives the record's sim, clippy, holes, mutation outcomes and result",

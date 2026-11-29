@@ -3,7 +3,7 @@
 
 use super::holes::HoleKind;
 use super::identity::Identity;
-use super::record::{MutantOutcome, Record};
+use super::record::Record;
 use std::collections::BTreeMap;
 
 #[derive(Debug, PartialEq)]
@@ -75,34 +75,53 @@ pub fn binary_notes(recorded: &Identity, now: &Identity) -> Vec<String> {
     notes
 }
 
-/// The record's fields no two runs of one source on one seed need agree on:
-/// `wall`, the machine (`host`), the built binaries, `commit` (where to find
-/// the source; the source hash is the comparison) and clippy's `command`,
-/// which holds an absolute path.
-fn comparable(r: &Record) -> serde_json::Value {
-    let mut v = serde_json::to_value(r).expect("a record serializes");
-    let o = v.as_object_mut().expect("a record is an object");
-    o.remove("wall");
-    for k in ["host", "binaries", "commit"] {
-        o["identity"]
-            .as_object_mut()
-            .expect("identity is an object")
-            .remove(k);
+/// `record` without the fields no two runs of one source on one seed need agree
+/// on: `wall`, the machine (`host`), the built binaries, `commit` (where to find
+/// the source; the source hash is the comparison) and clippy's `command`, which
+/// holds an absolute path. Everything else stays, in order, with its duplicates
+/// and any key this charpente's `Record` does not know.
+fn comparable(record: &serde_json::Value) -> serde_json::Value {
+    let mut v = record.clone();
+    if let Some(o) = v.as_object_mut() {
+        o.remove("wall");
+        for (section, keys) in [
+            ("identity", &["host", "binaries", "commit"][..]),
+            ("clippy", &["command"][..]),
+        ] {
+            if let Some(inner) = o.get_mut(section).and_then(|s| s.as_object_mut()) {
+                for k in keys {
+                    inner.remove(*k);
+                }
+            }
+        }
     }
-    o["clippy"]
-        .as_object_mut()
-        .expect("clippy is an object")
-        .remove("command");
     v
+}
+
+/// The records' values as `name -> every outcome listed for it`, so a
+/// duplicate shows.
+fn outcomes(mutants: &serde_json::Value) -> BTreeMap<String, Vec<String>> {
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for m in mutants.as_array().into_iter().flatten() {
+        out.entry(m["name"].to_string().trim_matches('"').to_string())
+            .or_default()
+            .push(m["outcome"].to_string().trim_matches('"').to_string());
+    }
+    out
 }
 
 /// Every section that differs, named, in the record's field order: a changed
 /// mutant by name, any other key of `mutation` by key, a package's sim batch
-/// by package, the rest by section. A field no one listed is still compared.
-fn differences(recorded: &Record, now: &Record) -> Vec<String> {
+/// by package, the rest by top-level key. The records are raw JSON, so array
+/// order, duplicates and keys no type knows all count, and a difference
+/// nothing above can name is still named by its section.
+fn differences(recorded: &serde_json::Value, now: &serde_json::Value) -> Vec<String> {
     let (a, b) = (comparable(recorded), comparable(now));
-    let (a, b) = (a.as_object().unwrap(), b.as_object().unwrap());
-    let mut out = Vec::new();
+    let null = serde_json::Value::Null;
+    let (a, b) = (
+        a.as_object().unwrap_or(&Default::default()).clone(),
+        b.as_object().unwrap_or(&Default::default()).clone(),
+    );
     const ORDER: [&str; 8] = [
         "format",
         "identity",
@@ -120,60 +139,71 @@ fn differences(recorded: &Record, now: &Record) -> Vec<String> {
             .map(String::as_str)
             .filter(|k| !ORDER.contains(k)),
     );
+    let mut out = Vec::new();
     for key in keys {
-        let null = serde_json::Value::Null;
         let (x, y) = (a.get(key).unwrap_or(&null), b.get(key).unwrap_or(&null));
         if x == y {
             continue;
         }
+        let before = out.len();
         match key {
             "sim" => {
-                for s in &recorded.sim {
-                    if now.sim.iter().find(|n| n.package == s.package) != Some(s) {
-                        out.push(format!("sim: {}", s.package));
+                let by_package =
+                    |v: &'_ serde_json::Value| -> BTreeMap<String, Vec<serde_json::Value>> {
+                        let mut m: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
+                        for s in v.as_array().into_iter().flatten() {
+                            m.entry(s["package"].to_string().trim_matches('"').to_string())
+                                .or_default()
+                                .push(s.clone());
+                        }
+                        m
+                    };
+                let (p, q) = (by_package(x), by_package(y));
+                let names: std::collections::BTreeSet<&String> = p.keys().chain(q.keys()).collect();
+                for name in names {
+                    if p.get(name) != q.get(name) {
+                        out.push(format!("sim: {name}"));
                     }
                 }
-                for s in now
-                    .sim
-                    .iter()
-                    .filter(|n| !recorded.sim.iter().any(|s| s.package == n.package))
-                {
-                    out.push(format!("sim: {}", s.package));
+                if out.len() == before {
+                    out.push("sim: the sections' order or fields differ".into());
                 }
             }
-            "mutation" => {
-                let (x, y) = (x.as_object().unwrap(), y.as_object().unwrap());
-                for k in x.keys().filter(|k| *k != "mutants" && x[*k] != y[*k]) {
-                    out.push(format!(
-                        "mutation: {k} is {} in the record and {} here",
-                        x[k], y[k]
-                    ));
-                }
-                let index = |m: &[MutantOutcome]| -> BTreeMap<String, String> {
-                    m.iter()
-                        .map(|m| (m.name.clone(), m.outcome.clone()))
-                        .collect()
-                };
-                let (was, is) = (
-                    index(&recorded.mutation.mutants),
-                    index(&now.mutation.mutants),
-                );
-                let names: std::collections::BTreeSet<&String> =
-                    was.keys().chain(is.keys()).collect();
-                for name in names {
-                    let a = was.get(name).map_or("absent", String::as_str);
-                    let b = is.get(name).map_or("absent", String::as_str);
-                    if a != b {
-                        out.push(format!("mutation: {name} {a} -> {b}"));
+            "mutation" if x.is_object() && y.is_object() => {
+                let (xo, yo) = (x.as_object().unwrap(), y.as_object().unwrap());
+                let mut ks: Vec<&String> = xo.keys().chain(yo.keys()).collect();
+                ks.sort();
+                ks.dedup();
+                for k in ks.into_iter().filter(|k| *k != "mutants") {
+                    if xo.get(k) != yo.get(k) {
+                        out.push(format!(
+                            "mutation: {k} is {} in the record and {} here",
+                            xo.get(k).unwrap_or(&null),
+                            yo.get(k).unwrap_or(&null)
+                        ));
                     }
                 }
-                if recorded.mutation.mutants.len() != was.len()
-                    || now.mutation.mutants.len() != is.len()
-                {
-                    out.push("mutation: a mutant is listed twice".into());
+                let (was, is) = (outcomes(&xo["mutants"]), outcomes(&yo["mutants"]));
+                let names: std::collections::BTreeSet<&String> =
+                    was.keys().chain(is.keys()).collect();
+                let join =
+                    |v: Option<&Vec<String>>| v.map_or("absent".to_string(), |v| v.join("+"));
+                let mut named = false;
+                for name in names {
+                    let (p, q) = (join(was.get(name)), join(is.get(name)));
+                    if p != q {
+                        out.push(format!("mutation: {name} {p} -> {q}"));
+                        named = true;
+                    }
+                }
+                if !named && xo.get("mutants") != yo.get("mutants") {
+                    out.push("mutation: the mutants' order or fields differ".into());
                 }
             }
             other => out.push(other.to_string()),
+        }
+        if out.len() == before {
+            out.push(key.to_string());
         }
     }
     out
@@ -185,7 +215,9 @@ fn differences(recorded: &Record, now: &Record) -> Vec<String> {
 /// what a timeout implies, so they are set aside, and anything else that differs
 /// is a difference. The identity was judged by `compare_identity` before the
 /// re-run started.
-pub fn compare(recorded: &Record, now: &Record) -> Comparison {
+pub fn compare(file: &serde_json::Value, recorded: &Record, now: &Record) -> Comparison {
+    let now_value = serde_json::to_value(now).expect("a record serializes");
+    let outside = differences(file, &now_value);
     let was: BTreeMap<&str, &str> = recorded
         .mutation
         .mutants
@@ -202,13 +234,14 @@ pub fn compare(recorded: &Record, now: &Record) -> Comparison {
             _ => None,
         })
         .collect();
-    if slow.is_empty() {
-        let d = differences(recorded, now);
-        return if d.is_empty() {
-            Comparison::Same
-        } else {
-            Comparison::Differs(d)
-        };
+    if outside.is_empty() {
+        return Comparison::Same;
+    }
+    // What the typed record dropped on reading (a key no type knows) or
+    // reshaped is a difference whatever the timeouts say.
+    let typed = serde_json::to_value(recorded).expect("a record serializes");
+    if slow.is_empty() || !differences(file, &typed).is_empty() {
+        return Comparison::Differs(outside);
     }
 
     // The record as this run would have written it had only those mutants
@@ -253,7 +286,10 @@ pub fn compare(recorded: &Record, now: &Record) -> Comparison {
     {
         expected.result = now.result.clone();
     }
-    let d = differences(&expected, &now_cmp);
+    let d = differences(
+        &serde_json::to_value(&expected).expect("a record serializes"),
+        &serde_json::to_value(&now_cmp).expect("a record serializes"),
+    );
     if !d.is_empty() {
         return Comparison::Differs(d);
     }
@@ -264,10 +300,16 @@ pub fn compare(recorded: &Record, now: &Record) -> Comparison {
             .as_deref()
             .and_then(|t| t.parse::<f64>().ok())
     };
-    let rerun = match (timeout(recorded), timeout(now)) {
-        (None, None) => format!("{}", (now.wall.baseline_secs * 10.0).ceil()),
-        (a, b) => format!("{}", a.into_iter().chain(b).fold(0.0, f64::max) * 2.0),
-    };
+    // A run that ran mutation always names the timeout its mutants ran under.
+    let longest = timeout(recorded)
+        .into_iter()
+        .chain(timeout(now))
+        .fold(0.0, f64::max);
+    assert!(
+        longest > 0.0,
+        "a record that ran mutation names its timeout"
+    );
+    let rerun = format!("{}", longest * 2.0);
     Comparison::TooSlow(
         slow.into_iter()
             .map(|(name, outcome)| {
@@ -277,6 +319,11 @@ pub fn compare(recorded: &Record, now: &Record) -> Comparison {
             })
             .collect(),
     )
+}
+
+#[cfg(test)]
+fn compare_records(recorded: &Record, now: &Record) -> Comparison {
+    compare(&serde_json::to_value(recorded).unwrap(), recorded, now)
 }
 
 #[cfg(test)]
@@ -361,7 +408,7 @@ mod tests {
             );
             let name = &rec.mutation.mutants[i].name;
             assert_eq!(
-                compare(&rec, &now),
+                compare_records(&rec, &now),
                 Comparison::TooSlow(vec![format!(
                     "{name} timed out here and was {was} in the record: this machine is too slow for the derived timeout; rerun with --timeout 40"
                 )]),
@@ -371,18 +418,21 @@ mod tests {
             let mut other = now.clone();
             other.clippy.passed = false;
             assert_eq!(
-                compare(&rec, &other),
+                compare_records(&rec, &other),
                 Comparison::Differs(vec!["clippy".into()])
             );
             let mut other = now.clone();
             other.result.reasons.push("something else".into());
             assert_eq!(
-                compare(&rec, &other),
+                compare_records(&rec, &other),
                 Comparison::Differs(vec!["result".into()])
             );
             let mut other = now.clone();
             other.mutation.timed_out += 1;
-            assert!(matches!(compare(&rec, &other), Comparison::Differs(_)));
+            assert!(matches!(
+                compare_records(&rec, &other),
+                Comparison::Differs(_)
+            ));
         }
     }
 
@@ -406,7 +456,7 @@ mod tests {
         for (section, edit) in edits {
             let mut now = rec.clone();
             edit(&mut now);
-            match compare(&rec, &now) {
+            match compare_records(&rec, &now) {
                 Comparison::Differs(d) => {
                     assert!(d.iter().any(|x| x.starts_with(section)), "{section}: {d:?}")
                 }
@@ -418,7 +468,7 @@ mod tests {
     #[test]
     fn the_timeout_advice_always_names_a_number() {
         let rec = green();
-        let advice = |rec: &Record, now: &Record| match compare(rec, now) {
+        let advice = |rec: &Record, now: &Record| match compare_records(rec, now) {
             Comparison::TooSlow(v) => v[0].rsplit("--timeout ").next().unwrap().to_string(),
             other => panic!("{other:?}"),
         };
@@ -430,13 +480,13 @@ mod tests {
         let mut now = slowed(&rec, 0);
         now.wall.timeout_full = Some("50".into());
         assert_eq!(advice(&rec, &now), "100");
-        // Neither run was given one: ten times this run's baseline, rounded up.
+        // A single-package app: the record names the 20 s timeout its mutants ran
+        // under, and the advice for a mutant that timed out at it is 40.
         let mut rec = green();
-        rec.wall.timeout_full = None;
+        rec.wall.timeout_full = Some("20".into());
         let mut now = slowed(&rec, 0);
-        now.wall.timeout_full = None;
-        now.wall.baseline_secs = 2.04;
-        assert_eq!(advice(&rec, &now), "21");
+        now.wall.timeout_full = Some("20".into());
+        assert_eq!(advice(&rec, &now), "40");
     }
 
     #[test]
@@ -446,14 +496,14 @@ mod tests {
         now.mutation.mutants[1].outcome = "caught".into();
         let name = &rec.mutation.mutants[1].name;
         assert_eq!(
-            compare(&rec, &now),
+            compare_records(&rec, &now),
             Comparison::Differs(vec![format!("mutation: {name} missed -> caught")])
         );
         let mut now = rec.clone();
         now.sim[0].report["result"] = "FAILED".into();
         now.result.green = true;
         assert_eq!(
-            compare(&rec, &now),
+            compare_records(&rec, &now),
             Comparison::Differs(vec!["sim: app".into(), "result".into()])
         );
     }
@@ -467,7 +517,72 @@ mod tests {
         now.wall.timeout_full = Some("1".into());
         now.clippy.command = "/elsewhere/cargo clippy".into();
         now.identity.binaries.clear();
-        assert_eq!(compare(&rec, &now), Comparison::Same);
+        assert_eq!(compare_records(&rec, &now), Comparison::Same);
         assert_eq!(binary_notes(&rec.identity, &now.identity).len(), 1);
+    }
+
+    /// The checked file as the raw JSON `edit` leaves it, against a re-run that
+    /// wrote the record unedited.
+    fn raw_differs(rec: &Record, edit: impl FnOnce(&mut serde_json::Value)) -> Comparison {
+        let mut raw = serde_json::to_value(rec).unwrap();
+        edit(&mut raw);
+        compare(&raw, rec, rec)
+    }
+
+    fn two_sims() -> Record {
+        let mut rec = green();
+        let mut second = rec.sim[0].clone();
+        second.package = "lib".into();
+        rec.sim.push(second);
+        rec
+    }
+
+    #[test]
+    fn what_the_types_would_drop_or_reorder_still_differs() {
+        let rec = two_sims();
+        let named = |c: Comparison, want: &str| match c {
+            Comparison::Differs(d) => {
+                assert!(d.iter().any(|x| x.starts_with(want)), "{want}: {d:?}")
+            }
+            other => panic!("{want}: {other:?}"),
+        };
+        // A duplicated identical sim section.
+        named(
+            raw_differs(&rec, |r| {
+                let s = r["sim"][0].clone();
+                r["sim"].as_array_mut().unwrap().push(s);
+            }),
+            "sim: app",
+        );
+        // Reordered sim sections.
+        named(
+            raw_differs(&rec, |r| r["sim"].as_array_mut().unwrap().reverse()),
+            "sim",
+        );
+        // Reordered mutants.
+        named(
+            raw_differs(&rec, |r| {
+                r["mutation"]["mutants"].as_array_mut().unwrap().reverse()
+            }),
+            "mutation",
+        );
+        // A key the record's types do not have, at the top and inside a section.
+        named(
+            raw_differs(&rec, |r| r["approved_by"] = "someone".into()),
+            "approved_by",
+        );
+        named(
+            raw_differs(&rec, |r| r["clippy"]["waived"] = true.into()),
+            "clippy",
+        );
+        // Unedited, and with only exempt fields changed, it is the same.
+        assert_eq!(raw_differs(&rec, |_| {}), Comparison::Same);
+        assert_eq!(
+            raw_differs(&rec, |r| {
+                r["wall"]["baseline_secs"] = 99.0.into();
+                r["identity"]["commit"] = "x".into();
+            }),
+            Comparison::Same
+        );
     }
 }

@@ -1957,8 +1957,19 @@ fn a_record_committed_inside_the_package_rechecks_against_its_own_hash() {
 #[allow(clippy::disallowed_methods)] // test scaffolding removes its scratch scaffold
 fn a_fresh_scaffold_is_green_and_its_record_rechecks() {
     let app = patched_scaffold("recheck");
-    let (code, _, _) = verdict_of(&app);
+    let (code, record, _) = verdict_of(&app);
     assert_eq!(code, 0);
+    // R48: a single-package app names the timeout every mutant ran under (never
+    // cargo-mutants' unrecorded own), at least its 20 s floor.
+    for pass in ["timeout_quick", "timeout_full"] {
+        let secs: f64 = record["wall"][pass]
+            .as_str()
+            .unwrap_or_else(|| panic!("wall.{pass} is named: {}", record["wall"]))
+            .parse()
+            .unwrap();
+        assert!(secs >= 20.0, "{pass}: {secs}");
+    }
+    println!("recorded timeouts: {}", record["wall"]);
     let out = app.parent().unwrap().join("verdict.json");
     let check = || {
         run(verdict()
