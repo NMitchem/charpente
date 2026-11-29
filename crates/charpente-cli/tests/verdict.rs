@@ -1740,12 +1740,16 @@ fn an_included_file_of_any_name_is_a_hole_until_argued() {
     write(&app, "verdict.toml", &arguments);
     commit(&app);
     let unwalked = |file: &str| {
-        format!(
-            "unmutated {file}:0 compiled but cargo-mutants does not mutate it: unargued (argue it in verdict.toml, or close it)"
+        let name = "compiled but cargo-mutants does not mutate it";
+        unargued(
+            &format!("unmutated {file}:0 {name}"),
+            &format!(r#"[[untested]] function = "{file}: {name}""#),
         )
     };
-    let include =
-        "unmutated src/lib.rs:1 include!: unargued (argue it in verdict.toml, or close it)";
+    let include = unargued(
+        "unmutated src/lib.rs:1 include!",
+        r#"[[untested]] function = "src/lib.rs: include!""#,
+    );
     let (code, record, stdout) = verdict_of(&app);
     assert_eq!(
         (code, reasons(&record)),
@@ -1753,7 +1757,7 @@ fn an_included_file_of_any_name_is_a_hole_until_argued() {
             1,
             vec![
                 unwalked("gen/table.in"),
-                include.to_string(),
+                include.clone(),
                 unwalked("src/schema.sql")
             ]
         ),
@@ -1769,7 +1773,7 @@ fn an_included_file_of_any_name_is_a_hole_until_argued() {
     let (code, record, stdout) = verdict_of(&app);
     assert_eq!(
         (code, reasons(&record)),
-        (1, vec![unwalked("gen/table.in"), include.to_string()]),
+        (1, vec![unwalked("gen/table.in"), include]),
         "{stdout}"
     );
     assert!(
@@ -1940,6 +1944,12 @@ fn reasons(record: &Value) -> Vec<String> {
         .collect()
 }
 
+/// The red reason for the unargued hole `hole` (`<kind> <file>:<line>
+/// <name>`), naming `entry`, the `verdict.toml` entry that argues it.
+fn unargued(hole: &str, entry: &str) -> String {
+    format!("{hole}: unargued: argue it in verdict.toml with {entry} and a why, or close it")
+}
+
 /// Spec §6: a surviving mutant is red until `verdict.toml` argues it, and an
 /// argument whose hole is gone fails the run by name. The property deleted is
 /// the scaffold's echo check, the one that catches `Echo::run` doing nothing
@@ -1985,8 +1995,9 @@ fn a_planted_survivor_is_red_until_argued_and_its_argument_goes_stale_when_fixed
     assert_eq!(file, "src/lib.rs");
     assert_eq!(
         reasons(&record),
-        [format!(
-            "survivor {file}:{line} {name}: unargued (argue it in verdict.toml, or close it)"
+        [unargued(
+            &format!("survivor {file}:{line} {name}"),
+            &format!("[[survivor]] mutant = {}", Value::from(name.as_str()))
         )],
         "the scaffold is otherwise green"
     );
@@ -2065,8 +2076,9 @@ fn a_constructor_is_unmutated_and_named() {
     assert_eq!(code, 1);
     assert_eq!(
         reasons(&record),
-        [format!(
-            "unmutated src/lib.rs:{line} Note::new: unargued (argue it in verdict.toml, or close it)"
+        [unargued(
+            &format!("unmutated src/lib.rs:{line} Note::new"),
+            r#"[[untested]] function = "src/lib.rs: Note::new""#
         )]
     );
     assert!(
@@ -2742,6 +2754,42 @@ fn a_red_baseline_names_the_dropped_variables_and_the_fix() {
     assert!(!note.contains("secret-value"), "names only, never values");
 }
 
+/// O1: a lint error that stops a target compiling hides the holes in it from
+/// clippy, so a valid argument for one (the stand-in's `[[fence]]` for
+/// `tests/sim.rs`) is never told to go: the entry is stale only when the run
+/// that would find its hole completed.
+#[test]
+fn a_run_that_did_not_complete_never_calls_a_valid_argument_stale() {
+    let app = stand_in("lint-stops", Some(RED_REPORT), 1);
+    write(
+        &app,
+        "src/lib.rs",
+        "pub fn one() -> u32 {\n    let v = vec![1u32];\n    v[0]\n}\n",
+    );
+    commit(&app);
+    let r = shimmed(&app);
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    let record: Value =
+        serde_json::from_str(&read(&app.parent().unwrap().join("verdict.json"))).unwrap();
+    assert_eq!(record["clippy"]["passed"], false, "{}", record["clippy"]);
+    assert!(
+        !record["holes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["file"] == "tests/sim.rs"),
+        "the oracle can fire: clippy never reached tests/sim.rs: {}",
+        record["holes"]
+    );
+    assert!(
+        !reasons(&record)
+            .iter()
+            .any(|r| r.contains("argues a hole this run did not find")),
+        "{:?}",
+        reasons(&record)
+    );
+}
+
 /// R66 (p6): a package named like one of charpente's own crates, built from
 /// a path, is a hole named by its directory, so logic moved into it cannot
 /// read as judged; R69 (b): one from a checkout git does not track is
@@ -2782,15 +2830,51 @@ fn a_platform_named_path_crate_is_a_hole_and_an_untracked_one_is_refused_for_its
     assert_eq!(r.code, 1, "{}", r.stderr);
     let record: Value =
         serde_json::from_str(&read(&app.parent().unwrap().join("verdict.json"))).unwrap();
-    assert!(
-        reasons(&record).contains(&"unmutated ../logic:0 charpente-tsgen, built from a path, so no oracle of this verdict judges it: unargued (argue it in verdict.toml, or close it)".to_string()),
-        "{:?}",
-        reasons(&record)
+    let hole = "unmutated ../logic:0 charpente-tsgen, built from a path, so no oracle of this verdict judges it";
+    let reason = reasons(&record)
+        .into_iter()
+        .find(|r| r.starts_with(hole))
+        .unwrap_or_else(|| panic!("{:?}", reasons(&record)));
+    assert_eq!(
+        reason,
+        unargued(
+            hole,
+            r#"[[untested]] function = "../logic: charpente-tsgen, built from a path, so no oracle of this verdict judges it""#
+        )
     );
     assert!(
         record["identity"]["platform"].is_string(),
         "its files are still hashed"
     );
+    // O2: the entry the reason names, its key under its table and a why
+    // added, argues the hole.
+    let entry = reason
+        .split_once(" in verdict.toml with ")
+        .and_then(|(_, e)| e.strip_suffix(" and a why, or close it"))
+        .unwrap()
+        .replacen("]] ", "]]\n", 1);
+    let why = "the logic crate is judged by its own repository's verdict";
+    let mut arguments = read(&app.join("verdict.toml"));
+    arguments.push_str(&format!("\n{entry}\nwhy = {why:?}\n"));
+    write(&app, "verdict.toml", &arguments);
+    commit(&app);
+    let r = shimmed(&app);
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    let record: Value =
+        serde_json::from_str(&read(&app.parent().unwrap().join("verdict.json"))).unwrap();
+    assert!(
+        !reasons(&record).iter().any(|r| r.contains("../logic")),
+        "{:?}",
+        reasons(&record)
+    );
+    let argued = record["holes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["file"] == "../logic")
+        .cloned()
+        .unwrap_or(Value::Null);
+    assert_eq!(argued["argued"], why, "{}", record["holes"]);
 
     let app = stand_in("platform-untracked", Some(RED_REPORT), 1);
     plant(&app, false);
@@ -2906,8 +2990,9 @@ fn a_bin_behind_required_features_is_a_hole_and_never_stops_the_release_build() 
         serde_json::json!({ "kind": "unmutated", "file": "src/bin/tool.rs", "line": 0, "name": name, "argued": null })
     );
     assert!(
-        reasons(&record).contains(&format!(
-            "unmutated src/bin/tool.rs:0 {name}: unargued (argue it in verdict.toml, or close it)"
+        reasons(&record).contains(&unargued(
+            &format!("unmutated src/bin/tool.rs:0 {name}"),
+            &format!(r#"[[untested]] function = "src/bin/tool.rs: {name}""#)
         )),
         "{:?}",
         reasons(&record)
@@ -3176,7 +3261,7 @@ fn every_way_to_put_code_or_a_weaker_batch_out_of_reach_is_refused_or_listed() {
             },
             none,
             Want::Listed(
-                "unmutated src/lib.rs:5 define!: unargued (argue it in verdict.toml, or close it)",
+                r#"unmutated src/lib.rs:5 define!: unargued: argue it in verdict.toml with [[untested]] function = "src/lib.rs: define!" and a why, or close it"#,
             ),
         ),
         (
@@ -3198,7 +3283,7 @@ fn every_way_to_put_code_or_a_weaker_batch_out_of_reach_is_refused_or_listed() {
             },
             none,
             Want::Listed(
-                "fence $OUT_DIR/table.rs:0 written by stand-in's build script, so the source hash does not cover it: unargued (argue it in verdict.toml, or close it)",
+                r#"fence $OUT_DIR/table.rs:0 written by stand-in's build script, so the source hash does not cover it: unargued: argue it in verdict.toml with [[fence]] at = "$OUT_DIR/table.rs" and a why, or close it"#,
             ),
         ),
         (
@@ -3212,7 +3297,7 @@ fn every_way_to_put_code_or_a_weaker_batch_out_of_reach_is_refused_or_listed() {
             },
             none,
             Want::Listed(
-                "unmutated src/lib.rs:8 define!: unargued (argue it in verdict.toml, or close it)",
+                r#"unmutated src/lib.rs:8 define!: unargued: argue it in verdict.toml with [[untested]] function = "src/lib.rs: define!" and a why, or close it"#,
             ),
         ),
         (
@@ -3242,7 +3327,7 @@ fn every_way_to_put_code_or_a_weaker_batch_out_of_reach_is_refused_or_listed() {
             },
             none,
             Want::Listed(
-                "unmutated ../logic:0 charpente-tsgen, built from a path, so no oracle of this verdict judges it: unargued (argue it in verdict.toml, or close it)",
+                r#"unmutated ../logic:0 charpente-tsgen, built from a path, so no oracle of this verdict judges it: unargued: argue it in verdict.toml with [[untested]] function = "../logic: charpente-tsgen, built from a path, so no oracle of this verdict judges it" and a why, or close it"#,
             ),
         ),
         (

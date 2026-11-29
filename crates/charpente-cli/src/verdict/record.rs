@@ -2,7 +2,7 @@
 //! it is argued, and the one decision that makes the whole green or red.
 
 use super::fence::{Clippy, Machine};
-use super::holes::{Hole, HoleKind};
+use super::holes::{self, Hole, HoleKind};
 use super::identity::Identity;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -147,11 +147,12 @@ pub fn decide(r: &Record, stale: &[String]) -> Outcome {
     for h in &r.holes {
         if h.argued.as_deref().is_none_or(|why| why.trim().is_empty()) {
             reasons.push(format!(
-                "{} {}:{} {}: unargued (argue it in verdict.toml, or close it)",
+                "{} {}:{} {}: unargued: argue it in verdict.toml with {} and a why, or close it",
                 word(&h.kind),
                 h.file,
                 h.line,
-                h.name
+                h.name,
+                holes::entry(h)
             ));
         }
     }
@@ -345,7 +346,10 @@ pub(crate) mod tests {
                 reasons: Vec::new()
             }
         );
-        let unargued = "unargued (argue it in verdict.toml, or close it)";
+        // O2: each kind's reason names the entry that argues it, as `argue` matches it.
+        let unargued = |entry: &str| {
+            format!("unargued: argue it in verdict.toml with {entry} and a why, or close it")
+        };
         let failed = json!({ "checks": [check("a", "ok"), check("b", "FAILED"), check("c", "FAILED")], "result": "FAILED", "exit": 1 });
         let untested = json!({ "checks": [check("a", "ok"), check("u", "untested")], "result": "FAILED", "exit": 1 });
         type Break = Box<dyn Fn(&mut Record)>;
@@ -395,32 +399,50 @@ pub(crate) mod tests {
             (
                 "an unargued survivor",
                 Box::new(|r| r.holes.push(hole(HoleKind::Survivor, "src/a.rs", 3, "src/a.rs:3:5: replace f with ()", None))),
-                vec![format!("survivor src/a.rs:3 src/a.rs:3:5: replace f with (): {unargued}")],
+                vec![format!(
+                    "survivor src/a.rs:3 src/a.rs:3:5: replace f with (): {}",
+                    unargued(r#"[[survivor]] mutant = "src/a.rs:3:5: replace f with ()""#)
+                )],
             ),
             (
                 "an unargued timeout",
                 Box::new(|r| r.holes.push(hole(HoleKind::TimedOut, "src/a.rs", 4, "src/a.rs:4:9: replace < with <=", None))),
-                vec![format!("timedout src/a.rs:4 src/a.rs:4:9: replace < with <=: {unargued}")],
+                vec![format!(
+                    "timedout src/a.rs:4 src/a.rs:4:9: replace < with <=: {}",
+                    unargued(r#"[[survivor]] mutant = "src/a.rs:4:9: replace < with <=""#)
+                )],
             ),
             (
                 "an unargued untested function",
                 Box::new(|r| r.holes.push(hole(HoleKind::Untested, "src/a.rs", 7, "build_app", None))),
-                vec![format!("untested src/a.rs:7 build_app: {unargued}")],
+                vec![format!(
+                    "untested src/a.rs:7 build_app: {}",
+                    unargued(r#"[[untested]] function = "src/a.rs: build_app""#)
+                )],
             ),
             (
                 "an unargued unmutated function",
                 Box::new(|r| r.holes.push(hole(HoleKind::Unmutated, "src/a.rs", 9, "Note::new", None))),
-                vec![format!("unmutated src/a.rs:9 Note::new: {unargued}")],
+                vec![format!(
+                    "unmutated src/a.rs:9 Note::new: {}",
+                    unargued(r#"[[untested]] function = "src/a.rs: Note::new""#)
+                )],
             ),
             (
                 "an unargued fence hole",
                 Box::new(|r| r.holes.push(hole(HoleKind::Fence, ".cargo/config.toml", 0, "build.rustc-wrapper", None))),
-                vec![format!("fence .cargo/config.toml:0 build.rustc-wrapper: {unargued}")],
+                vec![format!(
+                    "fence .cargo/config.toml:0 build.rustc-wrapper: {}",
+                    unargued(r#"[[fence]] at = ".cargo/config.toml""#)
+                )],
             ),
             (
                 "a hole argued with a blank why",
                 Box::new(|r| r.holes[0].argued = Some(" \t".into())),
-                vec![format!("survivor src/main.rs:2 src/main.rs:2:5: replace main with (): {unargued}")],
+                vec![format!(
+                    "survivor src/main.rs:2 src/main.rs:2:5: replace main with (): {}",
+                    unargued(r#"[[survivor]] mutant = "src/main.rs:2:5: replace main with ()""#)
+                )],
             ),
         ];
         for (what, brk, want) in broken {
@@ -465,7 +487,7 @@ pub(crate) mod tests {
                 "sim: app-core: nothing tested, 1 check(s) not ok (first: u untested)",
                 "clippy with charpente's fence forced: src/lib.rs:9: mismatched types",
                 "mutation did not run: the sim batch it would judge against is red",
-                "survivor src/main.rs:2 src/main.rs:2:5: replace main with (): unargued (argue it in verdict.toml, or close it)",
+                r#"survivor src/main.rs:2 src/main.rs:2:5: replace main with (): unargued: argue it in verdict.toml with [[survivor]] mutant = "src/main.rs:2:5: replace main with ()" and a why, or close it"#,
                 "stale",
             ]
         );

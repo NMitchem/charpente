@@ -6478,9 +6478,15 @@ fence hole in one file, and `[[file]]` every hole of any kind in one file, for a
 binary that only starts the server, a test double, or a data file the lib reads
 with `include_str!`, or in one directory named for a platform crate. The file is hashed into the
 identity and every entry is copied into the record, so an argued hole always
-shows. An entry that matches no hole the run found is a red reason by name, so
-an argument cannot outlive its hole, and so is an entry whose `why` is blank.
-Any other table is refused, naming the four.
+shows. An unargued hole's red reason gives the entry that argues it alone,
+its table and key on one line (`[[fence]] at = ".cargo/config.toml"`): put
+the key on the line under the table and add a `why`. An entry that matches no
+hole the run found is a red reason by name, so an argument cannot outlive its
+hole, and so is an entry whose `why` is blank. It is named only when the stages
+that find its kinds of hole completed: clippy passed, for `[[fence]]`; the
+mutation run ran, for `[[survivor]]`; both, for `[[untested]]` and `[[file]]`.
+Where one did not, a hole it would have found is missing and the entry may be
+valid, so it is left alone. Any other table is refused, naming the four.
 
 **Green** means none of these reasons, which the record lists in this order:
 
@@ -6491,7 +6497,7 @@ sim: <package>: <result>, <n> check(s) not ok (first: <check> <status>)
 clippy with charpente's fence forced: <error>
 mutation did not run: the sim batch it would judge against is red
 mutation did not run: a test of <packages> outside the sim batch failed at the full count, and the mutation run judges against every test of the app
-<kind> <file>:<line> <name>: unargued (argue it in verdict.toml, or close it)
+<kind> <file>:<line> <name>: unargued: argue it in verdict.toml with <entry> and a why, or close it
 verdict.toml: [[<table>]] "<key>" argues a hole this run did not find: delete the entry
 verdict.toml: [[<table>]] "<key>" has no why: say why the hole is acceptable
 ```

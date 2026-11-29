@@ -595,7 +595,7 @@ pub fn judge(app: &App, master_seed: u64, opts: &RunOpts) -> Result<Record, i32>
     // only bytes that held still from the first stage to the last.
     let after = identity::identify(app, &opts.out, master_seed).map_err(fail)?;
     moved(&identity, &after).map_err(fail)?;
-    let stale = holes::argue(&mut holes, &arguments);
+    let stale = holes::argue(&mut holes, &arguments, clippy.passed, mutation.ran);
     record::sort_holes(&mut holes);
     let mut record = Record {
         format: record::FORMAT,

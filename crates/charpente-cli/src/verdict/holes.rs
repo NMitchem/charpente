@@ -493,9 +493,33 @@ pub fn read_arguments(dir: &Path) -> Result<Arguments, String> {
     }
 }
 
+/// The `verdict.toml` entry that argues `h` alone, as `argue` matches it: the
+/// table and its key on one line, the value a TOML basic string, which a JSON
+/// string is (TOML would pick `"""` for a name holding `"`).
+pub fn entry(h: &Hole) -> String {
+    let (table, key, value) = match h.kind {
+        HoleKind::Untested | HoleKind::Unmutated => {
+            ("untested", "function", format!("{}: {}", h.file, h.name))
+        }
+        HoleKind::Survivor | HoleKind::TimedOut => ("survivor", "mutant", h.name.clone()),
+        HoleKind::Fence => ("fence", "at", h.file.clone()),
+    };
+    format!("[[{table}]] {key} = {}", serde_json::Value::String(value))
+}
+
 /// Sets `argued` on each hole an entry matches. Returns a reason for each entry
-/// that matched nothing and for each whose `why` is blank.
-pub fn argue(holes: &mut [Hole], args: &Arguments) -> Vec<String> {
+/// whose `why` is blank, and for each that matched nothing when the stages
+/// that find its kinds of hole completed: the fence's clippy (`fence_ran`) for
+/// `[[fence]]`, the mutation run for `[[survivor]]`, and both for
+/// `[[untested]]` (a compiled file no walk reaches is read from clippy's
+/// build) and `[[file]]`. Where one did not, a hole it would have found is
+/// missing, so the entry may be valid.
+pub fn argue(
+    holes: &mut [Hole],
+    args: &Arguments,
+    fence_ran: bool,
+    mutation_ran: bool,
+) -> Vec<String> {
     let mut reasons = Vec::new();
     let mut entry = |table: &str, key: &str, why: &str, hit: &mut dyn FnMut(&mut Hole) -> bool| {
         let mut matched = false;
@@ -507,7 +531,12 @@ pub fn argue(holes: &mut [Hole], args: &Arguments) -> Vec<String> {
                 }
             }
         }
-        if !matched {
+        let complete = match table {
+            "fence" => fence_ran,
+            "survivor" => mutation_ran,
+            _ => fence_ran && mutation_ran,
+        };
+        if !matched && complete {
             reasons.push(format!(
                 "verdict.toml: [[{table}]] \"{key}\" argues a hole this run did not find: delete the entry"
             ));
@@ -702,7 +731,7 @@ why = "edge file"
 "#,
         )
         .unwrap();
-        assert!(argue(&mut holes, &args).is_empty());
+        assert!(argue(&mut holes, &args, true, true).is_empty());
         let argued: Vec<Option<&str>> = holes.iter().map(|h| h.argued.as_deref()).collect();
         assert_eq!(
             argued,
@@ -754,7 +783,7 @@ why = "s2"
 "#,
         )
         .unwrap();
-        assert!(argue(&mut holes, &args).is_empty());
+        assert!(argue(&mut holes, &args, true, true).is_empty());
         let argued: Vec<Option<&str>> = holes.iter().map(|h| h.argued.as_deref()).collect();
         assert_eq!(
             argued,
@@ -781,7 +810,7 @@ why = "s2"
         let mut holes = vec![hole(HoleKind::Fence, "src/b.rs", "x")];
         let args = parse_arguments("[[file]]\npath = \"src/z.rs\"\nwhy = \"w\"\n").unwrap();
         assert_eq!(
-            argue(&mut holes, &args),
+            argue(&mut holes, &args, true, true),
             [
                 "verdict.toml: [[file]] \"src/z.rs\" argues a hole this run did not find: delete the entry"
             ]
@@ -793,7 +822,7 @@ why = "s2"
         let mut holes = vec![hole(HoleKind::Fence, "src/b.rs", "x")];
         let args = parse_arguments("[[survivor]]\nmutant = \"m\"\nwhy = \"w\"\n").unwrap();
         assert_eq!(
-            argue(&mut holes, &args),
+            argue(&mut holes, &args, true, true),
             [
                 "verdict.toml: [[survivor]] \"m\" argues a hole this run did not find: delete the entry"
             ]
@@ -805,9 +834,96 @@ why = "s2"
         let mut holes = vec![hole(HoleKind::Fence, "src/b.rs", "x")];
         let args = parse_arguments("[[file]]\npath = \"src/b.rs\"\nwhy = \"  \"\n").unwrap();
         assert_eq!(
-            argue(&mut holes, &args),
+            argue(&mut holes, &args, true, true),
             ["verdict.toml: [[file]] \"src/b.rs\" has no why: say why the hole is acceptable"]
         );
+    }
+
+    /// O1: an entry that matched nothing is named stale only when every stage
+    /// that finds its kinds of hole completed; a blank why is named always.
+    #[test]
+    fn a_stale_entry_is_named_only_when_the_stages_that_find_its_holes_completed() {
+        let args = parse_arguments(
+            "[[untested]]\nfunction = \"src/a.rs: f\"\nwhy = \"w\"\n\n[[survivor]]\nmutant = \"m\"\nwhy = \"w\"\n\n[[fence]]\nat = \"tests/sim.rs\"\nwhy = \"w\"\n\n[[file]]\npath = \"src/z.rs\"\nwhy = \" \"\n",
+        )
+        .unwrap();
+        let stale = |table: &str, key: &str| {
+            format!(
+                "verdict.toml: [[{table}]] \"{key}\" argues a hole this run did not find: delete the entry"
+            )
+        };
+        let blank =
+            "verdict.toml: [[file]] \"src/z.rs\" has no why: say why the hole is acceptable"
+                .to_string();
+        assert_eq!(
+            argue(&mut [], &args, true, true),
+            [
+                stale("untested", "src/a.rs: f"),
+                stale("survivor", "m"),
+                stale("fence", "tests/sim.rs"),
+                stale("file", "src/z.rs"),
+                blank.clone()
+            ]
+        );
+        assert_eq!(
+            argue(&mut [], &args, false, true),
+            [stale("survivor", "m"), blank.clone()]
+        );
+        assert_eq!(
+            argue(&mut [], &args, true, false),
+            [stale("fence", "tests/sim.rs"), blank.clone()]
+        );
+        assert_eq!(argue(&mut [], &args, false, false), [blank]);
+    }
+
+    /// O2: the entry a red reason gives for each kind of hole, pasted with its
+    /// key on the line under the table and a why, argues that hole alone, its
+    /// value quoted as TOML whatever the name holds.
+    #[test]
+    fn each_kinds_entry_argues_that_hole_alone() {
+        let survivor = r#"src/lib.rs:63:5: replace RxState::as_str -> &'static str with """#;
+        let cases = [
+            (
+                hole(HoleKind::Survivor, "src/lib.rs", survivor),
+                r#"[[survivor]] mutant = "src/lib.rs:63:5: replace RxState::as_str -> &'static str with \"\"""#,
+            ),
+            (
+                hole(
+                    HoleKind::TimedOut,
+                    "src/a.rs",
+                    "src/a.rs:4:9: replace < with <=",
+                ),
+                r#"[[survivor]] mutant = "src/a.rs:4:9: replace < with <=""#,
+            ),
+            (
+                hole(HoleKind::Untested, "src/a.rs", "build_app"),
+                r#"[[untested]] function = "src/a.rs: build_app""#,
+            ),
+            (
+                hole(
+                    HoleKind::Unmutated,
+                    "../logic",
+                    "charpente-tsgen, built from a path, so no oracle of this verdict judges it",
+                ),
+                r#"[[untested]] function = "../logic: charpente-tsgen, built from a path, so no oracle of this verdict judges it""#,
+            ),
+            (
+                hole(HoleKind::Fence, ".cargo/config.toml", "build.rustflags"),
+                r#"[[fence]] at = ".cargo/config.toml""#,
+            ),
+        ];
+        for (h, want) in cases {
+            assert_eq!(entry(&h), want);
+            let pasted = entry(&h).replacen("]] ", "]]\n", 1) + "\nwhy = \"w\"\n";
+            let mut holes = vec![h.clone(), hole(HoleKind::Fence, "src/other.rs", "x")];
+            let args = parse_arguments(&pasted).unwrap_or_else(|e| panic!("{pasted}\n{e}"));
+            assert!(argue(&mut holes, &args, true, true).is_empty(), "{pasted}");
+            assert_eq!(
+                holes.iter().map(|h| h.argued.is_some()).collect::<Vec<_>>(),
+                [true, false],
+                "{pasted}"
+            );
+        }
     }
 
     #[test]
@@ -1153,7 +1269,7 @@ mod tests {
             "[[untested]]\nfunction = \"src/lib.rs: macro_rules! define_impl\"\nwhy = \"its impls are the store's schema\"\n",
         )
         .unwrap();
-        assert!(argue(&mut holes, &args).is_empty());
+        assert!(argue(&mut holes, &args, true, true).is_empty());
         let argued: Vec<bool> = holes.iter().map(|h| h.argued.is_some()).collect();
         assert_eq!(argued, [false, true, false, false, false, false]);
     }
