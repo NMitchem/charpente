@@ -10296,3 +10296,104 @@ plan `565aacab`. No product code changed.
   16 of 16 and 11 of 11 `test result: ok`, no failure.
 - **Next:** plan 2, the commit-keyed corruption excuse (spec
   docs/superpowers/specs/2026-11-28-verdict-design.md §7).
+
+## 2026-11-28 — the verdict's final review, and its fix wave
+
+- **The review** of `charpente verdict` found 3 critical, 7 important and 12 minor findings,
+  and made five probe apps of them. The wave fixes all of them but M8 to M11. Those four
+  stay deferred, as do the rows the review called fine to leave.
+- **What it closes.** These are ways to put code or a weaker batch out of the verdict's
+  reach, with the verdict still green:
+  - **C1.** A package the app builds from a path that its workspace does not hold was in
+    no hash and no clippy run, and was never mutated. That covers a sibling outside the
+    workspace, an `exclude`d directory, and a `[patch]` to a checkout. Each is now refused
+    by name before anything is built. charpente's own crates from a path are hashed, as
+    `identity.platform`.
+  - **C2.** A cargo config's `[env]` with `force = true` could pick the batch's seed or
+    make it a quick pass. A report of a weaker batch is now refused, naming the variable,
+    and `[env] CHARPENTE_*` is a fence hole.
+  - **C3.** A fn defined by a macro call (`define! { pub fn … }`) was never mutated and
+    never listed. Every item-position macro call is now an `unmutated` hole, `<path>!`.
+  - **Important.** The verdict now:
+    - builds in a target directory of its own, keyed by the workspace root's path, and
+      runs cargo-mutants without `CARGO_TARGET_DIR`. Its `cargo clean -p` used to delete
+      other packages' `sim` builds.
+    - hashes a member's root `Cargo.toml` and the `.cargo/config` files up to the root.
+    - refuses a run whose hashed inputs moved while it ran.
+    - names a build script's output `$OUT_DIR/<path>`.
+    - lists a `[[bin]]` behind `required-features` as a hole, where the release build
+      used to stop on it.
+    - takes `+dirty` from git's own comparison, read as bytes.
+
+  GUIDE §8 says to write `--out` straight to the path a record is committed at. Also fixed:
+  DESIGN's four sim properties, mutant names that hold a quote, the Survivor decoy, fns in
+  trait associated-const defaults, the virtual-root refusal, and a missing git or "dubious
+  ownership" named as such.
+- **Tests first.** Each finding's test was run on 7dd96853, in a worktree of it with the
+  new tests copied in, and failed there:
+  - **Unit tests:** 7 failed: 6 new tests and the extended fence-config test. Six more
+    use what 7dd96853 lacks (`walk`, `weaker_batch`, `moved`, `read_metadata`, and the
+    `platform` and `gated_bins` fields), so the verb tests show their behaviour red
+    instead.
+  - **Fast verb tests:** 7 of the 8 new ones failed. The I6 one is green there by design,
+    since I6 is a docs fix. The reworked `a_red_sim_batch_is_a_red_verdict_with_mutation_not_run`
+    failed too: it now asserts that the shared target holds no build of the verdict's.
+  - **The table test** (`every_way_to_put_code_or_a_weaker_batch_out_of_reach_is_refused_or_listed`,
+    ignored) runs six ways out of reach through the verb against a green control. At
+    7dd96853, five came out GREEN, and the `OUT_DIR` row was red under a hole named by
+    cargo's build hash. Here all six are caught.
+  - **M4** was shown red by a hand mutation: `[[untested]]` let argue a `survivor`. That
+    mutation stays green at 7dd96853 and is red here.
+  - **The build-dir key** was shown red by a hand mutation that dropped it.
+  - **Totals:** charpente-cli gains 12 unit tests (149 to 161) and 9 verb tests (23 to
+    32, 8 of them ignored).
+- **Found by the dogfood, fixed in the second commit.** The first commit's `+dirty` check
+  listed HEAD's files only under the package directories. charpente's `GUIDE.md` is a
+  symlink to `docs/GUIDE.md`, so the dogfood read `+dirty` on a clean tree. A covered file
+  is now compared both at its own path and at the file it points to. Two new assertions
+  failed on the first commit: a link out of the package read dirty, and a retargeted link
+  read clean.
+- **Known limits.** None of these is judged or hashed:
+  - A registry proc macro that emits deny-listed code, or that detects clippy. Its
+    `Cargo.lock` checksum pins it.
+  - Nightly `[profile] rustflags` carrying `--cap-lints`. This is unprobed.
+  - Configs above the workspace root or in `$CARGO_HOME`. They are machine state. The
+    fence reads them for switch-off settings, but no hash covers them.
+  - Statement- and expression-position macro calls. cargo-mutants mutates nothing inside
+    one.
+  - An absolute `build.target-dir` in a cargo config, under `--jobs N` above 1. All of
+    cargo-mutants' jobs build into that one directory. This predates the wave.
+- **Cost.** cargo-mutants now builds in its copy's own `target/` on every run, not only a
+  checkout's first. The sim-fixture dogfood took 40 to 57 s of wall time. The planted
+  survivor and fresh scaffold tests took 201 to 210 s together. The other six ignored
+  tests took 125 s.
+- **Ignored verdict tests.** All 8 passed before the first commit and again on 376fe994,
+  in two groups each time, every verdict on a freshly drawn seed. On 376fe994:
+
+  | Test | Seed |
+  |---|---|
+  | constructor | `0x1356d63a36dc633d` |
+  | fresh scaffold | `0xdc88a61f21956f02` (`--check` the same) |
+  | planted survivor | `0x2858806012b416d7`, `0xe8985c91c34c34d0`, `0x93234ba90516879f` |
+  | included file | `0x4aa5ead8bdde060e`, `0xb06a7e07a3b85120` |
+  | cargo-mutants' own files | `0x1cf975b34724082c` |
+  | code outside `src` | `0xe88b840e593a9de5` |
+  | dep-info basedir | `0xc0cadfdb424dc508`, `0x603ab6be98e0ee4`, `0x7de2131b7dfb711a` |
+  | table, control | `0x28723918d70c6deb` |
+  | table, rows | `0xbfe7d294a1ea5179`, `0xa6f760dac57d54c5`, `0x1c198b8817fab8ad`, `0x4d2e32f949002aaf` |
+
+  The table's two path rows are refused before a seed is drawn. The ignored
+  `the_names_match_cargo_mutants_on_a_fixture` also passed: cargo-mutants lists both
+  associated-const fns, and the walk finds them.
+- **Dogfood.** `charpente verdict --dir crates/sim-fixture` from 376fe994: `verdict: GREEN`,
+  master seed `0x7a2d2d5cbbd2a6a`.
+  - `sim sim-fixture: ok on master seed 0x7a2d2d5cbbd2a6a, 256 runs`, all 6 checks ok.
+  - `mutation: 3 mutants: 3 caught, 0 missed, 0 unviable, 0 timed out, in two passes`.
+  - `holes: 0, 0 argued`, and the platform hash is printed.
+  - The record's commit reads `376fe994…` clean. From e78ae137 it read `+dirty`.
+- **The gate.** fmt and clippy are clean. `cargo test -p charpente-cli --no-fail-fast` and
+  `cargo test -p guide-examples --no-fail-fast` gave 16 of 16 and 11 of 11 `test result:
+  ok`. The workspace suite was not run.
+- **Commits.** e78ae137 ("verdict: the final review's fix wave: no code or weaker batch out
+  of reach"), 376fe994 ("verdict: +dirty compares a symlink at its own path and at its
+  target"), and this entry.
