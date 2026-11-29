@@ -10481,3 +10481,25 @@ plan `565aacab`. No product code changed.
   workspace suite was not run.
 - **Commits.** cfcb3847 (macros), 7703022a (environment), 1773c188 (configs), 7be8654d
   (R65/R66/R69), 1be1e5b4 (docs), and this entry.
+
+## 2026-11-29 — the verdict's fix round 1 (R73, R74, R75)
+
+- **R73.** A macro call is a hole whatever its input only where an item goes: module level,
+  an impl, trait or extern block, or a module inside a fn. Every other call, an initialiser
+  or attribute's value among them, is judged by its input alone, so `env!` in a `const`,
+  `assert!` in `const _`, `#![doc = include_str!(…)]` and a local `const K: u32 =
+  other::value!()` are no hole. `Walk::in_fn` was dead, and is deleted.
+- **R74.** A red clippy's report ends with the dropped-variables note the refusals carry.
+  The verb test is release-only code reading `env!("STAND_IN_RELEASE_VAR")`: the baseline
+  compiles, clippy fails, the verdict exits 1, and the note names the variable.
+- **R75.** `GIT_SSH_COMMAND`, `GIT_SSH` and `GIT_ASKPASS` join the allowlist. Every other
+  `GIT_` variable stays dropped.
+- **Red on 7189db32**, in a scratch worktree with its own target directory: both macro
+  tests (`left` held `assert!`, `env!` and a local `other::value!`), the allowlist test
+  (`GIT_SSH_COMMAND: left: false`), the red-clippy test ("no note"), and the included-file
+  test (its `include_str!` hole was there). The zero-holes walk stayed at zero.
+- **Evidence** on e3ce64ef: fmt and workspace clippy are clean. charpente-cli, guide-examples
+  and sim-fixture, each with `--no-fail-fast`, gave 16 of 16, 11 of 11 and 2 of 2. All 8
+  ignored verdict tests passed again (seeds in final-fix2-report.md).
+- **Dogfood** on e3ce64ef: `verdict: GREEN`, master seed `0x5a57ef12fcb6dbf7`, with 3 of 3
+  mutants caught and `holes: 4, 4 argued`. The commit reads clean.
