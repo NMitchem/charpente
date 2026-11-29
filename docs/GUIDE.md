@@ -6426,7 +6426,9 @@ by name and kept. Its fields, in order:
 - `result`: `{green, reasons}`.
 
 **Holes** are the places nothing judged, each with its file and line, which are
-workspace-root-relative, as cargo-mutants spells files. There are five kinds:
+workspace-root-relative, as cargo-mutants spells files; a file outside the root
+(a cargo config above it, a platform crate's directory) climbs out of it with
+`..`. There are five kinds:
 
 - `survivor`: a mutant no test caught, named as cargo-mutants names it.
 - `timedout`: a mutant whose tests timed out. A timeout is not a catch.

@@ -220,8 +220,10 @@ fn build_note(names: &[String]) -> String {
 }
 
 /// `path` relative to `root`, climbing with `..` when it lies outside, so a
-/// name holds in any checkout with the same layout.
+/// name holds in any checkout with the same layout; a relative `path` is
+/// already relative to `root`.
 fn relative(root: &Path, path: &Path) -> String {
+    let path = &root.join(path);
     let common = root
         .components()
         .zip(path.components())
@@ -1736,6 +1738,11 @@ mod tests {
         assert_eq!(
             relative(Path::new("/r/ws"), Path::new("/o/logic")),
             "../../o/logic"
+        );
+        // rustc spells a member's file relative to the root already.
+        assert_eq!(
+            relative(Path::new("/r/ws"), Path::new("src/lib.rs")),
+            "src/lib.rs"
         );
     }
 

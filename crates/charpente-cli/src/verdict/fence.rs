@@ -118,15 +118,6 @@ fn fence_hole(file: &str, line: u32, name: String) -> Hole {
     }
 }
 
-/// A path as a hole names it: workspace-root-relative when it lies under the
-/// root, absolute otherwise.
-fn rel(app: &App, path: &Path) -> String {
-    path.strip_prefix(&app.root)
-        .unwrap_or(path)
-        .display()
-        .to_string()
-}
-
 /// The canonical path, or the path itself when it does not resolve.
 fn real(path: &Path) -> PathBuf {
     #[allow(clippy::disallowed_methods)] // edge tooling resolves a path
@@ -145,7 +136,7 @@ fn site(app: &App, span: &Value) -> (String, u32) {
             next if outside && next.is_object() => span = next,
             _ => {
                 let line = span["line_start"].as_u64().unwrap_or_default() as u32;
-                return (rel(app, file), line);
+                return (super::relative(&app.root, file), line);
             }
         }
     }
@@ -452,7 +443,7 @@ fn check_cfg_holes(app: &App, manifest: &Path, table: &str) -> Result<Vec<Hole>,
     let Ok(text) = std::fs::read_to_string(manifest) else {
         return Ok(Vec::new());
     };
-    let file = rel(app, manifest);
+    let file = super::relative(&app.root, manifest);
     let doc: toml::Table = text.parse().map_err(|e| {
         format!("charpente verdict: {file} is not valid TOML: {e}. Fix: repair it (cargo would refuse it too).")
     })?;
@@ -618,7 +609,11 @@ pub fn check(app: &App, scratch: &Path) -> Result<(Vec<Hole>, Clippy, Sources), 
         // A build script's `cargo::rustc-env=CLIPPY_CONF_DIR=…` reaches the
         // compiler for this package, and it can spell that line any way it likes.
         for script in &pkg.build_scripts {
-            holes.push(fence_hole(&rel(app, script), 0, "build script".into()));
+            holes.push(fence_hole(
+                &super::relative(&app.root, script),
+                0,
+                "build script".into(),
+            ));
         }
         holes.extend(check_cfg_holes(app, &pkg.dir.join("Cargo.toml"), "lints")?);
     }
@@ -637,7 +632,7 @@ pub fn check(app: &App, scratch: &Path) -> Result<(Vec<Hole>, Clippy, Sources), 
                 0,
                 out_dir_name(package),
             ),
-            None => fence_hole(&rel(app, f), 0, UNPACKAGED.into()),
+            None => fence_hole(&super::relative(&app.root, f), 0, UNPACKAGED.into()),
         };
         holes.push(hole);
     }

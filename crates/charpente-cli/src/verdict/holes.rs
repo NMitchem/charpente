@@ -20,7 +20,7 @@ pub enum HoleKind {
 pub struct Hole {
     pub kind: HoleKind,
     /// Workspace-root-relative, as cargo-mutants spells files; a file outside
-    /// the workspace (a cargo config, a generated source) keeps its absolute path.
+    /// the workspace (a cargo config, a platform crate) climbs out with `..`.
     pub file: String,
     pub line: u32,
     pub name: String,
