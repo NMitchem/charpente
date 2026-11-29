@@ -10281,13 +10281,16 @@ plan `565aacab`. No product code changed.
 - **Task 8's test.** `success_writes_exactly_seven_files_and_names_them` failed first on
   `missing verdict.toml`, then passed with the file written. `tests/verdict.rs` no longer carries a
   copy of the template: each scaffold ships its own, so the two cannot drift.
-- **The ignored verdict tests**, 7 of 7 ok. Run together they share one target directory and
-  clean each other's builds, so six read red (a false red from the harness, not the code); run
-  with `--test-threads=1` in groups, all passed. Every seed is drawn fresh by the verb, so none is
-  pinned: the scaffold's `--check` ran on `0x6707c463ca49f40f` and agreed. The scaffold was green
-  with no change to `templates/sim.rs.tmpl`.
+- **The ignored verdict tests**, 7 of 7 ok. They share one target directory and each verdict
+  cleans the packages it judges, so run in parallel they read red (6 of 7, a false red from the
+  harness). Each now holds one static lock for its whole body (a poisoned lock is taken anyway),
+  and the documented `cargo test -p charpente-cli --test verdict -- --ignored` passes as written:
+  1 `test result: ok`, 7 passed, 1026 s. Every seed is drawn fresh by the verb, so none is
+  pinned. An earlier run's scaffold `--check` ran on `0x6707c463ca49f40f` and agreed. The scaffold
+  was green with no change to `templates/sim.rs.tmpl`.
 - **Dogfood.** `charpente verdict --dir crates/sim-fixture`: `verdict: GREEN`, master seed
-  `0xf0d798001e31af1e`, 256 runs, 6 checks ok, 3 mutants 3 caught, 0 holes.
+  `0xf92180b074f9735c`, `sim sim-fixture: ok ... 256 runs` with its 6 checks ok, `mutation: 3
+  mutants: 3 caught, 0 missed, 0 unviable, 0 timed out, in two passes`, `holes: 0, 0 argued`.
 - **The gate** (the workspace suite is run separately): fmt and clippy clean;
   `cargo test -p charpente-cli --no-fail-fast` and `cargo test -p guide-examples --no-fail-fast`,
   16 of 16 and 11 of 11 `test result: ok`, no failure.

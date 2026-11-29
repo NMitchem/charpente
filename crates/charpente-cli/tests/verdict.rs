@@ -1350,6 +1350,7 @@ fn a_package_that_ships_none_of_the_source_it_compiles_is_refused_by_name() {
             cargo test -p charpente-cli --test verdict -- --ignored code_outside_src"]
 #[allow(clippy::disallowed_methods)] // test scaffolding moves the lib and removes its scratch app
 fn code_outside_src_is_mutated_and_a_test_module_is_not() {
+    let _serial = serial();
     let app = stand_in("outside-src", Some(GREEN_REPORT), 0);
     let mut manifest = read(&app.join("Cargo.toml"));
     manifest.push_str("\n[lib]\npath = \"lib.rs\"\n");
@@ -1422,6 +1423,7 @@ fn code_outside_src_is_mutated_and_a_test_module_is_not() {
             cargo test -p charpente-cli --test verdict -- --ignored cargo_mutants_own_files"]
 #[allow(clippy::disallowed_methods)] // removes its scratch app
 fn cargo_mutants_own_files_are_judged_and_every_other_compiled_file_shows() {
+    let _serial = serial();
     let app = stand_in("own-files", Some(GREEN_REPORT), 0);
     write(
         &app,
@@ -1508,6 +1510,7 @@ fn cargo_mutants_own_files_are_judged_and_every_other_compiled_file_shows() {
             cargo test -p charpente-cli --test verdict -- --ignored an_included_file"]
 #[allow(clippy::disallowed_methods)] // removes its scratch app
 fn an_included_file_of_any_name_is_a_hole_until_argued() {
+    let _serial = serial();
     let app = stand_in("included", Some(GREEN_REPORT), 0);
     write(
         &app,
@@ -1568,6 +1571,7 @@ fn an_included_file_of_any_name_is_a_hole_until_argued() {
             cargo test -p charpente-cli --test verdict -- --ignored dep_info_basedir"]
 #[allow(clippy::disallowed_methods)] // test scaffolding drops the config and removes its scratch app
 fn dep_info_basedir_changes_nothing_the_verdict_judges() {
+    let _serial = serial();
     let app = stand_in("basedir", Some(GREEN_REPORT), 0);
     let mut arguments = read(&app.join("verdict.toml"));
     arguments.push_str("\n[[file]]\npath = \"src/main.rs\"\nwhy = \"prints the lib's value\"\n");
@@ -1601,6 +1605,16 @@ fn dep_info_basedir_changes_nothing_the_verdict_judges() {
     );
     assert_eq!((code, reasons(&record)), (1, want), "environment: {stdout}");
     let _ = std::fs::remove_dir_all(app.parent().unwrap());
+}
+
+/// The ignored tests share one `CARGO_TARGET_DIR`, and every verdict runs
+/// `cargo clean -p` over the packages it judges, so two at once clean each
+/// other's builds and read red. Each holds this for its whole body; a poisoned
+/// lock is taken anyway, so one failure does not turn the rest red.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// The workspace's target directory, from the binary under test, so a
@@ -1680,6 +1694,7 @@ fn reasons(record: &Value) -> Vec<String> {
             cargo test -p charpente-cli --test verdict -- --ignored a_planted_survivor"]
 #[allow(clippy::disallowed_methods)] // test scaffolding removes its scratch scaffold
 fn a_planted_survivor_is_red_until_argued_and_its_argument_goes_stale_when_fixed() {
+    let _serial = serial();
     let app = patched_scaffold("survivor");
     let original = read(&app.join("tests/sim.rs"));
     let check = "acked_post_implies_the_echo_after_recovery";
@@ -1770,6 +1785,7 @@ fn a_planted_survivor_is_red_until_argued_and_its_argument_goes_stale_when_fixed
             cargo test -p charpente-cli --test verdict -- --ignored a_constructor"]
 #[allow(clippy::disallowed_methods)] // test scaffolding removes its scratch scaffold
 fn a_constructor_is_unmutated_and_named() {
+    let _serial = serial();
     let app = patched_scaffold("ctor");
     edit(
         &app,
@@ -1939,6 +1955,7 @@ fn a_record_committed_inside_the_package_rechecks_against_its_own_hash() {
             cargo test -p charpente-cli --test verdict -- --ignored a_fresh_scaffold_is_green"]
 #[allow(clippy::disallowed_methods)] // test scaffolding removes its scratch scaffold
 fn a_fresh_scaffold_is_green_and_its_record_rechecks() {
+    let _serial = serial();
     let app = patched_scaffold("recheck");
     let (code, record, _) = verdict_of(&app);
     assert_eq!(code, 0);
