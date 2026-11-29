@@ -6175,26 +6175,42 @@ charpente verdict
 the files a re-checker checks out, without `.git/`, ignored files such as
 `./data`, or an earlier record. A package whose `Cargo.toml` git does not track
 is refused by name, and so are a missing `Cargo.lock` and one that does not
-match the manifests, since every build the verdict runs is `--locked`.
+match the manifests, since every build the verdict runs is `--locked`. A git
+that is not on `PATH`, or that refuses a checkout another user owns ("dubious
+ownership", common in a container's CI), is named with its own fix and git's
+own words.
 
 **What it judges.** The app is the package at `--dir` (default `.`) and every
 path dependency of it in the same workspace, so logic moved into a sibling
-crate is judged with it. charpente's own crates never are. Every test of the
+crate is judged with it. Run from a workspace's root manifest, the verdict
+refuses and names the members to pick from. charpente's own crates are never
+judged. Every other package the app builds from a path must be a member of
+its workspace: a sibling outside it, a directory its `exclude` names, or a
+`[patch]` that points a registry crate at a checkout would be in no hash,
+skipped by the fence's clippy and never mutated, so each is refused by name
+before anything is built, with the fix (make it a member, or build against a
+published version). Every test of the
 judged packages judges: the `sim_tests!` batch, unit tests, goldens. The
 verdict judges what cargo builds with default features, in the dev profile
 (what the sim and the tests run) and the release profile (what the binaries
 are), for the machine it runs on. Code behind a feature that is off by
 default, or behind another target's `cfg`, is in neither build, and nothing
-judges it. The run, in order:
+judges it; a `[[bin]]` with `required-features` is in neither, so it is an
+`unmutated` hole that `[[file]]` argues. The run, in order:
 
 1. **Identity.** charpente's version; the toolchain, as `rustc -Vv`'s release
    and commit hash and `cargo -V`, with the host recorded but not compared; and
    hashes of the source, the `Cargo.lock`, the check sources (each judged
-   package's `tests/` and every path package it has as a dev-dependency) and
-   `verdict.toml`. Every build, test and clippy run the verdict makes starts in
-   the workspace root, where it reads the toolchain too, so a
-   `rust-toolchain.toml` cannot select one toolchain for the record and another
-   for the build.
+   package's `tests/`, every workspace member it has as a dev-dependency, and
+   the members those build with) and `verdict.toml`. The source includes what
+   a member's build reads beyond its package: the workspace root's
+   `Cargo.toml` (its `[profile]`, `[patch]` and `[workspace.lints]`) and every
+   `.cargo/config.toml` or `.cargo/config` from `--dir` up to the root. When
+   the app builds charpente's own crates from a path (this repo's fixtures do),
+   their files are hashed too, as `platform`. Every build, test and clippy run
+   the verdict makes starts in the workspace root, where it reads the
+   toolchain too, so a `rust-toolchain.toml` cannot select one toolchain for
+   the record and another for the build.
 2. **The fence, forced from outside the app.** clippy runs over the judged
    packages in both profiles with charpente's deny-list, through
    `CLIPPY_CONF_DIR` at a copy of its own rather than the app's `clippy.toml`,
@@ -6206,7 +6222,8 @@ judges it. The run, in order:
    from `--dir` up and in `$CARGO_HOME`, are read for what `--force-warn`
    cannot beat: rustflags holding `--cap-lints`, `-Z` or `--check-cfg`, a rustc
    or its wrapper, a runner, an alias named `clippy`, and `[env]` entries for
-   `CLIPPY_*` or `RUSTC_BOOTSTRAP`. Each build
+   `CLIPPY_*`, `RUSTC_BOOTSTRAP` or `CHARPENTE_*` (which can pick the batch
+   the sim runs). Each build
    script is listed too, since it can set the compiler's environment. A compile
    error, or a warning under `-D warnings`, fails clippy. Before anything is
    built, a variable that changes what is compiled or run without changing a
@@ -6218,7 +6235,13 @@ judges it. The run, in order:
    judged packages at the full count, with shrinking off. Each `sim_tests!`
    harness writes its batch's JSON ("Reading a batch" above) where the verdict
    reads it, so the batch runs once and its report is the record's sim section.
-   A package with a harness that writes no report is refused by name.
+   A package with a harness that writes no report is refused by name, and so
+   is a report of a weaker batch than the one the record would name: run on
+   another master seed than the drawn one, as a replay, as a quick pass, or at
+   fewer runs than the full 256. A cargo config's `[env]` with `force = true`
+   reaches the harness past the variables the verdict sets, so the refusal
+   names the variable (`CHARPENTE_SIM_MASTER_SEED`, `CHARPENTE_SIM_FIRST_RUNS`)
+   and where it can be set.
 4. **Mutation**, when every test in that baseline passed. The machinery of
    `charpente test --mutants` runs over the files cargo-mutants itself walks
    for the judged packages' lib and bin targets (`cargo mutants --list-files`),
@@ -6233,12 +6256,19 @@ judges it. The run, in order:
    `include!`d from `gen/table.in` as much as an `include!`d `.rs` file, and
    data read by `include_str!` or `include_bytes!` too, since no reading of a
    file can tell every `include!` of it. Argue a data file with a `[[file]]`
-   entry and its why. The files are read from rustc's own dep-info for those
+   entry and its why. Every macro called at item position in a walked file
+   (`define! { pub fn ... }`, `thread_local!`, `include!`, in a module, an
+   `impl` or a trait), never a `macro_rules!` definition, is an `unmutated`
+   hole named `<path>!` at the call's line, since cargo-mutants never sees
+   the items it expands to; `[[untested]] function = "<file>: <path>!"` or
+   `[[file]]` argues it. The files are read from rustc's own dep-info for those
    units in step 2's clippy run (not cargo's, which `build.dep-info-basedir`
    rewrites and which lists a build script's files too). The mutants are judged by every test of the judged
    packages, with `--no-config`, so an app's `.cargo/mutants.toml` hides
    nothing. The two passes, the derived timeout and the refusals are the ones
-   above; `--jobs N` and `--timeout SECS` are passed on. Its run directory,
+   above, but for one: cargo-mutants runs with `CARGO_TARGET_DIR` removed, each
+   job building in its own copy's `target/`, so `--jobs N` is never refused
+   under an inherited one. `--jobs N` and `--timeout SECS` are passed on. Its run directory,
    with each surviving mutant's diff, is
    `<cargo's target directory>/charpente/<package>/mutants/mutants.out/`. Every
    mutant cargo-mutants listed there (`mutants.json`) must have an outcome: a
@@ -6248,13 +6278,22 @@ judges it. The run, in order:
    anything is built.
 5. **Binaries.** `cargo build --release --locked --bins`, and each binary's
    sha256, so a deploy can be matched to its verdict.
-6. **Arguments and the result**, below.
+6. **Identity again.** The hashes are taken once more, and a run whose
+   source, checks, lock, `verdict.toml` or platform moved while it ran is
+   refused, naming the hash and both values: its stages judged different
+   bytes, and no record could say which.
+7. **Arguments and the result**, below.
 
-The verdict runs `cargo clean -p` for each judged package before the baseline
-and after the mutation run. Under an inherited `CARGO_TARGET_DIR`, cargo-mutants
-builds each mutant into that directory, and the last one's build would look
-fresh to the next build of the real tree, so a baseline after it would run a
-mutant.
+The verdict's own builds (the fence's clippy, the baseline and the release
+build) go to `<cargo's target directory>/charpente/<package>/build/<key>`,
+the key taken from the workspace root's path, and cargo-mutants builds each
+mutant in its copy's own `target/`. cargo names an artifact the same whatever
+tree it was built from, so in a shared target directory a build another tree
+left (a mutant's copy, or another checkout of the app) would look fresh to the
+real one and a baseline would run it. Nothing but a verdict of this checkout
+writes there, so the verdict never runs `cargo clean`, which in a shared
+directory deletes other packages' artifacts of the same name. A checkout's
+first verdict compiles its dependencies once more.
 
 **There is no `--master-seed`.** A fresh verdict draws its master seed and
 records it, and refuses the flag with the reason. With a seed you chose, a check
@@ -6271,11 +6310,14 @@ is not a JSON object with a `format` field, such as `verdict.toml`, is refused
 by name and kept. Its fields, in order:
 
 - `format`: `1`.
-- `identity`: step 1's versions and hashes, the judged `packages`, the `commit`
-  (`git rev-parse HEAD` of the repo holding the `--dir` package, with `+dirty`
-  added when a file the hashes cover, the `Cargo.lock` and `verdict.toml`
-  included, has bytes that differ from HEAD's; a staged-only or mode-only
-  change is not dirty), the `master_seed`, and
+- `identity`: step 1's versions and hashes (`platform` is `null` when
+  charpente comes from the registry, whose `Cargo.lock` checksum pins it), the
+  judged `packages`, the `commit` (`git rev-parse HEAD` of the repo holding the
+  `--dir` package, with `+dirty` added when git's own comparison of HEAD with
+  the worktree, over the files the hashes read, finds a covered file whose
+  content differs, a file deleted, or a covered file HEAD does not have; a
+  staged-only or mode-only change is not dirty, and a symlink or an
+  `eol=crlf` file reads as clean on a clean tree), the `master_seed`, and
   `binaries`, each `{package, name, sha256}`.
 - `sim`: each judged package's batch, `{package, report}`, with every key and
   value its harness wrote (a JSON reader sees the keys sorted).
@@ -6304,11 +6346,14 @@ workspace-root-relative, as cargo-mutants spells files. There are five kinds:
   a whole file the lib and bin targets compile that cargo-mutants never walks
   (line 0, `compiled but cargo-mutants does not mutate it`): `include!`d code
   under any name, or a data file an `include_str!` or `include_bytes!` reads,
-  which `[[file]]` argues.
+  which `[[file]]` argues. So is a macro called at item position (`define!`,
+  at its line), and a `[[bin]]` behind `required-features` (line 0).
 - `fence`: one of step 2's findings: a deny-listed call, named by the path
   clippy reports, a `cfg(clippy)` predicate, a manifest `check-cfg` list that
   names `clippy`, a cargo config setting or a build script. A file rustc compiled that `cargo package` does not ship is one too,
-  since the source hash does not cover it.
+  since the source hash does not cover it. One a build script wrote under its
+  `OUT_DIR` is named `$OUT_DIR/<path>`, once for both profiles, with the
+  package whose script wrote it, so its argument holds on any machine.
 
 **Arguments.** An app argues the holes it accepts in `verdict.toml`, beside the
 `--dir` package's `Cargo.toml`, one entry per hole, each with a `why`:
@@ -6363,9 +6408,8 @@ the command that re-checks the record (`--check`). A failing check's lines give
 its first failure's seed and message, the command that replays that run, and
 the command that shrinks it. The baseline does not shrink, since a shrink of up
 to 500 replays would inflate the wall time a mutant's timeout is derived from,
-so `charpente test --sim --dir <dir> --master-seed <seed>`, with `--runs <n>`
-when the batch ran another count than 256, runs the same batch again and
-shrinks each check's first failure ("Shrinking a failure" above). Adding
+so `charpente test --sim --dir <dir> --master-seed <seed>` runs the same
+batch again and shrinks each check's first failure ("Shrinking a failure" above). Adding
 `--filter` would not: it selects checks before any seed is drawn, so every
 check but the first would run other universes (`--filter` above). The verdict exits 0 green and 1 red. It exits 2
 when it could not run: a refusal, a build that failed, or any stage that
@@ -6382,7 +6426,7 @@ the toolchain can do it, which is what makes a green verdict more than the
 author's word. It first refuses, exit 2 and before anything is built, a record
 that does not parse, one whose `format` is not 1, and an identity that differs:
 the record's `charpente`, `rustc_release`, `rustc_commit`, `cargo`, `packages`,
-`source`, `lock`, `checks` or `arguments` is not this checkout's, each refused
+`source`, `lock`, `checks`, `arguments` or `platform` is not this checkout's, each refused
 by name with both values and the record's `commit`, since a re-check judges the
 same code. (`commit` is where to find the source, and is never compared: the
 `source` hash is the comparison.) Then it runs everything a fresh verdict runs
@@ -6395,9 +6439,12 @@ included), the `verdict.toml` entries and the result. It never compares `wall`,
 which holds a path; a binary whose hash differs here is printed as a note. Exit 0
 means the same, 1 means it differs, each difference named (`sim: <package>`,
 `clippy`, `holes`, `arguments`, `mutation: total is 12 in the record and 9
-here`, `mutation: <mutant> caught -> missed`, `result`). A record committed
-inside the package is fine: its own path is left out of the source hash, as the
-original run left out its `--out`, so check it from the path it was written to.
+here`, `mutation: <mutant> caught -> missed`, `result`). To commit a record
+inside the package, write `--out` straight to the path it is committed at, or
+keep records out of the package: its own path is left out of the source hash,
+as the original run left out its `--out`, but a record written elsewhere and
+copied over an earlier, committed one can never be re-checked, since the run
+that wrote it hashed the older record at that path.
 `--check` writes no record, so `--out` is refused with it, and it needs
 cargo-mutants like a fresh run. **Too slow** is when the only differences are
 mutants the record has `caught` or `missed` that timed out here, with the

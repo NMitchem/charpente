@@ -1,9 +1,11 @@
 //! What a verdict judged, as hashes and versions: source, lockfile, checks,
-//! arguments file and toolchain.
+//! arguments file, charpente's own crates when built from a path, and
+//! toolchain.
 
 use super::app::{App, Package};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -26,9 +28,16 @@ pub struct Identity {
     pub lock: String,
     pub checks: String,
     pub arguments: Option<String>,
-    /// `git rev-parse HEAD` of the repo holding the `--dir` package, `+dirty` when a
-    /// packaged file differs from it. Never compared by `--check`: the source
-    /// hash is the comparison, this is where to find that source.
+    /// charpente's own crates' files, when the app builds them from a path
+    /// (`App::platform`); `None` when they come from the registry, whose
+    /// `Cargo.lock` checksum pins them.
+    pub platform: Option<String>,
+    /// `git rev-parse HEAD` of the repo holding the `--dir` package, `+dirty` when
+    /// a file the hashes cover (the packages' files, `Cargo.lock`,
+    /// `verdict.toml`, the workspace manifest and cargo configs) has bytes that
+    /// differ from HEAD's, is not in HEAD, or was deleted. Never compared by
+    /// `--check`: the source hash is the comparison, this is where to find that
+    /// source.
     pub commit: String,
     pub master_seed: String,
     pub binaries: Vec<Binary>,
@@ -45,10 +54,9 @@ fn run_in(dir: &Path, program: &str, args: &[&str]) -> Result<String, String> {
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         if stderr.contains("--locked was passed") {
-            return Err(format!(
-                "charpente verdict: Cargo.lock does not match the manifests in {} (`{program} {}` would have to rewrite it). Fix: run `cargo generate-lockfile` (or `cargo update -w`) and commit the result.",
-                dir.display(),
-                args.join(" ")
+            return Err(super::app::stale_lock(
+                dir,
+                &format!("{program} {}", args.join(" ")),
             ));
         }
         return Err(format!(
@@ -66,18 +74,50 @@ fn run_in(dir: &Path, program: &str, args: &[&str]) -> Result<String, String> {
 /// Cargo.toml git does not track: cargo then walks the directory (ignored files
 /// in, dotfiles out) instead of listing through git.
 pub fn package_files(pkg: &Package) -> Result<Vec<PathBuf>, String> {
+    Ok(listed_files(pkg)?
+        .into_iter()
+        .filter(|f| pkg.dir.join(f).is_file())
+        .collect())
+}
+
+/// Whether git tracks the package's `Cargo.toml`, or the refusal: git missing,
+/// git refusing the checkout (another user owns it), or the manifest untracked.
+fn tracked(pkg: &Package) -> Result<(), String> {
+    let dir = pkg.dir.display();
     #[allow(clippy::disallowed_methods)] // edge tooling asks git about the tree it hashes
-    let tracked = Command::new("git")
+    let probe = Command::new("git")
         .args(["ls-files", "--error-unmatch", "Cargo.toml"])
         .current_dir(&pkg.dir)
         .output()
-        .is_ok_and(|o| o.status.success());
-    if !tracked {
+        .map_err(|e| {
+            format!(
+                "charpente verdict: cannot run git in {dir} ({e}), and the verdict lists each package's files through git, so the source hash names what a re-checker checks out. Fix: install git and put it on PATH."
+            )
+        })?;
+    if probe.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&probe.stderr).trim().to_string();
+    if stderr.contains("dubious ownership") {
         return Err(format!(
-            "charpente verdict: {}/Cargo.toml is not tracked by git, so cargo would list this package by walking the directory (ignored files in, dotfiles out) and the source hash would not name what a re-checker checks out. Fix: commit the app (git init, git add -A, git commit) and rerun.",
-            pkg.dir.display()
+            "charpente verdict: git refuses the repository holding {dir}, which another user owns: {stderr}\nFix: run the verdict as the user that owns the checkout, or mark the repository safe as git says (`git config --global --add safe.directory <repository>`)."
         ));
     }
+    if stderr.contains("did not match any file") || stderr.contains("not a git repository") {
+        return Err(format!(
+            "charpente verdict: {dir}/Cargo.toml is not tracked by git, so cargo would list this package by walking the directory (ignored files in, dotfiles out) and the source hash would not name what a re-checker checks out. Fix: commit the app (git init, git add -A, git commit) and rerun."
+        ));
+    }
+    Err(format!(
+        "charpente verdict: `git ls-files --error-unmatch Cargo.toml` failed in {dir}: {stderr}\nFix: repair what git names and rerun; the verdict lists each package's files through git."
+    ))
+}
+
+/// Every file `cargo package --list` names for the package, relative and
+/// sorted, minus the two files cargo generates, whether or not it is still on
+/// disk: cargo lists a tracked file deleted from the worktree too.
+fn listed_files(pkg: &Package) -> Result<Vec<PathBuf>, String> {
+    tracked(pkg)?;
     let listing = run_in(
         &pkg.dir,
         "cargo",
@@ -94,7 +134,6 @@ pub fn package_files(pkg: &Package) -> Result<Vec<PathBuf>, String> {
         .lines()
         .filter(|l| !matches!(*l, "Cargo.toml.orig" | ".cargo_vcs_info.json"))
         .map(PathBuf::from)
-        .filter(|f| pkg.dir.join(f).is_file())
         .collect();
     files.sort();
     Ok(files)
@@ -135,34 +174,163 @@ fn labelled(
         .collect())
 }
 
-/// The commit the app is judged from, `+dirty` when any of the `covered` files
-/// (what the hashes cover) has bytes that differ from HEAD's, or is not in HEAD.
-/// Bytes, not `git status`: a staged-only change or a mode change is the same
-/// source, and no path's spelling can fail a parse.
-fn commit_of<'a>(dir: &Path, covered: impl Iterator<Item = &'a Path>) -> Result<String, String> {
+/// `path` with its symlinks resolved, or, for a path that no longer exists,
+/// its parent's joined with its name.
+fn real(path: &Path) -> PathBuf {
+    #[allow(clippy::disallowed_methods)] // edge tooling resolves a path
+    let canonical = |p: &Path| std::fs::canonicalize(p).ok();
+    canonical(path)
+        .or_else(|| Some(canonical(path.parent()?)?.join(path.file_name()?)))
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
+/// A path git printed, byte for byte.
+fn path_of(bytes: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    let path = PathBuf::from(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(bytes));
+    #[cfg(not(unix))]
+    let path = PathBuf::from(String::from_utf8_lossy(bytes).into_owned());
+    path
+}
+
+/// git's NUL-separated records, the empty ones dropped.
+fn records(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    bytes.split(|b| *b == 0).filter(|r| !r.is_empty())
+}
+
+/// `git <args>` in `dir`, its stdout, or a refusal naming the command and git's
+/// own message.
+fn git(dir: &Path, args: &[&std::ffi::OsStr]) -> Result<Vec<u8>, String> {
+    let shown = args
+        .iter()
+        .map(|a| a.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(" ");
+    #[allow(clippy::disallowed_methods)] // edge tooling compares the tree with its commit
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .map_err(|e| {
+            format!(
+                "charpente verdict: cannot run `git {shown}` in {}: {e}. Fix: install git and put it on PATH.",
+                dir.display()
+            )
+        })?;
+    if !out.status.success() {
+        return Err(format!(
+            "charpente verdict: `git {shown}` failed in {}: {}\nFix: repair what git names and rerun.",
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(out.stdout)
+}
+
+/// The commit the app is judged from, `+dirty` when the tree under `specs` (the
+/// package directories and the other files the hashes read) differs from HEAD
+/// in the content of a file the hashes cover (`covered`), lost a file HEAD
+/// has, or holds a covered file HEAD has not. git's own comparison of HEAD
+/// with the worktree, so a staged-only change, a symlink and an `eol=crlf`
+/// file read as the source they are, and the paths are read as bytes. A
+/// difference of mode alone, staged or not, changes no line, so `--numstat`
+/// counts none for it.
+fn commit_of(dir: &Path, specs: &[PathBuf], covered: &[PathBuf]) -> Result<String, String> {
     let head = run_in(dir, "git", &["rev-parse", "HEAD"]).map_err(|e| {
         format!("{e} Fix: commit the app (git add -A, git commit); a verdict names the commit it judged.")
     })?;
-    let dirty = covered.into_iter().any(|path| {
-        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-            return true;
-        };
-        let mut spec = std::ffi::OsString::from("HEAD:./");
-        spec.push(name);
-        #[allow(clippy::disallowed_methods)] // edge tooling compares the tree with its commit
-        let committed = Command::new("git")
-            .arg("show")
-            .arg(spec)
-            .current_dir(parent)
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| o.stdout);
-        #[allow(clippy::disallowed_methods)] // edge tooling reads what the hashes cover
-        let now = std::fs::read(path).ok();
-        committed.is_none() || committed != now
+    let top = git(dir, &["rev-parse".as_ref(), "--show-toplevel".as_ref()])?;
+    let top = real(Path::new(String::from_utf8_lossy(&top).trim()));
+    // A path outside this repository (charpente's own crates from another
+    // checkout) is named by its hash alone.
+    let within = |p: &PathBuf| real(p).strip_prefix(&top).ok().map(Path::to_path_buf);
+    // git refuses an empty pathspec; the repository's root is `.`.
+    let specs: Vec<PathBuf> = specs
+        .iter()
+        .filter_map(within)
+        .map(|s| {
+            if s.as_os_str().is_empty() {
+                ".".into()
+            } else {
+                s
+            }
+        })
+        .collect();
+    let covered: BTreeSet<PathBuf> = covered.iter().filter_map(within).collect();
+    if specs.is_empty() {
+        return Ok(head);
+    }
+    let run = |front: &[&str]| -> Result<Vec<u8>, String> {
+        let mut args: Vec<&std::ffi::OsStr> = front.iter().map(|a| a.as_ref()).collect();
+        args.push("--".as_ref());
+        args.extend(specs.iter().map(|s| s.as_os_str()));
+        git(&top, &args)
+    };
+    let numstat = run(&[
+        "--literal-pathspecs",
+        "-c",
+        "core.fileMode=false",
+        "diff",
+        "--no-renames",
+        "--numstat",
+        "-z",
+        "HEAD",
+    ])?;
+    // Each record is `<added>\t<deleted>\t<path>`, `-` for a binary count.
+    let changed = records(&numstat).filter_map(|r| {
+        let mut parts = r.splitn(3, |b| *b == b'\t');
+        let (added, deleted, path) = (parts.next()?, parts.next()?, parts.next()?);
+        Some((added != b"0" || deleted != b"0", path_of(path)))
     });
+    let in_head: BTreeSet<PathBuf> = records(&run(&[
+        "--literal-pathspecs",
+        "ls-tree",
+        "-r",
+        "--name-only",
+        "-z",
+        "HEAD",
+    ])?)
+    .map(path_of)
+    .collect();
+    let mut dirty = covered.iter().any(|p| !in_head.contains(p));
+    for (lines, path) in changed {
+        dirty |= top.join(&path).symlink_metadata().is_err() || (lines && covered.contains(&path));
+    }
     Ok(if dirty { format!("{head}+dirty") } else { head })
+}
+
+/// Where the workspace-level files a member's build reads, and its package
+/// does not ship, can be: the root `Cargo.toml` (profiles, `[patch]`,
+/// `[workspace.dependencies]`) when `--dir` is not the root, and a
+/// `.cargo/config.toml` and `.cargo/config` in each directory from `--dir` up
+/// to the root. Configs above the root and in `$CARGO_HOME` are the
+/// machine's. Each is a path git compares, so deleting one reads `+dirty`.
+fn workspace_paths(app: &App) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    if app.dir != app.root {
+        files.push(app.root.join("Cargo.toml"));
+    }
+    for d in app.dir.ancestors().take_while(|d| d.starts_with(&app.root)) {
+        files.extend([d.join(".cargo/config.toml"), d.join(".cargo/config")]);
+    }
+    files
+}
+
+/// The `workspace_paths` that hold a file, labelled by their path under the
+/// root.
+fn workspace_files(app: &App) -> Vec<(String, PathBuf)> {
+    workspace_paths(app)
+        .into_iter()
+        .filter(|f| f.is_file())
+        .map(|f| {
+            let rel = f
+                .strip_prefix(&app.root)
+                .unwrap_or(&f)
+                .display()
+                .to_string();
+            (format!("workspace:{rel}"), f)
+        })
+        .collect()
 }
 
 pub fn identify(app: &App, out: &Path, master_seed: u64) -> Result<Identity, String> {
@@ -202,23 +370,39 @@ pub fn identify(app: &App, out: &Path, master_seed: u64) -> Result<Identity, Str
 
     let mut source = Vec::new();
     let mut checks = Vec::new();
+    let mut platform = Vec::new();
     for p in &app.packages {
         source.extend(labelled(p, &out, false)?);
         checks.extend(labelled(p, &out, true)?);
     }
+    source.extend(workspace_files(app));
     for p in &app.check_packages {
         checks.extend(labelled(p, &out, false)?);
     }
+    for p in &app.platform {
+        platform.extend(labelled(p, &out, false)?);
+    }
     let args = app.dir.join("verdict.toml");
-    let commit = commit_of(
-        &app.dir,
-        source
-            .iter()
-            .chain(&checks)
-            .map(|(_, p)| p.as_path())
-            .chain([lock.as_path()])
-            .chain(args.is_file().then_some(args.as_path())),
-    )?;
+    let mut specs: Vec<PathBuf> = app
+        .packages
+        .iter()
+        .chain(&app.check_packages)
+        .chain(&app.platform)
+        .map(|p| p.dir.clone())
+        .collect();
+    specs.extend([lock.clone(), args.clone()]);
+    specs.extend(workspace_paths(app));
+    let mut covered: Vec<PathBuf> = source
+        .iter()
+        .chain(&checks)
+        .chain(&platform)
+        .map(|(_, p)| p.clone())
+        .collect();
+    covered.push(lock.clone());
+    if args.is_file() {
+        covered.push(args.clone());
+    }
+    let commit = commit_of(&app.dir, &specs, &covered)?;
     Ok(Identity {
         charpente: env!("CARGO_PKG_VERSION").to_string(),
         rustc_release: field("release:")?,
@@ -233,6 +417,11 @@ pub fn identify(app: &App, out: &Path, master_seed: u64) -> Result<Identity, Str
             Some(hash_files(&[("verdict.toml".into(), args)])?)
         } else {
             None
+        },
+        platform: if platform.is_empty() {
+            None
+        } else {
+            Some(hash_files(&platform)?)
         },
         commit,
         master_seed: format!("{master_seed:#x}"),
@@ -437,6 +626,158 @@ pub(crate) mod tests {
         );
     }
 
+    /// A scratch repo's `git <args>`, asserted to succeed, its stdout trimmed.
+    #[allow(clippy::disallowed_methods)] // test scaffolding drives git over a scratch repo
+    fn git_in(dir: &Path, args: &[&str]) -> String {
+        let o = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    }
+
+    fn commit_all(dir: &Path, what: &str) -> String {
+        git_in(dir, &["add", "-A"]);
+        git_in(
+            dir,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                what,
+            ],
+        );
+        git_in(dir, &["rev-parse", "HEAD"])
+    }
+
+    /// R62: `+dirty` is git's own comparison of HEAD with the worktree over
+    /// what the hashes cover, so a committed symlink and an `eol=crlf` file
+    /// read clean on a clean tree, and a deleted covered file, or a deleted
+    /// verdict.toml, reads dirty.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // test scaffolding edits a scratch repo
+    fn dirty_is_gits_comparison_so_links_and_crlf_are_clean_and_deletion_is_not() {
+        let dir = scratch_package("dirty-git");
+        let out = dir.join("verdict.json");
+        std::fs::write(dir.join("src/shared.rs"), "pub fn s() {}\n").unwrap();
+        std::os::unix::fs::symlink("shared.rs", dir.join("src/link.rs")).unwrap();
+        std::fs::write(dir.join(".gitattributes"), "*.txt text eol=crlf\n").unwrap();
+        std::fs::write(dir.join("notes.txt"), "one\r\ntwo\r\n").unwrap();
+        std::fs::write(dir.join("src/gone.rs"), "pub fn g() {}\n").unwrap();
+        std::fs::write(dir.join("verdict.toml"), "").unwrap();
+        let head = commit_all(&dir, "links, crlf");
+        let listed = package_files(&resolve(&dir).unwrap().packages[0]).unwrap();
+        for f in ["src/link.rs", "notes.txt"] {
+            assert!(
+                listed.contains(&PathBuf::from(f)),
+                "{f} is packaged: {listed:?}"
+            );
+        }
+        assert_eq!(
+            std::fs::read(dir.join("notes.txt")).unwrap(),
+            b"one\r\ntwo\r\n",
+            "the worktree holds CRLF, HEAD's blob LF"
+        );
+        assert_eq!(identity(&dir, &out).commit, head, "a clean tree is clean");
+        std::fs::remove_file(dir.join("src/gone.rs")).unwrap();
+        assert_eq!(
+            identity(&dir, &out).commit,
+            format!("{head}+dirty"),
+            "a deleted source file"
+        );
+        git_in(&dir, &["checkout", "--", "src/gone.rs"]);
+        assert_eq!(identity(&dir, &out).commit, head);
+        std::fs::remove_file(dir.join("verdict.toml")).unwrap();
+        assert_eq!(
+            identity(&dir, &out).commit,
+            format!("{head}+dirty"),
+            "a deleted verdict.toml"
+        );
+    }
+
+    /// R57: a member's build reads the workspace root's `Cargo.toml` and every
+    /// cargo config from its directory up to the root, which its package does
+    /// not ship: each is in the source hash and in `+dirty`.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // test scaffolding builds and edits a scratch workspace
+    fn a_members_workspace_manifest_and_configs_are_in_the_identity() {
+        let root = std::env::temp_dir().join(format!(
+            "charpente-verdict-workspace-files-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let app = root.join("crates/app");
+        std::fs::create_dir_all(app.join("src")).unwrap();
+        let manifest = "[workspace]\nmembers = [\"crates/app\"]\nresolver = \"3\"\n";
+        std::fs::write(root.join("Cargo.toml"), manifest).unwrap();
+        std::fs::write(root.join(".gitignore"), "/target\n").unwrap();
+        std::fs::write(
+            app.join("Cargo.toml"),
+            "[package]\nname = \"member-app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(app.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+        git_in(&root, &["init", "-q"]);
+        let status = Command::new("cargo")
+            .arg("generate-lockfile")
+            .current_dir(&root)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let head = commit_all(&root, "workspace");
+        let root = std::fs::canonicalize(root).unwrap();
+        let app = root.join("crates/app");
+        let out = root.join("verdict.json");
+        let base = identity(&app, &out);
+        assert_eq!(base.commit, head);
+        for (file, text) in [
+            (
+                "Cargo.toml",
+                format!("{manifest}\n[profile.dev]\noverflow-checks = false\n"),
+            ),
+            (".cargo/config.toml", "[build]\njobs = 2\n".to_string()),
+            (
+                "crates/.cargo/config.toml",
+                "[build]\njobs = 3\n".to_string(),
+            ),
+        ] {
+            let path = root.join(file);
+            let before = std::fs::read_to_string(&path).ok();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+            let now = identity(&app, &out);
+            assert_ne!(now.source, base.source, "{file} is in the source hash");
+            assert_eq!(now.commit, format!("{head}+dirty"), "{file} is in +dirty");
+            match before {
+                Some(text) => std::fs::write(&path, text).unwrap(),
+                None => std::fs::remove_dir_all(path.parent().unwrap()).unwrap(),
+            }
+            assert_eq!(identity(&app, &out), base, "{file} restored");
+        }
+        std::fs::create_dir_all(root.join(".cargo")).unwrap();
+        std::fs::write(root.join(".cargo/config.toml"), "[build]\njobs = 2\n").unwrap();
+        let head = commit_all(&root, "a config");
+        assert_eq!(identity(&app, &out).commit, head);
+        std::fs::remove_file(root.join(".cargo/config.toml")).unwrap();
+        assert_eq!(
+            identity(&app, &out).commit,
+            format!("{head}+dirty"),
+            "a deleted workspace config"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     #[allow(clippy::disallowed_methods)] // test scaffolding edits the scratch manifest
     fn a_stale_lockfile_is_refused_by_name_and_left_untouched() {
@@ -457,7 +798,8 @@ pub(crate) mod tests {
             .current_dir(&dir)
             .output()
             .unwrap();
-        let err = identify(&resolve(&dir).unwrap(), &dir.join("verdict.json"), 7).unwrap_err();
+        // `resolve` reads the whole graph `--locked`, so it refuses first.
+        let err = resolve(&dir).unwrap_err();
         for want in [
             "Cargo.lock does not match the manifests",
             "cargo generate-lockfile",
@@ -532,7 +874,7 @@ pub(crate) mod tests {
     fn no_lockfile_is_refused_with_the_command_that_makes_one() {
         let dir = scratch_package("nolock");
         std::fs::remove_file(dir.join("Cargo.lock")).unwrap();
-        let err = identify(&resolve(&dir).unwrap(), &dir.join("verdict.json"), 7).unwrap_err();
+        let err = resolve(&dir).unwrap_err();
         for want in ["no Cargo.lock at", "cargo generate-lockfile", "commit it"] {
             assert!(err.contains(want), "{err}");
         }

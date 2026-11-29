@@ -136,7 +136,11 @@ rows marked "In 1.0" are 1.0 work.
   (commit it first): the fence forced in dev and release, the full-count sim batch as the
   baseline, a mutation run over the files cargo-mutants walks for its packages' lib and bin
   targets (cargo-mutants 27.1.0; a compiled file it misses is a hole), and the release
-  binaries' hashes. It writes one record to `--out`, default
+  binaries' hashes. It refuses a path package the app builds that its workspace does
+  not hold, a sim batch weaker than the full count on the seed it drew (a forced cargo
+  `[env]` can make one), and a run whose hashed inputs moved while it ran. Its own
+  builds go to a target directory of its own under cargo's, and it never runs
+  `cargo clean`. It writes one record to `--out`, default
   `<cargo's target directory>/charpente/verdict.json`, deleting only an earlier record
   there. Exit 0 green, 1 red (a failure, or a hole `verdict.toml` does not argue), 2 usage,
   refusal or infrastructure, which leaves no record. It draws its own master seed and refuses `--master-seed`. `charpente verdict --check FILE` re-runs a record on its seed against

@@ -719,9 +719,14 @@ pub(crate) fn execute(opts: &Opts, args: &[String]) -> Result<Executed, i32> {
         .as_deref()
         .map(|j| ("--jobs ", j))
         .or(env_jobs.as_deref().map(|j| ("CARGO_MUTANTS_JOBS=", j)));
-    if let Some(refusal) =
-        shared_target_dir_refusal(jobs, std::env::var_os("CARGO_TARGET_DIR").as_deref())
-    {
+    // With `opts.target_dir` set, no cargo-mutants job inherits a target
+    // directory (`mutants_pass`), so no two share one.
+    if let Some(refusal) = shared_target_dir_refusal(
+        jobs,
+        std::env::var_os("CARGO_TARGET_DIR")
+            .as_deref()
+            .filter(|_| opts.target_dir.is_none()),
+    ) {
         eprintln!("{refusal}");
         return Err(2);
     }
@@ -831,6 +836,7 @@ pub(crate) fn execute(opts: &Opts, args: &[String]) -> Result<Executed, i32> {
         Some(secs) => secs,
         None => time_the_package_set(
             &opts.dir,
+            opts.target_dir.as_deref(),
             &opts.test_packages,
             &property_args(opts.property.as_deref()),
             master_seed,
@@ -997,8 +1003,11 @@ fn record_start(path: &std::path::Path) -> Option<String> {
 }
 
 /// One cargo-mutants pass: `argv`, then `extra` (pass 2's `--iterate`), the
-/// pass's timeout and `--jobs`, under the pass's environment. `Ok` carries the
-/// tool's exit code, which `read_pass` reads only when it left no record.
+/// pass's timeout and `--jobs`, under the pass's environment. With
+/// `opts.target_dir` set, the pass inherits no target directory, so each job
+/// builds in its scratch copy's own `target/` and no mutant's build can stand
+/// in for another's or for the verb's own. `Ok` carries the tool's exit code,
+/// which `read_pass` reads only when it left no record.
 // Process spawning is edge tooling here, outside the deterministic core
 // (DESIGN.md §1) — this shells out to cargo-mutants, which patches a scratch
 // copy of the tree; nothing inside the core spawns processes.
@@ -1018,6 +1027,11 @@ fn mutants_pass(
     }
     if let Some(j) = &opts.jobs {
         command.args(["--jobs", j]);
+    }
+    if opts.target_dir.is_some() {
+        command
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_TARGET_DIR");
     }
     match sim_env(&mut command, master_seed, first_runs)
         .current_dir(&opts.dir)
@@ -1053,6 +1067,7 @@ fn pass_timeout(
         (None, Some(secs)) => Ok(secs),
         _ => time_the_package_set(
             &opts.dir,
+            opts.target_dir.as_deref(),
             &opts.test_packages,
             &[],
             master_seed,
@@ -1171,13 +1186,23 @@ fn derived_timeout(secs: f64) -> u64 {
 /// red.
 fn time_the_package_set(
     dir: &str,
+    target: Option<&std::path::Path>,
     packages: &[String],
     tail: &[&str],
     master_seed: u64,
     first_runs: Option<u64>,
     why: &str,
 ) -> Result<f64, String> {
-    let timed = test_the_package_set(dir, packages, tail, master_seed, first_runs, None, why)?;
+    let timed = test_the_package_set(
+        dir,
+        target,
+        packages,
+        tail,
+        master_seed,
+        first_runs,
+        None,
+        why,
+    )?;
     timed.red.map_or(Ok(timed.secs), Err)
 }
 
@@ -1188,21 +1213,23 @@ pub(crate) struct Baseline {
     pub(crate) green: bool,
 }
 
-/// The unmutated tests over `packages` at the full count: the build and the
-/// timed `cargo test` that `time_the_package_set` runs, with `REPORT_DIR_ENV`
-/// set to `report_dir` on the test run alone, so each sim harness among them
-/// writes its batch's JSON there. `--no-fail-fast`, so a test target that
+/// The unmutated tests over `packages` at the full count, built in `target`:
+/// the build and the timed `cargo test` that `time_the_package_set` runs, with
+/// `REPORT_DIR_ENV` set to `report_dir` on the test run alone, so each sim
+/// harness among them writes its batch's JSON there. `--no-fail-fast`, so a test target that
 /// fails before a sim harness's does not keep the batch from running and
 /// writing its report. A red run is `Ok` with `green: false`, its output
 /// printed; `Err` is a build that failed or a run that did not start.
 pub(crate) fn full_count_baseline(
     dir: &str,
+    target: &std::path::Path,
     packages: &[String],
     master_seed: u64,
     report_dir: &std::path::Path,
 ) -> Result<Baseline, String> {
     let timed = test_the_package_set(
         dir,
+        Some(target),
         packages,
         &["--no-fail-fast"],
         master_seed,
@@ -1223,15 +1250,18 @@ struct Timed {
     red: Option<String>,
 }
 
-/// `time_the_package_set`'s build and timed run, and its text, with
-/// `REPORT_DIR_ENV` set on the timed run when `report_dir` is given. `Err` is
-/// a build that failed or a run that did not start; a red run is `Ok`, its
-/// output printed and its error in `red`.
+/// `time_the_package_set`'s build and timed run, and its text, both with
+/// `CARGO_TARGET_DIR` at `target` when it is given, and `REPORT_DIR_ENV` set
+/// on the timed run when `report_dir` is given. `Err` is a build that failed
+/// or a run that did not start; a red run is `Ok`, its output printed and its
+/// error in `red`.
 // Spawning cargo and reading the wall clock are edge tooling, outside the
 // deterministic core (DESIGN.md §1).
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+#[allow(clippy::too_many_arguments)] // one spawn's whole environment, each part a caller's
 fn test_the_package_set(
     dir: &str,
+    target: Option<&std::path::Path>,
     packages: &[String],
     tail: &[&str],
     master_seed: u64,
@@ -1249,6 +1279,9 @@ fn test_the_package_set(
     let cargo = |args: &[&str]| {
         let mut command = Command::new("cargo");
         command.args(args).current_dir(dir);
+        if let Some(target) = target {
+            command.env("CARGO_TARGET_DIR", target);
+        }
         sim_env(&mut command, master_seed, first_runs);
         command
     };
@@ -1851,6 +1884,11 @@ pub(crate) struct Opts {
     /// Where the run's record goes, `None` for `<dir>/target/charpente-mutants`
     /// (`output_dir`). No flag sets it.
     pub(crate) out_dir: Option<PathBuf>,
+    /// Where the verb's own `cargo test` runs build, when the caller keeps a
+    /// target directory of its own: cargo-mutants then runs with no
+    /// `CARGO_TARGET_DIR` (`mutants_pass`), and so with no `--jobs` refusal.
+    /// `None` for the inherited environment. No flag sets it.
+    pub(crate) target_dir: Option<PathBuf>,
 }
 
 fn parse(args: &[String]) -> Result<Opts, i32> {
@@ -1942,6 +1980,7 @@ fn parse(args: &[String]) -> Result<Opts, i32> {
         baseline_secs: None,
         packages: Vec::new(),
         out_dir: None,
+        target_dir: None,
     })
 }
 
@@ -2707,14 +2746,20 @@ mod tests {
         )
         .expect("source");
         let packages = ["green".to_string()];
-        let green = full_count_baseline(&display(&dir), &packages, 0x1, &reports).expect("ran");
+        let target = root.join("own-target");
+        let green =
+            full_count_baseline(&display(&dir), &target, &packages, 0x1, &reports).expect("ran");
         assert!(green.green && green.secs > 0.0);
         assert!(
             reports.join("green.json").exists(),
             "the test run saw the dir"
         );
+        assert!(
+            target.join("debug").is_dir() && !dir.join("target").exists(),
+            "it built in the target it was given"
+        );
         let nowhere = display(&root.join("nowhere"));
-        let err = full_count_baseline(&nowhere, &packages, 0x1, &reports)
+        let err = full_count_baseline(&nowhere, &target, &packages, 0x1, &reports)
             .err()
             .expect("cargo that cannot start is not a red run");
         assert!(

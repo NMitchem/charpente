@@ -858,16 +858,20 @@ fn run(command: &mut Command) -> Run {
     run
 }
 
-/// A batch report as `sim_tests!` writes one: one check that failed once.
-const RED_REPORT: &str = r#"{"master_seed":"0x1","runs":4,"passed":3,"failed":1,"skipped":0,"coverage":{},"missing_coverage":[],"checks":[{"check":"holds","status":"FAILED","passed":3,"failed":1,"skipped":0,"distinct_inputs":1,"drew_inputs":false,"skipped_reasons":[]}],"failures":[{"check":"holds","seed":"0x2a","message":"it broke","inputs":[],"faults_off":[],"replays":0,"repro":"charpente test --sim --filter holds --seed 0x2a"}],"result":"FAILED","exit":1}"#;
+/// A batch report as `sim_tests!` writes one: one check that failed once. Its
+/// `"master_seed":"0x1"` is the stand-in's placeholder for the seed it is
+/// handed, and 256 is the full count the verdict's baseline runs.
+const RED_REPORT: &str = r#"{"master_seed":"0x1","runs":256,"passed":3,"failed":1,"skipped":0,"coverage":{},"missing_coverage":[],"checks":[{"check":"holds","status":"FAILED","passed":3,"failed":1,"skipped":0,"distinct_inputs":1,"drew_inputs":false,"skipped_reasons":[]}],"failures":[{"check":"holds","seed":"0x2a","message":"it broke","inputs":[],"faults_off":[],"replays":0,"repro":"charpente test --sim --filter holds --seed 0x2a"}],"result":"FAILED","exit":1}"#;
 
 /// The argument the stand-in's own `std::fs::write` needs.
 const STAND_IN_ARGUMENT: &str = "a stand-in for the sim harness writes its report with std::fs";
 
 /// A committed app whose `tests/sim.rs` (a `[[test]]` named `sim`, `harness =
 /// false`) stands in for `sim_tests!`: it writes `report`, when given, where
-/// CHARPENTE_SIM_REPORT_DIR points, then exits `exit`. It has no charpente
-/// dependency, so it builds in seconds, and a binary, so the release build runs.
+/// CHARPENTE_SIM_REPORT_DIR points, with the seed CHARPENTE_SIM_MASTER_SEED
+/// hands it in place of `"master_seed":"0x1"`, then exits `exit`. It has no
+/// charpente dependency, so it builds in seconds, and a binary, so the release
+/// build runs.
 fn stand_in(test: &str, report: Option<&str>, exit: i32) -> PathBuf {
     let dir = scratch(test).join("app");
     write(
@@ -883,7 +887,7 @@ fn stand_in(test: &str, report: Option<&str>, exit: i32) -> PathBuf {
     );
     let report = report.map_or_else(String::new, |r| {
         format!(
-            "    if let Some(dir) = std::env::var_os(\"CHARPENTE_SIM_REPORT_DIR\") {{\n        std::fs::write(std::path::Path::new(&dir).join(\"stand-in.json\"), {r:?}).unwrap();\n    }}\n"
+            "    if let Some(dir) = std::env::var_os(\"CHARPENTE_SIM_REPORT_DIR\") {{\n        std::fs::write(std::path::Path::new(&dir).join(\"stand-in.json\"), {r:?}.replace(\"\\\"master_seed\\\":\\\"0x1\\\"\", &format!(\"\\\"master_seed\\\":\\\"{{}}\\\"\", std::env::var(\"CHARPENTE_SIM_MASTER_SEED\").unwrap()))).unwrap();\n    }}\n"
         )
     });
     write(
@@ -1104,9 +1108,17 @@ fn a_red_sim_batch_is_a_red_verdict_with_mutation_not_run() {
     assert_eq!(record["result"]["green"], false);
     assert_eq!(record["mutation"]["ran"], false);
     assert_eq!(record["mutation"]["mutants"], serde_json::json!([]));
+    let seed = record["identity"]["master_seed"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let report = RED_REPORT.replace(
+        "\"master_seed\":\"0x1\"",
+        &format!("\"master_seed\":\"{seed}\""),
+    );
     assert_eq!(
         record["sim"],
-        serde_json::json!([{ "package": "stand-in", "report": serde_json::from_str::<Value>(RED_REPORT).unwrap() }])
+        serde_json::json!([{ "package": "stand-in", "report": serde_json::from_str::<Value>(&report).unwrap() }])
     );
     // The stand-in's std::fs::write is a fence hole, argued and kept in the record.
     let holes = record["holes"].as_array().unwrap();
@@ -1127,7 +1139,12 @@ fn a_red_sim_batch_is_a_red_verdict_with_mutation_not_run() {
     );
     assert_eq!(record["arguments"][0]["table"], "fence");
     assert_eq!(record["clippy"]["passed"], true);
-    let bin = std::fs::read(target.join("release/stand-in")).unwrap();
+    // R56: built in the verdict's own target directory, never the shared one.
+    assert!(
+        !target.join("release").exists(),
+        "nothing built in the shared target"
+    );
+    let bin = std::fs::read(own_build(&target, &app).join("release/stand-in")).unwrap();
     assert_eq!(
         record["identity"]["binaries"],
         serde_json::json!([{ "package": "stand-in", "name": "stand-in", "sha256": format!("{:x}", sha2::Sha256::digest(&bin)) }])
@@ -1138,7 +1155,7 @@ fn a_red_sim_batch_is_a_red_verdict_with_mutation_not_run() {
         // R39: the whole batch again, on its count; `--filter` would draw
         // other seeds for every check but the first.
         format!(
-            "    shrink it: charpente test --sim --dir {} --master-seed 0x1 --runs 4\n",
+            "    shrink it: charpente test --sim --dir {} --master-seed {seed}\n",
             app.display()
         ),
         "mutation: not run, since the sim batch it would judge against is red".to_string(),
@@ -1207,8 +1224,9 @@ fn a_failing_unit_test_is_red_and_the_sim_batch_still_reports() {
 /// A batch whose one check passes exactly when `stand_in::one()` is 1.
 const ONE_IS_ONE: &str = r#"fn main() {
     let (status, exit) = if stand_in::one() == 1 { ("ok", 0) } else { ("FAILED", 1) };
+    let seed = std::env::var("CHARPENTE_SIM_MASTER_SEED").unwrap_or_default();
     let report = format!(
-        "{{\"master_seed\":\"0x1\",\"runs\":1,\"checks\":[{{\"check\":\"one\",\"status\":\"{status}\",\"passed\":1,\"failed\":0,\"skipped\":0}}],\"failures\":[],\"result\":\"{status}\",\"exit\":{exit}}}"
+        "{{\"master_seed\":\"{seed}\",\"runs\":256,\"checks\":[{{\"check\":\"one\",\"status\":\"{status}\",\"passed\":1,\"failed\":0,\"skipped\":0}}],\"failures\":[],\"result\":\"{status}\",\"exit\":{exit}}}"
     );
     if let Some(dir) = std::env::var_os("CHARPENTE_SIM_REPORT_DIR") {
         std::fs::write(std::path::Path::new(&dir).join("stand-in.json"), report).unwrap();
@@ -1217,12 +1235,13 @@ const ONE_IS_ONE: &str = r#"fn main() {
 }
 "#;
 
-/// cargo-mutants builds each mutant in a copy of the tree, and under an
-/// inherited CARGO_TARGET_DIR into that directory, where cargo's artifact hash
-/// does not vary by the copy's path or its bytes: the last mutant's build then
-/// looks fresh to the real tree. The verdict's baseline must judge the bytes on
-/// disk, never a build another tree left. The copy here stands in for a mutant
-/// that passes where the real source fails.
+/// cargo's artifact hash does not vary by a tree's path or its bytes, so in a
+/// shared CARGO_TARGET_DIR a build another tree left (a mutant's copy, or
+/// another checkout of the same app) looks fresh to the real tree. The
+/// verdict's baseline must judge the bytes on disk, never such a build: R56
+/// builds in a directory keyed by the workspace root's path, which nothing
+/// but a verdict of that checkout writes. The copy here passes where the real
+/// source fails.
 #[test]
 #[allow(clippy::disallowed_methods)] // test scaffolding builds a second tree
 fn a_build_another_tree_left_in_a_shared_target_is_never_what_the_baseline_runs() {
@@ -1253,6 +1272,24 @@ fn a_build_another_tree_left_in_a_shared_target_is_never_what_the_baseline_runs(
         build(&app, &["test", "--test", "sim"]),
         Some(0),
         "the real source fails, so a pass here is the copy's build"
+    );
+    // The copy judged first, as another checkout of the app would be, into the
+    // same shared target: its green batch takes its run on to the stand-in
+    // cargo-mutants, so its baseline was built.
+    write(&copy, "verdict.toml", &read(&app.join("verdict.toml")));
+    write(&copy, ".gitignore", "/target\n");
+    commit(&copy);
+    let r = run(verdict()
+        .arg("--dir")
+        .arg(&copy)
+        .arg("--out")
+        .arg(app.parent().unwrap().join("copy.json"))
+        .env("PATH", mutants_shim(app.parent().unwrap(), 0))
+        .env("CARGO_TARGET_DIR", &target));
+    assert!(
+        r.code == 2 && r.stderr.contains("shim: this test runs no mutation"),
+        "the copy's run reached its mutation stage: {}",
+        r.stderr
     );
     let out = app.parent().unwrap().join("verdict.json");
     let r = run(verdict()
@@ -1299,7 +1336,7 @@ fn a_sim_harness_that_writes_no_report_is_refused_by_name() {
 }
 
 /// A one-check batch that passes.
-const GREEN_REPORT: &str = r#"{"master_seed":"0x1","runs":4,"checks":[{"check":"holds","status":"ok","passed":4,"failed":0,"skipped":0}],"failures":[],"result":"ok","exit":0}"#;
+const GREEN_REPORT: &str = r#"{"master_seed":"0x1","runs":256,"checks":[{"check":"holds","status":"ok","passed":4,"failed":0,"skipped":0}],"failures":[],"result":"ok","exit":0}"#;
 
 /// R38: a package whose lib and bin targets compile no file it ships, here a
 /// lib at a path outside the package, leaves the mutation run nothing to
@@ -1504,7 +1541,8 @@ fn cargo_mutants_own_files_are_judged_and_every_other_compiled_file_shows() {
 /// R43: a file the lib compiles that cargo-mutants never walks is a hole
 /// whatever its name: code `include!`d from `gen/table.in` (an untested `tax`)
 /// is red until argued, and so is a data file read by `include_str!`, which a
-/// `[[file]]` entry with a why argues.
+/// `[[file]]` entry with a why argues. R55: the `include!` call itself, at
+/// item position, is a hole of its own.
 #[test]
 #[ignore = "runs cargo-mutants 27.1.0 over a stand-in twice: \
             cargo test -p charpente-cli --test verdict -- --ignored an_included_file"]
@@ -1532,12 +1570,18 @@ fn an_included_file_of_any_name_is_a_hole_until_argued() {
             "unmutated {file}:0 compiled but cargo-mutants does not mutate it: unargued (argue it in verdict.toml, or close it)"
         )
     };
+    let include =
+        "unmutated src/lib.rs:1 include!: unargued (argue it in verdict.toml, or close it)";
     let (code, record, stdout) = verdict_of(&app);
     assert_eq!(
         (code, reasons(&record)),
         (
             1,
-            vec![unwalked("gen/table.in"), unwalked("src/schema.sql")]
+            vec![
+                unwalked("gen/table.in"),
+                include.to_string(),
+                unwalked("src/schema.sql")
+            ]
         ),
         "{stdout}"
     );
@@ -1551,7 +1595,7 @@ fn an_included_file_of_any_name_is_a_hole_until_argued() {
     let (code, record, stdout) = verdict_of(&app);
     assert_eq!(
         (code, reasons(&record)),
-        (1, vec![unwalked("gen/table.in")]),
+        (1, vec![unwalked("gen/table.in"), include.to_string()]),
         "{stdout}"
     );
     assert!(
@@ -1607,20 +1651,20 @@ fn dep_info_basedir_changes_nothing_the_verdict_judges() {
     let _ = std::fs::remove_dir_all(app.parent().unwrap());
 }
 
-/// The ignored tests share one `CARGO_TARGET_DIR`, and every verdict runs
-/// `cargo clean -p` over the packages it judges, so two at once clean each
-/// other's builds and read red. Each holds this for its whole body; a poisoned
-/// lock is taken anyway, so one failure does not turn the rest red.
+/// The ignored tests share one `CARGO_TARGET_DIR` and each runs cargo-mutants,
+/// whose jobs and builds would contend for the machine, and the timing a
+/// mutant's timeout is derived from with them. Each holds this for its whole
+/// body; a poisoned lock is taken anyway, so one failure does not turn the
+/// rest red.
 fn serial() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The workspace's target directory, from the binary under test, so a
-/// scaffold's build reuses the dependency graph already compiled here. The
-/// verdict cleans the scaffold's own artifacts around its mutation run, so the
-/// next build never runs the last mutant.
+/// The workspace's target directory, from the binary under test. The verdict
+/// builds in a directory of its own under it (`own_build`), so a scaffold's
+/// later verdicts reuse its dependency graph.
 fn target_dir() -> PathBuf {
     Path::new(env!("CARGO_BIN_EXE_charpente"))
         .parent()
@@ -1986,4 +2030,672 @@ fn a_fresh_scaffold_is_green_and_its_record_rechecks() {
     assert_eq!(r.code, 2, "{}", r.stderr);
     assert!(r.stderr.contains("the record's source is"), "{}", r.stderr);
     let _ = std::fs::remove_dir_all(app.parent().unwrap());
+}
+
+/// Where the verdict builds `root`'s workspace when `package` is the app,
+/// under `target`: `<target>/charpente/<package>/build/<key>`, the key the
+/// first 16 hex digits of the sha256 of the root's path.
+fn own_build(target: &Path, root: &Path) -> PathBuf {
+    use sha2::Digest;
+    let package = "stand-in";
+    let key = format!(
+        "{:x}",
+        sha2::Sha256::digest(root.as_os_str().as_encoded_bytes())
+    );
+    target
+        .join("charpente")
+        .join(package)
+        .join("build")
+        .join(&key[..16])
+}
+
+/// Every file under `dir`, recursively.
+#[allow(clippy::disallowed_methods)] // test scaffolding lists a target directory
+fn files_under(dir: &Path) -> std::collections::BTreeSet<PathBuf> {
+    let mut out = std::collections::BTreeSet::new();
+    let mut work = vec![dir.to_path_buf()];
+    while let Some(d) = work.pop() {
+        for entry in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                work.push(path);
+            } else {
+                out.insert(path);
+            }
+        }
+    }
+    out
+}
+
+/// A sim harness stand-in that reads the two variables `sim_tests!` reads
+/// to choose its batch, `CHARPENTE_SIM_MASTER_SEED` and
+/// `CHARPENTE_SIM_FIRST_RUNS`, and reports the batch they choose, as the
+/// harness does: its one check passes when `stand_in::add(2, 3)` is 5.
+const HARNESS_LIKE: &str = r#"fn main() {
+    let (status, exit) = if stand_in::add(2, 3) == 5 { ("ok", 0) } else { ("FAILED", 1) };
+    let seed = std::env::var("CHARPENTE_SIM_MASTER_SEED").unwrap_or_default();
+    let first: Option<u64> = std::env::var("CHARPENTE_SIM_FIRST_RUNS").ok().and_then(|n| n.parse().ok());
+    let runs = first.map_or(256, |n| n.min(256));
+    let quick = first.filter(|&n| n < 256).map_or(String::new(), |n| format!(",\"quick_pass\":{{\"first_runs\":{n},\"full_runs\":256}}"));
+    let report = format!("{{\"master_seed\":\"{seed}\",\"runs\":{runs},\"checks\":[{{\"check\":\"adds\",\"status\":\"{status}\",\"passed\":{runs},\"failed\":0,\"skipped\":0}}],\"failures\":[],\"result\":\"{status}\",\"exit\":{exit}{quick}}}");
+    if let Some(dir) = std::env::var_os("CHARPENTE_SIM_REPORT_DIR") {
+        std::fs::write(std::path::Path::new(&dir).join("stand-in.json"), report).unwrap();
+    }
+    std::process::exit(exit);
+}
+"#;
+
+/// A stand-in whose batch is `HARNESS_LIKE` over a lib holding `add` alone,
+/// with no binary: every mutant of `add` fails the batch, so its verdict is
+/// green with the stand-in's own fence hole argued.
+#[allow(clippy::disallowed_methods)] // test scaffolding drops the stand-in's binary
+fn harness_like(test: &str) -> PathBuf {
+    let app = stand_in(test, None, 0);
+    write(
+        &app,
+        "src/lib.rs",
+        "pub fn add(a: u32, b: u32) -> u32 {\n    a + b\n}\n",
+    );
+    write(&app, "tests/sim.rs", HARNESS_LIKE);
+    std::fs::remove_file(app.join("src/main.rs")).unwrap();
+    commit(&app);
+    app
+}
+
+/// `charpente verdict --dir app --out <app>/../verdict.json` under the
+/// cargo-mutants stand-in, built in `<app>/../target`.
+fn shimmed(app: &Path) -> Run {
+    let root = app.parent().unwrap();
+    run(verdict()
+        .arg("--dir")
+        .arg(app)
+        .arg("--out")
+        .arg(root.join("verdict.json"))
+        .env("PATH", mutants_shim(root, 0))
+        .env("CARGO_TARGET_DIR", root.join("target")))
+}
+
+/// R53 (C1, probe1): a package the app builds from a path that its workspace
+/// does not hold (a sibling outside it, a directory it excludes, a `[patch]`
+/// to a checkout) would be in no hash, skipped by the fence's clippy and
+/// never mutated, with nothing naming it, so the verdict refuses it by name
+/// before anything is built.
+#[test]
+fn a_path_package_outside_the_workspace_is_refused_before_anything_is_built() {
+    const LOGIC: &str = "pub fn charge(amount: u32, fee: u32) -> u32 {\n    let _stamp = std::time::SystemTime::now();\n    amount + fee\n}\n";
+    let package = |name: &str, version: &str| {
+        format!("[package]\nname = \"{name}\"\nversion = \"{version}\"\nedition = \"2024\"\n")
+    };
+    type Plant = Box<dyn Fn(&Path)>;
+    let plants: Vec<(&str, &str, Plant)> = vec![
+        (
+            "a sibling outside the workspace",
+            "logic 0.1.0",
+            Box::new(move |app| {
+                let logic = app.parent().unwrap().join("logic");
+                write(&logic, "Cargo.toml", &package("logic", "0.1.0"));
+                write(&logic, "src/lib.rs", LOGIC);
+                edit(
+                    app,
+                    "Cargo.toml",
+                    "[workspace]\n",
+                    "[dependencies]\nlogic = { path = \"../logic\" }\n\n[workspace]\n",
+                );
+            }),
+        ),
+        (
+            "a directory the workspace excludes",
+            "logic 0.1.0",
+            Box::new(move |app| {
+                write(app, "logic/Cargo.toml", &package("logic", "0.1.0"));
+                write(app, "logic/src/lib.rs", LOGIC);
+                edit(
+                    app,
+                    "Cargo.toml",
+                    "[workspace]\n",
+                    "[dependencies]\nlogic = { path = \"logic\" }\n\n[workspace]\nexclude = [\"logic\"]\n",
+                );
+            }),
+        ),
+        (
+            "a [patch] to a checkout",
+            "itoa 1.0.99",
+            Box::new(move |app| {
+                let fork = app.parent().unwrap().join("itoa");
+                write(&fork, "Cargo.toml", &package("itoa", "1.0.99"));
+                write(&fork, "src/lib.rs", LOGIC);
+                edit(
+                    app,
+                    "Cargo.toml",
+                    "[workspace]\n",
+                    "[dependencies]\nitoa = \"1\"\n\n[patch.crates-io]\nitoa = { path = \"../itoa\" }\n\n[workspace]\n",
+                );
+            }),
+        ),
+    ];
+    for (i, (what, named, plant)) in plants.into_iter().enumerate() {
+        let app = stand_in(&format!("outside-{i}"), Some(GREEN_REPORT), 0);
+        plant(&app);
+        commit(&app);
+        let r = shimmed(&app);
+        assert_eq!(r.code, 2, "{what}: {}", r.stderr);
+        for want in [
+            &format!("charpente verdict: {named} ("),
+            "is a package the app builds from a path, and it is not a member of the workspace at",
+            "Fix: make it a member of that workspace",
+        ] {
+            assert!(r.stderr.contains(want), "{what}: {want}\n{}", r.stderr);
+        }
+        assert!(
+            !app.parent().unwrap().join("target").exists(),
+            "{what}: nothing was built"
+        );
+    }
+}
+
+/// R54 (C2, probe2): a cargo config's `[env]` with `force = true` reaches
+/// the sim batch past the seed the verdict sets and past its removal of the
+/// quick-pass count. A batch on another seed, or a quick pass, would read as
+/// the full batch on the drawn seed, so the run is refused after its
+/// baseline, naming the variable and where it can be set, and leaves no
+/// record. The stand-in honours both variables as `sim_tests!` does.
+#[test]
+fn a_forced_env_seed_or_quick_pass_is_refused_naming_the_variable() {
+    for (var, value, want) in [
+        (
+            "CHARPENTE_SIM_MASTER_SEED",
+            "0x1",
+            "stand-in's sim batch ran on master seed 0x1, not on the master seed",
+        ),
+        (
+            "CHARPENTE_SIM_FIRST_RUNS",
+            "1",
+            "stand-in's sim batch was a quick pass ({\"first_runs\":1,\"full_runs\":256})",
+        ),
+    ] {
+        let app = harness_like(&format!("forced-{value}"));
+        write(
+            &app,
+            ".cargo/config.toml",
+            &format!("[env]\n{var} = {{ value = \"{value}\", force = true }}\n"),
+        );
+        commit(&app);
+        let r = shimmed(&app);
+        assert_eq!(r.code, 2, "{var}: {}", r.stderr);
+        for w in [
+            want,
+            "a cargo config's [env] (with force = true) or the environment can set it",
+            &format!("Fix: remove {var} from every cargo config the build reads ([env])"),
+        ] {
+            assert!(r.stderr.contains(w), "{var}: {w}\n{}", r.stderr);
+        }
+        assert!(
+            !app.parent().unwrap().join("verdict.json").exists(),
+            "{var}: no record"
+        );
+    }
+}
+
+/// R56 (I1): the verdict's builds go to a target directory of its own under
+/// cargo's, and it never cleans. In a shared target directory `cargo clean
+/// -p` deleted other packages' artifacts of the same target name (every
+/// app's test target is `sim`), so a `cargo test` beside a verdict failed.
+#[test]
+#[allow(clippy::disallowed_methods)] // test scaffolding builds a second package
+fn a_verdict_deletes_nothing_another_package_built_in_a_shared_target() {
+    let app = stand_in("shared-clean", Some(RED_REPORT), 1);
+    let root = app.parent().unwrap();
+    let target = root.join("target");
+    let other = root.join("other");
+    write(
+        &other,
+        "Cargo.toml",
+        "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n\n[[test]]\nname = \"sim\"\nharness = false\n",
+    );
+    write(&other, "src/lib.rs", "pub fn f() {}\n");
+    write(&other, "tests/sim.rs", "fn main() {}\n");
+    let built = Command::new("cargo")
+        .args(["test", "--no-run"])
+        .current_dir(&other)
+        .env("CARGO_TARGET_DIR", &target)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let before = files_under(&target);
+    assert!(
+        before.iter().any(|f| f.to_string_lossy().contains("/sim-")),
+        "the oracle can fire: other's own `sim` target is built: {before:?}"
+    );
+    let r = shimmed(&app);
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    let after = files_under(&target);
+    let gone: Vec<&PathBuf> = before.difference(&after).collect();
+    assert!(
+        gone.is_empty(),
+        "the verdict deleted another package's build: {gone:?}"
+    );
+    assert!(
+        own_build(&target, &app).join("release/stand-in").is_file(),
+        "it built in its own directory"
+    );
+}
+
+/// R58 (I3): each stage reads the tree when it runs, so an app edited while
+/// its verdict runs would get a record naming bytes some stages never
+/// judged: the run is refused, naming the hash that moved, and leaves no
+/// record. Here the batch edits the lib it judges.
+#[test]
+fn a_source_edited_during_the_run_is_refused_naming_the_hash() {
+    let app = stand_in("moved", Some(RED_REPORT), 1);
+    let sim = read(&app.join("tests/sim.rs")).replace(
+        "    std::process::exit(",
+        "    let lib = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"src/lib.rs\");\n    let edited = std::fs::read_to_string(&lib).unwrap() + \"// edited\\n\";\n    std::fs::write(lib, edited).unwrap();\n    std::process::exit(",
+    );
+    write(&app, "tests/sim.rs", &sim);
+    commit(&app);
+    let r = shimmed(&app);
+    assert_eq!(r.code, 2, "{}", r.stderr);
+    for want in [
+        "charpente verdict: the app's source hash moved during the run, from sha256:",
+        "Fix: let nothing edit the app (its source, tests, Cargo.lock or verdict.toml) while a verdict runs, and rerun.",
+    ] {
+        assert!(r.stderr.contains(want), "{want}\n{}", r.stderr);
+    }
+    assert!(
+        !app.parent().unwrap().join("verdict.json").exists(),
+        "no record"
+    );
+}
+
+/// R59 (I4, probe5): a file a build script writes under `OUT_DIR` that the
+/// lib compiles is in no package, so it is a hole, named `$OUT_DIR/<path>`
+/// once for both profiles with the package whose script wrote it, never by
+/// the build hash another machine's checkout would not share.
+#[test]
+fn a_build_scripts_output_is_one_hole_named_by_out_dir() {
+    let scratch = scratch("out-dir");
+    let dir = scratch.join("app");
+    base(&dir);
+    write(
+        &dir,
+        "build.rs",
+        "fn main() {\n    let out = std::env::var(\"OUT_DIR\").unwrap();\n    std::fs::write(std::path::Path::new(&out).join(\"table.rs\"), \"pub fn tax(x: u32) -> u32 {\\n    x * 3\\n}\\n\").unwrap();\n}\n",
+    );
+    write(
+        &dir,
+        "src/lib.rs",
+        "include!(concat!(env!(\"OUT_DIR\"), \"/table.rs\"));\n",
+    );
+    commit(&dir);
+    let fence = fence_only(&dir, &scratch.join("target"));
+    let generated: Vec<&(String, u64, String)> = fence
+        .holes
+        .iter()
+        .filter(|(f, _, _)| f.contains("table.rs"))
+        .collect();
+    assert_eq!(
+        generated,
+        [&(
+            "$OUT_DIR/table.rs".to_string(),
+            0,
+            "written by fence-app's build script, so the source hash does not cover it".to_string()
+        )],
+        "{:?}",
+        fence.holes
+    );
+}
+
+/// R60 (I5): a `[[bin]]` with `required-features` is in no build the verdict
+/// judges, so it is a hole, listed whatever the batch says, that `[[file]]`
+/// argues, and the release build hashes the bins it does build.
+#[test]
+fn a_bin_behind_required_features_is_a_hole_and_never_stops_the_release_build() {
+    let app = stand_in("gated", Some(RED_REPORT), 1);
+    edit(
+        &app,
+        "Cargo.toml",
+        "[workspace]\n",
+        "[features]\nextra = []\n\n[[bin]]\nname = \"tool\"\npath = \"src/bin/tool.rs\"\nrequired-features = [\"extra\"]\n\n[workspace]\n",
+    );
+    write(&app, "src/bin/tool.rs", "fn main() {}\n");
+    commit(&app);
+    let name =
+        "[[bin]] tool requires the features extra, so no build the verdict judges contains it";
+    let gated = |record: &Value| -> Value {
+        record["holes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["file"] == "src/bin/tool.rs")
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    let r = shimmed(&app);
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    let record: Value =
+        serde_json::from_str(&read(&app.parent().unwrap().join("verdict.json"))).unwrap();
+    assert_eq!(
+        gated(&record),
+        serde_json::json!({ "kind": "unmutated", "file": "src/bin/tool.rs", "line": 0, "name": name, "argued": null })
+    );
+    assert!(
+        reasons(&record).contains(&format!(
+            "unmutated src/bin/tool.rs:0 {name}: unargued (argue it in verdict.toml, or close it)"
+        )),
+        "{:?}",
+        reasons(&record)
+    );
+    let bins: Vec<&str> = record["identity"]["binaries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(bins, ["stand-in"]);
+
+    let why = "a maintenance tool built only with --features extra";
+    let mut arguments = read(&app.join("verdict.toml"));
+    arguments.push_str(&format!(
+        "\n[[file]]\npath = \"src/bin/tool.rs\"\nwhy = {why:?}\n"
+    ));
+    write(&app, "verdict.toml", &arguments);
+    commit(&app);
+    let r = shimmed(&app);
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    let record: Value =
+        serde_json::from_str(&read(&app.parent().unwrap().join("verdict.json"))).unwrap();
+    assert_eq!(gated(&record)["argued"], why);
+    assert!(
+        !reasons(&record)
+            .iter()
+            .any(|r| r.contains("src/bin/tool.rs")),
+        "{:?}",
+        reasons(&record)
+    );
+}
+
+/// M7: the verdict lists a package's files through git, so a git that is
+/// missing, or that refuses a checkout another user owns (as in a
+/// container's CI), is named with its own fix, never as an untracked app.
+#[test]
+#[allow(clippy::disallowed_methods)] // test scaffolding builds a PATH without git
+fn a_git_that_is_missing_or_refuses_the_checkout_is_named_with_its_fix() {
+    use std::os::unix::fs::PermissionsExt;
+    let app = stand_in("git-probe", Some(RED_REPORT), 1);
+    let root = app.parent().unwrap();
+    mutants_shim(root, 0);
+    let bin = root.join("shim-bin");
+    let path = std::env::var_os("PATH").unwrap();
+    for tool in ["cargo", "rustc"] {
+        let found = std::env::split_paths(&path)
+            .map(|d| d.join(tool))
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| panic!("{tool} is on PATH"));
+        std::os::unix::fs::symlink(found, bin.join(tool)).unwrap();
+    }
+    let with_path = || {
+        run(verdict()
+            .arg("--dir")
+            .arg(&app)
+            .arg("--out")
+            .arg(root.join("verdict.json"))
+            .env("PATH", &bin)
+            .env("CARGO_TARGET_DIR", root.join("target")))
+    };
+    let r = with_path();
+    assert_eq!(r.code, 2, "{}", r.stderr);
+    for want in [
+        "charpente verdict: cannot run git in",
+        "Fix: install git and put it on PATH.",
+    ] {
+        assert!(r.stderr.contains(want), "{want}\n{}", r.stderr);
+    }
+    assert!(!r.stderr.contains("is not tracked by git"), "{}", r.stderr);
+
+    write(
+        &bin,
+        "git",
+        "#!/bin/sh\necho \"fatal: detected dubious ownership in repository at '$PWD'\" >&2\nexit 128\n",
+    );
+    std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let r = with_path();
+    assert_eq!(r.code, 2, "{}", r.stderr);
+    for want in [
+        "charpente verdict: git refuses the repository holding",
+        "fatal: detected dubious ownership in repository at",
+        "Fix: run the verdict as the user that owns the checkout, or mark the repository safe as git says (`git config --global --add safe.directory <repository>`).",
+    ] {
+        assert!(r.stderr.contains(want), "{want}\n{}", r.stderr);
+    }
+    assert!(!r.stderr.contains("is not tracked by git"), "{}", r.stderr);
+}
+
+/// I6: a record copied into the package over an earlier, committed one can
+/// never be re-checked, since the run that wrote it hashed the older record
+/// at that path and `--check` leaves the path out; GUIDE says to write
+/// `--out` straight to the path the record is committed at. A record moved
+/// within the package re-checks fine.
+#[test]
+#[allow(clippy::disallowed_methods)] // test scaffolding copies and commits records
+fn a_record_copied_over_a_committed_one_cannot_be_rechecked() {
+    let app = stand_in("check-copied", Some(RED_REPORT), 1);
+    let root = app.parent().unwrap();
+    let shim = mutants_shim(root, 0);
+    let target = root.join("target");
+    let fresh = |out: &Path| {
+        let r = run(verdict()
+            .arg("--dir")
+            .arg(&app)
+            .arg("--out")
+            .arg(out)
+            .env("PATH", &shim)
+            .env("CARGO_TARGET_DIR", &target));
+        assert_eq!(r.code, 1, "{}", r.stderr);
+    };
+    let check = |file: &Path| {
+        run(verdict()
+            .arg("--check")
+            .arg(file)
+            .arg("--dir")
+            .arg(&app)
+            .env("PATH", &shim)
+            .env("CARGO_TARGET_DIR", &target))
+    };
+    let kept = app.join("records/verdict.json");
+    fresh(&kept);
+    commit(&app);
+    // Moved within the package: its own path is left out either way.
+    let moved = app.join("verdict.json");
+    std::fs::rename(&kept, &moved).unwrap();
+    commit(&app);
+    assert_eq!(check(&moved).code, 0);
+    // The natural trap: the default --out, then copied over the committed one.
+    let elsewhere = root.join("new.json");
+    fresh(&elsewhere);
+    std::fs::copy(&elsewhere, &moved).unwrap();
+    commit(&app);
+    let r = check(&moved);
+    assert_eq!(r.code, 2, "{}", r.stderr);
+    assert!(
+        r.stderr.contains("--check: the record's source is"),
+        "{}",
+        r.stderr
+    );
+}
+
+/// R63: every way found to put code, or a weaker batch, out of the verdict's
+/// reach, each end to end through the verb with cargo-mutants itself: each
+/// is refused by name, or red with the hole that names it. Against a control
+/// the same stand-in passes, so a red row is its plant's doing.
+#[test]
+#[ignore = "runs cargo-mutants 27.1.0 over stand-ins: \
+            cargo test -p charpente-cli --test verdict -- --ignored every_way_to_put"]
+#[allow(clippy::disallowed_methods)] // test scaffolding removes its scratch apps
+fn every_way_to_put_code_or_a_weaker_batch_out_of_reach_is_refused_or_listed() {
+    let _serial = serial();
+    enum Want {
+        Refused(&'static str),
+        Listed(&'static str),
+    }
+    type Plant = fn(&Path);
+    let routes: [(&str, Plant, Want); 6] = [
+        (
+            "a path package outside the workspace",
+            |app| {
+                let logic = app.parent().unwrap().join("logic");
+                write(
+                    &logic,
+                    "Cargo.toml",
+                    "[package]\nname = \"logic\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+                );
+                write(
+                    &logic,
+                    "src/lib.rs",
+                    "pub fn charge(amount: u32, fee: u32) -> u32 {\n    let _stamp = std::time::SystemTime::now();\n    amount + fee\n}\n",
+                );
+                edit(
+                    app,
+                    "Cargo.toml",
+                    "[workspace]\n",
+                    "[dependencies]\nlogic = { path = \"../logic\" }\n\n[workspace]\n",
+                );
+                write(
+                    app,
+                    "src/lib.rs",
+                    "pub fn add(a: u32, b: u32) -> u32 {\n    logic::charge(a, b)\n}\n",
+                );
+            },
+            Want::Refused("charpente verdict: logic 0.1.0 ("),
+        ),
+        (
+            "a [patch] to a path",
+            |app| {
+                let fork = app.parent().unwrap().join("itoa");
+                write(
+                    &fork,
+                    "Cargo.toml",
+                    "[package]\nname = \"itoa\"\nversion = \"1.0.99\"\nedition = \"2024\"\n",
+                );
+                write(
+                    &fork,
+                    "src/lib.rs",
+                    "pub fn add(a: u32, b: u32) -> u32 {\n    a + b + 0\n}\n",
+                );
+                edit(
+                    app,
+                    "Cargo.toml",
+                    "[workspace]\n",
+                    "[dependencies]\nitoa = \"1\"\n\n[patch.crates-io]\nitoa = { path = \"../itoa\" }\n\n[workspace]\n",
+                );
+                write(
+                    app,
+                    "src/lib.rs",
+                    "pub fn add(a: u32, b: u32) -> u32 {\n    itoa::add(a, b)\n}\n",
+                );
+            },
+            Want::Refused("charpente verdict: itoa 1.0.99 ("),
+        ),
+        (
+            "[env] picks the batch's seed",
+            |app| {
+                write(
+                    app,
+                    ".cargo/config.toml",
+                    "[env]\nCHARPENTE_SIM_MASTER_SEED = { value = \"0x1\", force = true }\n",
+                )
+            },
+            Want::Refused("stand-in's sim batch ran on master seed 0x1, not on the master seed"),
+        ),
+        (
+            "[env] makes the batch a quick pass",
+            |app| {
+                write(
+                    app,
+                    ".cargo/config.toml",
+                    "[env]\nCHARPENTE_SIM_FIRST_RUNS = { value = \"1\", force = true }\n",
+                )
+            },
+            Want::Refused("stand-in's sim batch was a quick pass"),
+        ),
+        (
+            "a fn a macro call defines",
+            |app| {
+                write(
+                    app,
+                    "src/lib.rs",
+                    "macro_rules! define {\n    ($($i:item)*) => { $($i)* };\n}\n\ndefine! {\n    pub fn charge(amount: u32, fee: u32) -> u32 {\n        amount + fee\n    }\n}\n\npub fn add(a: u32, b: u32) -> u32 {\n    a + b\n}\n",
+                )
+            },
+            Want::Listed(
+                "unmutated src/lib.rs:5 define!: unargued (argue it in verdict.toml, or close it)",
+            ),
+        ),
+        (
+            "a file a build script writes to OUT_DIR",
+            |app| {
+                write(
+                    app,
+                    "build.rs",
+                    "fn main() {\n    let out = std::env::var(\"OUT_DIR\").unwrap();\n    std::fs::write(std::path::Path::new(&out).join(\"table.rs\"), \"pub fn tax(x: u32) -> u32 {\\n    x * 3\\n}\\n\").unwrap();\n}\n",
+                );
+                write(
+                    app,
+                    "src/lib.rs",
+                    "include!(concat!(env!(\"OUT_DIR\"), \"/table.rs\"));\n\npub fn add(a: u32, b: u32) -> u32 {\n    a + b\n}\n",
+                );
+                let mut arguments = read(&app.join("verdict.toml"));
+                arguments.push_str("\n[[fence]]\nat = \"build.rs\"\nwhy = \"the build script writes the table the lib includes\"\n");
+                write(app, "verdict.toml", &arguments);
+            },
+            Want::Listed(
+                "fence $OUT_DIR/table.rs:0 written by stand-in's build script, so the source hash does not cover it: unargued (argue it in verdict.toml, or close it)",
+            ),
+        ),
+    ];
+    let verdict_in = |app: &Path| {
+        let root = app.parent().unwrap();
+        run(verdict()
+            .arg("--dir")
+            .arg(app)
+            .arg("--out")
+            .arg(root.join("verdict.json"))
+            .env("CARGO_TARGET_DIR", root.join("target")))
+    };
+
+    // The control: the stand-in unplanted is green, every mutant of `add` caught.
+    let control = harness_like("route-control");
+    let r = verdict_in(&control);
+    assert_eq!(r.code, 0, "the control is green:\n{}{}", r.stdout, r.stderr);
+    let _ = std::fs::remove_dir_all(control.parent().unwrap());
+
+    let mut slipped = Vec::new();
+    for (i, (name, plant, want)) in routes.into_iter().enumerate() {
+        let app = harness_like(&format!("route-{i}"));
+        plant(&app);
+        commit(&app);
+        let r = verdict_in(&app);
+        let record = app.parent().unwrap().join("verdict.json");
+        let ok = match want {
+            Want::Refused(text) => r.code == 2 && r.stderr.contains(text) && !record.exists(),
+            Want::Listed(reason) => {
+                r.code == 1
+                    && serde_json::from_str::<Value>(&read(&record))
+                        .is_ok_and(|v| reasons(&v).iter().any(|x| x == reason))
+            }
+        };
+        println!(
+            "{name:<45} exit {}: {}",
+            r.code,
+            if ok { "caught" } else { "SLIPPED" }
+        );
+        if !ok {
+            slipped.push(format!("{name}: exit {}\n{}{}", r.code, r.stdout, r.stderr));
+        }
+        let _ = std::fs::remove_dir_all(app.parent().unwrap());
+    }
+    assert!(slipped.is_empty(), "out of reach:\n{}", slipped.join("\n"));
 }

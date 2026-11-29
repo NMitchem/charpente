@@ -18,6 +18,11 @@ pub enum Comparison {
 /// re-run was given, and the other two are what a different machine changes.
 pub fn compare_identity(recorded: &Identity, now: &Identity) -> Result<(), String> {
     let arguments = |i: &Identity| i.arguments.clone().unwrap_or_else(|| "absent".into());
+    let platform = |i: &Identity| {
+        i.platform
+            .clone()
+            .unwrap_or_else(|| "absent (from the registry)".into())
+    };
     let fields = [
         (
             "charpente",
@@ -44,6 +49,7 @@ pub fn compare_identity(recorded: &Identity, now: &Identity) -> Result<(), Strin
         ("lock", recorded.lock.clone(), now.lock.clone()),
         ("checks", recorded.checks.clone(), now.checks.clone()),
         ("arguments", arguments(recorded), arguments(now)),
+        ("platform", platform(recorded), platform(now)),
     ];
     match fields.iter().find(|(_, a, b)| a != b) {
         None => Ok(()),
@@ -98,14 +104,20 @@ fn comparable(record: &serde_json::Value) -> serde_json::Value {
     v
 }
 
+/// A JSON value as a reader pastes it: a string's own text, anything else as
+/// JSON.
+fn text(v: &serde_json::Value) -> String {
+    v.as_str().map_or_else(|| v.to_string(), str::to_string)
+}
+
 /// The records' values as `name -> every outcome listed for it`, so a
 /// duplicate shows.
 fn outcomes(mutants: &serde_json::Value) -> BTreeMap<String, Vec<String>> {
     let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for m in mutants.as_array().into_iter().flatten() {
-        out.entry(m["name"].to_string().trim_matches('"').to_string())
+        out.entry(text(&m["name"]))
             .or_default()
-            .push(m["outcome"].to_string().trim_matches('"').to_string());
+            .push(text(&m["outcome"]));
     }
     out
 }
@@ -152,9 +164,7 @@ fn differences(recorded: &serde_json::Value, now: &serde_json::Value) -> Vec<Str
                     |v: &'_ serde_json::Value| -> BTreeMap<String, Vec<serde_json::Value>> {
                         let mut m: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
                         for s in v.as_array().into_iter().flatten() {
-                            m.entry(s["package"].to_string().trim_matches('"').to_string())
-                                .or_default()
-                                .push(s.clone());
+                            m.entry(text(&s["package"])).or_default().push(s.clone());
                         }
                         m
                     };
@@ -336,7 +346,7 @@ mod tests {
     fn each_identity_field_that_must_match_is_named() {
         let base = green().identity;
         type Edit = (&'static str, fn(&mut Identity));
-        let edits: [Edit; 9] = [
+        let edits: [Edit; 10] = [
             ("charpente", |i| i.charpente = "9".into()),
             ("rustc_release", |i| i.rustc_release = "9".into()),
             ("rustc_commit", |i| i.rustc_commit = "9".into()),
@@ -346,6 +356,7 @@ mod tests {
             ("lock", |i| i.lock = "9".into()),
             ("checks", |i| i.checks = "9".into()),
             ("arguments", |i| i.arguments = None),
+            ("platform", |i| i.platform = Some("sha256:p".into())),
         ];
         for (field, edit) in edits {
             let mut now = base.clone();
@@ -506,6 +517,25 @@ mod tests {
             compare_records(&rec, &now),
             Comparison::Differs(vec!["sim: app".into(), "result".into()])
         );
+    }
+
+    /// M3: a differing mutant is printed as cargo-mutants names it, quotes and
+    /// all, so the name pastes into a `[[survivor]]` entry.
+    #[test]
+    fn a_differing_mutant_is_named_exactly_as_cargo_mutants_names_it() {
+        for name in [
+            "src/lib.rs:2:5: replace f -> String with \"xyzzy\".into()",
+            "src/lib.rs:7:5: replace g -> &str with \"\"",
+        ] {
+            let mut rec = green();
+            rec.mutation.mutants[1].name = name.into();
+            let mut now = rec.clone();
+            now.mutation.mutants[1].outcome = "caught".into();
+            assert_eq!(
+                compare_records(&rec, &now),
+                Comparison::Differs(vec![format!("mutation: {name} missed -> caught")])
+            );
+        }
     }
 
     #[test]

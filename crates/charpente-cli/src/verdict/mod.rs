@@ -27,7 +27,7 @@ binaries. Writes one record (default: <cargo's target directory>/charpente/verdi
 0 green, 1 red, 2 when it could not run. The master seed is drawn fresh and recorded; only --check \
 replays a record's. --check re-runs the record on its seed and exits 0 when this checkout gives the \
 same record, 1 when it differs, 2 when it could not run or a mutant timed out here; it writes no record.
-       --jobs N        cargo-mutants' parallelism; refused above 1 when CARGO_TARGET_DIR is inherited
+       --jobs N        cargo-mutants' parallelism (each job builds in its own copy's target/)
        --timeout SECS  each mutant's test timeout (default: 5x the baseline's wall time)";
 
 const MASTER_SEED_REFUSAL: &str = "charpente verdict: --master-seed is refused: a fresh verdict draws its own seed and records it, so a check that fails a few runs in a batch cannot be made green by trying seeds, each try costing a whole verdict instead. Only `charpente verdict --check FILE` replays a seed, the one its record names. Fix: drop --master-seed.";
@@ -339,7 +339,8 @@ fn fresh(flags: &Flags) -> i32 {
 /// Where the verdict's scratch files go: under cargo's target directory, never
 /// a member's own `target/` (which `git add -A` would commit into the source
 /// hash), one directory per app so two apps sharing a target directory never
-/// clear each other's reports.
+/// clear each other's reports. Its `build/` holds the verdict's own target
+/// directory (`fence::build_dir`).
 fn scratch_dir(app: &App) -> PathBuf {
     let name = app
         .packages
@@ -368,19 +369,20 @@ pub fn judge(app: &App, master_seed: u64, opts: &RunOpts) -> Result<Record, i32>
     // Read now, so a verdict.toml that does not parse costs no run.
     let arguments = holes::read_arguments(&app.dir).map_err(fail)?;
     let scratch = scratch_dir(app);
+    let build = fence::build_dir(app, &scratch);
     println!(
         "verdict: the fence: clippy over {} with charpente's deny-list and lint levels forced, dev and release",
         names.join(", ")
     );
     let (mut holes, clippy, sources) = fence::check(app, &scratch).map_err(fail)?;
+    holes.extend(gated_bins(app));
 
-    clean(app).map_err(fail)?;
     let report_dir = scratch.join("sim-reports");
     clear(&report_dir).map_err(fail)?;
     let root = app.root.to_string_lossy().into_owned();
-    let baseline =
-        mutants::full_count_baseline(&root, &names, master_seed, &report_dir).map_err(fail)?;
-    let sim = reports(app, &report_dir).map_err(fail)?;
+    let baseline = mutants::full_count_baseline(&root, &build, &names, master_seed, &report_dir)
+        .map_err(fail)?;
+    let sim = reports(app, &report_dir, master_seed).map_err(fail)?;
 
     let (mutation, timeout_quick, timeout_full) = if baseline.green {
         let files = mutant_files(app, &sources.packaged).map_err(fail)?;
@@ -401,12 +403,9 @@ pub fn judge(app: &App, master_seed: u64, opts: &RunOpts) -> Result<Record, i32>
             baseline_secs: Some(baseline.secs),
             packages: names.clone(),
             out_dir: Some(scratch.join("mutants")),
+            target_dir: Some(build.clone()),
         };
-        let done = mutants::execute(&mopts, &[]);
-        // Whatever the run did, the last mutant's build must not outlive it.
-        let cleaned = clean(app);
-        let done = done?;
-        cleaned.map_err(fail)?;
+        let done = mutants::execute(&mopts, &[])?;
         let two = done.first_runs.is_some();
         // Pass 2's `--iterate` moves pass 1's run directory aside.
         let listing = scratch.join(if done.second.is_some() {
@@ -423,12 +422,13 @@ pub fn judge(app: &App, master_seed: u64, opts: &RunOpts) -> Result<Record, i32>
                     "charpente verdict: cannot read {file}, which the mutation run just judged: {e}. Fix: rerun; nothing else should edit the app meanwhile."
                 ))
             })?;
-            let sites = holes::functions(&text).map_err(|e| {
+            let (sites, calls) = holes::walk(&text).map_err(|e| {
                 fail(format!(
                     "charpente verdict: {file}: {e}, though it compiled. Fix: report it; the verdict cannot name its functions."
                 ))
             })?;
             holes.extend(holes::unmutated(file, &sites, &o));
+            holes.extend(holes::macro_holes(file, &calls));
         }
         let mut list = Vec::new();
         for x in &o.outcomes {
@@ -486,7 +486,11 @@ pub fn judge(app: &App, master_seed: u64, opts: &RunOpts) -> Result<Record, i32>
         (mutation, None, None)
     };
 
-    identity.binaries = binaries(app).map_err(fail)?;
+    identity.binaries = binaries(app, &build).map_err(fail)?;
+    // R58: every stage read the tree at its own time, so the record may name
+    // only bytes that held still from the first stage to the last.
+    let after = identity::identify(app, &opts.out, master_seed).map_err(fail)?;
+    moved(&identity, &after).map_err(fail)?;
     let stale = holes::argue(&mut holes, &arguments);
     record::sort_holes(&mut holes);
     let mut record = Record {
@@ -511,25 +515,111 @@ pub fn judge(app: &App, master_seed: u64, opts: &RunOpts) -> Result<Record, i32>
     Ok(record)
 }
 
+/// R58: the refusal when a hashed input differs between the identity a run
+/// took first and the one it took last.
+fn moved(first: &identity::Identity, last: &identity::Identity) -> Result<(), String> {
+    let fields = [
+        ("source", &first.source, &last.source),
+        ("checks", &first.checks, &last.checks),
+        ("lock", &first.lock, &last.lock),
+    ];
+    let named = fields
+        .iter()
+        .find(|(_, a, b)| a != b)
+        .map(|(f, a, b)| (*f, a.to_string(), b.to_string()))
+        .or_else(|| {
+            let shown = |v: &Option<String>| v.clone().unwrap_or_else(|| "absent".into());
+            [
+                ("arguments", &first.arguments, &last.arguments),
+                ("platform", &first.platform, &last.platform),
+            ]
+            .into_iter()
+            .find(|(_, a, b)| a != b)
+            .map(|(f, a, b)| (f, shown(a), shown(b)))
+        });
+    match named {
+        None => Ok(()),
+        Some((field, a, b)) => Err(format!(
+            "charpente verdict: the app's {field} hash moved during the run, from {a} to {b}, so its stages judged different bytes and no record could say which. Fix: let nothing edit the app (its source, tests, Cargo.lock or verdict.toml) while a verdict runs, and rerun."
+        )),
+    }
+}
+
+/// I5: each `[[bin]]` with `required-features` as a hole: the release build
+/// and the tests are default-features builds, so none of them contains it.
+fn gated_bins(app: &App) -> Vec<holes::Hole> {
+    app.packages
+        .iter()
+        .flat_map(|p| {
+            p.gated_bins.iter().map(|b| holes::Hole {
+                kind: holes::HoleKind::Unmutated,
+                file: b
+                    .src
+                    .strip_prefix(&app.root)
+                    .unwrap_or(&b.src)
+                    .display()
+                    .to_string(),
+                line: 0,
+                name: format!(
+                    "[[bin]] {} requires the features {}, so no build the verdict judges contains it",
+                    b.name,
+                    b.features.join(", ")
+                ),
+                argued: None,
+            })
+        })
+        .collect()
+}
+
 /// The command that reruns a batch whole and shrinks each check's first
-/// failure: the batch's master seed and, when it was not the default, its
-/// count. Never `--filter`: it selects checks before the seeds are drawn, so
-/// every check but the first would run other universes.
+/// failure: the batch's master seed, at the default count, which is the only
+/// one a verdict keeps (`weaker_batch`). Never `--filter`: it selects checks
+/// before the seeds are drawn, so every check but the first would run other
+/// universes.
 fn shrink_command(dir_word: &str, report: &serde_json::Value) -> String {
     let seed = match &report["master_seed"] {
         serde_json::Value::String(s) => s.clone(),
         other => other.to_string(),
     };
-    let mut line = format!("charpente test --sim --dir {dir_word} --master-seed {seed}");
-    if let Some(runs) = report["runs"].as_u64().filter(|&n| n != SIM_DEFAULT_RUNS) {
-        line.push_str(&format!(" --runs {runs}"));
-    }
-    line
+    format!("charpente test --sim --dir {dir_word} --master-seed {seed}")
 }
 
 /// `charpente test --sim`'s count when `--runs` is not given (charpente-sim's
-/// harness, `DEFAULT_RUNS`).
+/// harness, `DEFAULT_RUNS`): the full count the verdict's baseline runs, since
+/// it passes the harness no `--runs`.
 const SIM_DEFAULT_RUNS: u64 = 256;
+
+/// R54: the refusal for a report of a batch weaker than the one the record
+/// names: run on a seed the verdict did not draw, at a count short of the full
+/// one, or as a quick pass, which judges failed runs only. A cargo config's
+/// `[env]` with `force = true` reaches the harness past the variables the
+/// verdict sets, so this reads what the batch says it ran.
+fn weaker_batch(package: &str, report: &serde_json::Value, master_seed: u64) -> Option<String> {
+    let seed = format!("{master_seed:#x}");
+    let set = "a cargo config's [env] (with force = true) or the environment can set it";
+    if report["master_seed"].as_str() != Some(seed.as_str()) {
+        let ran = match (report["master_seed"].as_str(), report["seed"].as_str()) {
+            (Some(other), _) => format!("master seed {other}"),
+            (None, Some(one)) => format!("the one seed {one}, a replay"),
+            (None, None) => "no master seed it names".to_string(),
+        };
+        return Some(format!(
+            "charpente verdict: {package}'s sim batch ran on {ran}, not on the master seed {seed} this verdict drew and records, so a seed someone chose would be judged as the drawn one. CHARPENTE_SIM_MASTER_SEED picks it, and {set}. Fix: remove CHARPENTE_SIM_MASTER_SEED from every cargo config the build reads ([env]) and from the environment, and rerun."
+        ));
+    }
+    if let Some(quick) = report.get("quick_pass") {
+        return Some(format!(
+            "charpente verdict: {package}'s sim batch was a quick pass ({quick}), which judges failed runs only, not the full-count batch a verdict judges. CHARPENTE_SIM_FIRST_RUNS makes one, and {set}. Fix: remove CHARPENTE_SIM_FIRST_RUNS from every cargo config the build reads ([env]) and from the environment, and rerun."
+        ));
+    }
+    if report["runs"].as_u64() != Some(SIM_DEFAULT_RUNS) {
+        return Some(format!(
+            "charpente verdict: {package}'s sim batch ran {} runs, not the full count of {SIM_DEFAULT_RUNS} a verdict judges. Fix: let the harness run its default count: no --runs reaches it from a [target] runner, and tests/sim.rs is a plain `charpente_sim::sim_tests!` harness.",
+            report["runs"]
+        ));
+    }
+    None
+}
 
 /// R41: every mutant cargo-mutants listed for the run (`listing`, its
 /// `mutants.json`) must have an outcome. A worker that died (a full disk) leaves
@@ -582,39 +672,6 @@ fn entries(a: &holes::Arguments) -> Vec<ArgumentEntry> {
     untested.chain(survivor).chain(fence).chain(file).collect()
 }
 
-/// `cargo clean -p` for every judged package. Under an inherited
-/// CARGO_TARGET_DIR, cargo-mutants builds each mutant into that directory, and
-/// cargo's artifact hash does not vary by mutation content, so the last
-/// mutant's build looks fresh to the next build of the real tree: a baseline
-/// after it would run a mutant. So the verdict cleans before its baseline and
-/// after its mutation run, and its baseline compiles the bytes on disk.
-fn clean(app: &App) -> Result<(), String> {
-    let mut args = vec!["clean"];
-    for p in &app.packages {
-        args.extend(["-p", &p.name]);
-    }
-    #[allow(clippy::disallowed_methods)] // edge tooling: cargo is a process spawn
-    let out = Command::new("cargo")
-        .args(&args)
-        .current_dir(&app.root)
-        .output()
-        .map_err(|e| {
-            format!(
-                "charpente verdict: cannot run `cargo {}`: {e}. Fix: install the Rust toolchain.",
-                args.join(" ")
-            )
-        })?;
-    if out.status.success() {
-        return Ok(());
-    }
-    Err(format!(
-        "charpente verdict: `cargo {}` failed in {}: {}. Fix: repair what cargo names and rerun; the baseline must not run a build an earlier mutation run left.",
-        args.join(" "),
-        app.root.display(),
-        String::from_utf8_lossy(&out.stderr).trim()
-    ))
-}
-
 /// Empties `dir`, creating it if it is absent.
 fn clear(dir: &Path) -> Result<(), String> {
     // Edge tooling owns its scratch directory (DESIGN.md §1).
@@ -633,8 +690,9 @@ fn clear(dir: &Path) -> Result<(), String> {
 
 /// Each judged package's sim batch report, as its harness wrote it. A package
 /// with a `sim_tests!` harness and no report is a refusal, never an empty
-/// section: a record without it would read as nothing to report.
-fn reports(app: &App, dir: &Path) -> Result<Vec<SimSection>, String> {
+/// section: a record without it would read as nothing to report. So is a
+/// report of any batch but the full one on `master_seed` (`weaker_batch`).
+fn reports(app: &App, dir: &Path, master_seed: u64) -> Result<Vec<SimSection>, String> {
     let mut sections = Vec::new();
     for p in app.packages.iter().filter(|p| p.has_sim_harness) {
         let path = dir.join(format!("{}.json", p.name));
@@ -660,6 +718,9 @@ fn reports(app: &App, dir: &Path) -> Result<Vec<SimSection>, String> {
                     env!("CARGO_PKG_VERSION")
                 )
             })?;
+        if let Some(refusal) = weaker_batch(&p.name, &report, master_seed) {
+            return Err(refusal);
+        }
         sections.push(SimSection {
             package: p.name.clone(),
             report,
@@ -778,9 +839,10 @@ fn canonical(path: PathBuf) -> PathBuf {
 }
 
 /// `cargo build --release --locked --bins` over the judged packages that have
-/// binaries, and each binary's sha256, so a deploy can be matched to its
-/// verdict.
-fn binaries(app: &App) -> Result<Vec<Binary>, String> {
+/// binaries, in `build`, and each binary's sha256, so a deploy can be matched
+/// to its verdict. A bin with `required-features` is in no such build, and
+/// `gated_bins` lists it as a hole instead.
+fn binaries(app: &App, build: &Path) -> Result<Vec<Binary>, String> {
     let with_bins: Vec<&app::Package> =
         app.packages.iter().filter(|p| !p.bins.is_empty()).collect();
     if with_bins.is_empty() {
@@ -802,6 +864,7 @@ fn binaries(app: &App) -> Result<Vec<Binary>, String> {
     let out = Command::new("cargo")
         .args(&args)
         .current_dir(&app.root)
+        .env("CARGO_TARGET_DIR", build)
         .output()
         .map_err(|e| {
             format!(
@@ -887,6 +950,9 @@ fn human(r: &Record, out: &Path, dir: &Path) -> String {
             id.arguments.as_deref().unwrap_or("absent")
         ),
     ];
+    if let Some(platform) = &id.platform {
+        lines.push(format!("  charpente's own crates, from a path: {platform}"));
+    }
     for b in &id.binaries {
         lines.push(format!(
             "  binary {}/{}: sha256 {}",
@@ -1033,7 +1099,7 @@ mod tests {
     const STAND_IN_SIM: &str = r#"fn main() {
     let seed = std::env::var("CHARPENTE_SIM_MASTER_SEED").unwrap();
     let report = format!(
-        "{{\"master_seed\":\"{seed}\",\"runs\":2,\"checks\":[{{\"check\":\"holds\",\"status\":\"FAILED\",\"passed\":1,\"failed\":1,\"skipped\":0}}],\"failures\":[],\"result\":\"FAILED\",\"exit\":1}}"
+        "{{\"master_seed\":\"{seed}\",\"runs\":256,\"checks\":[{{\"check\":\"holds\",\"status\":\"FAILED\",\"passed\":1,\"failed\":1,\"skipped\":0}}],\"failures\":[],\"result\":\"FAILED\",\"exit\":1}}"
     );
     let dir = std::env::var_os("CHARPENTE_SIM_REPORT_DIR").unwrap();
     std::fs::write(std::path::Path::new(&dir).join("twice.json"), report).unwrap();
@@ -1348,6 +1414,114 @@ mod tests {
             discovered("{}", &app, &sources.packaged, "cargo mutants --list-files").unwrap_err();
         assert!(err.contains("cargo mutants --list-files"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R54: the record's sim section is the full batch on the drawn seed or
+    /// nothing: a report on another seed, of a replay, of a quick pass, or of
+    /// a short count is refused, naming the variable and where it can be set.
+    #[test]
+    fn a_weaker_batch_than_the_one_recorded_is_refused_naming_its_variable() {
+        let report = |extra: &str| -> serde_json::Value {
+            serde_json::from_str(&format!(
+                r#"{{"master_seed":"0x5eed","runs":256,"checks":[],"failures":[],"result":"ok","exit":0{extra}}}"#
+            ))
+            .unwrap()
+        };
+        assert_eq!(weaker_batch("app", &report(""), 0x5eed), None);
+        let set = "a cargo config's [env] (with force = true) or the environment can set it";
+        let cases: [(serde_json::Value, &[&str]); 4] = [
+            (
+                report(""),
+                &[
+                    "charpente verdict: app's sim batch ran on master seed 0x5eed, not on the master seed 0x1 this verdict drew and records",
+                    "CHARPENTE_SIM_MASTER_SEED picks it",
+                    set,
+                    "Fix: remove CHARPENTE_SIM_MASTER_SEED from every cargo config the build reads ([env]) and from the environment",
+                ],
+            ),
+            (
+                serde_json::json!({ "seed": "0x2", "runs": 1, "exit": 0 }),
+                &["app's sim batch ran on the one seed 0x2, a replay, not on the master seed 0x1"],
+            ),
+            (
+                report(r#","quick_pass":{"first_runs":1,"full_runs":256}"#),
+                &[
+                    "charpente verdict: app's sim batch was a quick pass ({\"first_runs\":1,\"full_runs\":256}), which judges failed runs only",
+                    "CHARPENTE_SIM_FIRST_RUNS makes one",
+                    set,
+                    "Fix: remove CHARPENTE_SIM_FIRST_RUNS",
+                ],
+            ),
+            (
+                report("")
+                    .as_object()
+                    .map(|o| {
+                        let mut o = o.clone();
+                        o.insert("runs".into(), 4.into());
+                        serde_json::Value::Object(o)
+                    })
+                    .unwrap(),
+                &[
+                    "charpente verdict: app's sim batch ran 4 runs, not the full count of 256 a verdict judges",
+                    "Fix: let the harness run its default count",
+                ],
+            ),
+        ];
+        for (i, (r, wants)) in cases.iter().enumerate() {
+            // The first two against a verdict that drew 0x1, the rest on their own seed.
+            let seed = if i < 2 { 0x1 } else { 0x5eed };
+            let err = weaker_batch("app", r, seed).unwrap_or_else(|| panic!("case {i}: {r}"));
+            for want in *wants {
+                assert!(err.contains(want), "case {i}: {want}\n{err}");
+            }
+        }
+    }
+
+    /// R53: the report names the platform's hash when charpente's crates came
+    /// from a path, and says nothing of it when they came from the registry.
+    #[test]
+    fn the_report_names_the_platform_only_when_it_is_hashed() {
+        let mut r = record::tests::green();
+        let line = "  charpente's own crates, from a path: sha256:p\n";
+        let out = Path::new("/w/verdict.json");
+        assert!(!human(&r, out, Path::new("/w")).contains("charpente's own crates"));
+        r.identity.platform = Some("sha256:p".into());
+        assert!(human(&r, out, Path::new("/w")).contains(line));
+    }
+
+    /// R58: a hashed input that differs between a run's first identity and its
+    /// last is refused by name, both hashes given.
+    #[test]
+    fn an_input_that_moved_during_the_run_is_refused_by_name() {
+        let first = record::tests::green().identity;
+        assert_eq!(moved(&first, &first), Ok(()));
+        let mut last = first.clone();
+        last.binaries.clear();
+        last.commit = "e".repeat(40);
+        assert_eq!(
+            moved(&first, &last),
+            Ok(()),
+            "what a run may change is not an input"
+        );
+        type Edit = (&'static str, fn(&mut identity::Identity));
+        let edits: [Edit; 5] = [
+            ("source", |i| i.source = "sha256:t".into()),
+            ("checks", |i| i.checks = "sha256:t".into()),
+            ("lock", |i| i.lock = "sha256:t".into()),
+            ("arguments", |i| i.arguments = None),
+            ("platform", |i| i.platform = Some("sha256:t".into())),
+        ];
+        for (field, edit) in edits {
+            let mut last = first.clone();
+            edit(&mut last);
+            let err = moved(&first, &last).unwrap_err();
+            for want in [
+                &format!("charpente verdict: the app's {field} hash moved during the run, from "),
+                "Fix: let nothing edit the app (its source, tests, Cargo.lock or verdict.toml) while a verdict runs, and rerun.",
+            ] {
+                assert!(err.contains(want), "{field}: {want}\n{err}");
+            }
+        }
     }
 
     /// R41: a run that judged fewer mutants than cargo-mutants listed for it (a

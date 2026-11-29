@@ -1,7 +1,8 @@
 //! Which packages are "the app": the `--dir` package and the workspace path
-//! dependencies it builds with, never the platform crates.
+//! dependencies it builds with, never the platform crates, and the refusal
+//! for any other package built from a path.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -42,11 +43,24 @@ pub const SEED_ENV: &[(&str, &str)] = &[
 #[derive(Debug, Clone)]
 pub struct Package {
     pub name: String,
+    /// cargo's package id, as its JSON messages name the package.
+    pub id: String,
     pub dir: PathBuf,
     pub has_sim_harness: bool,
+    /// The `[[bin]]` targets a default-features build compiles.
     pub bins: Vec<String>,
+    /// The `[[bin]]` targets with `required-features`: no build the verdict
+    /// judges compiles them.
+    pub gated_bins: Vec<GatedBin>,
     /// Absolute paths of the package's build scripts, as cargo resolved them.
     pub build_scripts: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GatedBin {
+    pub name: String,
+    pub src: PathBuf,
+    pub features: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -58,6 +72,10 @@ pub struct App {
     pub target_dir: PathBuf,
     pub packages: Vec<Package>,
     pub check_packages: Vec<Package>,
+    /// charpente's own crates when the app builds them from a path (charpente's
+    /// own workspace, or a `[patch]` to a checkout): no registry checksum pins
+    /// them, so the identity hashes their files.
+    pub platform: Vec<Package>,
 }
 
 /// The refusal for the first build-altering variable in `env`, or `None`:
@@ -110,8 +128,29 @@ fn package_of(p: &serde_json::Value) -> Option<Package> {
                 .is_some_and(|k| k.iter().any(|k| k.as_str() == Some(kind)))
         })
     };
-    let bins = of_kind("bin")
+    let features = |t: &serde_json::Value| -> Vec<String> {
+        t["required-features"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|f| f.as_str().map(str::to_string))
+            .collect()
+    };
+    let (gated, plain): (Vec<&serde_json::Value>, Vec<&serde_json::Value>) =
+        of_kind("bin").partition(|t| !features(t).is_empty());
+    let bins = plain
+        .iter()
         .filter_map(|t| Some(t.get("name")?.as_str()?.to_string()))
+        .collect();
+    let gated_bins = gated
+        .iter()
+        .filter_map(|t| {
+            Some(GatedBin {
+                name: t.get("name")?.as_str()?.to_string(),
+                src: PathBuf::from(t.get("src_path")?.as_str()?),
+                features: features(t),
+            })
+        })
         .collect();
     let build_scripts = of_kind("custom-build")
         .filter_map(|t| Some(PathBuf::from(t.get("src_path")?.as_str()?)))
@@ -120,96 +159,246 @@ fn package_of(p: &serde_json::Value) -> Option<Package> {
     let text = std::fs::read_to_string(manifest).unwrap_or_default();
     Some(Package {
         name: p.get("name")?.as_str()?.to_string(),
+        id: p.get("id")?.as_str()?.to_string(),
         dir: Path::new(manifest).parent()?.to_path_buf(),
         has_sim_harness: crate::mutants::has_sim_harness(&text),
         bins,
+        gated_bins,
         build_scripts,
     })
 }
 
-pub fn resolve(dir: &Path) -> Result<App, String> {
+/// The refusal for a lockfile `--locked` would have to rewrite: the same text
+/// every `--locked` command the verdict runs gives.
+pub fn stale_lock(dir: &Path, command: &str) -> String {
+    format!(
+        "charpente verdict: Cargo.lock does not match the manifests in {} (`{command}` would have to rewrite it). Fix: run `cargo generate-lockfile` (or `cargo update -w`) and commit the result.",
+        dir.display()
+    )
+}
+
+/// `cargo metadata --format-version 1` with `args`, in `dir`. `what` says what
+/// the call is for, in the refusal when cargo fails.
+fn metadata(dir: &Path, args: &[&str], what: &str) -> Result<serde_json::Value, String> {
+    let command = format!("cargo metadata {} --format-version 1", args.join(" "));
     #[allow(clippy::disallowed_methods)] // edge tooling: resolving the tree is a process spawn
     let out = Command::new("cargo")
-        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .arg("metadata")
+        .args(args)
+        .args(["--format-version", "1"])
         .current_dir(dir)
         .output()
         .map_err(|e| format!("charpente verdict: cannot run cargo metadata in {}: {e}. Fix: install cargo or pass --dir to a package.", dir.display()))?;
     if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if stderr.contains("--locked was passed") {
+            return Err(stale_lock(dir, &command));
+        }
         return Err(format!(
-            "charpente verdict: cargo metadata failed in {}: {}. Fix: pass --dir a directory holding a Cargo.toml.",
+            "charpente verdict: cargo metadata failed in {}{}: {}. Fix: {}.",
             dir.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
+            if what.is_empty() {
+                String::new()
+            } else {
+                format!(" {what}")
+            },
+            stderr.trim(),
+            if args.contains(&"--no-deps") {
+                "pass --dir a directory holding a Cargo.toml"
+            } else {
+                "repair what cargo names (a manifest, or network access to the registry) and rerun"
+            }
         ));
     }
-    let meta: serde_json::Value = serde_json::from_slice(&out.stdout)
-        .map_err(|e| format!("charpente verdict: cargo metadata printed unreadable JSON: {e}."))?;
+    read_metadata(&out.stdout, &command)
+}
+
+/// `cargo metadata`'s stdout as JSON with the fields the verdict reads, or a
+/// refusal naming the command.
+fn read_metadata(stdout: &[u8], command: &str) -> Result<serde_json::Value, String> {
+    let meta: serde_json::Value = serde_json::from_slice(stdout).map_err(|e| {
+        format!("charpente verdict: `{command}` printed JSON the verdict cannot read: {e}. Fix: run the verdict with a released cargo, whose `--format-version 1` output it reads.")
+    })?;
+    for field in ["workspace_root", "target_directory"] {
+        if !meta[field].is_string() {
+            return Err(format!(
+                "charpente verdict: `{command}` named no {field}, so the verdict cannot tell where the workspace is. Fix: run the verdict with a released cargo, whose `--format-version 1` output names it."
+            ));
+        }
+    }
+    if !meta["packages"].is_array() {
+        return Err(format!(
+            "charpente verdict: `{command}` listed no packages. Fix: run the verdict with a released cargo, whose `--format-version 1` output lists them."
+        ));
+    }
+    Ok(meta)
+}
+
+/// The packages a resolve node depends on through an edge of a dev kind
+/// (`dev`) or of any other (`!dev`: normal and build), by id.
+fn deps<'a>(node: Option<&&'a serde_json::Value>, dev: bool) -> Vec<&'a str> {
+    node.and_then(|n| n["deps"].as_array())
+        .into_iter()
+        .flatten()
+        .filter(|d| {
+            d["dep_kinds"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|k| (k["kind"].as_str() == Some("dev")) == dev)
+        })
+        .filter_map(|d| d["pkg"].as_str())
+        .collect()
+}
+
+/// The app: the `--dir` package and the workspace members it builds with
+/// (`packages`), the members its tests build with (`check_packages`), and
+/// charpente's own crates when they come from a path. Every other package
+/// built from a path is refused by name: its source is in no hash and no
+/// stage of the verdict judges its code. Resolved `--locked` over the whole
+/// graph, so a stale lockfile is refused rather than rewritten.
+pub fn resolve(dir: &Path) -> Result<App, String> {
+    let flat = metadata(dir, &["--no-deps"], "")?;
     #[allow(clippy::disallowed_methods)] // edge tooling: an absolute --dir
     let dir = std::fs::canonicalize(dir).map_err(|e| {
         format!(
-            "charpente verdict: cannot read --dir {}: {e}.",
+            "charpente verdict: cannot read --dir {}: {e}. Fix: pass --dir an existing directory.",
             dir.display()
         )
     })?;
-    let root = PathBuf::from(
-        meta.get("workspace_root")
-            .and_then(|r| r.as_str())
-            .ok_or("charpente verdict: cargo metadata named no workspace_root.")?,
-    );
-    let target_dir = PathBuf::from(
-        meta.get("target_directory")
-            .and_then(|r| r.as_str())
-            .ok_or("charpente verdict: cargo metadata named no target_directory.")?,
-    );
-    let members = meta
-        .get("packages")
-        .and_then(|p| p.as_array())
-        .ok_or("charpente verdict: cargo metadata listed no packages.")?;
-    let find = |name: &str| members.iter().find(|p| p["name"] == name);
-    let start = members
-        .iter()
-        .find(|p| {
-            p["manifest_path"]
-                .as_str()
-                .is_some_and(|m| Path::new(m).parent() == Some(dir.as_path()))
-        })
-        .ok_or_else(|| {
-            format!(
-                "charpente verdict: {} is not a package of its workspace (it is a virtual manifest or a subdirectory). Fix: pass --dir the app package's own directory.",
-                dir.display()
-            )
-        })?;
-    let dep_names = |p: &serde_json::Value, dev: bool| -> Vec<String> {
-        p["dependencies"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|d| d.get("path").is_some_and(|x| !x.is_null()))
-            .filter(|d| (d["kind"].as_str() == Some("dev")) == dev)
-            .filter_map(|d| d["name"].as_str().map(str::to_string))
-            .filter(|n| !PLATFORM_CRATES.contains(&n.as_str()) && find(n).is_some())
-            .collect()
+    let root = PathBuf::from(flat["workspace_root"].as_str().unwrap_or_default());
+    let target_dir = PathBuf::from(flat["target_directory"].as_str().unwrap_or_default());
+    let lock = root.join("Cargo.lock");
+    if !lock.is_file() {
+        return Err(format!(
+            "charpente verdict: no Cargo.lock at {}, so the dependencies a verdict judged are not pinned. Fix: run `cargo generate-lockfile` there and commit it.",
+            lock.display()
+        ));
+    }
+    let meta = metadata(&dir, &["--locked"], "resolving the app's dependencies")?;
+    let by_id: BTreeMap<&str, &serde_json::Value> = meta["packages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| Some((p["id"].as_str()?, p)))
+        .collect();
+    let members: BTreeSet<&str> = meta["workspace_members"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m.as_str())
+        .collect();
+    let nodes: BTreeMap<&str, &serde_json::Value> = meta["resolve"]["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|n| Some((n["id"].as_str()?, n)))
+        .collect();
+    let field = |id: &str, key: &str| {
+        by_id
+            .get(id)
+            .and_then(|p| p[key].as_str())
+            .unwrap_or_default()
+            .to_string()
     };
-    let mut judged = BTreeSet::new();
-    let mut work = vec![start["name"].as_str().unwrap_or_default().to_string()];
-    while let Some(name) = work.pop() {
-        if judged.insert(name.clone())
-            && let Some(p) = find(&name)
-        {
-            work.extend(dep_names(p, false));
+    let parent = |id: &str| {
+        Path::new(&field(id, "manifest_path"))
+            .parent()
+            .map(Path::to_path_buf)
+    };
+    let platform = |id: &str| PLATFORM_CRATES.contains(&field(id, "name").as_str());
+    let Some(start) = members
+        .iter()
+        .copied()
+        .find(|m| parent(m).as_deref() == Some(dir.as_path()))
+    else {
+        let mut dirs: Vec<String> = members
+            .iter()
+            .filter_map(|m| parent(m))
+            .map(|d| d.strip_prefix(&root).unwrap_or(&d).display().to_string())
+            .collect();
+        dirs.sort();
+        return Err(format!(
+            "charpente verdict: {} is not a package of its workspace (it is a virtual manifest or a subdirectory). Fix: pass --dir the app package's own directory, one of the workspace's members under {}: {}.",
+            dir.display(),
+            root.display(),
+            dirs.join(", ")
+        ));
+    };
+    // The members `start` builds with through normal and build dependencies,
+    // never charpente's own crates.
+    let mut judged: BTreeSet<&str> = BTreeSet::new();
+    let mut work = vec![start];
+    while let Some(id) = work.pop() {
+        if judged.insert(id) {
+            work.extend(
+                deps(nodes.get(id), false)
+                    .into_iter()
+                    .filter(|d| members.contains(d) && !platform(d)),
+            );
         }
     }
-    let checks: BTreeSet<String> = judged
+    // The members the judged packages' tests build with: their dev-dependencies
+    // and what those build with.
+    let mut checks: BTreeSet<&str> = BTreeSet::new();
+    let mut work: Vec<&str> = judged
         .iter()
-        .filter_map(|n| find(n))
-        .flat_map(|p| dep_names(p, true))
-        .filter(|n| !judged.contains(n))
+        .flat_map(|id| deps(nodes.get(id), true))
         .collect();
-    let build = |names: &BTreeSet<String>| -> Vec<Package> {
-        names
+    while let Some(id) = work.pop() {
+        if members.contains(id) && !platform(id) && !judged.contains(id) && checks.insert(id) {
+            work.extend(deps(nodes.get(id), false));
+        }
+    }
+    // Everything `cargo test` over the judged packages compiles: each of their
+    // dependencies, and the normal and build dependencies of every other.
+    let mut reached: BTreeSet<&str> = BTreeSet::new();
+    let mut work: Vec<&str> = judged.iter().copied().collect();
+    while let Some(id) = work.pop() {
+        if reached.insert(id) {
+            work.extend(deps(nodes.get(id), false));
+            if judged.contains(id) {
+                work.extend(deps(nodes.get(id), true));
+            }
+        }
+    }
+    let mut platform_ids = BTreeSet::new();
+    for id in reached
+        .iter()
+        .copied()
+        .filter(|id| by_id.get(id).is_some_and(|p| p["source"].is_null()))
+        .filter(|id| !judged.contains(id) && !checks.contains(id))
+    {
+        if platform(id) {
+            platform_ids.insert(id);
+            continue;
+        }
+        let at = parent(id).unwrap_or_default();
+        return Err(if members.contains(id) {
+            format!(
+                "charpente verdict: {} ({}) is a workspace member the app builds only through another package's dependencies, so the verdict judges none of it: neither its hashes, nor the fence, nor the mutation run cover it. Fix: depend on it from {} directly, as a path dependency (judged with the app) or a path dev-dependency (hashed as a check).",
+                field(id, "name"),
+                at.display(),
+                field(start, "name")
+            )
+        } else {
+            format!(
+                "charpente verdict: {} {} ({}) is a package the app builds from a path, and it is not a member of the workspace at {}, so the verdict would judge none of it: no hash covers its source, the fence's clippy skips it, and the mutation run never mutates it. Fix: make it a member of that workspace (list it in `[workspace] members`, and not in `exclude`), so the verdict judges it with the app, or build against a published version (drop the path, or the `[patch]` entry that names it).",
+                field(id, "name"),
+                field(id, "version"),
+                at.display(),
+                root.display()
+            )
+        });
+    }
+    let build = |ids: &BTreeSet<&str>| -> Vec<Package> {
+        let mut out: Vec<Package> = ids
             .iter()
-            .filter_map(|n| find(n))
-            .filter_map(package_of)
-            .collect()
+            .filter_map(|id| by_id.get(id))
+            .filter_map(|p| package_of(p))
+            .collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
     };
     Ok(App {
         root,
@@ -217,6 +406,7 @@ pub fn resolve(dir: &Path) -> Result<App, String> {
         target_dir,
         packages: build(&judged),
         check_packages: build(&checks),
+        platform: build(&platform_ids),
     })
 }
 
@@ -266,6 +456,212 @@ mod tests {
         .map(|(k, v)| (k.to_string(), v.to_string()));
         assert_eq!(environment_refusal(benign), None);
         assert_eq!(environment_refusal([]), None);
+    }
+
+    /// A scratch tree of `files`, its lockfile generated in `lock_in`, canonical.
+    #[allow(clippy::disallowed_methods)] // test scaffolding builds a scratch tree
+    fn tree(test: &str, lock_in: &str, files: &[(&str, &str)]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "charpente-verdict-app-{test}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (file, text) in files {
+            let path = dir.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let out = Command::new("cargo")
+            .arg("generate-lockfile")
+            .current_dir(dir.join(lock_in))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        std::fs::canonicalize(dir).unwrap()
+    }
+
+    const LIB: &str = "pub fn f() {}\n";
+
+    fn manifest(name: &str, extra: &str) -> String {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{extra}")
+    }
+
+    /// M6: run from a monorepo's virtual root, the refusal names the fix and
+    /// the members to pick from.
+    #[test]
+    fn a_virtual_workspace_root_is_refused_naming_its_members() {
+        let root = tree(
+            "virtual",
+            ".",
+            &[
+                (
+                    "Cargo.toml",
+                    "[workspace]\nmembers = [\"crates/a\", \"crates/b\"]\nresolver = \"3\"\n",
+                ),
+                ("crates/a/Cargo.toml", &manifest("a", "")),
+                ("crates/a/src/lib.rs", LIB),
+                ("crates/b/Cargo.toml", &manifest("b", "")),
+                ("crates/b/src/lib.rs", LIB),
+            ],
+        );
+        let err = resolve(&root).unwrap_err();
+        for want in [
+            &format!(
+                "charpente verdict: {} is not a package of its workspace (it is a virtual manifest or a subdirectory)",
+                root.display()
+            ),
+            "Fix: pass --dir the app package's own directory, one of the workspace's members under",
+            ": crates/a, crates/b.",
+        ] {
+            assert!(err.contains(want), "{want}: {err}");
+        }
+    }
+
+    /// M6: what cargo metadata printed, when the verdict cannot read it, is
+    /// refused with a fix, never a bare complaint.
+    #[test]
+    fn unreadable_metadata_is_refused_with_the_fix() {
+        for (stdout, want) in [
+            (&b"{"[..], "printed JSON the verdict cannot read"),
+            (b"{}", "named no workspace_root"),
+            (br#"{"workspace_root":"/w"}"#, "named no target_directory"),
+            (
+                br#"{"workspace_root":"/w","target_directory":"/t"}"#,
+                "listed no packages",
+            ),
+        ] {
+            let err = read_metadata(stdout, "cargo metadata --format-version 1").unwrap_err();
+            for w in [
+                want,
+                "`cargo metadata --format-version 1`",
+                "Fix: run the verdict with a released cargo",
+            ] {
+                assert!(err.contains(w), "{w}: {err}");
+            }
+        }
+    }
+
+    /// R53, with the members a dev-dependency builds with: the app's tests
+    /// build `testkit` and, through it, `helpers`, so both are check packages
+    /// hashed as such, and neither is judged or refused.
+    #[test]
+    fn a_dev_dependencys_own_members_are_check_packages() {
+        let dir = tree(
+            "checks",
+            ".",
+            &[
+                (
+                    "Cargo.toml",
+                    &manifest(
+                        "app",
+                        "\n[dev-dependencies]\ntestkit = { path = \"testkit\" }\n\n[workspace]\n",
+                    ),
+                ),
+                ("src/lib.rs", LIB),
+                (
+                    "testkit/Cargo.toml",
+                    &manifest(
+                        "testkit",
+                        "\n[dependencies]\nhelpers = { path = \"../helpers\" }\n",
+                    ),
+                ),
+                ("testkit/src/lib.rs", LIB),
+                ("helpers/Cargo.toml", &manifest("helpers", "")),
+                ("helpers/src/lib.rs", LIB),
+            ],
+        );
+        let app = resolve(&dir).unwrap();
+        let names = |ps: &[Package]| ps.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&app.packages), ["app"]);
+        assert_eq!(names(&app.check_packages), ["helpers", "testkit"]);
+        assert!(app.platform.is_empty());
+    }
+
+    /// R53: a path package the app builds that its workspace does not hold is
+    /// refused by name, a `[[bin]]` with `required-features` is kept apart
+    /// from the bins a build compiles, and charpente's own crates from a path
+    /// are the platform, never judged.
+    #[test]
+    fn a_path_package_outside_the_workspace_is_refused_and_the_platform_is_named() {
+        let dir = tree(
+            "outside",
+            "app",
+            &[
+                (
+                    "app/Cargo.toml",
+                    &manifest(
+                        "app",
+                        "\n[dependencies]\nlogic = { path = \"../logic\" }\n\n[workspace]\n",
+                    ),
+                ),
+                ("app/src/lib.rs", LIB),
+                ("logic/Cargo.toml", &manifest("logic", "")),
+                ("logic/src/lib.rs", LIB),
+            ],
+        );
+        let err = resolve(&dir.join("app")).unwrap_err();
+        for want in [
+            &format!(
+                "charpente verdict: logic 0.1.0 ({}) is a package the app builds from a path, and it is not a member of the workspace at {}",
+                dir.join("logic").display(),
+                dir.join("app").display()
+            ),
+            "no hash covers its source, the fence's clippy skips it, and the mutation run never mutates it",
+            "Fix: make it a member of that workspace (list it in `[workspace] members`, and not in `exclude`)",
+            "or build against a published version (drop the path, or the `[patch]` entry that names it)",
+        ] {
+            assert!(err.contains(want), "{want}: {err}");
+        }
+
+        let dir = tree(
+            "gated",
+            ".",
+            &[
+                (
+                    "Cargo.toml",
+                    &manifest(
+                        "gated",
+                        "\n[features]\nextra = []\n\n[[bin]]\nname = \"tool\"\npath = \"src/bin/tool.rs\"\nrequired-features = [\"extra\"]\n\n[workspace]\n",
+                    ),
+                ),
+                ("src/lib.rs", LIB),
+                ("src/main.rs", "fn main() {}\n"),
+                ("src/bin/tool.rs", "fn main() {}\n"),
+            ],
+        );
+        let app = resolve(&dir).unwrap();
+        let p = &app.packages[0];
+        assert_eq!(p.bins, ["gated"]);
+        let gated: Vec<(&str, PathBuf, &[String])> = p
+            .gated_bins
+            .iter()
+            .map(|b| (b.name.as_str(), b.src.clone(), b.features.as_slice()))
+            .collect();
+        assert_eq!(
+            gated,
+            [(
+                "tool",
+                dir.join("src/bin/tool.rs"),
+                &["extra".to_string()][..]
+            )]
+        );
+
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../sim-fixture");
+        let app = resolve(&fixture).unwrap();
+        let platform: Vec<&str> = app.platform.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            platform,
+            [
+                "charpente",
+                "charpente-core",
+                "charpente-macros",
+                "charpente-sim"
+            ]
+        );
     }
 
     #[test]

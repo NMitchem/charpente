@@ -21,6 +21,14 @@ pub const DENY_LIST: &str = include_str!("../../templates/clippy.toml");
 pub const UNPACKAGED: &str =
     "compiled but not in the package, so the source hash does not cover it";
 
+/// The name of a hole for a file a judged package's build script wrote under
+/// its `OUT_DIR`, which the hole names as `$OUT_DIR/<path>`: the directory
+/// itself is named by a hash that moves with the toolchain, the dependencies
+/// and the checkout's path, and differs between dev and release.
+pub fn out_dir_name(package: &str) -> String {
+    format!("written by {package}'s build script, so the source hash does not cover it")
+}
+
 /// The lints whose every report is a use of something the deny-list names.
 const DISALLOWED: &[&str] = &["clippy::disallowed_methods", "clippy::disallowed_types"];
 
@@ -71,6 +79,9 @@ pub struct Forced {
     /// dep-info: never a build script's files, the files it watches, or a path
     /// dependency's, which cargo's uplifted dep-info lists too.
     pub units: BTreeSet<PathBuf>,
+    /// Each judged package's build-script `OUT_DIR`, canonical, in each profile,
+    /// with the package's name.
+    pub out_dirs: Vec<(PathBuf, String)>,
 }
 
 /// The files the verdict's mutation run is checked against: every file a
@@ -136,16 +147,18 @@ fn about_clippy(message: &Value) -> bool {
 }
 
 /// Reads one run's `--message-format=json` stdout: each disallowed use and each
-/// `cfg(clippy)` predicate into `uses`, each error into `errors`, and the
+/// `cfg(clippy)` predicate into `uses`, each error into `errors`, the
 /// artifacts it built for the judged packages (not their build scripts) into
-/// `artifacts`, each marked when it is a non-test lib or bin unit. Lines that
-/// are not cargo's JSON are not clippy's and are skipped.
+/// `artifacts`, each marked when it is a non-test lib or bin unit, and each
+/// judged package's build-script `OUT_DIR` into `out_dirs`. Lines that are
+/// not cargo's JSON are not clippy's and are skipped.
 fn read_run(
     stdout: &str,
     app: &App,
     uses: &mut Vec<Hole>,
     errors: &mut BTreeSet<String>,
     artifacts: &mut Vec<(PathBuf, bool)>,
+    out_dirs: &mut Vec<(PathBuf, String)>,
 ) {
     let judged: BTreeSet<PathBuf> = app
         .packages
@@ -184,6 +197,15 @@ fn read_run(
                         });
                     }
                     _ => {}
+                }
+            }
+            Some("build-script-executed") => {
+                let id = j["package_id"].as_str().unwrap_or_default();
+                if let (Some(p), Some(dir)) = (
+                    app.packages.iter().find(|p| p.id == id),
+                    j["out_dir"].as_str(),
+                ) {
+                    out_dirs.push((real(Path::new(dir)), p.name.clone()));
                 }
             }
             Some("compiler-artifact")
@@ -252,6 +274,22 @@ fn shell(arg: &str) -> String {
     }
 }
 
+/// The target directory the verdict's own cargo commands build in:
+/// `<scratch>/build/<key>`, the key the first 16 hex digits of the sha256 of
+/// the workspace root's path. Nothing but a verdict of this checkout writes
+/// there, so no build another tree left (a mutant's copy, or another checkout
+/// of the app under a shared `CARGO_TARGET_DIR`, whose artifacts cargo names
+/// the same) can look fresh to it, and the verdict never needs `cargo clean`,
+/// which in a shared directory deletes other packages' same-named artifacts.
+pub fn build_dir(app: &App, scratch: &Path) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let key = format!(
+        "{:x}",
+        Sha256::digest(app.root.as_os_str().as_encoded_bytes())
+    );
+    scratch.join("build").join(&key[..16])
+}
+
 fn sort_holes(holes: &mut Vec<Hole>) {
     holes.sort_by(|a, b| (&a.file, a.line, &a.name).cmp(&(&b.file, b.line, &b.name)));
     holes.dedup();
@@ -261,7 +299,8 @@ fn sort_holes(holes: &mut Vec<Hole>) {
 /// default features: the builds the verdict judges. charpente's deny-list and
 /// the lint levels come from outside (`CLIPPY_CONF_DIR`, `FORCED`), so neither
 /// the app's clippy.toml, its `[lints]` tables, nor any attribute can hide a
-/// use. `Err` means clippy could not run; code that does not compile is
+/// use. It builds in the verdict's own target directory (`build_dir`).
+/// `Err` means clippy could not run; code that does not compile is
 /// `passed: false`.
 pub fn forced_clippy(app: &App, scratch: &Path) -> Result<Forced, String> {
     let conf = scratch.join("clippy");
@@ -279,6 +318,7 @@ pub fn forced_clippy(app: &App, scratch: &Path) -> Result<Forced, String> {
     let mut uses = Vec::new();
     let mut errors = BTreeSet::new();
     let mut artifacts = Vec::new();
+    let mut out_dirs = Vec::new();
     for profile in [None, Some("--release")] {
         // `--color never`: CARGO_TERM_COLOR=always would put escapes in cargo's
         // own lines. `--keep-going`: every target is judged however jobs race.
@@ -309,6 +349,7 @@ pub fn forced_clippy(app: &App, scratch: &Path) -> Result<Forced, String> {
             .args(&args)
             .current_dir(&app.root)
             .env("CLIPPY_CONF_DIR", &conf)
+            .env("CARGO_TARGET_DIR", build_dir(app, scratch))
             .output()
             .map_err(|e| {
                 format!(
@@ -340,6 +381,7 @@ pub fn forced_clippy(app: &App, scratch: &Path) -> Result<Forced, String> {
             &mut uses,
             &mut errors,
             &mut artifacts,
+            &mut out_dirs,
         );
         commands.push(command);
     }
@@ -381,6 +423,7 @@ pub fn forced_clippy(app: &App, scratch: &Path) -> Result<Forced, String> {
         uses,
         compiled,
         units,
+        out_dirs,
     })
 }
 
@@ -488,10 +531,17 @@ fn config_holes(
     let mut names = Vec::new();
     // `[env]` reaches clippy-driver itself: CLIPPY_CONF_DIR swaps the deny-list,
     // CLIPPY_ARGS drops the forced levels, RUSTC_BOOTSTRAP unlocks `-Z` on stable.
+    // It reaches every test binary too, and `force = true` beats the variable
+    // the verdict sets: a CHARPENTE_ entry can pick the batch's seed, shrink it
+    // to a quick pass, or collapse a `run_universes!` suite to one universe.
     if let Some(env) = table("env") {
         names.extend(
             env.keys()
-                .filter(|k| k.starts_with("CLIPPY_") || *k == "RUSTC_BOOTSTRAP")
+                .filter(|k| {
+                    k.starts_with("CLIPPY_")
+                        || k.starts_with("CHARPENTE_")
+                        || *k == "RUSTC_BOOTSTRAP"
+                })
                 .map(|k| format!("[env] {k}")),
         );
     }
@@ -562,9 +612,11 @@ pub fn cargo_config_holes(app: &App) -> Result<Vec<Hole>, String> {
 }
 
 /// The fence stage: the forced clippy runs' uses and `cfg(clippy)` predicates,
-/// every file they compiled that no judged package ships, each build script,
+/// every file they compiled that no judged package ships (a build script's
+/// output named under `$OUT_DIR`, once for both profiles), each build script,
 /// each manifest check-cfg naming clippy, and the cargo configs the run reads;
-/// sorted by file, line and name. The forced deny-list lands in `<scratch>/clippy`.
+/// sorted by file, line and name. The forced deny-list lands in
+/// `<scratch>/clippy`, and the builds in `build_dir`.
 pub fn check(app: &App, scratch: &Path) -> Result<(Vec<Hole>, Clippy, Sources), String> {
     let mut holes = Vec::new();
     let mut packaged = BTreeSet::new();
@@ -588,7 +640,15 @@ pub fn check(app: &App, scratch: &Path) -> Result<(Vec<Hole>, Clippy, Sources), 
     let forced = forced_clippy(app, scratch)?;
     holes.extend(forced.uses);
     for f in forced.compiled.difference(&packaged) {
-        holes.push(fence_hole(&rel(app, f), 0, UNPACKAGED.into()));
+        let hole = match forced.out_dirs.iter().find(|(d, _)| f.starts_with(d)) {
+            Some((d, package)) => fence_hole(
+                &format!("$OUT_DIR/{}", f.strip_prefix(d).unwrap_or(f).display()),
+                0,
+                out_dir_name(package),
+            ),
+            None => fence_hole(&rel(app, f), 0, UNPACKAGED.into()),
+        };
+        holes.push(hole);
     }
     sort_holes(&mut holes);
     let sources = Sources {
@@ -613,12 +673,15 @@ mod tests {
             target_dir: PathBuf::from(root).join("target"),
             packages: vec![Package {
                 name: "app".into(),
+                id: "path+file:///w#0.1.0".into(),
                 dir: PathBuf::from(root),
                 has_sim_harness: false,
                 bins: Vec::new(),
+                gated_bins: Vec::new(),
                 build_scripts: Vec::new(),
             }],
             check_packages: Vec::new(),
+            platform: Vec::new(),
         }
     }
 
@@ -636,6 +699,8 @@ mod tests {
         let test_unit = r##"{"reason":"compiler-artifact","manifest_path":"/w/Cargo.toml","target":{"kind":["lib"]},"profile":{"test":true},"filenames":["/t/debug/deps/libapp-4.rmeta"]}"##;
         let build_script = r##"{"reason":"compiler-artifact","manifest_path":"/w/Cargo.toml","target":{"kind":["custom-build"]},"filenames":["/t/debug/build/app-2/build_script_build-2"]}"##;
         let dependency = r##"{"reason":"compiler-artifact","manifest_path":"/registry/dep/Cargo.toml","target":{"kind":["lib"]},"filenames":["/t/debug/deps/libdep-3.rmeta"]}"##;
+        let out_dir = r##"{"reason":"build-script-executed","package_id":"path+file:///w#0.1.0","out_dir":"/t/debug/build/app/5/out"}"##;
+        let dependency_out_dir = r##"{"reason":"build-script-executed","package_id":"registry+https://github.com/rust-lang/crates.io-index#dep@1.0.0","out_dir":"/t/debug/build/dep/6/out"}"##;
         let stdout = [
             use_in_a_foreign_macro,
             type_use,
@@ -648,16 +713,25 @@ mod tests {
             test_unit,
             build_script,
             dependency,
+            out_dir,
+            dependency_out_dir,
             "not cargo's JSON",
         ]
         .join("\n");
         let (mut uses, mut errors, mut artifacts) = (Vec::new(), BTreeSet::new(), Vec::new());
+        let mut out_dirs = Vec::new();
         read_run(
             &stdout,
             &app_at("/w"),
             &mut uses,
             &mut errors,
             &mut artifacts,
+            &mut out_dirs,
+        );
+        // R59: only a judged package's OUT_DIR, with the package it belongs to.
+        assert_eq!(
+            out_dirs,
+            [(PathBuf::from("/t/debug/build/app/5/out"), "app".to_string())]
         );
         let found: Vec<(&str, u32, &str)> = uses
             .iter()
@@ -749,6 +823,7 @@ Cargo.toml:
             dir,
             packages: Vec::new(),
             check_packages: Vec::new(),
+            platform: Vec::new(),
         }
     }
 
@@ -779,15 +854,22 @@ rustc-wrapper = \"w\"
 
 [env]
 CLIPPY_CONF_DIR = { value = \"x\", force = true }
+CHARPENTE_SIM_MASTER_SEED = { value = \"0x1\", force = true }
+CHARPENTE_SIM_FIRST_RUNS = \"1\"
+CHARPENTE_SEED = \"0x2\"
 
 [target.'cfg(all())']
 runner = \"r\"
 ",
         );
-        // `-A` is no hole: the forced run's `--force-warn` outranks it.
+        // `-A` is no hole: the forced run's `--force-warn` outranks it. R54: a
+        // CHARPENTE_ entry reaches the sim batch, past the seed the verdict sets.
         assert_eq!(
             own_holes(&app, CONFIG),
             [
+                "[env] CHARPENTE_SEED",
+                "[env] CHARPENTE_SIM_FIRST_RUNS",
+                "[env] CHARPENTE_SIM_MASTER_SEED",
                 "[env] CLIPPY_CONF_DIR",
                 "build.rustc-wrapper",
                 "target.'cfg(all())'.runner",
@@ -874,6 +956,7 @@ t = \"test\"
     fn a_cargo_failure_is_an_error_and_never_a_red_run() {
         let dir = scratch_package("clippy-cargo-failure");
         let scratch = dir.join("target/charpente");
+        let resolved = resolve(&dir).unwrap();
         let mut app = resolve(&dir).unwrap();
         app.packages = vec![Package {
             name: "no-such-package".into(),
@@ -901,7 +984,8 @@ t = \"test\"
         )
         .unwrap();
         std::fs::write(dir.join("helper/src/lib.rs"), "").unwrap();
-        let err = forced_clippy(&resolve(&dir).unwrap(), &scratch).unwrap_err();
+        // Resolved before the manifest changed: `resolve` refuses a stale lock itself.
+        let err = forced_clippy(&resolved, &scratch).unwrap_err();
         for want in [
             "Cargo.lock does not match the manifests",
             "cargo generate-lockfile",
