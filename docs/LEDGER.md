@@ -10503,3 +10503,61 @@ plan `565aacab`. No product code changed.
   ignored verdict tests passed again (seeds in final-fix2-report.md).
 - **Dogfood** on e3ce64ef: `verdict: GREEN`, master seed `0x5a57ef12fcb6dbf7`, with 3 of 3
   mutants caught and `holes: 4, 4 argued`. The commit reads clean.
+
+## 2026-11-29 — the verdict's fix round 2 (R77, R78, R79)
+
+- **The note's fix works for every variable it lists (A1).** cargo never reads its own
+  settings from `[env]`, so a dropped `RUSTFLAGS` set there gave the same refusal again. The
+  note now gives two routes. A variable the code, a build script or a test reads goes in
+  `[env]`. One cargo reads itself goes in its config key (`RUSTFLAGS` in `build.rustflags`
+  and kin). Either one is a hole to argue.
+- **One rule for the note (A2).** A red report carries it when clippy failed or the baseline
+  was red. `mutation.ran` is false exactly when the baseline was red.
+- **The weaker-batch refusal (A3)** names the one route left: a cargo config's `[env]`,
+  which needs `force = true` only for the master seed the verdict sets. "Or the environment"
+  is gone.
+- **A config is the app's by the path cargo reads (D1).** A committed `.cargo/config.toml`
+  that links out of the work tree is the app's: its holes are named at the link, and its
+  content is hashed through it. Its `include` is now read beside the link, as cargo reads
+  it. The verdict used to read it beside the link's target.
+- **R68's machine half is pinned (T1).** A `$CARGO_HOME` `build.target-dir` under `--jobs 2`
+  is refused, naming that file. The row goes red with the machine `.chain(…)` deleted.
+- **An item keyword counts only where it begins an item (A4).** That means followed by a
+  name, by a template's `$name`, or by `<` after `impl`. `type="checkbox"`, `fn(u32)`,
+  `const { 4 }`, `a.union(&b)` and `use<'a>` make no hole.
+- **A `#[cfg(test)]` const or static initialiser is test code (A5).** `cargo mutants --list`
+  on a fixture still lists a fn inside one, so the walk drops only the macro calls there and
+  keeps the fn sites.
+- **A stale argument is named only when its run completed (O1, R78).** A `[[fence]]` entry
+  needs clippy to have passed, and a `[[survivor]]` entry needs the mutation run. An
+  `[[untested]]` or `[[file]]` entry needs both, since a compiled file no walk reaches is
+  read from clippy's build.
+- **The red reason gives the entry (O2, R78)**, built from `argue`'s own kind guards, for
+  example `[[fence]] at = ".cargo/config.toml"`. The value is a JSON string, which TOML reads
+  as a basic string.
+- **R79.** `fence::rel` is folded into `relative`, so a file outside the root is named `../…`.
+  `--fence-only` prints the dropped line only where the note does not.
+- **Known limit (R73's cost).** The rule reads a call's input, never what the macro does
+  with it. So a macro from another crate that expands keyword-free input into fns
+  (`define_handlers!(Charge)`) is judged with its caller, and nothing names those fns. GUIDE
+  §8 says so.
+- **Red on 16e33013.** The runs were in a scratch worktree with its own target directory,
+  since removed.
+  - **8 unit tests**, grafted in, failed: O1, A4, A5, the decide text, A3, `relative`, and
+    D1 in fence and identity.
+  - **8 verb tests** failed: A1, A2, O1, A3, both note pins, the platform paste, and the
+    gated bin.
+  - **4 changed ignored tests** failed: the table, the included file, the constructor and
+    the survivor.
+  - The new `entry` has no base to fail against, so the decide test and the platform paste
+    carry O2's red.
+- **The gate** on the final tree, which `cmp` matches with babb90e5:
+  - fmt and workspace clippy are clean.
+  - `--no-fail-fast` gave charpente-cli 16 of 16 (unit 170, verdict 32), guide-examples 11
+    of 11, and sim-fixture 2 of 2, on sim seed `0x6a2332c0ea18d18c`.
+  - All 8 ignored verdict tests and the names test passed on babb90e5. Their seeds are in
+    final-fix2-report.md.
+- **Dogfood** on babb90e5: `verdict: GREEN`, master seed `0x7af8bcd0223a8c90`, with 3 of 3
+  mutants caught and `holes: 4, 4 argued`. `machine` is empty, and the commit reads clean.
+- **Commits.** 39844583 (A1, A2, A3, D1, T1), 712bed62 (A4, A5, G1), 0b6200b6 (O1, O2),
+  babb90e5 (R79), and this entry.
