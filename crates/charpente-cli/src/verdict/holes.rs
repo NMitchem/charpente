@@ -2,7 +2,7 @@
 
 use crate::mutants::{Findings, Mutant, Outcomes, Scenario};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use syn::visit::Visit;
 
@@ -36,11 +36,12 @@ pub struct FnSite {
     pub end_column: u32,
 }
 
-/// An item-position macro invocation: its path as the source spells it, and
-/// its line.
+/// A macro call the mutation run cannot judge, named `<path>!` as the source
+/// spells it, or a `macro_rules! <name>` definition whose template defines
+/// items; and its line.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MacroCall {
-    pub path: String,
+    pub name: String,
     pub line: u32,
 }
 
@@ -51,38 +52,97 @@ pub fn functions(source: &str) -> Result<Vec<FnSite>, String> {
     Ok(walk(source)?.0)
 }
 
-/// `functions`, and every macro invoked where an item goes (in a module, an
-/// impl or a trait, at any depth `functions` walks), outside `#[cfg(test)]`.
-/// A `macro_rules!` definition is not one: its invocations are. cargo-mutants
-/// never mutates what a macro expands to, so a fn a macro defines is in no
-/// listing to compare against, and only the call can name it.
+/// `functions`, and every macro call the mutation run cannot judge (R72),
+/// outside `#[cfg(test)]`. cargo-mutants mutates a fn body, macro calls and
+/// all, and never what a macro expands to, so a call is judged with the fn
+/// that holds it unless it has no such fn (at module level, in an impl or
+/// trait, in a signature, a type or an item-level initialiser) or its input
+/// holds an item keyword (it defines code no fn holds). A `macro_rules!` is
+/// listed at its definition when its template holds one, and its calls by
+/// that name in the file are not.
 pub fn walk(source: &str) -> Result<(Vec<FnSite>, Vec<MacroCall>), String> {
     let file = syn::parse_file(source).map_err(|e| format!("cannot parse the source: {e}"))?;
     let mut walk = Walk {
         prefix: Vec::new(),
         out: Vec::new(),
         calls: Vec::new(),
+        in_fn: 0,
     };
     for item in &file.items {
         walk.visit_item(item);
     }
+    let defined: BTreeSet<String> = walk
+        .calls
+        .iter()
+        .filter_map(|c| c.name.strip_prefix("macro_rules! "))
+        .map(|n| format!("{n}!"))
+        .collect();
+    walk.calls.retain(|c| !defined.contains(&c.name));
     Ok((walk.out, walk.calls))
 }
 
-/// R55: each item-position macro call in `file` as an `unmutated` hole named
-/// `<path>!`, which `[[untested]] function = "<file>: <path>!"` or `[[file]]`
-/// argues.
+/// Each name `walk` gave in `file` as one `unmutated` hole at its first line,
+/// which `[[untested]] function = "<file>: <name>"` or `[[file]]` argues.
 pub fn macro_holes(file: &str, calls: &[MacroCall]) -> Vec<Hole> {
-    calls
-        .iter()
-        .map(|c| Hole {
+    let mut first: BTreeMap<&str, u32> = BTreeMap::new();
+    for c in calls {
+        let line = first.entry(&c.name).or_insert(c.line);
+        *line = (*line).min(c.line);
+    }
+    first
+        .into_iter()
+        .map(|(name, line)| Hole {
             kind: HoleKind::Unmutated,
             file: file.to_string(),
-            line: c.line,
-            name: format!("{}!", c.path),
+            line,
+            name: name.to_string(),
             argued: None,
         })
         .collect()
+}
+
+/// The keywords that begin an item: input holding one defines code.
+const ITEM_KEYWORDS: &[&str] = &[
+    "fn", "impl", "struct", "enum", "trait", "mod", "static", "const", "type", "union", "use",
+];
+
+/// Whether `tokens`, at any depth, hold an item keyword; an ident just after
+/// a `'` is a lifetime (`'static`).
+fn defines_items(tokens: proc_macro2::TokenStream) -> bool {
+    let mut quote = false;
+    tokens.into_iter().any(|t| {
+        let after_quote = std::mem::take(&mut quote);
+        match t {
+            proc_macro2::TokenTree::Ident(i) => {
+                !after_quote && ITEM_KEYWORDS.iter().any(|k| i == k)
+            }
+            proc_macro2::TokenTree::Group(g) => defines_items(g.stream()),
+            proc_macro2::TokenTree::Punct(p) => {
+                quote = p.as_char() == '\'';
+                false
+            }
+            proc_macro2::TokenTree::Literal(_) => false,
+        }
+    })
+}
+
+/// Whether any arm's transcriber, the group after each `=>`, of a
+/// `macro_rules!` body holds an item keyword.
+fn template_defines_items(body: proc_macro2::TokenStream) -> bool {
+    let mut arrow = false;
+    let mut eq = false;
+    body.into_iter().any(|t| match t {
+        proc_macro2::TokenTree::Punct(p) => {
+            arrow = eq && p.as_char() == '>';
+            eq = p.as_char() == '=';
+            false
+        }
+        proc_macro2::TokenTree::Group(g) if std::mem::take(&mut arrow) => defines_items(g.stream()),
+        _ => {
+            (arrow, eq) = (false, false);
+            false
+        }
+    })
 }
 
 fn is_test(attrs: &[syn::Attribute]) -> bool {
@@ -120,11 +180,13 @@ fn spell(t: &impl quote::ToTokens) -> String {
 }
 
 /// Walks every item position cargo-mutants does: modules, impls, trait default
-/// methods, and everything inside a fn body or a const/static initialiser.
+/// methods, and everything inside a fn body or a const/static initialiser;
+/// `in_fn` counts the fn bodies the node is in, since the item nearest it.
 struct Walk {
     prefix: Vec<String>,
     out: Vec<FnSite>,
     calls: Vec<MacroCall>,
+    in_fn: u32,
 }
 
 impl Walk {
@@ -138,7 +200,9 @@ impl Walk {
             end_column: end.column as u32 + 1,
         });
         self.prefix.push(format!("{name}::"));
+        self.in_fn += 1;
         self.visit_block(block);
+        self.in_fn -= 1;
         self.prefix.pop();
     }
 
@@ -148,26 +212,65 @@ impl Walk {
         self.prefix.pop();
     }
 
-    fn call(&mut self, attrs: &[syn::Attribute], mac: &syn::Macro) {
-        if !is_test(attrs) {
-            self.calls.push(MacroCall {
-                path: spell(&mac.path),
-                line: mac.bang_token.span.start().line as u32,
-            });
-        }
+    fn named(&mut self, name: String, line: proc_macro2::Span) {
+        self.calls.push(MacroCall {
+            name,
+            line: line.start().line as u32,
+        });
     }
 }
 
 impl<'ast> syn::visit::Visit<'ast> for Walk {
+    // An item inside a fn body (a local const, static, impl or mod) is no part
+    // of the body cargo-mutants mutates; only a fn inside it has a body again.
+    fn visit_item(&mut self, i: &'ast syn::Item) {
+        let around = std::mem::take(&mut self.in_fn);
+        syn::visit::visit_item(self, i);
+        self.in_fn = around;
+    }
+
+    fn visit_macro(&mut self, m: &'ast syn::Macro) {
+        if self.in_fn == 0 || defines_items(m.tokens.clone()) {
+            self.named(format!("{}!", spell(&m.path)), m.bang_token.span);
+        }
+    }
+
     fn visit_item_macro(&mut self, m: &'ast syn::ItemMacro) {
-        // `macro_rules! name { … }` defines; only an invocation expands.
-        if m.ident.is_none() {
-            self.call(&m.attrs, &m.mac);
+        if is_test(&m.attrs) {
+            return;
+        }
+        match &m.ident {
+            // `macro_rules! name { … }` defines; only its template can define items.
+            Some(name) => {
+                if template_defines_items(m.mac.tokens.clone()) {
+                    self.named(format!("macro_rules! {name}"), name.span());
+                }
+            }
+            None => self.visit_macro(&m.mac),
+        }
+    }
+
+    fn visit_stmt_macro(&mut self, m: &'ast syn::StmtMacro) {
+        if !is_test(&m.attrs) {
+            self.visit_macro(&m.mac);
+        }
+    }
+
+    fn visit_impl_item_macro(&mut self, m: &'ast syn::ImplItemMacro) {
+        if !is_test(&m.attrs) {
+            self.visit_macro(&m.mac);
+        }
+    }
+
+    fn visit_trait_item_macro(&mut self, m: &'ast syn::TraitItemMacro) {
+        if !is_test(&m.attrs) {
+            self.visit_macro(&m.mac);
         }
     }
 
     fn visit_item_fn(&mut self, f: &'ast syn::ItemFn) {
         if !is_test(&f.attrs) {
+            self.visit_signature(&f.sig);
             self.site(&f.sig.ident, &f.block);
         }
     }
@@ -191,16 +294,19 @@ impl<'ast> syn::visit::Visit<'ast> for Walk {
             Some((_, t, _)) => format!("<impl {} for {ty}>::", spell(t)),
             None => format!("{ty}::"),
         };
+        self.visit_type(&i.self_ty);
         self.within(head, |w| {
             for it in &i.items {
-                match it {
-                    syn::ImplItem::Fn(f) if !is_test(&f.attrs) => w.site(&f.sig.ident, &f.block),
-                    syn::ImplItem::Const(c) => w.visit_expr(&c.expr),
-                    syn::ImplItem::Macro(m) => w.call(&m.attrs, &m.mac),
-                    _ => {}
-                }
+                w.visit_impl_item(it);
             }
         });
+    }
+
+    fn visit_impl_item_fn(&mut self, f: &'ast syn::ImplItemFn) {
+        if !is_test(&f.attrs) {
+            self.visit_signature(&f.sig);
+            self.site(&f.sig.ident, &f.block);
+        }
     }
 
     fn visit_item_trait(&mut self, t: &'ast syn::ItemTrait) {
@@ -209,22 +315,18 @@ impl<'ast> syn::visit::Visit<'ast> for Walk {
         }
         self.within(format!("{}::", t.ident), |w| {
             for it in &t.items {
-                match it {
-                    syn::TraitItem::Fn(f) if !is_test(&f.attrs) => {
-                        if let Some(block) = &f.default {
-                            w.site(&f.sig.ident, block);
-                        }
-                    }
-                    syn::TraitItem::Const(c) => {
-                        if let Some((_, expr)) = &c.default {
-                            w.visit_expr(expr);
-                        }
-                    }
-                    syn::TraitItem::Macro(m) => w.call(&m.attrs, &m.mac),
-                    _ => {}
-                }
+                w.visit_trait_item(it);
             }
         });
+    }
+
+    fn visit_trait_item_fn(&mut self, f: &'ast syn::TraitItemFn) {
+        if !is_test(&f.attrs) {
+            self.visit_signature(&f.sig);
+            if let Some(block) = &f.default {
+                self.site(&f.sig.ident, block);
+            }
+        }
     }
 }
 
@@ -915,40 +1017,191 @@ fn u() {}
         );
     }
 
-    /// R55: a macro invoked where an item goes is listed at its line, in a
-    /// module, an impl and a trait; a `macro_rules!` definition, a call in
-    /// statement position and a `#[cfg(test)]` one are not. The fn the first
-    /// call defines is in no listing, so only the call can show it.
+    /// Each macro hole `walk` finds in `source`, as (line, name).
+    fn macro_names(source: &str) -> Vec<(u32, String)> {
+        let (_, calls) = walk(source).unwrap();
+        macro_holes("src/lib.rs", &calls)
+            .into_iter()
+            .inspect(|h| {
+                assert_eq!(
+                    (&h.kind, h.file.as_str()),
+                    (&HoleKind::Unmutated, "src/lib.rs")
+                )
+            })
+            .map(|h| (h.line, h.name))
+            .collect()
+    }
+
+    /// R72 (C): a macro call with no fn body around it, or inside one with an
+    /// item keyword in its input, is a hole named `<path>!` once per file at
+    /// its first line, and so is a `macro_rules!` whose template defines items,
+    /// at its definition, whose calls add none, at item level or not; a call a
+    /// fn body holds, std's or any crate's, is judged with that fn and is
+    /// none, nor is test code. The fns the listed
+    /// calls define are in no listing, so only the hole can show them.
     #[test]
-    fn an_item_position_macro_call_is_an_unmutated_hole_named_for_its_path() {
-        let source = "macro_rules! define {\n    ($($i:item)*) => { $($i)* };\n}\n\ndefine! {\n    pub fn charge(amount: u32, fee: u32) -> u32 {\n        amount + fee\n    }\n}\n\nstd::thread_local! {\n    static N: u32 = 0;\n}\n\nstruct S;\n\nimpl S {\n    define! {}\n}\n\ntrait T {\n    define! {}\n}\n\nmod inner {\n    super::define! {}\n}\n\npub fn host() -> u32 {\n    println!(\"x\");\n    1\n}\n\n#[cfg(test)]\ndefine! {}\n";
-        let (sites, calls) = walk(source).unwrap();
-        let names: Vec<&str> = sites.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["host"], "charge is inside the call");
-        let mut holes = macro_holes("src/lib.rs", &calls);
-        let got: Vec<(&HoleKind, &str, u32, &str)> = holes
-            .iter()
-            .map(|h| (&h.kind, h.file.as_str(), h.line, h.name.as_str()))
-            .collect();
-        let u = &HoleKind::Unmutated;
+    fn a_macro_call_no_fn_body_holds_or_that_defines_items_is_a_hole() {
+        let source = r#"macro_rules! define {
+    ($($i:item)*) => { $($i)* };
+}
+
+macro_rules! define_impl {
+    ($t:ty) => {
+        impl $t {
+            pub fn total(amount: u32, fee: u32) -> u32 {
+                amount + fee
+            }
+        }
+    };
+}
+
+macro_rules! double {
+    ($e:expr) => { $e * 2 };
+}
+
+pub struct Charge;
+pub struct Fee;
+
+define_impl!(Fee);
+
+const _: () = {
+    define! {
+        impl Charge {
+            pub fn total(amount: u32, fee: u32) -> u32 {
+                amount + fee
+            }
+        }
+    }
+};
+
+std::thread_local! {
+    static N: u32 = 0;
+}
+
+pub fn host(a: u32, x: u32) -> u32 {
+    other::passthrough! {
+        impl Charge {
+            pub fn fee(amount: u32) -> u32 {
+                amount / 10
+            }
+        }
+    }
+    define_impl!(Charge);
+    tracing::info!("{}", a * 10);
+    let _ = serde_json::json!({"type": 1, "s": x});
+    let _: &'static str = other::name!(&'static str);
+    other::passthrough!(a);
+    macro_rules! triple {
+        ($e:expr) => { $e * 3 };
+    }
+    println!("{}", double!(a) + triple!(a));
+    double!(x)
+}
+
+#[cfg(test)]
+define! {}
+
+#[cfg(test)]
+mod tests {
+    std::thread_local! {
+        static T: u32 = 0;
+    }
+}
+"#;
         assert_eq!(
-            got,
+            macro_names(source),
             [
-                (u, "src/lib.rs", 5, "define!"),
-                (u, "src/lib.rs", 11, "std::thread_local!"),
-                (u, "src/lib.rs", 18, "define!"),
-                (u, "src/lib.rs", 22, "define!"),
-                (u, "src/lib.rs", 26, "super::define!"),
+                (25, "define!".to_string()),
+                (5, "macro_rules! define_impl".to_string()),
+                (39, "other::passthrough!".to_string()),
+                (34, "std::thread_local!".to_string()),
             ]
         );
-        // `[[untested]]` argues a call by `<file>: <path>!`.
+        // `[[untested]]` argues one by `<file>: <name>`.
+        let (_, calls) = walk(source).unwrap();
+        let mut holes = macro_holes("src/lib.rs", &calls);
         let args = parse_arguments(
-            "[[untested]]\nfunction = \"src/lib.rs: define!\"\nwhy = \"its items are the store's schema\"\n",
+            "[[untested]]\nfunction = \"src/lib.rs: macro_rules! define_impl\"\nwhy = \"its impls are the store's schema\"\n",
         )
         .unwrap();
         assert!(argue(&mut holes, &args).is_empty());
         let argued: Vec<bool> = holes.iter().map(|h| h.argued.is_some()).collect();
-        assert_eq!(argued, [true, false, true, true, false]);
+        assert_eq!(argued, [false, true, false, false]);
+    }
+
+    /// R72 (C): a call at item position, in a module or an impl, inside a fn
+    /// body is no part of that body, so it is a hole.
+    #[test]
+    fn an_item_position_call_inside_a_fn_body_is_a_hole() {
+        let source = "pub fn host() -> u32 {\n    struct L;\n    impl L {\n        other::methods! {}\n    }\n    mod inner {\n        other::items! {}\n    }\n    const K: u32 = other::value!();\n    K\n}\n";
+        assert_eq!(
+            macro_names(source),
+            [
+                (7, "other::items!".to_string()),
+                (4, "other::methods!".to_string()),
+                (9, "other::value!".to_string()),
+            ]
+        );
+    }
+
+    /// R72 (C): the seven repo apps and the four agent-built ones call every
+    /// macro where a fn body judges it, so none is a hole.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // reads the apps' sources
+    fn no_repo_app_or_agent_built_app_has_a_macro_hole() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut dirs: Vec<std::path::PathBuf> = [
+            "crates/sim-fixture",
+            "crates/merge-fixture",
+            "crates/outbound-fixture",
+            "crates/clock-fixture",
+            "crates/ts-fixture-app",
+            "examples/invoicing",
+            "examples/double-charge",
+        ]
+        .iter()
+        .map(|d| repo.join(d).join("src"))
+        .collect();
+        for experiment in std::fs::read_dir(repo.join("docs/experiments")).unwrap() {
+            for attempt in std::fs::read_dir(experiment.unwrap().path())
+                .into_iter()
+                .flatten()
+            {
+                let attempt = attempt.unwrap().path();
+                if attempt
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with("attempt-"))
+                {
+                    for app in std::fs::read_dir(&attempt).unwrap() {
+                        let src = app.unwrap().path().join("src");
+                        if src.is_dir() {
+                            dirs.push(src);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(dirs.len(), 11, "{dirs:?}");
+        let mut files = 0;
+        let mut found = Vec::new();
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    files += 1;
+                    let (_, calls) = walk(&std::fs::read_to_string(&path).unwrap()).unwrap();
+                    found.extend(
+                        calls
+                            .into_iter()
+                            .map(|c| format!("{}:{} {}", path.display(), c.line, c.name)),
+                    );
+                }
+            }
+        }
+        assert!(files > 20, "{files} files walked");
+        assert!(found.is_empty(), "{found:#?}");
     }
 
     /// M5: a fn inside a trait's associated-const default, and inside an

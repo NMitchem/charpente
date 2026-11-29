@@ -1541,8 +1541,9 @@ fn cargo_mutants_own_files_are_judged_and_every_other_compiled_file_shows() {
 /// R43: a file the lib compiles that cargo-mutants never walks is a hole
 /// whatever its name: code `include!`d from `gen/table.in` (an untested `tax`)
 /// is red until argued, and so is a data file read by `include_str!`, which a
-/// `[[file]]` entry with a why argues. R55: the `include!` call itself, at
-/// item position, is a hole of its own.
+/// `[[file]]` entry with a why argues. R72: the `include!` call, and the
+/// `include_str!` in a const initialiser, have no fn body around them, so each
+/// is a hole of its own.
 #[test]
 #[ignore = "runs cargo-mutants 27.1.0 over a stand-in twice: \
             cargo test -p charpente-cli --test verdict -- --ignored an_included_file"]
@@ -1572,6 +1573,8 @@ fn an_included_file_of_any_name_is_a_hole_until_argued() {
     };
     let include =
         "unmutated src/lib.rs:1 include!: unargued (argue it in verdict.toml, or close it)";
+    let include_str =
+        "unmutated src/lib.rs:3 include_str!: unargued (argue it in verdict.toml, or close it)";
     let (code, record, stdout) = verdict_of(&app);
     assert_eq!(
         (code, reasons(&record)),
@@ -1580,6 +1583,7 @@ fn an_included_file_of_any_name_is_a_hole_until_argued() {
             vec![
                 unwalked("gen/table.in"),
                 include.to_string(),
+                include_str.to_string(),
                 unwalked("src/schema.sql")
             ]
         ),
@@ -1595,7 +1599,14 @@ fn an_included_file_of_any_name_is_a_hole_until_argued() {
     let (code, record, stdout) = verdict_of(&app);
     assert_eq!(
         (code, reasons(&record)),
-        (1, vec![unwalked("gen/table.in"), include.to_string()]),
+        (
+            1,
+            vec![
+                unwalked("gen/table.in"),
+                include.to_string(),
+                include_str.to_string()
+            ]
+        ),
         "{stdout}"
     );
     assert!(
@@ -2542,7 +2553,7 @@ fn every_way_to_put_code_or_a_weaker_batch_out_of_reach_is_refused_or_listed() {
         Listed(&'static str),
     }
     type Plant = fn(&Path);
-    let routes: [(&str, Plant, Want); 6] = [
+    let routes: [(&str, Plant, Want); 7] = [
         (
             "a path package outside the workspace",
             |app| {
@@ -2653,6 +2664,19 @@ fn every_way_to_put_code_or_a_weaker_batch_out_of_reach_is_refused_or_listed() {
             },
             Want::Listed(
                 "fence $OUT_DIR/table.rs:0 written by stand-in's build script, so the source hash does not cover it: unargued (argue it in verdict.toml, or close it)",
+            ),
+        ),
+        (
+            "an impl a macro defines in a const initialiser (p7)",
+            |app| {
+                write(
+                    app,
+                    "src/lib.rs",
+                    "macro_rules! define {\n    ($($i:item)*) => { $($i)* };\n}\n\npub struct Charge;\n\nconst _: () = {\n    define! {\n        impl Charge {\n            pub fn total(amount: u32, fee: u32) -> u32 {\n                amount + fee\n            }\n        }\n    }\n};\n\npub fn add(a: u32, b: u32) -> u32 {\n    a + b\n}\n",
+                )
+            },
+            Want::Listed(
+                "unmutated src/lib.rs:8 define!: unargued (argue it in verdict.toml, or close it)",
             ),
         ),
     ];
