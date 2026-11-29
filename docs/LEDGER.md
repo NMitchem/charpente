@@ -10582,15 +10582,20 @@ plan `565aacab`. No product code changed.
     `&raw const x` and `impl Display` in a macro's input are holes that the printed entry
     argues.
   - A `compile_error!` at module level is a macro hole, as any call where an item goes is.
-  - A relative `include` in an in-tree config that climbs out of the tree breaks in
-    cargo-mutants' temp copy, and the cause shows only in cargo-mutants' log.
+  - A relative `include` in an in-tree config that climbs out of the workspace root breaks
+    in cargo-mutants' temp copy, since the root is all cargo-mutants copies. That is true
+    even when the included file is tracked in the same work tree, as in an app that sits in
+    a subdirectory of its repo. Only cargo-mutants' output, which the verdict relays, names
+    the cause. The verdict's own line then ends with `charpente test --mutants`' advice to
+    scope `--file`, a flag the verdict refuses.
   - `#[cfg(all(test, …))]` is not test code to the walk, so a macro call under it can be a
     hole and a fn under it a site.
 - **Red on bdc7407c**, in a scratch worktree with its own target directory, since removed:
   - The unit tests failed: F1's new test (the old fix line), and F5's cases
     (`left: [(14, "other::make!")]`).
-  - The verb tests failed: the four note tests (the old ending), and the mutation line in
-    `a_red_baseline_names_the_dropped_variables_and_the_fix`.
+  - The verb tests failed. Three note tests failed on the old ending.
+    `a_red_baseline_names_the_dropped_variables_and_the_fix` failed at its mutation line,
+    which it asserts before its note.
 - **The gate** on c47e0cf3:
   - fmt and workspace clippy are clean.
   - `--no-fail-fast` gave charpente-cli 16 of 16 (unit 171, verdict 32), guide-examples 11
