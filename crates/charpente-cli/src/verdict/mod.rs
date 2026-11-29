@@ -214,7 +214,7 @@ fn build_note(names: &[String]) -> String {
         return String::new();
     }
     format!(
-        "\nThe verdict builds with a fixed environment (GUIDE §8), which dropped {}. Fix: if the build needs one of these, set it in the app's .cargo/config.toml, where the verdict lists it as a hole to argue: a variable the code, a build script or a test reads in [env], and one cargo reads itself in its config key (RUSTFLAGS or CARGO_ENCODED_RUSTFLAGS in build.rustflags, RUSTDOCFLAGS in build.rustdocflags, RUSTC in build.rustc, RUSTC_WRAPPER in build.rustc-wrapper, CARGO_<TABLE>_<KEY> in <table>.<key>).",
+        "\nThe verdict builds with a fixed environment (GUIDE §8), which dropped {}. Fix: if the build needs one of these, set it in the app's .cargo/config.toml, where the verdict lists it as a hole to argue: a variable the code, a build script or a test reads in [env], and one cargo reads itself in its config key (RUSTFLAGS or CARGO_ENCODED_RUSTFLAGS in build.rustflags, RUSTDOCFLAGS in build.rustdocflags, RUSTC in build.rustc, RUSTC_WRAPPER in build.rustc-wrapper, CARGO_<TABLE>_<KEY> in the key cargo's config reference gives it: target.<triple> with the triple as rustc spells it, and dashes in a key).",
         names.join(", ")
     )
 }
@@ -1187,8 +1187,13 @@ fn human(r: &Record, out: &Path, dir: &Path, dropped: &[String]) -> String {
                 "one full pass"
             }
         )
-    } else {
+    } else if r.sim.iter().any(|s| s.report["exit"].as_i64() != Some(0)) {
         "mutation: not run, since the sim batch it would judge against is red".into()
+    } else {
+        format!(
+            "mutation: not run, since a test of {} outside the sim batch failed at the full count",
+            r.identity.packages.join(", ")
+        )
     });
     // R74, A2: a build or a test that failed may have needed a dropped
     // variable. `ran` is false exactly when the baseline, every test, was red.

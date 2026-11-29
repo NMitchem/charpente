@@ -6300,8 +6300,8 @@ default is built, judged and hashed like any other. The run, in order:
    another crate that expands input with no keyword (`define_handlers!(Charge)`)
    into fns is judged with its caller, and nothing names those fns. Test code
    is left out, a `#[cfg(test)]` const or static initialiser's macro calls
-   among it; cargo-mutants still mutates a fn defined in one, so the walk
-   keeps it. `[[untested]] function = "<file>: <name>"` or `[[file]]`
+   among it, an impl's or a trait's const too; cargo-mutants still mutates a
+   fn defined in one, so the walk keeps it. `[[untested]] function = "<file>: <name>"` or `[[file]]`
    argues one. The files are read from rustc's own dep-info for those
    units in step 2's clippy run (not cargo's, which `build.dep-info-basedir`
    rewrites and which lists a build script's files too). The mutants are judged by every test of the judged
@@ -6360,7 +6360,9 @@ in `[env]`. cargo never reads its own settings from `[env]`, so one it reads
 itself goes in its config key: `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS` in
 `build.rustflags`, `RUSTDOCFLAGS` in `build.rustdocflags`, `RUSTC` in
 `build.rustc`, `RUSTC_WRAPPER` in `build.rustc-wrapper`, and
-`CARGO_<TABLE>_<KEY>` in `<table>.<key>`. When the build that fails is the
+`CARGO_<TABLE>_<KEY>` in the key cargo's config reference gives it:
+`target.<triple>` with the triple as rustc spells it, and dashes in a key. When
+the build that fails is the
 fence's clippy (code only the release profile compiles reads one with `env!`,
 say), or a test of the baseline fails (one reads a variable), the verdict is
 red rather than refused, and its report carries the same note.
@@ -6480,15 +6482,18 @@ fence hole in one file, and `[[file]]` every hole of any kind in one file, for a
 binary that only starts the server, a test double, or a data file the lib reads
 with `include_str!`, or in one directory named for a platform crate. The file is hashed into the
 identity and every entry is copied into the record, so an argued hole always
-shows. An unargued hole's red reason gives the entry that argues it alone,
-its table and key on one line (`[[fence]] at = ".cargo/config.toml"`): put
-the key on the line under the table and add a `why`. An entry that matches no
+shows. An unargued hole's red reason gives the entry that argues it, its
+table and key on one line (`[[fence]] at = ".cargo/config.toml"`): put the
+key on the line under the table and add a `why`. A `[[fence]]` entry argues
+every fence hole in its file, so the one pasted argues the file's others too. An entry that matches no
 hole the run found is a red reason by name, so an argument cannot outlive its
 hole, and so is an entry whose `why` is blank. It is named only when the stages
 that find its kinds of hole completed: clippy passed, for `[[fence]]`; the
 mutation run ran, for `[[survivor]]`; both, for `[[untested]]` and `[[file]]`.
 Where one did not, a hole it would have found is missing and the entry may be
-valid, so it is left alone. Any other table is refused, naming the four.
+valid, so it is left alone. Any other table is refused, naming the four, and
+so is a file that does not parse, its fix line saying each entry is a
+`[[table]]` line with its key and its `why` on the lines under it.
 
 **Green** means none of these reasons, which the record lists in this order:
 
@@ -6505,8 +6510,9 @@ verdict.toml: [[<table>]] "<key>" has no why: say why the hole is acceptable
 ```
 
 **The report and the exits.** The report on stdout names what was judged, each
-sim check's line, clippy's result, the mutation totals, every hole with its
-argument or `UNARGUED`, and the result with each reason, and its last line is
+sim check's line, clippy's result, the mutation totals (or, when it did not
+run, which part of the baseline was red: the sim batch or another test), every
+hole with its argument or `UNARGUED`, and the result with each reason, and its last line is
 the command that re-checks the record (`--check`). A failing check's lines give
 its first failure's seed and message, the command that replays that run, and
 the command that shrinks it. The baseline does not shrink, since a shrink of up

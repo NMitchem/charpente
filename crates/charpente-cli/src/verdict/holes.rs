@@ -217,6 +217,17 @@ impl Walk {
         });
     }
 
+    /// `visit`, its macro calls dropped when `attrs` mark test code: a
+    /// test-gated initialiser's calls are test code, but cargo-mutants 27.1.0
+    /// mutates the fns in it, so those stay sites.
+    fn unless_test(&mut self, attrs: &[syn::Attribute], visit: impl FnOnce(&mut Self)) {
+        let calls = self.calls.len();
+        visit(self);
+        if is_test(attrs) {
+            self.calls.truncate(calls);
+        }
+    }
+
     /// A call where an item goes: a hole whatever its input.
     fn item_call(&mut self, attrs: &[syn::Attribute], m: &syn::Macro) {
         if !is_test(attrs) {
@@ -265,22 +276,20 @@ impl<'ast> syn::visit::Visit<'ast> for Walk {
         self.item_call(&m.attrs, &m.mac);
     }
 
-    // A test-gated initialiser's macro calls are test code, but cargo-mutants
-    // 27.1.0 mutates the fns in it, so those stay sites.
     fn visit_item_const(&mut self, i: &'ast syn::ItemConst) {
-        let calls = self.calls.len();
-        syn::visit::visit_item_const(self, i);
-        if is_test(&i.attrs) {
-            self.calls.truncate(calls);
-        }
+        self.unless_test(&i.attrs, |w| syn::visit::visit_item_const(w, i));
     }
 
     fn visit_item_static(&mut self, i: &'ast syn::ItemStatic) {
-        let calls = self.calls.len();
-        syn::visit::visit_item_static(self, i);
-        if is_test(&i.attrs) {
-            self.calls.truncate(calls);
-        }
+        self.unless_test(&i.attrs, |w| syn::visit::visit_item_static(w, i));
+    }
+
+    fn visit_impl_item_const(&mut self, i: &'ast syn::ImplItemConst) {
+        self.unless_test(&i.attrs, |w| syn::visit::visit_impl_item_const(w, i));
+    }
+
+    fn visit_trait_item_const(&mut self, i: &'ast syn::TraitItemConst) {
+        self.unless_test(&i.attrs, |w| syn::visit::visit_trait_item_const(w, i));
     }
 
     fn visit_item_fn(&mut self, f: &'ast syn::ItemFn) {
@@ -473,7 +482,7 @@ pub struct FileArg {
 pub fn parse_arguments(text: &str) -> Result<Arguments, String> {
     toml::from_str(text).map_err(|e| {
         format!(
-            "verdict.toml: {e}\nfix: it reads four tables, [[untested]], [[survivor]], [[fence]] and [[file]]"
+            "verdict.toml: {e}\nfix: it reads four tables, [[untested]], [[survivor]], [[fence]] and [[file]], each entry a [[table]] line with its key and its why on the lines under it"
         )
     })
 }
@@ -493,8 +502,9 @@ pub fn read_arguments(dir: &Path) -> Result<Arguments, String> {
     }
 }
 
-/// The `verdict.toml` entry that argues `h` alone, as `argue` matches it: the
-/// table and its key on one line, the value a TOML basic string, which a JSON
+/// The `verdict.toml` entry that argues `h`, as `argue` matches it (a
+/// `[[fence]]` entry argues every fence hole in its file): the table and its
+/// key on one line, the value a TOML basic string, which a JSON
 /// string is (TOML would pick `"""` for a name holding `"`).
 pub fn entry(h: &Hole) -> String {
     let (table, key, value) = match h.kind {
@@ -877,10 +887,10 @@ why = "s2"
     }
 
     /// O2: the entry a red reason gives for each kind of hole, pasted with its
-    /// key on the line under the table and a why, argues that hole alone, its
-    /// value quoted as TOML whatever the name holds.
+    /// key on the line under the table and a why, argues that hole and none in
+    /// another file, its value quoted as TOML whatever the name holds.
     #[test]
-    fn each_kinds_entry_argues_that_hole_alone() {
+    fn each_kinds_entry_argues_its_hole() {
         let survivor = r#"src/lib.rs:63:5: replace RxState::as_str -> &'static str with """#;
         let cases = [
             (
@@ -924,6 +934,22 @@ why = "s2"
                 "{pasted}"
             );
         }
+    }
+
+    /// F1: an entry pasted on one line, as a red reason prints it, does not
+    /// parse, and the fix line says how an entry is laid out.
+    #[test]
+    fn an_entry_on_one_line_is_refused_saying_how_to_lay_it_out() {
+        let pasted = entry(&hole(
+            HoleKind::Fence,
+            ".cargo/config.toml",
+            "build.rustflags",
+        )) + "\nwhy = \"w\"\n";
+        let e = parse_arguments(&pasted).unwrap_err();
+        assert!(
+            e.ends_with("\nfix: it reads four tables, [[untested]], [[survivor]], [[fence]] and [[file]], each entry a [[table]] line with its key and its why on the lines under it"),
+            "{e}"
+        );
     }
 
     #[test]
@@ -1319,12 +1345,12 @@ macro_rules! named_fn {
         );
     }
 
-    /// A5: a `#[cfg(test)]` const or static initialiser is test code, so its
-    /// macro calls are no hole; cargo-mutants 27.1.0 still lists the fns in
-    /// one, so they stay sites.
+    /// A5, F5: a `#[cfg(test)]` const or static initialiser, an impl's or a
+    /// trait's const among them, is test code, so its macro calls are no hole;
+    /// cargo-mutants 27.1.0 still lists the fns in one, so they stay sites.
     #[test]
     fn a_test_gated_initialisers_macros_are_test_code_and_its_fns_stay_sites() {
-        let source = "#[cfg(test)]\nconst _: () = {\n    other::passthrough! { impl S { fn t() {} } }\n    fn in_test_const() -> u32 {\n        2\n    }\n};\n\n#[cfg(test)]\nstatic S: u32 = other::make! { fn x() -> u32 { 1 } };\n";
+        let source = "#[cfg(test)]\nconst _: () = {\n    other::passthrough! { impl S { fn t() {} } }\n    fn in_test_const() -> u32 {\n        2\n    }\n};\n\n#[cfg(test)]\nstatic S: u32 = other::make! { fn x() -> u32 { 1 } };\n\nimpl S {\n    #[cfg(test)]\n    const K: u32 = other::make! { fn x() -> u32 { 1 } };\n}\n\ntrait T {\n    #[cfg(test)]\n    const K: u32 = other::make! { fn x() -> u32 { 1 } };\n}\n";
         assert_eq!(macro_names(source), Vec::<(u32, String)>::new());
         let names: Vec<String> = functions(source)
             .unwrap()

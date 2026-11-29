@@ -810,7 +810,7 @@ fn every_way_to_switch_the_fence_off_is_red_or_listed() {
 
 /// How the build note, after the dropped variables, says to set one a build
 /// needs: in `[env]`, or in cargo's own key for a variable cargo reads (A1).
-const NOTE_FIX: &str = ". Fix: if the build needs one of these, set it in the app's .cargo/config.toml, where the verdict lists it as a hole to argue: a variable the code, a build script or a test reads in [env], and one cargo reads itself in its config key (RUSTFLAGS or CARGO_ENCODED_RUSTFLAGS in build.rustflags, RUSTDOCFLAGS in build.rustdocflags, RUSTC in build.rustc, RUSTC_WRAPPER in build.rustc-wrapper, CARGO_<TABLE>_<KEY> in <table>.<key>).";
+const NOTE_FIX: &str = ". Fix: if the build needs one of these, set it in the app's .cargo/config.toml, where the verdict lists it as a hole to argue: a variable the code, a build script or a test reads in [env], and one cargo reads itself in its config key (RUSTFLAGS or CARGO_ENCODED_RUSTFLAGS in build.rustflags, RUSTDOCFLAGS in build.rustdocflags, RUSTC in build.rustc, RUSTC_WRAPPER in build.rustc-wrapper, CARGO_<TABLE>_<KEY> in the key cargo's config reference gives it: target.<triple> with the triple as rustc spells it, and dashes in a key).";
 
 /// Whether `text` holds the line saying the verdict builds with a fixed
 /// environment, and it names `name` among the variables dropped.
@@ -2737,6 +2737,12 @@ fn a_red_baseline_names_the_dropped_variables_and_the_fix() {
             record["mutation"]["ran"].clone()
         ),
         (Value::from(true), Value::from(false))
+    );
+    // The sim batch passed, so the report names the test that did not.
+    assert!(
+        r.stdout.contains("\nmutation: not run, since a test of stand-in outside the sim batch failed at the full count\n"),
+        "{}",
+        r.stdout
     );
     let note = r
         .stdout
