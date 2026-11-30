@@ -409,6 +409,12 @@ are reachable early above the rest.
   it, never added to it.
 - **Two defects of one class at one increment count as one.** That undercount is stated in the
   record.
+- **One defect seen under several classes counts once, under the class that names its cause.**
+  The scorer already relabels the spills it can trace from its own evidence (RULES.md's
+  attribution). It leaves some plain and names them: a dropped failed outcome also misses its
+  notice, a lost subscription misses its renewals, a missing key check also lets a foreign key
+  in, and a duplicate charge that fails misses its notice. The triage below locates each
+  escape. Escapes it traces to one defect merge into one, and the record lists every merge.
 - **The ranked list shows each class's exposure** beside its count: the increments where it was
   reachable, times the builds.
 
