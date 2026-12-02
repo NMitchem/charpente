@@ -221,7 +221,9 @@ any other byte reads as missing too, and the sim answers as production would. An
 already follows this rule (GUIDE §5, the 400 bullet).
 
 Values are passed to the handler exactly as received: no trimming beyond what the HTTP
-parser already does, and no case change.
+parser already does, and no case change. (Amended in the final fix wave, R16: the parser
+trims spaces and tabs at either end, so the kernel trims the same bytes, and a sim or test
+request reads as production's. An intent id is not trimmed; that gap predates F2.)
 
 ### Retry-safe writes are unchanged, and that is a requirement
 

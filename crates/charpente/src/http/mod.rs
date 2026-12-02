@@ -705,11 +705,12 @@ impl HeaderArg for Option<String> {
 
 /// Header reading for the glue `#[route]` generates. `route` is
 /// `"<METHOD> <pattern>"`, `name` the header as declared. Values follow the
-/// wire: one holding a non-ASCII byte is the one `serve` drops, so it reads
-/// as missing; one holding a control byte other than a tab (or DEL) is one
-/// hyper's parser refuses before `serve` sees the request, so it is refused
-/// here too, whatever the argument's type, and a sim cannot run a request
-/// production never would.
+/// wire: spaces and tabs at either end are trimmed, as the HTTP parser trims
+/// them before `serve` sees the value; one holding a non-ASCII byte is the
+/// one `serve` drops, so it reads as missing; one holding a control byte
+/// other than a tab (or DEL) is one hyper's parser refuses before `serve`
+/// sees the request, so it is refused here too, whatever the argument's
+/// type, and a sim cannot run a request production never would.
 #[doc(hidden)]
 pub fn header_arg<T: HeaderArg>(
     request: &Request,
@@ -717,7 +718,10 @@ pub fn header_arg<T: HeaderArg>(
     name: &str,
     arg: &str,
 ) -> Result<T, ApiError> {
-    let value = request.headers.get(&name.to_ascii_lowercase());
+    let value = request
+        .headers
+        .get(&name.to_ascii_lowercase())
+        .map(|v| v.trim_matches([' ', '\t']));
     if let Some(v) = value
         && v.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
     {
@@ -728,7 +732,7 @@ pub fn header_arg<T: HeaderArg>(
              the value without the control character."
         )));
     }
-    let value = value.filter(|v| v.is_ascii()).cloned();
+    let value = value.filter(|v| v.is_ascii()).map(str::to_string);
     T::from_value(value).ok_or_else(|| {
         ApiError::BadRequest(format!(
             "`{route}` needs the {name} header, read into its handler's `{arg}` argument: a value \
@@ -1067,13 +1071,37 @@ mod tests {
     }
 
     /// The bytes either side of each boundary that are admitted: a tab, a
-    /// space (0x20) and `~` (0x7e).
+    /// space (0x20) and `~` (0x7e), inside a value.
     #[test]
     fn a_tab_a_space_and_visible_ascii_are_admitted() {
-        for v in ["a\tb", "a b", "\t", " ~!"] {
+        for v in ["a\tb", "a b", "~!", "!~"] {
             let r = Request::new(Method::Post, "/hooks/deliveries").header("X-Signature", v);
             assert_eq!(sig::<String>(&r).unwrap(), v);
             assert_eq!(sig::<Option<String>>(&r).unwrap(), Some(v.to_string()));
+        }
+    }
+
+    /// The HTTP parser (httparse 1.10.1) skips spaces and tabs after the
+    /// colon and trims them from the end of a value, so production never
+    /// hands a handler `" abc "`, and a value of only whitespace arrives as
+    /// `""`, present. The kernel trims the same bytes, so a sim or a test
+    /// reads what production would; a tab or space inside stays.
+    #[test]
+    fn spaces_and_tabs_at_either_end_are_trimmed_as_the_parser_trims_them() {
+        for (sent, read) in [
+            (" abc ", "abc"),
+            ("\t", ""),
+            (" \t ", ""),
+            ("\t a\tb \t", "a\tb"),
+            (" ~!", "~!"),
+        ] {
+            let r = Request::new(Method::Post, "/hooks/deliveries").header("X-Signature", sent);
+            assert_eq!(sig::<String>(&r).unwrap(), read, "{sent:?}");
+            assert_eq!(
+                sig::<Option<String>>(&r).unwrap(),
+                Some(read.to_string()),
+                "{sent:?}"
+            );
         }
     }
 

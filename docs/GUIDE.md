@@ -1620,9 +1620,12 @@ The declaration is one flag on the `#[route(…)]` line, `headers(arg = "Name",
 …)`, which binds each header to an argument. Those arguments come after the
 :params, in declaration order, each named as its binding (the argument
 convention, above), so the route line stays the whole list of what the route
-reads. The name matches the header in any case, and the value reaches the
-handler as received: nothing is trimmed beyond what the HTTP parser trims, and
-nothing changes case. A header a request repeats is the exception, below. A header argument has one of two types:
+reads. The name matches the header in any case. The value reaches the handler
+as the HTTP parser hands it over: the spaces and tabs at either end are gone, so
+a value of only spaces arrives as `""`, and nothing else changes, case
+included. The kernel trims the same bytes, so a value a test or a sim sets
+reads as it would over the wire. A header a request repeats is the exception,
+below. A header argument has one of two types:
 
 - `String` when a request must carry the header. A request without it is
   answered 400 before the handler runs, inside the request's transaction, so
