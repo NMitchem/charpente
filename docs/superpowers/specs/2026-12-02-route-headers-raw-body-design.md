@@ -221,7 +221,9 @@ any other byte reads as missing too, and the sim answers as production would. An
 already follows this rule (GUIDE §5, the 400 bullet).
 
 Values are passed to the handler exactly as received: no trimming beyond what the HTTP
-parser already does, and no case change.
+parser already does, and no case change. (Amended in the final fix wave, R16: the parser
+trims spaces and tabs at either end, so the kernel trims the same bytes, and a sim or test
+request reads as production's. An intent id is not trimmed; that gap predates F2.)
 
 ### Retry-safe writes are unchanged, and that is a requirement
 
@@ -319,7 +321,10 @@ For a route that declares headers or takes `RawBody` (my call on the shape):
   required body may follow it. The client sends each under its lowercased name and omits an
   `undefined` one. `param_args`' per-argument collision checks (`charpente-tsgen/src/routes.rs`)
   extend to header arguments: none may be `intent`, `newIntent` or `body`, or repeat a path
-  param's or another header's name.
+  param's or another header's name. (Amended in the final fix wave, R14 and R17: a name is
+  refused only where the method has it, `body` when the route takes a body, `intent` when the
+  method takes `intent?`, `newIntent` when it calls `newIntent()`, path params included; a
+  reviving method's own local is `__r`, which no camelCased argument can be.)
 - **One writer per header.** A route may bind its own intent header with `headers(…)`
   (`Idempotency-Key`, or the header its `intent = header("…")` names). That is allowed, and
   one sender needs it: a sender that puts its event id only in the body and signs in a

@@ -296,13 +296,23 @@ export class ApiBase {
     path: string,
     body?: unknown,
     intent?: [string, string],
+    headers?: Record<string, string | undefined>,
+    raw?: boolean,
   ): Promise<Result<T, E>> {
+    // A raw body gets no `content-type` of the client's own: only the
+    // route's declared `Content-Type`, if it has one, can say what the bytes
+    // are. The declared headers go last, so that one replaces the JSON
+    // default, and a header passed as `undefined` is not sent at all.
+    const sent: Record<string, string> = {
+      ...this.headers(body !== undefined && !raw),
+      ...(intent === undefined ? {} : { [intent[0]]: intent[1] }),
+    };
+    for (const [name, value] of Object.entries(headers ?? {})) {
+      if (value !== undefined) sent[name] = value;
+    }
     const res = await fetch(this.baseUrl + path, {
       method,
-      headers: {
-        ...this.headers(body !== undefined),
-        ...(intent === undefined ? {} : { [intent[0]]: intent[1] }),
-      },
+      headers: sent,
       // A conditional spread rather than `body: body === undefined ?
       // undefined : …`. `RequestInit.body` is declared `?: BodyInit | null`,
       // and under `exactOptionalPropertyTypes` a `?:` member refuses an
@@ -325,13 +335,20 @@ export class ApiBase {
       // "convert only Int64 positions" agree in practice; this is wider in
       // principle but checks and rejects nothing, so it is not the validator
       // A3 forbids.
+      //
+      // A raw body is handed to `fetch` as the caller passed it, since those
+      // bytes are what the handler reads (a signature is computed over them).
+      // The cast is from `unknown`: the generated method's
+      // `string | Uint8Array<ArrayBuffer>` is what types it.
       ...(body === undefined
         ? {}
-        : {
-            body: JSON.stringify(body, (_k, v) =>
-              typeof v === "bigint" ? v.toString() : v,
-            ),
-          }),
+        : raw
+          ? { body: body as BodyInit }
+          : {
+              body: JSON.stringify(body, (_k, v) =>
+                typeof v === "bigint" ? v.toString() : v,
+              ),
+            }),
     });
     const text = await res.text();
     // A non-JSON body is a protocol violation, not an `E`: this throws rather
@@ -577,37 +594,47 @@ export class Api extends ApiBase {
   }
 
   async getInvoice(id: InvoiceId): Promise<Result<InvoiceView, ApiError>> {
-    const r = await this.request<InvoiceView, ApiError>("GET", `/invoices/${encodeURIComponent(id)}`);
-    return r.ok ? { ok: true, data: reviveInvoiceView(r.data) } : { ok: false, error: r.error };
+    const __r = await this.request<InvoiceView, ApiError>("GET", `/invoices/${encodeURIComponent(id)}`);
+    return __r.ok ? { ok: true, data: reviveInvoiceView(__r.data) } : { ok: false, error: __r.error };
   }
 
   async listInvoices(): Promise<Result<(InvoiceView)[], ApiError>> {
-    const r = await this.request<(InvoiceView)[], ApiError>("GET", "/invoices");
-    return r.ok ? { ok: true, data: (r.data).map((x0) => reviveInvoiceView(x0)) } : { ok: false, error: r.error };
+    const __r = await this.request<(InvoiceView)[], ApiError>("GET", "/invoices");
+    return __r.ok ? { ok: true, data: (__r.data).map((x0) => reviveInvoiceView(x0)) } : { ok: false, error: __r.error };
   }
 
   async adjustInvoice(id: InvoiceId, body: AdjustInvoiceBody, intent?: string): Promise<Result<InvoiceView, ApiError>> {
-    const r = await this.request<InvoiceView, ApiError>("POST", `/invoices/${encodeURIComponent(id)}/adjust`, body, ["idempotency-key", intent ?? newIntent()]);
-    return r.ok ? { ok: true, data: reviveInvoiceView(r.data) } : { ok: false, error: r.error };
+    const __r = await this.request<InvoiceView, ApiError>("POST", `/invoices/${encodeURIComponent(id)}/adjust`, body, ["idempotency-key", intent ?? newIntent()]);
+    return __r.ok ? { ok: true, data: reviveInvoiceView(__r.data) } : { ok: false, error: __r.error };
   }
 
   async withdrawInvoice(id: InvoiceId, intent?: string): Promise<Result<InvoiceView, LimitExceeded>> {
-    const r = await this.request<InvoiceView, LimitExceeded>("POST", `/invoices/${encodeURIComponent(id)}/withdraw`, undefined, ["idempotency-key", intent ?? newIntent()]);
-    return r.ok ? { ok: true, data: reviveInvoiceView(r.data) } : { ok: false, error: reviveLimitExceeded(r.error) };
+    const __r = await this.request<InvoiceView, LimitExceeded>("POST", `/invoices/${encodeURIComponent(id)}/withdraw`, undefined, ["idempotency-key", intent ?? newIntent()]);
+    return __r.ok ? { ok: true, data: reviveInvoiceView(__r.data) } : { ok: false, error: reviveLimitExceeded(__r.error) };
   }
 
   async lastItem(id: InvoiceId): Promise<Result<FeedItem, ApiError>> {
-    const r = await this.request<FeedItem, ApiError>("GET", `/invoices/${encodeURIComponent(id)}/last-item`);
-    return r.ok ? { ok: true, data: reviveFeedItem(r.data) } : { ok: false, error: r.error };
+    const __r = await this.request<FeedItem, ApiError>("GET", `/invoices/${encodeURIComponent(id)}/last-item`);
+    return __r.ok ? { ok: true, data: reviveFeedItem(__r.data) } : { ok: false, error: __r.error };
   }
 
   async costTree(): Promise<Result<CostNode, ApiError>> {
-    const r = await this.request<CostNode, ApiError>("GET", "/cost-tree");
-    return r.ok ? { ok: true, data: reviveCostNode(r.data) } : { ok: false, error: r.error };
+    const __r = await this.request<CostNode, ApiError>("GET", "/cost-tree");
+    return __r.ok ? { ok: true, data: reviveCostNode(__r.data) } : { ok: false, error: __r.error };
   }
 
   async deleteWidget(id: WidgetId, intent?: string): Promise<Result<null, ApiError>> {
     return this.request<null, ApiError>("DELETE", `/widgets/${encodeURIComponent(id)}`, undefined, ["idempotency-key", intent ?? newIntent()]);
+  }
+
+  async receiveDelivery(sig: string, contentType: string | undefined, body: string | Uint8Array<ArrayBuffer>): Promise<Result<bigint, ApiError>> {
+    const __r = await this.request<bigint, ApiError>("POST", "/deliveries", body, ["x-signature", sig], { "content-type": contentType }, true);
+    return __r.ok ? { ok: true, data: reviveInt64(__r.data) } : { ok: false, error: __r.error };
+  }
+
+  async keyedNote(key: string | undefined, body: CreateCustomerBody): Promise<Result<bigint, ApiError>> {
+    const __r = await this.request<bigint, ApiError>("POST", "/keyed-notes", body, ["idempotency-key", key ?? newIntent()]);
+    return __r.ok ? { ok: true, data: reviveInt64(__r.data) } : { ok: false, error: __r.error };
   }
 
   /** Requires a session token: call `setToken` first. */

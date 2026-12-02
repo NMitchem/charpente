@@ -805,10 +805,23 @@ named, the root included:
   `u64` implements `FromParam` but not `Wire` — a bare `u64` path param is
   a compile error whose note names all three fixes: `Id<T>` for a row id,
   `WireU64` in a body or response field, and `String` in a path param.
-- Then at most one JSON body argument, of any type that is both an owned
-  deserializable AND `Wire` (`serde::de::DeserializeOwned + Wire` — the
-  glue's actual bound); a type borrowing from the input won't compile, and
-  neither will one missing `#[derive(Wire)]`.
+- Then one argument per request header the route declares with
+  `headers(arg = "Name", …)` among its flags, **in declaration order**, each
+  named as its binding (`headers(sig = "X-Signature")` needs an argument
+  named `sig`). It is a `String` when a request must carry the header (one
+  that arrives without it is a named 400 before the handler runs) or an
+  `Option<String>` when it may omit it; any other type is a compile error
+  saying to take a `String` and parse it in the handler. The declared name
+  matches the header in any case. A credential header (`Authorization`,
+  `Proxy-Authorization`, `Cookie`) is refused at compile time: the caller is
+  read through `ctx.principal()`.
+- Then at most one body argument: a JSON value, of any type that is both an
+  owned deserializable AND `Wire` (`serde::de::DeserializeOwned + Wire` —
+  the glue's actual bound; a type borrowing from the input won't compile,
+  and neither will one missing `#[derive(Wire)]`), or `RawBody`, the bytes
+  as received, under the same body cap. `RawBody` has `bytes()`,
+  `into_bytes()` and `json::<T>()`, which decodes them with the same named
+  400s a JSON body argument gets.
 - Then, optionally, a trailing argument named exactly `ctx`, typed `&Ctx`
   (session access — see Sessions below). `Ctx` borrows from the request's
   group (`Ctx<'g>`), and `&Ctx` elides that, so a handler never names it. A
@@ -1451,7 +1464,10 @@ the auth ladder runs:
   the first reply's status, headers and body, plus the header
   `idempotent-replayed: true`. "The same request" means the same method,
   path, query and body; the record stores a SHA-256 of them, not the body.
-  Headers are not part of it.
+  Headers are not part of it. A copy answered from the record runs no
+  handler and reads none of the route's declared headers, so none of the
+  handler's own checks runs again, a signature's included: the copy applies
+  nothing, and its reply is the first copy's.
 
 A write that changed nothing records nothing. The request path asks
 `tx.has_effects()` after your handler returns and records only when it is
@@ -1499,14 +1515,19 @@ fn delivery_settled(tx: &mut Tx, id: Id<Delivery>, status: String) -> Result<(),
 }
 ```
 
-This example is an unauthenticated `public` write, and a handler cannot yet read
-the sender's signature header (PLAN.md's after-launch row "A `#[route]` that
-reads a request header"), so it is not a verified payment webhook: do not copy it
-as one.
+This example is an unauthenticated `public` write that checks no signature, so
+it is not a verified webhook: do not copy it as one. "Reading a header and the
+raw body", below, works one that checks its sender's signature before it
+writes.
 
 `intent` does not help a sender whose event id is in the body. Stripe is one:
 its docs dedupe on the event id in the body, name no id header, and say one
 change can arrive as two events with different ids, which are two intents here.
+Over the network a write route needs an intent header, so `charpente::serve`
+refuses every delivery from such a sender with the 400 below until its route
+names, with `intent = header("…")`, a header the sender does send. That
+header's value is then the intent id: each distinct value is its own intent,
+and a value reused with a different body is answered 422.
 Such a route keeps its own table of the deliveries it has handled, keyed as the
 sender's docs say, and checks it in the same transaction as the effect, so the
 row and the effect commit together or not at all.
@@ -1587,6 +1608,222 @@ A copy staged in the same batch as its first copy (group commit, above) reads
 the first copy's record through the batch's shared view and is answered from
 it. If that batch's commit then fails, both copies get the 500: the copy's
 answer came from a record that no durable copy holds.
+
+### Reading a header and the raw body
+
+A route reads a request header only when it declares it, and it can take the
+body as the bytes received instead of a decoded value. A sender that signs its
+requests needs both: the signature arrives in a header, and it was computed
+over the exact bytes of the body, which a decoded value no longer holds.
+
+The declaration is one flag on the `#[route(…)]` line, `headers(arg = "Name",
+…)`, which binds each header to an argument. Those arguments come after the
+:params, in declaration order, each named as its binding (the argument
+convention, above), so the route line stays the whole list of what the route
+reads. The name matches the header in any case. The value reaches the handler
+as the HTTP parser hands it over: the spaces and tabs at either end are gone, so
+a value of only spaces arrives as `""`, and nothing else changes, case
+included. The kernel trims the same bytes, so a value a test or a sim sets
+reads as it would over the wire. A header a request repeats is the exception,
+below. A header argument has one of two types:
+
+- `String` when a request must carry the header. A request without it is
+  answered 400 before the handler runs, inside the request's transaction, so
+  nothing is written or recorded. A copy of a write that already committed is
+  the exception: it is answered from the record ("Retry-safe writes", above),
+  which runs no handler and reads no declared header, so it gets the first
+  copy's reply whether it carries the header or not. (When the declared header
+  is the route's own intent header, a request without it is no copy: it carries
+  no intent id, so over the network it gets the intent 400 ("Retry-safe
+  writes", above), and in process it runs as a first send, records nothing and
+  meets this rule.)
+- `Option<String>` when a request may omit it. A missing header is `None`.
+
+Any other type is a compile error saying to take a `String` and parse it in
+the handler.
+
+A body argument of type `charpente::http::RawBody` takes the bytes as
+received, under the same body cap as a JSON body ("The 1 MiB body cap",
+above). It has three methods. `bytes()` borrows them, `into_bytes()` hands
+them over as a `Vec<u8>`, and `json::<T>()` decodes them with the same named
+400s a JSON body argument gets, so a handler that verifies and then decodes
+keeps the platform's error text and needs no `serde_json` of its own. A route
+takes a JSON body or a `RawBody`, never both.
+
+The 400 for a required header a request lacks, in the usual `{"error": …}`
+body, where `<method> <pattern>` is the route's, `<name>` is the header as
+declared and `<arg>` is its argument:
+
+<!-- pinned -->
+```text
+`<method> <pattern>` needs the <name> header, read into its handler's `<arg>` argument: a value holding a non-ASCII byte is dropped and arrives as missing, and a route that serves requests without it declares `<arg>` as `Option<String>`.
+```
+
+A value counts when every byte is a tab, a space or a visible ASCII character
+(0x21 to 0x7e). Any other byte is one of two kinds, and the kernel treats each
+as production does:
+
+- A non-ASCII byte (0x80 and up). `charpente::serve` drops such a value at the
+  edge, as it does an intent id's (the 400 under "Retry-safe writes", above),
+  and the kernel drops it from a declared header too. A value a test or a sim
+  workload sets with one reads as missing: a `String` argument gets the 400
+  above and an `Option<String>` gets `None`.
+- A control character other than a tab (a byte below 0x20, or DEL). No request
+  carrying one reaches charpente in production, because the HTTP parser
+  refuses it with its own bare 400 first. The kernel refuses such a value by
+  name, whatever the argument's type, so a sim cannot run a request production
+  could not, and nothing runs:
+
+<!-- pinned -->
+```text
+the <name> header sent to `<method> <pattern>` holds a control character other than a tab, which no HTTP request can carry: the server's HTTP parser refuses such a request before it reaches charpente, so the kernel refuses it too and nothing runs. Send the value without the control character.
+```
+
+**A header sent on more than one line.** `charpente::serve` joins the lines of a
+repeated header in the order they arrived, with `, `, so a handler declared on
+`X-Trace` reads `a, b` after two lines `a` and `b`. `Cookie` is the one
+exception: its lines join with `; `, so a cookie split across lines still
+finds `charpente_session`. A line holding a non-ASCII byte is dropped before
+joining, and its sibling lines stay. The join happens at the server's edge
+only: `Request::header` in a test or a sim sets the whole value, replacing any
+earlier one, so a workload that wants a joined value sets it joined.
+
+Two consequences. A write with two lines of its intent header
+(`Idempotency-Key`, or the header a webhook route names with `intent =
+header(…)`) carries `a, b`, which is not a valid intent id, so it gets the 400
+under "Retry-safe writes" rather than running under one of them. And a request with more than one
+`Authorization` line is refused before it reaches the kernel, where the last
+line used to be the credential. Every line counts, one the server cannot read
+included. The 400, in the usual `{"error": …}` body,
+where `<n>` is the number of lines:
+
+<!-- pinned -->
+```text
+a request carries at most one Authorization header — this one carried <n>; send one credential
+```
+
+In a test or a sim workload, `Request::header(name, value)` sets a header and
+`Request::raw(bytes)` sets the body to the bytes given (§8). `Drive` stamps
+only `Idempotency-Key`, so a workload sets a route's declared headers itself,
+as the sender would.
+
+**A signed webhook.** The sender in this example signs
+`"{event_id}.{timestamp}.{body}"` with HMAC-SHA256, under a secret it shares
+with you: its event id, the timestamp and the body's exact bytes, joined by
+dots. It puts the event id in `X-Event-Id`, the timestamp (whole seconds since
+the Unix epoch) in `X-Timestamp` and the MAC in hex in `X-Signature`. It
+re-sends a delivery under the same event id until it sees a 2xx, and signs
+each attempt afresh with the time it sends it. The route refuses a delivery
+that carries a credential, checks the timestamp, verifies the signature, and
+only then decodes the body and writes:
+
+```rust
+use charpente::http::{ApiError, Ctx, RawBody};
+use charpente::{Id, Tx, route, table};
+use hmac::{Hmac, Mac};
+use serde::Deserialize;
+use sha2::Sha256;
+
+// A `const` only until deploy configuration can reach a handler (below).
+const SECRET: &[u8] = b"the secret the sender gave you";
+
+#[table(global)]
+pub struct Parcel {
+    pub id: Id<Parcel>,
+    pub status: String,
+}
+
+// The sender's JSON body.
+#[derive(Deserialize)]
+struct ParcelUpdate {
+    parcel: u64,
+    status: String,
+}
+
+#[route(POST "/hooks/deliveries", public, intent = header("X-Event-Id"),
+        headers(event_id = "X-Event-Id", sig = "X-Signature", sent_at = "X-Timestamp"))]
+fn delivery(
+    tx: &mut Tx,
+    event_id: String,
+    sig: String,
+    sent_at: String,
+    body: RawBody,
+    ctx: &Ctx,
+) -> Result<(), ApiError> {
+    let refuse = |why: &str| ApiError::BadRequest(why.to_string());
+    if ctx.principal().is_some() {
+        return Err(refuse("a sender's delivery carries no charpente credential: send it without one"));
+    }
+    let sent: u64 = sent_at
+        .parse()
+        .map_err(|_| refuse("X-Timestamp is not whole seconds"))?;
+    let now = tx.now().as_nanos() / 1_000_000_000;
+    if now.abs_diff(sent) > 300 {
+        return Err(refuse("X-Timestamp is more than 300 s from now"));
+    }
+    let tag = from_hex(&sig).ok_or_else(|| refuse("X-Signature is not hex"))?;
+    let mut mac = Hmac::<Sha256>::new_from_slice(SECRET).expect("HMAC takes a key of any length");
+    mac.update(event_id.as_bytes());
+    mac.update(b".");
+    mac.update(sent_at.as_bytes());
+    mac.update(b".");
+    mac.update(body.bytes());
+    mac.verify_slice(&tag).map_err(|_| refuse("bad signature"))?;
+
+    let event = body.json::<ParcelUpdate>()?;
+    tx.put(&Parcel {
+        id: Id::from_raw(event.parcel),
+        status: event.status,
+    });
+    Ok(())
+}
+
+fn from_hex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    let digit = |c: u8| char::from(c).to_digit(16);
+    let mut bytes = Vec::with_capacity(text.len() / 2);
+    for pair in text.as_bytes().chunks(2) {
+        bytes.push((digit(pair[0])? * 16 + digit(pair[1])?) as u8);
+    }
+    Some(bytes)
+}
+```
+
+- The route reads `X-Event-Id` as a declared header as well as naming it as
+  its intent header, because the event id is in the signed text. A delivery
+  someone captured cannot run under another `X-Event-Id`, and under its own it
+  is answered from its record while the record lasts ("How long a record
+  lasts", above), applying nothing.
+- The record of answered writes is keyed by the caller as well as the id
+  ("Retry-safe writes", above), and a credential sent to a `public` route
+  still resolves. A captured delivery re-sent under the replayer's own
+  `Authorization` header or session cookie would miss the first copy's record
+  and apply again. The refusal comes first, so every copy that runs applies
+  no credential and lands in the one slot the record keeps for the sender.
+- The timestamp check uses `tx.now()`, the step's time (§7), and refuses a
+  delivery whose timestamp is more than 300 s from it, so that capture is
+  refused once its record is gone as well. A sender that signs each attempt
+  afresh keeps its own late retries inside the window.
+- `verify_slice` compares in constant time, so how long a refusal takes says
+  nothing about how much of a forged MAC was right. Compare a MAC with it,
+  never with `==`.
+- A forged delivery returns `Err`, so its transaction is dropped: nothing is
+  written, and nothing is recorded under its event id. A forgery cannot claim
+  that id ahead of the real delivery, which runs when it arrives.
+- Headers are not in the record's "same request" hash, so a redelivery the
+  sender re-signed with a new timestamp is still the same request. It is
+  answered from the first copy's record, and, as "Retry-safe writes" says, is
+  not verified again.
+
+`SECRET` is a `const` only because there is no sanctioned way yet for deploy
+configuration to reach a handler (PLAN.md's after-launch row "A worked
+first-credential example, and a sanctioned way for deploy-time configuration
+to reach a handler"), and a real secret belongs outside the source. The
+example needs two crates an app adds to its `[dependencies]`, `hmac = "0.12"`
+and `sha2 = "0.10"`; charpente re-exports neither, and the hex decode is a
+short loop rather than a third crate.
 
 ### Starting the server
 
@@ -1745,6 +1982,30 @@ never reaches disk), on a route that reads, and when it is given twice:
 `intent` given twice — write it once
 ```
 
+`headers(arg = "Name", …)` (the argument convention, above) is refused when
+it is written any other way, when it binds no header, when a name is not a
+header name, when it names a credential header (`Authorization`,
+`Proxy-Authorization` or `Cookie`, in any case: charpente reads a credential
+only through the auth ladder, which keeps its hash), when it names one header
+twice (names compare in any case), when it binds `tx`, `cap` or `ctx`, when
+it is given twice, and on an SSE route. A declared header whose argument, in
+its position after the :params, is named other than its binding is refused
+too. The route's own intent header and `Content-Type` may be bound like any
+other:
+
+<!-- pinned -->
+```text
+`headers` binds each header a route reads to an argument: `headers(sig = "X-Signature")`
+`headers()` names no header — bind one, such as `headers(sig = "X-Signature")`, or drop it
+`headers(<arg> = "<name>")` names no valid header: a header name is letters, digits and !#$%&'*+-.^_`|~
+`headers(<arg> = "<name>")` names a credential header: charpente reads credentials in one place, the auth ladder, and never keeps one raw (DESIGN §8) — declare the route `auth` and read the caller through `ctx.principal()`
+`headers(…)` names `<name>` twice — one header binds one argument
+`headers(<arg> = …)` binds a name the argument convention already uses (`tx`, `cap`, `ctx`) — bind the header to another name
+`headers` given twice — write it once
+`headers(…)` is for a GET, POST, PUT, PATCH or DELETE route; an SSE route reads no declared header
+`<handler>` declares the header `<name>` as `<arg>`, so this argument must be named `<arg>` — got `<got>`
+```
+
 The rest are about the handler's shape:
 
 ```rust,ignore
@@ -1764,6 +2025,17 @@ fn get_note(tx: &mut Tx) -> Result<String, ApiError> {
 // "`get_note` takes 0 argument(s) after `tx` (excluding `ctx`) but the path
 //  \"/notes/:id\" has 1 :param(s) — write one argument per :param (same
 //  name, path order) plus at most one JSON body argument"
+
+// on a route that declares headers, the count includes them
+#[route(POST "/hooks/:id", public, headers(sig = "X-Signature", trace = "X-Trace"))]
+fn delivery(tx: &mut Tx, id: String, sig: String) -> Result<(), ApiError> {
+    Ok(())
+}
+// "`delivery` takes 2 argument(s) after `tx` (excluding `ctx`) but the path
+//  \"/hooks/:id\" has 1 :param(s) and `headers(…)` binds 2 — write one
+//  argument per :param (same name, path order), then one per bound header
+//  (its name, declaration order), plus at most one body argument (JSON or
+//  `RawBody`)"
 
 // argument name doesn't match the :param name
 #[route(GET "/notes/:id", public)]
@@ -4938,14 +5210,21 @@ stated over jobs.
 
 **Requests** are built with the public builder: `Request::new(Method::Post,
 "/hit")`, then `.header(key, value)` (keys are lowercased for you) and
-`.json(&value)` for a JSON body. An authenticated request carries its
+`.json(&value)` for a JSON body, or `.raw(bytes)` for a body sent as the bytes
+given (as a route that takes `RawBody` reads it). An authenticated request carries its
 session token (§5) the same way production traffic does:
 `.header("authorization", format!("Bearer {token}"))`. `Drive::faulted_phase`
 takes each with the offset it arrives at, counted from the instant the app
 booted, and stamps each write that carries no `Idempotency-Key` with one of
 its own; `.intent(id)` sets it by hand. A route that reads its id from its
 sender's header (§5, `intent = header(...)`) gets nothing from the stamp, so
-the workload sets that header itself, as the sender would.
+the workload sets that header itself, as the sender would. A workload sets a
+route's declared headers (`headers(…)`, §5) itself too, as it sets an
+`intent = header(...)` one. `Drive`'s tail re-sends a request byte for byte,
+headers included, and signs nothing again, so a route that checks a timestamp window
+against `tx.now()` judges a tail re-send by its first send's timestamp: a
+workload whose route checks one keeps its tail inside that window, or re-sends
+the request itself, re-signed.
 
 **The end state.** `recovered.kernel` is the tail's kernel, which keeps its
 `App`. `kernel.app().db().snapshot()` reads the durable end-state, and
@@ -6912,7 +7191,7 @@ this argument must be named `id` to match :id in "/notes/:id" — got `key`
 route path must start with '/' — got "notes"
 unknown method PUSH — one of GET, POST, PUT, PATCH, DELETE, SSE
 the route path must be a string literal — e.g. #[route(GET "/notes/:id", auth)]
-a route flag is `auth`, `public`, `public(<Scope>)`, `cross_tenant`, `emits(Ev, …)` or `intent = header("…")` — write `#[route(GET "/path", auth)]`, `#[route(GET "/path", public)]`, `#[route(GET "/orgs/:org/status", public(Org))]`, `#[route(SSE "/path", emits(NoteAdded, NoteRemoved))]`, or `#[route(POST "/hooks/pay", public, intent = header("X-Event-Id"))]`
+a route flag is `auth`, `public`, `public(<Scope>)`, `cross_tenant`, `emits(Ev, …)`, `intent = header("…")` or `headers(arg = "…")` — write `#[route(GET "/path", auth)]`, `#[route(GET "/path", public)]`, `#[route(GET "/orgs/:org/status", public(Org))]`, `#[route(SSE "/path", emits(NoteAdded, NoteRemoved))]`, `#[route(POST "/hooks/deliveries", public, intent = header("X-Event-Id"))]`, or `#[route(POST "/hooks/deliveries", public, headers(sig = "X-Signature"))]`
 `public(...)` names exactly one tenant scope type — write `public(Org)`, or plain `public` if anonymous callers enter no tenant here
 emits(...) applies to SSE routes only — a plain route returns one response, not a stream of events; drop emits(...), or change this route's method to `SSE`, keeping its path and flags
 emits(...) must name at least one #[event] type — write `emits(NoteAdded, NoteRemoved)`, or drop it
@@ -6930,6 +7209,16 @@ write `#[route(METHOD "/path", auth | public | public(<Scope>))]` — e.g. #[rou
 `intent = header("Cookie")` names a credential header: charpente stores a write's intent id raw in its record of answered writes, and a credential must never reach disk (DESIGN §8) — a webhook names its sender's event-id header, such as `intent = header("X-Event-Id")`, never a credential header
 `intent` is for a write route (POST, PUT, PATCH or DELETE); a GET route carries no intent
 `intent` given twice — write it once
+`headers` binds each header a route reads to an argument: `headers(sig = "X-Signature")`
+`headers()` names no header — bind one, such as `headers(sig = "X-Signature")`, or drop it
+`headers(sig = "X Signature")` names no valid header: a header name is letters, digits and !#$%&'*+-.^_`|~
+`headers(token = "Authorization")` names a credential header: charpente reads credentials in one place, the auth ladder, and never keeps one raw (DESIGN §8) — declare the route `auth` and read the caller through `ctx.principal()`
+`headers(…)` names `x-sig` twice — one header binds one argument
+`headers(ctx = …)` binds a name the argument convention already uses (`tx`, `cap`, `ctx`) — bind the header to another name
+`headers` given twice — write it once
+`headers(…)` is for a GET, POST, PUT, PATCH or DELETE route; an SSE route reads no declared header
+`delivery` declares the header `X-Signature` as `sig`, so this argument must be named `sig` — got `signature`
+`delivery` takes 2 argument(s) after `tx` (excluding `ctx`) but the path "/hooks/:id" has 1 :param(s) and `headers(…)` binds 2 — write one argument per :param (same name, path order), then one per bound header (its name, declaration order), plus at most one body argument (JSON or `RawBody`)
 ```
 
 §5's "What `#[route]` rejects" pins the first three and walks through the
@@ -6937,7 +7226,8 @@ next three with full examples. The rest, in order: the path literal
 doesn't start with `/`; the method name isn't one of
 `GET`/`POST`/`PUT`/`PATCH`/`DELETE`/`SSE`; the path isn't a string literal
 at all (e.g. a `const`); a flag after the path is none of `auth`, `public`,
-`public(<Scope>)`, `cross_tenant`, `emits(...)`, `intent = header(...)`;
+`public(<Scope>)`, `cross_tenant`, `emits(...)`, `intent = header(...)`,
+`headers(...)`;
 `public(...)` names no scope
 type, or more than one; `emits(...)` is on a route that isn't a
 stream (only an SSE route has events to declare — see §11); `emits()` names
@@ -6947,12 +7237,27 @@ declares one set, so a repeat is always a typo or a bad merge); the same
 event type appears twice inside one `emits(...)` list; the handler takes
 `self` (route handlers are free
 functions); a `:` segment has nothing after it; the macro's own
-argument list didn't parse as `METHOD "/path"` to begin with; and the five
+argument list didn't parse as `METHOD "/path"` to begin with; the five
 `intent` refusals §5's "What `#[route]` rejects" pins: the word is not written
 `intent = header("…")`, its name is not a header name, it names a credential
-header, it is on a GET or SSE route, or it is given twice. Every one of
+header, it is on a GET or SSE route, or it is given twice; the nine
+`headers(…)` refusals it pins: the clause is not written
+`headers(arg = "Name", …)`, it binds nothing, a name is not a header name or
+is a credential header, one header is named twice, a binding is `tx`, `cap`
+or `ctx`, the clause is given twice, it is on an SSE route, or a declared
+header's argument is named other than its binding; and the argument count
+on a route that declares headers, which counts them. Every one of
 these is a compile error at the `#[route]` call site — fix the signature or
-the pattern and it's gone.
+the pattern and it's gone. One more is rustc's own rather than the macro's: a
+header argument typed other than `String` or `Option<String>` is an
+`error[E0277]` with this message and this label, where `<type>` is the
+argument's type:
+
+<!-- pinned -->
+```text
+a header argument is `String`, or `Option<String>` when a request may omit the header — `<type>` is neither
+take a `String` and parse it in the handler
+```
 
 ### `#[job]` tenancy, Dead-stance, retry-syntax, outbound and shape violations (`charpente-macros/src/job.rs`, compile time)
 
@@ -7238,6 +7543,34 @@ different request, and the three 409s (a copy of a committed write whose reply
 carried a credential or was over 64 KiB, and an id whose record slot another
 request's id holds) are quoted, each with what it means, in §5's "Retry-safe
 writes".
+
+### Two `Authorization` lines (`charpente/src/serve.rs`, request time)
+
+<!-- pinned -->
+```text
+a request carries at most one Authorization header — this one carried 2; send one credential
+```
+
+`charpente::serve` answers this 400 before the request reaches the kernel,
+when it carries more than one `Authorization` header line. It is §5's "Reading
+a header and the raw body", under "A header sent on more than one line".
+
+### A route's declared header (`charpente/src/http/mod.rs`, request time)
+
+<!-- pinned -->
+```text
+`POST /hooks/deliveries` needs the X-Signature header, read into its handler's `sig` argument: a value holding a non-ASCII byte is dropped and arrives as missing, and a route that serves requests without it declares `sig` as `Option<String>`.
+the X-Signature header sent to `POST /hooks/deliveries` holds a control character other than a tab, which no HTTP request can carry: the server's HTTP parser refuses such a request before it reaches charpente, so the kernel refuses it too and nothing runs. Send the value without the control character.
+```
+
+The first is a request that lacks a header its route reads into a `String`
+argument; a value holding a non-ASCII byte, which the server's edge drops,
+counts as missing. The second is a declared header holding a control
+character other than a tab, refused for a `String` or an `Option<String>`
+argument alike: no such request reaches charpente in production, since the
+HTTP parser refuses it first, so the kernel refuses it rather than run it.
+Both, with the rule for which values count, are in §5's "Reading a header and
+the raw body".
 
 ### Schema / replay mismatches (`charpente-core/src/db.rs`)
 
@@ -9331,7 +9664,9 @@ memorizing a list:
       "stream": false,
       "intent": "Idempotency-Key",
       "params": [],
+      "headers": [],
       "request": "String",
+      "raw_body": false,
       "response": "String",
       "error": {
         "Ref": "ApiError"
@@ -9355,9 +9690,11 @@ memorizing a list:
           }
         }
       ],
+      "headers": [],
       "request": {
         "Ref": "CreateCustomerBody"
       },
+      "raw_body": false,
       "response": {
         "Ref": "CustomerView"
       },
@@ -9383,7 +9720,9 @@ memorizing a list:
           }
         }
       ],
+      "headers": [],
       "request": null,
+      "raw_body": false,
       "response": {
         "Ref": "CustomerView"
       },
@@ -9402,7 +9741,9 @@ memorizing a list:
       "stream": false,
       "intent": null,
       "params": [],
+      "headers": [],
       "request": null,
+      "raw_body": false,
       "response": {
         "Seq": {
           "Ref": "CustomerView"
@@ -9430,9 +9771,11 @@ memorizing a list:
           }
         }
       ],
+      "headers": [],
       "request": {
         "Ref": "CreateInvoiceBody"
       },
+      "raw_body": false,
       "response": {
         "Ref": "InvoiceView"
       },
@@ -9458,7 +9801,9 @@ memorizing a list:
           }
         }
       ],
+      "headers": [],
       "request": null,
+      "raw_body": false,
       "response": {
         "Ref": "InvoiceView"
       },
@@ -9477,7 +9822,9 @@ memorizing a list:
       "stream": false,
       "intent": null,
       "params": [],
+      "headers": [],
       "request": null,
+      "raw_body": false,
       "response": {
         "Seq": {
           "Ref": "InvoiceView"
@@ -9505,7 +9852,9 @@ memorizing a list:
           }
         }
       ],
+      "headers": [],
       "request": null,
+      "raw_body": false,
       "response": {
         "Ref": "InvoiceView"
       },
@@ -9531,7 +9880,9 @@ memorizing a list:
           }
         }
       ],
+      "headers": [],
       "request": null,
+      "raw_body": false,
       "response": {
         "Ref": "InvoiceView"
       },
@@ -9550,7 +9901,9 @@ memorizing a list:
       "stream": true,
       "intent": null,
       "params": [],
+      "headers": [],
       "request": null,
+      "raw_body": false,
       "response": "Null",
       "error": {
         "Ref": "ApiError"
@@ -9567,7 +9920,9 @@ memorizing a list:
       "stream": false,
       "intent": "Idempotency-Key",
       "params": [],
+      "headers": [],
       "request": null,
+      "raw_body": false,
       "response": "String",
       "error": {
         "Ref": "ApiError"
@@ -9591,7 +9946,9 @@ memorizing a list:
           }
         }
       ],
+      "headers": [],
       "request": null,
+      "raw_body": false,
       "response": "String",
       "error": {
         "Ref": "ApiError"
@@ -9947,12 +10304,29 @@ memorizing a list:
 including field order — and `crates/charpente-cli/tests/describe.rs` cross-checks that
 running `charpente describe --dir examples/invoicing --format json` renders the same
 bytes. `human` format renders the same information as fixed-width lines instead of JSON,
-starting with a `tables:` header.)
+starting with a `tables:` header, apart from `charpente_version`, the empty `telemetry` and
+the `types` catalog: a route's second line names each type as the JSON references it
+(`Ref("InvoiceView")`) and leaves its fields to the JSON.)
 
 Each route carries `intent`: the header a write route reads its intent id from
 (§5), `"Idempotency-Key"` unless the route declared `intent = header("…")`, and
 `null` for a GET and an SSE route, which never read one. The generated client
-(§14) reads it to know which header to send. The human format does not print it.
+(§14) reads it to know which header to send. The human format prints it first on the
+route's second line, `intent=Idempotency-Key`, or `intent=none`; a route that
+names its own header prints that name (`intent=X-Event-Id`).
+
+Each route also carries `headers`: the request headers its handler reads, each
+`{"name", "arg", "required"}` in declaration order (§5), where an empty list says the
+route reads none. `raw_body` is `true` when the handler takes the body as `RawBody`
+bytes, so its `request` is `null`. The human format prints both on the route's second
+line, in `RouteInfo`'s field order, a header as `name->arg` with `?` when a request may
+omit it:
+
+<!-- pinned -->
+```text
+  POST /hooks/deliveries name=hook_delivery auth=false public_scope=none cross_tenant=false stream=false
+    intent=Idempotency-Key params=[] headers=[X-Signature->sig, X-Trace->trace?] request=None raw_body=true response=String error=Ref("ApiError") emits=[]
+```
 
 ### Outbound jobs and hosts in the contract
 
@@ -10138,10 +10512,13 @@ those positions back to `bigint`:
 
 ```ts
 async getInvoice(id: InvoiceId): Promise<Result<InvoiceView, ApiError>> {
-  const r = await this.request<InvoiceView, ApiError>("GET", `/invoices/${encodeURIComponent(id)}`);
-  return r.ok ? { ok: true, data: reviveInvoiceView(r.data) } : { ok: false, error: r.error };
+  const __r = await this.request<InvoiceView, ApiError>("GET", `/invoices/${encodeURIComponent(id)}`);
+  return __r.ok ? { ok: true, data: reviveInvoiceView(__r.data) } : { ok: false, error: __r.error };
 }
 ```
+
+The local is `__r` because every argument is a Rust name in camelCase, which never holds
+`_`, so no path param or header argument can share its name.
 
 A route whose response and error carry no `Int64` anywhere keeps the plain one-line
 `return this.request(...)` — nothing extra is emitted for the common case:
@@ -10169,10 +10546,65 @@ let result = await api.createCustomer(id, body, intent);
 result = await api.createCustomer(id, body, intent);
 ```
 
-A GET or a stream sends no id. A write route whose path has a param named `intent` is
-refused at generation, since the method's own `intent` argument would collide with it, and so
-is one named `new_intent`, whose argument `newIntent` would shadow the function the method
-calls to mint an id.
+A GET or a stream sends no id. A path param named `intent` is refused at generation where
+the method takes `intent?`, since the two arguments would collide, and one named `new_intent`
+where the method calls `newIntent()`, since its argument `newIntent` would shadow that
+function.
+
+**Declared headers are arguments, and a raw body is bytes.** A route that reads headers
+(§5, "Reading a header and the raw body") gets one argument per declared header, after its
+path params and before its body, in declaration order, each named by its Rust argument in
+camelCase. A `String` header is `name: string`. An `Option<String>` one is
+`name: string | undefined`, not `name?: string`, because a required body may follow it: pass
+`undefined` to leave it out. The method sends each header under its lowercased name and
+sends nothing for one passed as `undefined`. A route that takes `RawBody` takes
+`body: string | Uint8Array<ArrayBuffer>` and hands it to `fetch` as given, with no
+`content-type` of the client's own; a declared `Content-Type` argument supplies one. Left
+to itself, `fetch` labels a `string` body `text/plain;charset=UTF-8` and a `Uint8Array`
+not at all. The type is `Uint8Array<ArrayBuffer>` and not `Uint8Array` because `fetch`
+sends a view over a `SharedArrayBuffer` as its comma-joined decimal text (Node v24.13.1),
+and tsc 5.9.3 refuses the wider type as a `fetch` body. `Uint8Array.of(…)` and
+`new TextEncoder().encode(…)` already return the narrower one. A client with a raw-body
+route is tested with TypeScript 5.9.3, and needs a TypeScript whose typed arrays are
+generic (`Uint8Array<…>`).
+
+**One writer per header.** A route may declare its own intent header among its headers:
+`Idempotency-Key`, or the header its `intent = header("…")` names, matched in any case. That
+argument then carries the intent id, and the method takes no `intent?`. A `String` one is
+the caller's to pass. An `Option<String>` one left `undefined` gets `newIntent()`, as
+`intent?` does. From `ts-fixture/src/generated/client.ts`, a route whose declared header is
+also its intent header (`intent = header("X-Signature")`,
+`headers(sig = "X-Signature", content_type = "Content-Type")` and a `RawBody`):
+
+```ts
+async receiveDelivery(sig: string, contentType: string | undefined, body: string | Uint8Array<ArrayBuffer>): Promise<Result<bigint, ApiError>> {
+  const __r = await this.request<bigint, ApiError>("POST", "/deliveries", body, ["x-signature", sig], { "content-type": contentType }, true);
+  return __r.ok ? { ok: true, data: reviveInt64(__r.data) } : { ok: false, error: __r.error };
+}
+```
+
+and a write that reads its own `Idempotency-Key` as an `Option<String>`:
+
+```ts
+async keyedNote(key: string | undefined, body: CreateCustomerBody): Promise<Result<bigint, ApiError>> {
+  const __r = await this.request<bigint, ApiError>("POST", "/keyed-notes", body, ["idempotency-key", key ?? newIntent()]);
+  return __r.ok ? { ok: true, data: reviveInt64(__r.data) } : { ok: false, error: __r.error };
+}
+```
+
+`ApiBase.request` takes the declared headers and the raw flag as two trailing arguments,
+after the intent, and sets headers in this order: its own (`content-type: application/json`
+for a JSON body, `authorization` for a session token), then the intent header, then the
+declared ones, so a declared `Content-Type` replaces the JSON default. A route that declares
+no header and takes no `RawBody` generates the method it did before. Generation refuses a
+header argument whose camelCase name the method already uses: `body` on a route that takes
+a body, `intent` where the method takes `intent?`, and `newIntent` where it calls
+`newIntent()` (it takes `intent?`, or its own intent header is an `Option<String>`). It
+refuses one whose name is already a path param's or another header's as well, and each
+refusal names the route and says to rename the argument. A GET has no body, so it binds a
+header as `body` and generates. Generation also refuses a stream route that declares a
+header, since a subscribe sends none (`#[route]` refuses `headers(…)` on an SSE route, so
+only a hand-built `Route` can).
 
 **Absence is two different shapes, and the emitter answers them differently.** An
 `Option<WireI64>` field the server always writes a key for sends an explicit `null` when
@@ -10286,7 +10718,8 @@ printing the first differing line rather than dumping a generated file into the 
   version cannot parse.
 - **101** — `charpente_tsgen::emit_client` panicked on a contract it refuses to
   represent — a duplicate identifier, a wire type colliding with a runtime declaration, an
-  unsubstitutable `:param` — Rust's own default panic exit code, naming the offending Rust
+  unsubstitutable `:param`, a header argument named like another argument — Rust's own
+  default panic exit code, naming the offending Rust
   route or type and the fix (hard rules 4 and 5) rather than a `Result` this CLI would have
   to invent a code for.
 
@@ -11245,9 +11678,9 @@ Five properties make this a capability rather than an escape hatch:
   ...
   routes:
     GET /admin/revenue name=admin_revenue auth=true public_scope=none cross_tenant=true stream=false
-      params=[] request=... response=... error=... emits=[]
+      intent=none params=[] headers=[] request=... raw_body=false response=... error=... emits=[]
     GET /memos/:org name=count_memos auth=true public_scope=none cross_tenant=false stream=false
-      params=[...] request=... response=... error=... emits=[]
+      intent=none params=[...] headers=[] request=... raw_body=false response=... error=... emits=[]
   ...
   jobs:
     Rollup max=2 backoff_nanos=5000000000 scoped_by=none cross_tenant=true builtin=false outbound=none dead=retain_dead

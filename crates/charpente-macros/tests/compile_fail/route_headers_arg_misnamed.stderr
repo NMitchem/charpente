@@ -1,0 +1,5 @@
+error: `delivery` declares the header `X-Signature` as `sig`, so this argument must be named `sig` — got `signature`
+  --> tests/compile_fail/route_headers_arg_misnamed.rs:12:5
+   |
+12 |     signature: String,
+   |     ^^^^^^^^^

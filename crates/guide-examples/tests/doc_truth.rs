@@ -79,8 +79,15 @@ use std::path::{Path, PathBuf};
 /// (2026-11-19); 62 with a write route's intent-id answers (2026-11-25); 63
 /// with `#[route]`'s `intent = header(...)` refusals (2026-11-25); 64 with
 /// `Drive::recover`'s corruption give-up (2026-11-26); 65 with the verdict's red
-/// reasons (2026-11-28); 66 with `Losses::opened`'s gate (2026-12-02).
-const PINNED_FLOOR: usize = 66;
+/// reasons (2026-11-28); 66 with `#[route]`'s `headers(…)` refusals
+/// (2026-12-02); 67 with a declared header's missing-header 400 (2026-12-02);
+/// 69 with its control-character 400, in §5 and in §9's instance block
+/// (2026-12-02); 71 with the two-`Authorization` 400, in §5 and §9
+/// (2026-12-02); 72 with §13's human `describe` line for a route that reads
+/// headers and a raw body (2026-12-02); 73 with §9's E0277 message and label
+/// for a header argument of another type (2026-12-02); 74 with `Losses::opened`'s
+/// gate and the commit-keyed excuse (2026-12-02).
+const PINNED_FLOOR: usize = 74;
 
 /// Below this a fragment is not evidence — `usage:` or `id: 1.0` would match
 /// almost any corpus. Long enough that a coincidental hit is implausible,

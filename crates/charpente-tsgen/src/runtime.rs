@@ -242,13 +242,23 @@ export class ApiBase {
     path: string,
     body?: unknown,
     intent?: [string, string],
+    headers?: Record<string, string | undefined>,
+    raw?: boolean,
   ): Promise<Result<T, E>> {
+    // A raw body gets no `content-type` of the client's own: only the
+    // route's declared `Content-Type`, if it has one, can say what the bytes
+    // are. The declared headers go last, so that one replaces the JSON
+    // default, and a header passed as `undefined` is not sent at all.
+    const sent: Record<string, string> = {
+      ...this.headers(body !== undefined && !raw),
+      ...(intent === undefined ? {} : { [intent[0]]: intent[1] }),
+    };
+    for (const [name, value] of Object.entries(headers ?? {})) {
+      if (value !== undefined) sent[name] = value;
+    }
     const res = await fetch(this.baseUrl + path, {
       method,
-      headers: {
-        ...this.headers(body !== undefined),
-        ...(intent === undefined ? {} : { [intent[0]]: intent[1] }),
-      },
+      headers: sent,
       // A conditional spread rather than `body: body === undefined ?
       // undefined : …`. `RequestInit.body` is declared `?: BodyInit | null`,
       // and under `exactOptionalPropertyTypes` a `?:` member refuses an
@@ -271,13 +281,20 @@ export class ApiBase {
       // "convert only Int64 positions" agree in practice; this is wider in
       // principle but checks and rejects nothing, so it is not the validator
       // A3 forbids.
+      //
+      // A raw body is handed to `fetch` as the caller passed it, since those
+      // bytes are what the handler reads (a signature is computed over them).
+      // The cast is from `unknown`: the generated method's
+      // `string | Uint8Array<ArrayBuffer>` is what types it.
       ...(body === undefined
         ? {}
-        : {
-            body: JSON.stringify(body, (_k, v) =>
-              typeof v === "bigint" ? v.toString() : v,
-            ),
-          }),
+        : raw
+          ? { body: body as BodyInit }
+          : {
+              body: JSON.stringify(body, (_k, v) =>
+                typeof v === "bigint" ? v.toString() : v,
+              ),
+            }),
     });
     const text = await res.text();
     // A non-JSON body is a protocol violation, not an `E`: this throws rather

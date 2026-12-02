@@ -1,0 +1,5 @@
+error: `headers(…)` is for a GET, POST, PUT, PATCH or DELETE route; an SSE route reads no declared header
+  --> tests/compile_fail/route_headers_on_sse.rs:14:48
+   |
+14 | #[route(SSE "/feed", public, emits(NoteAdded), headers(trace = "X-Trace"))]
+   |                                                ^^^^^^^

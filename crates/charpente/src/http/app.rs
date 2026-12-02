@@ -1293,7 +1293,7 @@ impl<'a> StagedDispatch<'a> {
                         stance,
                     )?;
                     let Some((id, route_name, fingerprint)) = &write_intent else {
-                        return glue(tx, &ctx, &captures, &request.body);
+                        return glue(tx, &ctx, &captures, &request);
                     };
                     // Looked up and recorded in this transaction (spec §4.2):
                     // the record commits with the write it records or not at
@@ -1324,7 +1324,7 @@ impl<'a> StagedDispatch<'a> {
                         );
                         return Ok(response);
                     }
-                    let response = glue(tx, &ctx, &captures, &request.body)?;
+                    let response = glue(tx, &ctx, &captures, &request)?;
                     // A write that changed nothing has nothing to repeat: it
                     // records nothing and costs no log record (spec §4.2).
                     if tx.has_effects() {

@@ -1017,9 +1017,12 @@ platform is a single dependency (plus `serde` for your own wire types, GUIDE §1
   that references a field that no longer exists. The mechanism below is for what Rust
   cannot see: a same-length field swap or retype that recompiles clean and misdecodes on
   disk.
-- **Routes (v0 implemented).** `#[route(METHOD "/path/:param", auth | public | public(Org)[, cross_tenant])]`.
-  The handler takes `tx: &mut Tx`, one arg per `:param` (same name, path order), at most
-  one JSON body arg, an optional `cap: &CrossTenant` (see below) and an optional trailing
+- **Routes (v0 implemented).** `#[route(METHOD "/path/:param", auth | public | public(Org)[, cross_tenant][, headers(arg = "Name", …)])]`.
+  The handler takes `tx: &mut Tx`, one arg per `:param` (same name, path order), one arg
+  per declared header (named as bound, declaration order; `String`, or `Option<String>`
+  when a request may omit it; a credential header cannot be declared), at most one body
+  arg (a JSON value, or `RawBody`, the bytes as received), an optional
+  `cap: &CrossTenant` (see below) and an optional trailing
   `ctx: &Ctx` (session access), and returns `Result<T: Serialize, ApiError>`. Handlers
   run inside one transaction, and 200 is emitted only after the commit is durable. The
   OpenAPI description will be derived from the types, never hand-written (step 7).
@@ -2196,7 +2199,10 @@ Charpente treats the coding agent as the primary developer persona:
   `cross_tenant` (which is what turns "audit the cross-tenant reads" into a mechanical
   inventory), and whether it's an SSE stream. Since the TS-client-codegen work, routes
   also carry `params` (each path param's name and wire schema, `ParamInfo { name,
-  schema: TypeSchema }`), `request` (the JSON body's schema, `None` for a bodyless route),
+  schema: TypeSchema }`), `headers` (the request headers the handler reads, each a
+  `HeaderDecl { name, arg, required }` in declaration order, empty when it reads none),
+  `request` (the JSON body's schema, `None` for a bodyless route and for a `raw_body` one),
+  `raw_body` (the handler takes the body as `RawBody` bytes),
   `response` and `error` (the success and `ApiError` schemas every handler's `Result<T,
   ApiError>` carries), and `emits`: the events a stream route declares via
   `#[route(SSE …, emits(Ev, …))]`, each an `EmittedEvent { event, payload }` holding the
@@ -2230,8 +2236,9 @@ Charpente treats the coding agent as the primary developer persona:
   the session-sweep job and its cron entry) apart from the app's, keyed on each row's own
   `TABLE`/`NAME` const rather than a typed-in string list. `to_json`/`to_human` render it as
   pretty JSON or fixed-width text. `to_human`'s route line renders
-  `params`/`request`/`response`/`error` too, via `Debug`, and `emits` as `event->payload`
-  pairs, and it has an `events:` section of its own.
+  `params`/`request`/`response`/`error` too, via `Debug`, `emits` as `event->payload`
+  pairs, `intent`, `headers` as `name->arg` pairs (`?` when optional) and `raw_body`, and
+  it has an `events:` section of its own.
   Two entry points ship it. `charpente::launch(addr, data_dir, build)` is the standard app
   `fn main`, with argv dispatch owned by the platform instead of hand-rolled per app, so
   `describe` is free the moment an app adopts it. With no verb it still serves, as a

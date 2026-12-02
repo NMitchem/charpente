@@ -1,0 +1,5 @@
+error: `headers(…)` names `x-sig` twice — one header binds one argument
+ --> tests/compile_fail/route_headers_name_twice.rs:9:74
+  |
+9 | #[route(POST "/hooks/deliveries", public, headers(sig = "X-Sig", again = "x-sig"))]
+  |                                                                          ^^^^^^^

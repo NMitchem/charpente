@@ -1,0 +1,5 @@
+error: `delivery` takes 2 argument(s) after `tx` (excluding `ctx`) but the path "/hooks/:id" has 1 :param(s) and `headers(…)` binds 2 — write one argument per :param (same name, path order), then one per bound header (its name, declaration order), plus at most one body argument (JSON or `RawBody`)
+  --> tests/compile_fail/route_headers_arg_missing.rs:11:1
+   |
+11 | fn delivery(
+   | ^^

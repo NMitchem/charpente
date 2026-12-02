@@ -87,6 +87,7 @@ fn open_app(disk: Box<dyn Disk>, entropy: Box<dyn Entropy>) -> io::Result<App> {
             attributes::relabel_note,
             attributes::delete_note,
             attributes::note_hook,
+            attributes::delivery,
             attributes::login,
             attributes::mint_key,
             attributes::logout,
@@ -112,7 +113,7 @@ fn sim_app(sim: &Sim) -> io::Result<App> {
 mod attributes {
     use charpente::auth::{Principal, Via};
     use charpente::core::migration::{MigrationError, TableMigration};
-    use charpente::http::{ApiError, Ctx, Cursor, Response, Session, Subscription};
+    use charpente::http::{ApiError, Ctx, Cursor, RawBody, Response, Session, Subscription};
     use charpente::kernel::JobError;
     use charpente::outbound::{Call, IdempotencyKey, Reply};
     use charpente::wire::WireU64;
@@ -351,10 +352,11 @@ mod attributes {
     // `METHOD "/path/:param"` (GET, POST, PUT, PATCH, DELETE, SSE), then
     // exactly one of `auth`, `public` or `public(<tenant type>)`. The
     // arguments, in this order: `tx: &mut Tx`; one per `:param`, named after
-    // it, in path order; at most one JSON body; optionally `cap:
-    // &CrossTenant` on a `cross_tenant` route; optionally `ctx: &Ctx` last.
-    // It returns `Result<T, ApiError>`, `T: Serialize + Wire`, answered as a
-    // 200.
+    // it, in path order; one per header `headers(…)` declares, named as
+    // bound, in declaration order; at most one body, JSON or `RawBody`;
+    // optionally `cap: &CrossTenant` on a `cross_tenant` route; optionally
+    // `ctx: &Ctx` last. It returns `Result<T, ApiError>`,
+    // `T: Serialize + Wire`, answered as a 200.
     #[route(PUT "/notes/:id", public)]
     fn put_note(
         tx: &mut Tx,
@@ -403,6 +405,40 @@ mod attributes {
             text: body.text,
             label: body.label,
         });
+        Ok(())
+    }
+
+    // `headers(arg = "Name", …)`: each request header the handler reads,
+    // bound to an argument. A `String` one a request must carry (without it,
+    // a 400 naming the route, the header and the argument); an
+    // `Option<String>` one it may omit. A credential header is refused.
+    // `RawBody` is the body as the bytes received, for a handler that checks
+    // them before it parses them.
+    #[route(
+        POST "/hooks/deliveries/:id",
+        public,
+        intent = header("X-Event-Id"),
+        headers(sig = "X-Signature", sent_at = "X-Timestamp")
+    )]
+    fn delivery(
+        tx: &mut Tx,
+        id: Id<Note>,
+        sig: String,
+        sent_at: Option<String>,
+        body: RawBody,
+    ) -> Result<(), ApiError> {
+        // What a sender signs. This page checks nothing: a handler that
+        // trusts a delivery checks `sig` against these bytes first.
+        let _signed: &[u8] = body.bytes();
+        let _ = (sig, sent_at);
+        // The same named 400s a JSON body argument gets.
+        let note: NoteBody = body.json()?;
+        tx.put(&Note {
+            id,
+            text: note.text,
+            label: note.label,
+        });
+        let _owned: Vec<u8> = body.into_bytes();
         Ok(())
     }
 
@@ -824,6 +860,8 @@ fn kernel(
             .intent("put-note-1")
             .json(&serde_json::json!({ "text": "hi", "label": "urgent" })),
     );
+    // A body that is not JSON, sent as given.
+    let _raw: Request = Request::new(Method::Post, "/hooks/deliveries").raw(b"not json".to_vec());
     // Upper case only, and no `SSE`: a stream route is requested with `GET`.
     let _patch: Option<Method> = Method::parse("PATCH");
     let _name: &'static str = Method::Patch.name();

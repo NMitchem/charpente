@@ -1,0 +1,5 @@
+error: `headers(sig = "X Signature")` names no valid header: a header name is letters, digits and !#$%&'*+-.^_`|~
+ --> tests/compile_fail/route_headers_bad_name.rs:9:57
+  |
+9 | #[route(POST "/hooks/deliveries", public, headers(sig = "X Signature"))]
+  |                                                         ^^^^^^^^^^^^^

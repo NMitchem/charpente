@@ -7,12 +7,15 @@
 //! a row lives `INTENT_RETENTION` past the later of its commit and the
 //! node's latest open, a process open or a promotion.
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use charpente::auth::hash_token;
 use charpente::core::intent::{INTENT_RETENTION, IntentReply, IntentRow};
-use charpente::http::{ApiError, App, AppConfig, Ctx, Handled, Method, Request, Response, Route};
+use charpente::http::{
+    ApiError, App, AppConfig, Ctx, Handled, Method, RawBody, Request, Response, Route,
+};
 use charpente::kernel::{INTENT_SWEEP_INTERVAL, Kernel, RequestSource, SimSource, Step, Wake};
 use charpente::repl::protocol::{Msg, decode, encode};
 use charpente::repl::role::Role;
@@ -25,8 +28,11 @@ use charpente_core::table::Id;
 use charpente_sim::checks::{
     boot_through_fallout, clock_fallout, clock_reopens_after, is_fault_fallout,
 };
+use charpente_sim::drive::Drive;
 use charpente_sim::rng::{Rng, splitmix64};
 use charpente_sim::{FaultConfig, Sim, run_universes_swarm_with};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 const SEC: u64 = 1_000_000_000;
 const MIN: u64 = 60 * SEC;
@@ -122,6 +128,55 @@ fn add_mine(tx: &mut Tx, id: Id<Hit>, ctx: &Ctx) -> Result<String, ApiError> {
     Ok(format!("{subject}:{n}"))
 }
 
+/// What `signed` checks a delivery against: the sender signs `SECRET ‖ body`.
+const SECRET: &[u8] = b"intents-test-secret";
+
+/// The hex SHA-256 of `SECRET ‖ body`: a delivery's valid `X-Signature`.
+/// A test stand-in, not a MAC, and `signed` compares it with `!=`: do not
+/// copy either. GUIDE §5's signed-webhook example shows the real check, an
+/// HMAC compared with `verify_slice` in constant time.
+fn sign(body: &[u8]) -> String {
+    use std::fmt::Write;
+    let digest = Sha256::new()
+        .chain_update(SECRET)
+        .chain_update(body)
+        .finalize();
+    let mut hex = String::new();
+    for byte in digest {
+        write!(hex, "{byte:02x}").unwrap();
+    }
+    hex
+}
+
+/// A signed delivery (F2): the sender's event id is the intent id, and the
+/// declared `X-Signature` must be `sign(body)`. A forged one is refused with
+/// `Err`, so its stage is dropped, record included.
+#[route(POST "/hooks/deliveries", public, intent = header("X-Event-Id"), headers(sig = "X-Signature"))]
+fn signed(tx: &mut Tx, sig: String, body: RawBody) -> Result<WireU64, ApiError> {
+    if sig != sign(body.bytes()) {
+        return Err(ApiError::BadRequest("bad signature".into()));
+    }
+    Ok(WireU64(put_hit(tx, 0, "signed".to_string())?))
+}
+
+/// `signed` with GUIDE §5's credential refusal, first: a sender's delivery
+/// carries no credential, so every copy that runs lands in the one slot the
+/// record keeps for a caller with none.
+#[route(POST "/hooks/sender-only", public, intent = header("X-Event-Id"), headers(sig = "X-Signature"))]
+fn sender_only(tx: &mut Tx, sig: String, body: RawBody, ctx: &Ctx) -> Result<WireU64, ApiError> {
+    if ctx.principal().is_some() {
+        return Err(ApiError::BadRequest(SENDER_ONLY.into()));
+    }
+    if sig != sign(body.bytes()) {
+        return Err(ApiError::BadRequest("bad signature".into()));
+    }
+    Ok(WireU64(put_hit(tx, 0, "sender-only".to_string())?))
+}
+
+/// `sender_only`'s refusal, GUIDE §5's text.
+const SENDER_ONLY: &str =
+    "a sender's delivery carries no charpente credential: send it without one";
+
 fn intent_routes() -> Vec<Route> {
     routes![
         add_hit,
@@ -133,7 +188,9 @@ fn intent_routes() -> Vec<Route> {
         fail,
         count_hits,
         touch,
-        add_mine
+        add_mine,
+        signed,
+        sender_only
     ]
 }
 
@@ -583,6 +640,167 @@ fn a_malformed_key_draws_no_entropy() {
     let (_sim, mut ran) = intent_app(seed);
     assert_eq!(ran.handle(hit(1, "a").intent("ok")).status, 200);
     assert_ne!(login(&mut ran), expected, "a request that ran drew nothing");
+}
+
+// ------------------------------------- a signed delivery (F2): headers stay out
+
+/// The one delivery every copy below carries, byte for byte.
+const DELIVERY: &[u8] = b"{\"event\":\"delivered\",\"id\":\"evt-1\"}";
+
+/// A copy of the delivery `evt-1` with its signature and timestamp headers.
+/// `signed` reads only `X-Signature`; `X-Timestamp` is a header that differs
+/// between copies, as a sender's re-signing makes it.
+fn delivery(sig: &str, sent_at: &str) -> Request {
+    delivery_to("/hooks/deliveries", sig, sent_at)
+}
+
+fn delivery_to(path: &str, sig: &str, sent_at: &str) -> Request {
+    Request::new(Method::Post, path)
+        .header("X-Event-Id", "evt-1")
+        .header("X-Signature", sig)
+        .header("X-Timestamp", sent_at)
+        .raw(DELIVERY.to_vec())
+}
+
+/// A sender re-signs each delivery, so a copy's signature and timestamp
+/// differ from the first's. Headers are not in the record's "same request"
+/// hash (GUIDE §5), so every copy under the first's id and body is answered
+/// from the record, never refused with 422, including one whose signature
+/// would not verify. A hash over declared headers would refuse every
+/// redelivery.
+#[test]
+fn a_re_signed_redelivery_is_answered_from_the_record() {
+    let (_sim, mut app) = intent_app(0x1D7E_3201);
+    let t = WallTime::from_nanos(5 * SEC);
+    let first = app.handle_at(delivery(&sign(DELIVERY), "1"), t);
+    assert_eq!((first.status, body(&first)), (200, "\"1\"".to_string()));
+    assert_eq!(replayed(&first), None, "the first copy ran");
+    for (sig, sent_at) in [(sign(DELIVERY), "2"), ("re-signed".to_string(), "3")] {
+        let copy = app.handle_at(delivery(&sig, sent_at), t);
+        assert_eq!(
+            (copy.status, body(&copy)),
+            (first.status, body(&first)),
+            "the copy with X-Timestamp {sent_at} was not answered from the record"
+        );
+        assert_eq!(replayed(&copy), Some("true"), "X-Timestamp {sent_at}");
+    }
+    assert_eq!(hits(&app).len(), 1, "the delivery applied more than once");
+    assert_eq!(intents(&app).len(), 1, "one event id, one record");
+}
+
+/// A copy answered from the record runs no handler, so its signature is not
+/// checked again: a forged copy of a delivery that already committed gets
+/// the first reply and applies nothing.
+#[test]
+fn a_copy_answered_from_the_record_is_not_reverified() {
+    let (_sim, mut app) = intent_app(0x1D7E_3202);
+    let t = WallTime::from_nanos(5 * SEC);
+    let first = app.handle_at(delivery(&sign(DELIVERY), "1"), t);
+    assert_eq!(first.status, 200, "{}", body(&first));
+    let forged = app.handle_at(delivery("forged", "1"), t);
+    assert_eq!(
+        (forged.status, body(&forged)),
+        (first.status, body(&first)),
+        "the forged copy was not answered with the first reply"
+    );
+    assert_eq!(replayed(&forged), Some("true"));
+    assert_eq!(hits(&app).len(), 1, "the forged copy applied");
+}
+
+/// A forged delivery returns `Err`, which drops its stage, record included,
+/// so it cannot claim the event id ahead of the real delivery: the valid
+/// copy that follows runs, and applies once.
+#[test]
+fn a_forged_first_delivery_records_nothing() {
+    let (_sim, mut app) = intent_app(0x1D7E_3203);
+    let t = WallTime::from_nanos(5 * SEC);
+    let forged = app.handle_at(delivery("forged", "1"), t);
+    assert_eq!(
+        (forged.status, body(&forged)),
+        (400, "{\"error\":\"bad signature\"}".to_string())
+    );
+    assert_eq!(
+        intents(&app),
+        Vec::new(),
+        "the forged delivery left a record under its event id"
+    );
+    assert_eq!(hits(&app).len(), 0);
+
+    let valid = app.handle_at(delivery(&sign(DELIVERY), "2"), t);
+    assert_eq!(
+        (valid.status, body(&valid)),
+        (200, "\"1\"".to_string()),
+        "the valid delivery after a forged one"
+    );
+    assert_eq!(
+        replayed(&valid),
+        None,
+        "a record answered the valid delivery"
+    );
+    assert_eq!(hits(&app).len(), 1);
+    assert_eq!(intents(&app).len(), 1);
+}
+
+/// Mints a session for `subject` and returns its raw token.
+fn session(app: &mut App, subject: &str, t: WallTime) -> String {
+    let reply = app.handle_at(Request::new(Method::Post, "/login").json(&subject), t);
+    assert_eq!(reply.status, 200, "{}", body(&reply));
+    serde_json::from_slice(&reply.body).unwrap()
+}
+
+/// `request` carrying `token` as the session cookie.
+fn with_session(request: Request, token: &str) -> Request {
+    request.header("Cookie", format!("charpente_session={token}"))
+}
+
+/// The record's key covers the caller (spec §4.2), and a credential resolves
+/// on a `public` route (GUIDE §5), so a captured delivery re-sent byte for
+/// byte under the replayer's own session is another intent: it misses the
+/// first copy's record and the handler runs again. GUIDE §5's signed webhook
+/// refuses a delivery that carries a credential for this reason.
+#[test]
+fn a_copy_under_a_credential_misses_the_record() {
+    let (_sim, mut app) = intent_app(0x1D7E_3204);
+    let t = WallTime::from_nanos(5 * SEC);
+    let token = session(&mut app, "replayer", t);
+    let first = app.handle_at(delivery(&sign(DELIVERY), "1"), t);
+    assert_eq!((first.status, body(&first)), (200, "\"1\"".to_string()));
+    let copy = app.handle_at(with_session(delivery(&sign(DELIVERY), "1"), &token), t);
+    assert_eq!(
+        (copy.status, body(&copy)),
+        (200, "\"2\"".to_string()),
+        "the copy under a credential was not run again"
+    );
+    assert_eq!(replayed(&copy), None);
+    assert_eq!(hits(&app).len(), 2, "two hits: the handler ran twice");
+    let mut principals: Vec<_> = intents(&app).into_iter().map(|r| r.principal).collect();
+    principals.sort();
+    assert_eq!(principals, [None, Some("replayer".to_string())]);
+}
+
+/// GUIDE §5's refusal closes that: a route that refuses a delivery carrying
+/// a credential answers the same replay 400 and writes nothing, and a copy
+/// with no credential is still answered from the first copy's record.
+#[test]
+fn a_sender_only_route_refuses_a_copy_under_a_credential() {
+    let (_sim, mut app) = intent_app(0x1D7E_3205);
+    let t = WallTime::from_nanos(5 * SEC);
+    let token = session(&mut app, "replayer", t);
+    let send = || delivery_to("/hooks/sender-only", &sign(DELIVERY), "1");
+    let first = app.handle_at(send(), t);
+    assert_eq!((first.status, body(&first)), (200, "\"1\"".to_string()));
+    let copy = app.handle_at(with_session(send(), &token), t);
+    assert_eq!(
+        (copy.status, body(&copy)),
+        (400, format!("{{\"error\":\"{SENDER_ONLY}\"}}")),
+        "the copy under a credential was not refused"
+    );
+    assert_eq!(hits(&app).len(), 1, "the copy under a credential applied");
+    let bare = app.handle_at(send(), t);
+    assert_eq!((bare.status, &bare.body), (200, &first.body));
+    assert_eq!(replayed(&bare), Some("true"));
+    assert_eq!(hits(&app).len(), 1);
+    assert_eq!(intents(&app).len(), 1, "one record, the sender's");
 }
 
 // ------------------------------------------------- retention and the sweep
@@ -2214,5 +2432,269 @@ fn a_backlog_drains_in_batches_through_crashes_without_dropping_a_live_record() 
         backlog_axes,
         backlog_universe,
         require: [STOPPED_BETWEEN_BATCHES, RESUMED_THE_BATCHES, "fault:crash"]
+    );
+}
+
+// ----------------------------- signed deliveries under injected faults (F2)
+
+/// The signed-delivery property's base, pinned like `SWEEP_BASE`;
+/// `CHARPENTE_BASE_SEED` re-bases it.
+const DELIVERY_BASE: u64 = 0x1D7E_F200;
+const DELIVERY_UNIVERSES: u64 = 512;
+
+// The coverage the checks mark, each at most once per universe.
+/// A forged delivery was refused 400, `bad signature`, and applied nothing.
+const FORGERY_REFUSED: &str = "intent:forgery-refused";
+/// A valid delivery committed in the faulted phase with no 200 reaching its
+/// sender, and the tail's re-send of it was answered from its record: a lost
+/// reply.
+const LOST_REPLY_ANSWERED: &str = "intent:lost-reply-answered-from-record";
+/// Both copies of a valid delivery the sender sent twice were acked in the
+/// faulted phase, and it applied once.
+const REDELIVERY_ANSWERED: &str = "intent:redelivery-answered-from-record";
+
+/// A delivery's body: the event it reports.
+#[derive(Serialize, Deserialize)]
+struct Event {
+    event: u64,
+    amount: u64,
+}
+
+/// How many times each event's delivery applied, keyed by its event number.
+#[table(global)]
+struct Applied {
+    id: Id<Applied>,
+    count: u64,
+}
+
+/// `signed`'s shape, counting: a delivery that applies adds one to its
+/// event's `Applied` row, so one applied twice reads 2 where a put would
+/// overwrite. Answers the event's count after its own.
+#[route(POST "/hooks/counted", public, intent = header("X-Event-Id"), headers(sig = "X-Signature"))]
+fn counted(tx: &mut Tx, sig: String, body: RawBody) -> Result<WireU64, ApiError> {
+    if sig != sign(body.bytes()) {
+        return Err(ApiError::BadRequest("bad signature".into()));
+    }
+    let id = Id::from_raw(body.json::<Event>()?.event);
+    let count = tx.get(id)?.map_or(0, |row: Applied| row.count) + 1;
+    tx.put(&Applied { id, count });
+    Ok(WireU64(count))
+}
+
+/// The delivery universe's app: `counted` alone, on the run's disk.
+fn hooks_app(sim: &Sim) -> std::io::Result<App> {
+    Ok(App::open(
+        Box::new(sim.disk()),
+        Schema::new().table::<Applied>(),
+        Box::new(sim.entropy()),
+        AppConfig::default(),
+    )?
+    .mount(routes![counted]))
+}
+
+/// Each event's applied count, by event number.
+fn applied(app: &App) -> std::io::Result<BTreeMap<u64, u64>> {
+    Ok(app
+        .db()
+        .snapshot()?
+        .scan::<Applied>()?
+        .into_iter()
+        .map(|row| (row.id.raw(), row.count))
+        .collect())
+}
+
+/// The swarm's sampled axes less its two durable-corruption axes, dropped as
+/// `sweep_axes` drops them. A bit flip or a misdirected write cuts the log
+/// back at recovery, which can drop an acked delivery and its record
+/// together, so the ack check here would have to excuse it; the axes are off
+/// for `sweep_axes`' house reason instead: a property that judges something
+/// else leaves them to their own suites. The swarm leaves the clock axes
+/// off, and so does this: the property is the intent record's, not time's.
+fn delivery_axes(_seed: u64, cfg: &mut FaultConfig) {
+    cfg.bit_flip = 0.0;
+    cfg.misdirected_write = 0.0;
+}
+
+/// Two to six deliveries, each valid or forged and sent once or twice, a
+/// millisecond apart in a drawn order, through `Drive`'s faulted phase and
+/// fault-free tail, then judged over the answers and the store.
+fn delivery_universe(sim: &mut Sim) -> Result<(), String> {
+    let input = sim.input();
+    let count = input.between("deliveries", 2, 6);
+    let mut forged = BTreeMap::new();
+    let mut bodies = BTreeMap::new();
+    let mut sends: Vec<(u64, u64)> = Vec::new();
+    for event in 1..=count {
+        forged.insert(event, *input.pick("forged", &[false, true]));
+        let amount = input.between("amount", 1, 1000);
+        let body = serde_json::to_vec(&Event { event, amount }).expect("an Event serializes");
+        bodies.insert(event, body);
+        // A sender redelivers, re-signed: each copy has its own X-Timestamp.
+        for copy in 0..input.between("copies", 1, 2) {
+            sends.push((event, copy));
+        }
+    }
+    input.shuffle("order", &mut sends);
+    let requests: Vec<(Duration, Request)> = sends
+        .iter()
+        .enumerate()
+        .map(|(at, &(event, copy))| {
+            let sig = if forged[&event] {
+                "forged".to_string()
+            } else {
+                sign(&bodies[&event])
+            };
+            let request = Request::new(Method::Post, "/hooks/counted")
+                .header("X-Event-Id", format!("evt-{event}"))
+                .header("X-Signature", sig)
+                .header("X-Timestamp", copy.to_string())
+                .raw(bodies[&event].clone());
+            (Duration::from_millis(at as u64), request)
+        })
+        .collect();
+
+    // The store the faulted phase left, read as the tail boots and before it
+    // re-sends anything. Not read at the phase's boots, so the read draws no
+    // fault the run would otherwise not.
+    let in_tail = Cell::new(false);
+    let landed = RefCell::new(BTreeMap::new());
+    let drive = Drive::new(sim, |sim: &Sim| {
+        let app = hooks_app(sim)?;
+        if in_tail.get() {
+            *landed.borrow_mut() = applied(&app)?;
+        }
+        Ok(app)
+    });
+    // Half the universes also crash the disk a drawn number of operations in,
+    // from a stream keyed by the seed alone. The span covers the phase's
+    // boot, 26 operations for this app's open when nothing fails, and two
+    // per delivery's commit, so the crash lands in a boot, the kernel's
+    // open, or among the deliveries.
+    let mut rng = Rng::new(sim.seed() ^ 0x1D7E_F2C4);
+    if rng.chance(0.5) {
+        sim.crash_disk_after(rng.between(20, 30 + 2 * sends.len() as u64));
+    }
+    let phase = drive.faulted_phase(&requests, Duration::from_secs(1))?;
+    in_tail.set(true);
+    let Some(recovered) = drive.recover(&phase, Duration::from_secs(1))? else {
+        return Ok(()); // given up by name: skipped, never a pass
+    };
+    let landed = landed.take();
+    let end =
+        applied(recovered.kernel.app()).map_err(|e| format!("reading the tail's store: {e}"))?;
+
+    // The store: no forged delivery applied, and none applied twice.
+    for (&event, &n) in &end {
+        match forged.get(&event) {
+            Some(false) => {}
+            Some(true) => {
+                return Err(format!(
+                    "the forged delivery evt-{event} applied: the store holds its Applied row at \
+                     {n}, and a delivery whose X-Signature does not verify must apply nothing"
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "the store holds an Applied row for event {event}, which no delivery named"
+                ));
+            }
+        }
+        if n != 1 {
+            return Err(format!(
+                "evt-{event} applied {n} times: a signed delivery applies once, however often \
+                 its sender sends it and the tail re-sends it"
+            ));
+        }
+    }
+
+    // Each send's answer: the tail's to a send it re-sent, else the phase's.
+    let mut marks = BTreeSet::new();
+    for (i, &(event, copy)) in sends.iter().enumerate() {
+        let got = recovered.resent[i]
+            .as_ref()
+            .or(phase.answers[i].as_ref())
+            .map(|(status, body)| answered(*status, &String::from_utf8_lossy(body)));
+        let sent = format!("evt-{event} (X-Timestamp {copy})");
+        if forged[&event] {
+            if got != Some(answered(400, "{\"error\":\"bad signature\"}")) {
+                return Err(format!(
+                    "the forged delivery {sent} was answered {got:?}: a delivery whose \
+                     X-Signature does not verify is refused 400, bad signature"
+                ));
+            }
+            marks.insert(FORGERY_REFUSED);
+            continue;
+        }
+        if got != Some(answered(200, "\"1\"")) {
+            return Err(format!(
+                "the valid delivery {sent} was answered {got:?}: every copy of a valid delivery \
+                 is answered 200 with its count, 1, in the faulted phase or, re-sent, in the \
+                 fault-free tail"
+            ));
+        }
+        if !end.contains_key(&event) {
+            return Err(format!(
+                "the valid delivery {sent} was answered 200, and the store holds no Applied row \
+                 for it"
+            ));
+        }
+        if phase.status(i) == Some(200) && !landed.contains_key(&event) {
+            return Err(format!(
+                "the valid delivery {sent} was acked 200 in the faulted phase, and the store the \
+                 tail booted from holds no Applied row for it: an ack reached the sender before \
+                 its delivery was durable"
+            ));
+        }
+    }
+    for (&event, _) in forged.iter().filter(|(_, forged)| !**forged) {
+        let acks = sends
+            .iter()
+            .enumerate()
+            .filter(|&(i, &(e, _))| e == event && phase.status(i) == Some(200))
+            .count();
+        if landed.contains_key(&event) && acks == 0 {
+            marks.insert(LOST_REPLY_ANSWERED);
+        }
+        if acks == 2 {
+            marks.insert(REDELIVERY_ANSWERED);
+        }
+    }
+    for mark in marks {
+        sim.cover(mark);
+    }
+    Ok(())
+}
+
+/// Signed deliveries under injected faults (F2; CLAUDE.md hard rule 3). Each
+/// universe draws two to six deliveries (`sim.input()`), each valid or forged
+/// (`X-Signature: forged`) and sent once or twice under one event id, and
+/// posts them through `Drive`'s faulted phase, under the swarm's disk faults
+/// and, in half the universes, a crash, then a power cycle and the fault-free
+/// tail, which re-sends what went unanswered. Its checks, over the phase's
+/// answers and the tail's together:
+///
+/// - **Forgeries never apply**: every copy of a forged delivery is refused
+///   400, `bad signature`, and the store holds no row for it.
+/// - **Valid deliveries apply once**: every copy of a valid delivery is
+///   answered 200 with its count, 1, and its row holds exactly 1, whether a
+///   copy was redelivered, lost its reply, or was re-sent. No row is above 1.
+/// - **An ack is durable**: a delivery acked in the faulted phase is in the
+///   store the tail booted from.
+///
+/// A universe `recover` gives up is skipped, never a pass.
+#[test]
+fn signed_deliveries_apply_once_and_forgeries_never_under_faults() {
+    run_universes_swarm_with!(
+        DELIVERY_BASE,
+        DELIVERY_UNIVERSES,
+        delivery_axes,
+        delivery_universe,
+        require: [
+            "restart",
+            "fault:crash",
+            FORGERY_REFUSED,
+            LOST_REPLY_ANSWERED,
+            REDELIVERY_ANSWERED,
+        ]
     );
 }

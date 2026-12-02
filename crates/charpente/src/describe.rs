@@ -24,7 +24,7 @@ use charpente_core::table::Row;
 
 use crate::auth::sweep::SESSION_SWEEP_NAME;
 use crate::auth::{ApiKey, SessionSweep};
-use crate::http::{App, EmittedEvent, Route, RouteGlue, Session};
+use crate::http::{App, EmittedEvent, HeaderDecl, Route, RouteGlue, Session};
 use crate::kernel::cron::{CronEntry, CronRow};
 use crate::kernel::{DeadStance, JobDef};
 use crate::wire::{TypeDef, TypeRegistry, TypeSchema};
@@ -105,8 +105,13 @@ pub struct RouteInfo {
     /// `intent = header("…")`. `None` for a GET and an SSE route.
     pub intent: Option<&'static str>,
     pub params: Vec<ParamInfo>,
-    /// `None` for routes with no JSON body.
+    /// The request headers the handler reads, in declaration order; empty
+    /// says the route reads none.
+    pub headers: Vec<HeaderDecl>,
+    /// `None` for routes with no JSON body, and for a `raw_body` route.
     pub request: Option<TypeSchema>,
+    /// The handler takes the body as bytes (`RawBody`), so `request` is null.
+    pub raw_body: bool,
     pub response: TypeSchema,
     pub error: TypeSchema,
     /// Event types a stream route declares via `#[route(SSE …, emits(Ev, …))]`,
@@ -338,6 +343,18 @@ fn is_builtin_table(name: &str) -> bool {
 }
 
 fn route_info(route: &Route) -> RouteInfo {
+    // `#[route]` never emits both, so only a hand-built `Route` reaches this,
+    // and the text speaks to its author.
+    assert!(
+        !(route.raw_body && route.request.is_some()),
+        "a `Route` with `raw_body: true` must have `request: None` — route `{}` (`{} {}`) has \
+         both, but a handler takes its body as `RawBody` bytes or as one JSON type, never both; \
+         in the hand-built `Route`, set `request: None` when the handler takes `RawBody`, or \
+         `raw_body: false` when it takes JSON",
+        route.name,
+        route.method.name(),
+        route.pattern
+    );
     RouteInfo {
         method: route.method.name(),
         pattern: route.pattern,
@@ -353,7 +370,9 @@ fn route_info(route: &Route) -> RouteInfo {
             .iter()
             .map(|(name, f)| ParamInfo { name, schema: f() })
             .collect(),
+        headers: route.headers.to_vec(),
         request: route.request.map(|f| f()),
+        raw_body: route.raw_body,
         response: (route.response)(),
         error: (route.error)(),
         emits: route.emits.to_vec(),
@@ -487,16 +506,34 @@ pub fn to_human(c: &Contract) -> String {
         // "widget_added", payload: "WidgetAdded" }, …]` buries both names in
         // boilerplate. `event->payload` shows the same two facts, in the same
         // order, in a fraction of the width.
+        //
+        // F2's fix wave (I2): `intent`, `headers` and `raw_body` join the
+        // line, in `RouteInfo`'s field order, so the line says what the route
+        // reads as the JSON does — without `raw_body` a raw-body route read
+        // as `request=None`, a route with no body. A header renders as
+        // `name->arg` like an event, with `?` when the request may omit it.
         let emits = r
             .emits
             .iter()
             .map(|e| format!("{}->{}", e.event, e.payload))
             .collect::<Vec<_>>()
             .join(", ");
+        let headers = r
+            .headers
+            .iter()
+            .map(|h| format!("{}->{}{}", h.name, h.arg, if h.required { "" } else { "?" }))
+            .collect::<Vec<_>>()
+            .join(", ");
         writeln!(
             out,
-            "    params={:?} request={:?} response={:?} error={:?} emits=[{emits}]",
-            r.params, r.request, r.response, r.error
+            "    intent={} params={:?} headers=[{headers}] request={:?} raw_body={} response={:?} \
+             error={:?} emits=[{emits}]",
+            r.intent.unwrap_or("none"),
+            r.params,
+            r.request,
+            r.raw_body,
+            r.response,
+            r.error
         )
         .unwrap();
     }

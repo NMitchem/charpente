@@ -136,6 +136,11 @@ const SCAN: &[(&str, &str, Block)] = &[
     ),
     (
         "attributes",
+        "crates/charpente/src/http/mod.rs",
+        Block::Impl("RawBody"),
+    ),
+    (
+        "attributes",
         "crates/charpente/src/auth/ladder.rs",
         Block::Impl("Principal"),
     ),

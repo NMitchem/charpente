@@ -69,7 +69,9 @@ fn route(name: &'static str, response: TypeSchema, error: TypeSchema) -> RouteIn
         stream: false,
         intent: None,
         params: Vec::new(),
+        headers: Vec::new(),
         request: None,
+        raw_body: false,
         response,
         error,
         emits: Vec::new(),
@@ -122,15 +124,15 @@ fn a_bare_int64_response_revives_without_a_named_type() {
     let ts = emit_client(&c);
     let m = method_body(&ts, "count");
     assert!(
-        m.contains("const r = await this.request<bigint, ApiError>"),
+        m.contains("const __r = await this.request<bigint, ApiError>"),
         "{m}"
     );
     assert!(
-        m.contains("data: reviveInt64(r.data)"),
+        m.contains("data: reviveInt64(__r.data)"),
         "a bare Int64 response must be revived inline, no named function needed: {m}"
     );
     assert!(
-        m.contains("error: r.error"),
+        m.contains("error: __r.error"),
         "the error half carries no Int64 and must pass through untouched: {m}"
     );
 }
@@ -151,17 +153,57 @@ fn a_bare_int64_error_revives_without_a_named_type() {
     let ts = emit_client(&c);
     let m = method_body(&ts, "limit");
     assert!(
-        m.contains("const r = await this.request<null, bigint>"),
+        m.contains("const __r = await this.request<null, bigint>"),
         "{m}"
     );
     assert!(
-        m.contains("data: r.data"),
+        m.contains("data: __r.data"),
         "the ok half carries no Int64: {m}"
     );
     assert!(
-        m.contains("error: reviveInt64(r.error)"),
+        m.contains("error: reviveInt64(__r.error)"),
         "the error half must be revived: {m}"
     );
+}
+
+/// R17: a reviving method's own local is `__r`, a name no camelCased Rust
+/// argument can take (camelCase drops every `_`), so a path param `:r` and a
+/// header bound as `r` are its arguments and nothing redeclares them. With
+/// the local named `r`, `const r` beside an argument `r` is a SyntaxError in
+/// the generated client.
+#[test]
+fn an_argument_named_r_does_not_collide_with_the_reviving_local() {
+    let mut r = route("count_at", TypeSchema::Int64 { signed: false }, api_error());
+    r.pattern = "/x/:r";
+    r.params = vec![charpente::describe::ParamInfo {
+        name: "r",
+        schema: TypeSchema::String,
+    }];
+    let mut h = route("count_by", TypeSchema::Int64 { signed: false }, api_error());
+    h.headers = vec![charpente::http::HeaderDecl {
+        name: "X-R",
+        arg: "r",
+        required: true,
+    }];
+    let ts = emit_client(&Contract {
+        routes: vec![r, h],
+        ..base()
+    });
+    for (name, signature) in [
+        ("countAt", "async countAt(r: string): Promise<"),
+        ("countBy", "async countBy(r: string): Promise<"),
+    ] {
+        let m = method_body(&ts, name);
+        assert!(m.contains(signature), "{m}");
+        assert!(
+            m.contains("const __r = await this.request<bigint, ApiError>"),
+            "{m}"
+        );
+        assert!(
+            !m.contains("const r ") && !m.contains("let r ") && !m.contains("var r "),
+            "the method redeclares its argument `r`: {m}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -182,7 +224,7 @@ fn option_of_int64_guards_null_before_reviving() {
     let ts = emit_client(&c);
     let m = method_body(&ts, "maybeAmount");
     assert!(
-        m.contains("data: (r.data) == null ? null : (reviveInt64(r.data))"),
+        m.contains("data: (__r.data) == null ? null : (reviveInt64(__r.data))"),
         "Option(Int64) must check null before calling reviveInt64, not after: {m}"
     );
 }
@@ -204,7 +246,7 @@ fn seq_of_int64_maps_every_element() {
     let ts = emit_client(&c);
     let m = method_body(&ts, "amounts");
     assert!(
-        m.contains("data: (r.data).map((x0) => reviveInt64(x0))"),
+        m.contains("data: (__r.data).map((x0) => reviveInt64(x0))"),
         "{m}"
     );
 }
@@ -223,7 +265,7 @@ fn map_value_of_int64_converts_every_value_not_the_string_keys() {
     let m = method_body(&ts, "balances");
     assert!(
         m.contains(
-            "data: Object.fromEntries(Object.entries(r.data).map(([k0, x0]) => [k0, reviveInt64(x0)]))"
+            "data: Object.fromEntries(Object.entries(__r.data).map(([k0, x0]) => [k0, reviveInt64(x0)]))"
         ),
         "a Map's key is never touched -- only its Int64 VALUE -- {m}"
     );
@@ -250,7 +292,7 @@ fn option_of_seq_of_int64_guards_null_around_the_map() {
     let ts = emit_client(&c);
     let m = method_body(&ts, "maybeAmounts");
     assert!(
-        m.contains("data: (r.data) == null ? null : ((r.data).map((x0) => reviveInt64(x0)))"),
+        m.contains("data: (__r.data) == null ? null : ((__r.data).map((x0) => reviveInt64(x0)))"),
         "{m}"
     );
 }
@@ -270,7 +312,7 @@ fn seq_of_option_of_int64_guards_null_inside_each_element() {
     let ts = emit_client(&c);
     let m = method_body(&ts, "amountsMaybe");
     assert!(
-        m.contains("data: (r.data).map((x0) => (x0) == null ? null : (reviveInt64(x0)))"),
+        m.contains("data: (__r.data).map((x0) => (x0) == null ? null : (reviveInt64(x0)))"),
         "{m}"
     );
 }

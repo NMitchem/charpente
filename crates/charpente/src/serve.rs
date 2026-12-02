@@ -676,14 +676,40 @@ async fn to_kernel_request(
     // (retry-safe writes spec §4.1); naming the route takes the router,
     // which this thread does not hold.
     request.wire = true;
-    // A value holding a non-ASCII byte fails `to_str` and is dropped here, so
-    // an intent id holding one arrives as missing and gets the same 400.
+    // A value holding a non-ASCII byte fails `to_str` and that line alone is
+    // dropped here, so an intent id holding one arrives as missing and gets
+    // the same 400. Repeated lines join in arrival order (RFC 9110 §5.3),
+    // `Cookie` with "; " (RFC 9113 §8.2.3); two `Idempotency-Key` lines thereby
+    // fail the intent id's shape rather than the last one winning.
+    // Every `Authorization` line counts, readable or not: a second credential
+    // the edge cannot read is still a second credential.
+    let authorization_lines = req
+        .headers()
+        .get_all(hyper::header::AUTHORIZATION)
+        .iter()
+        .count();
     for (name, value) in req.headers() {
-        if let Ok(v) = value.to_str() {
-            request
-                .headers
-                .insert(name.as_str().to_ascii_lowercase(), v.to_string());
+        let Ok(v) = value.to_str() else { continue };
+        let name = name.as_str().to_ascii_lowercase();
+        let joiner = if name == "cookie" { "; " } else { ", " };
+        match request.headers.get_mut(&name) {
+            Some(seen) => {
+                seen.push_str(joiner);
+                seen.push_str(v);
+            }
+            None => {
+                request.headers.insert(name, v.to_string());
+            }
         }
+    }
+    if authorization_lines > 1 {
+        return Err(Response::error(
+            400,
+            &format!(
+                "a request carries at most one Authorization header — this one carried \
+                 {authorization_lines}; send one credential"
+            ),
+        ));
     }
     match Limited::new(req.into_body(), body_cap).collect().await {
         Ok(collected) => {
@@ -1190,7 +1216,9 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::http::{ApiError, AppConfig, Ctx, Cursor, Route, RouteGlue, Session, Subscription};
+    use crate::http::{
+        ApiError, AppConfig, Ctx, Cursor, Request, Route, RouteGlue, Session, Subscription,
+    };
     use crate::outbound::Host;
     use crate::prod::{ProdDisk, ProdEntropy};
     use crate::repl::role::Role;
@@ -1534,7 +1562,7 @@ mod tests {
         _tx: &mut Tx,
         _ctx: &Ctx,
         _captures: &[String],
-        _body: &[u8],
+        _request: &Request,
     ) -> Result<Response, ApiError> {
         Ok(Response::json(200, &"hello"))
     }
@@ -1605,6 +1633,8 @@ mod tests {
             register_types: |_| {},
             emits: &[],
             intent: None,
+            headers: &[],
+            raw_body: false,
         }]);
 
         let server = serve("127.0.0.1:0", app).unwrap();
@@ -1641,7 +1671,7 @@ mod tests {
         tx: &mut Tx,
         _ctx: &Ctx,
         captures: &[String],
-        _body: &[u8],
+        _request: &Request,
     ) -> Result<Response, ApiError> {
         let id: u64 = captures[0].parse().expect("smoke test sends numeric ids");
         tx.put(&Session {
@@ -1657,7 +1687,7 @@ mod tests {
         tx: &mut Tx,
         _ctx: &Ctx,
         captures: &[String],
-        _body: &[u8],
+        _request: &Request,
     ) -> Result<Response, ApiError> {
         let id: u64 = captures[0].parse().expect("smoke test sends numeric ids");
         let row = tx
@@ -1684,6 +1714,8 @@ mod tests {
                 register_types: |_| {},
                 emits: &[],
                 intent: None,
+                headers: &[],
+                raw_body: false,
             },
             Route {
                 method: Method::Get,
@@ -1700,6 +1732,8 @@ mod tests {
                 register_types: |_| {},
                 emits: &[],
                 intent: None,
+                headers: &[],
+                raw_body: false,
             },
         ]
     }
@@ -1870,6 +1904,8 @@ mod tests {
             register_types: |_| {},
             emits: &[],
             intent: None,
+            headers: &[],
+            raw_body: false,
         }]);
 
         let server = serve("127.0.0.1:0", app).unwrap();
@@ -2044,7 +2080,7 @@ mod tests {
         tx: &mut Tx,
         _ctx: &Ctx,
         captures: &[String],
-        _body: &[u8],
+        _request: &Request,
     ) -> Result<Response, ApiError> {
         let id: u64 = captures[0].parse().expect("hook tests send numeric ids");
         let runs = match tx.get(Id::<Session>::from_raw(id))? {
@@ -2078,6 +2114,8 @@ mod tests {
             register_types: |_| {},
             emits: &[],
             intent,
+            headers: &[],
+            raw_body: false,
         }
     }
 
@@ -2110,6 +2148,214 @@ mod tests {
         );
         let next = http1_with(&addr, "POST", "/hooks/5", &[("X-Event-Id", "evt_2")]);
         assert_eq!(body_of(&next), "2", "the refused write ran: {next}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Echoes the joined `X-Trace` line (or `-`), so a test sees what the
+    /// wire's conversion handed the kernel.
+    fn echo_glue(
+        _tx: &mut Tx,
+        _ctx: &Ctx,
+        _captures: &[String],
+        request: &Request,
+    ) -> Result<Response, ApiError> {
+        let seen = request.headers.get("x-trace").map_or("-", String::as_str);
+        Ok(Response::json(200, &seen))
+    }
+
+    fn login_glue(
+        tx: &mut Tx,
+        ctx: &Ctx,
+        _captures: &[String],
+        _request: &Request,
+    ) -> Result<Response, ApiError> {
+        Ok(Response::json(200, &ctx.create_session(tx, "alice")))
+    }
+
+    fn whoami_glue(
+        _tx: &mut Tx,
+        ctx: &Ctx,
+        _captures: &[String],
+        _request: &Request,
+    ) -> Result<Response, ApiError> {
+        let who = ctx.session().map_or("-", |s| s.subject.as_str());
+        Ok(Response::json(200, &who))
+    }
+
+    fn glue_route(
+        method: Method,
+        pattern: &'static str,
+        auth: bool,
+        glue: crate::http::Glue,
+    ) -> Route {
+        Route {
+            method,
+            pattern,
+            auth,
+            public_scope: None,
+            cross_tenant: false,
+            name: "glue",
+            glue: RouteGlue::Http(glue),
+            params: &[],
+            request: None,
+            response: || TypeSchema::Null,
+            error: || <ApiError as Wire>::reference(),
+            register_types: |_| {},
+            emits: &[],
+            intent: None,
+            headers: &[],
+            raw_body: false,
+        }
+    }
+
+    /// Raw request bytes in, raw response out: for a request `http1_with`'s
+    /// UTF-8 strings cannot spell (a byte above 0x7f).
+    fn raw_http1(addr: &str, head: &[u8]) -> String {
+        let mut stream = std::net::TcpStream::connect(addr).expect("connect");
+        stream.write_all(head).expect("request write");
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).expect("response read");
+        String::from_utf8_lossy(&response).into_owned()
+    }
+
+    #[test]
+    fn repeated_header_lines_reach_the_handler_joined() {
+        let (server, root, _) = intent_server(
+            "join-lines",
+            vec![glue_route(Method::Get, "/echo", false, echo_glue)],
+        );
+        let addr = server.local_addr();
+        let reply = http1_with(&addr, "GET", "/echo", &[("X-Trace", "a"), ("X-Trace", "b")]);
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        assert_eq!(body_of(&reply), "\"a, b\"");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn two_authorization_lines_are_refused_by_name() {
+        let (server, root, _) = intent_server("two-auth", hook_routes_for_auth());
+        let addr = server.local_addr();
+        let refused = http1_with(
+            &addr,
+            "POST",
+            "/hooks/9",
+            &[
+                ("Idempotency-Key", "k9"),
+                ("Authorization", "Bearer one"),
+                ("Authorization", "Bearer two"),
+            ],
+        );
+        assert!(refused.starts_with("HTTP/1.1 400"), "{refused}");
+        assert_eq!(
+            body_of(&refused),
+            "{\"error\":\"a request carries at most one Authorization header — this one \
+             carried 2; send one credential\"}"
+        );
+        let first = http1_with(&addr, "POST", "/hooks/9", &[("Idempotency-Key", "k9")]);
+        assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+        assert!(!first.contains("idempotent-replayed"), "replay: {first}");
+        assert_eq!(body_of(&first), "1");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn hook_routes_for_auth() -> Vec<Route> {
+        vec![hook_route(None)]
+    }
+
+    #[test]
+    fn a_cookie_split_across_lines_is_rejoined_and_finds_the_session() {
+        let (server, root, _) = intent_server(
+            "split-cookie",
+            vec![
+                glue_route(Method::Post, "/login", false, login_glue),
+                glue_route(Method::Get, "/whoami", true, whoami_glue),
+            ],
+        );
+        let addr = server.local_addr();
+        let login = http1_with(&addr, "POST", "/login", &[("Idempotency-Key", "l1")]);
+        assert!(login.starts_with("HTTP/1.1 200"), "{login}");
+        let token = body_of(&login).trim_matches('"').to_string();
+        let reply = http1_with(
+            &addr,
+            "GET",
+            "/whoami",
+            &[
+                ("Cookie", &format!("charpente_session={token}")),
+                ("Cookie", "theme=dark"),
+            ],
+        );
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        assert_eq!(body_of(&reply), "\"alice\"");
+        // One Authorization line is a credential, not a refusal.
+        let bearer = http1_with(
+            &addr,
+            "GET",
+            "/whoami",
+            &[("Authorization", &format!("Bearer {token}"))],
+        );
+        assert!(bearer.starts_with("HTTP/1.1 200"), "{bearer}");
+        assert_eq!(body_of(&bearer), "\"alice\"");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn two_idempotency_key_lines_get_the_intent_400() {
+        let (server, root, _) = intent_server("two-keys", smoke_routes());
+        let addr = server.local_addr();
+        let reply = http1_with(
+            &addr,
+            "POST",
+            "/rows/8",
+            &[("Idempotency-Key", "a"), ("Idempotency-Key", "b")],
+        );
+        assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
+        assert_eq!(body_of(&reply), ROWS_NEEDS_A_KEY);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_non_ascii_line_is_dropped_and_its_sibling_kept() {
+        let (server, root, _) = intent_server(
+            "drop-line",
+            vec![glue_route(Method::Get, "/echo", false, echo_glue)],
+        );
+        let addr = server.local_addr();
+        let mut head =
+            b"GET /echo HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nX-Trace: a\r\nX-Trace: caf"
+                .to_vec();
+        head.push(0xe9);
+        head.extend_from_slice(b"\r\nX-Trace: b\r\n\r\n");
+        let reply = raw_http1(&addr, &head);
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        assert_eq!(body_of(&reply), "\"a, b\"");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_authorization_line_still_counts() {
+        let (server, root, _) = intent_server(
+            "unreadable-auth",
+            vec![glue_route(Method::Get, "/echo", false, echo_glue)],
+        );
+        let addr = server.local_addr();
+        let text = |n: usize| {
+            format!(
+                "{{\"error\":\"a request carries at most one Authorization header \u{2014} this one \
+                 carried {n}; send one credential\"}}"
+            )
+        };
+        let mut two = b"GET /echo HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Bearer one\r\nAuthorization: Bearer caf".to_vec();
+        two.push(0xe9);
+        two.extend_from_slice(b"\r\n\r\n");
+        let reply = raw_http1(&addr, &two);
+        assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
+        assert_eq!(body_of(&reply), text(2));
+        let mut three = b"GET /echo HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Bearer one\r\nAuthorization: Bearer caf".to_vec();
+        three.push(0xe9);
+        three.extend_from_slice(b"\r\nAuthorization: Bearer three\r\n\r\n");
+        let reply = raw_http1(&addr, &three);
+        assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
+        assert_eq!(body_of(&reply), text(3));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2147,7 +2393,7 @@ mod tests {
         tx: &mut Tx,
         _ctx: &Ctx,
         captures: &[String],
-        _body: &[u8],
+        _request: &Request,
     ) -> Result<Response, ApiError> {
         let n: u64 = captures[0].parse().expect("smoke test sends numeric n");
         tx.emit(Ping { n });
@@ -2182,6 +2428,8 @@ mod tests {
                 register_types: |_| {},
                 emits: &[],
                 intent: None,
+                headers: &[],
+                raw_body: false,
             },
             Route {
                 method: Method::Get,
@@ -2198,6 +2446,8 @@ mod tests {
                 register_types: |_| {},
                 emits: &[],
                 intent: None,
+                headers: &[],
+                raw_body: false,
             },
         ]
     }

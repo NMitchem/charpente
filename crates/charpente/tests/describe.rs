@@ -10,7 +10,9 @@
 use std::time::Duration;
 
 use charpente::describe::ParamInfo;
-use charpente::http::{ApiError, App, AppConfig, Ctx, Cursor, EmittedEvent, Subscription};
+use charpente::http::{
+    ApiError, App, AppConfig, Ctx, Cursor, EmittedEvent, HeaderDecl, RawBody, Subscription,
+};
 use charpente::kernel::JobError;
 use charpente::wire::{TypeSchema, WireU64};
 use charpente::{
@@ -260,9 +262,11 @@ const GOLDEN: &str = r#"{
       "stream": false,
       "intent": "Idempotency-Key",
       "params": [],
+      "headers": [],
       "request": {
         "Ref": "CreateWidget"
       },
+      "raw_body": false,
       "response": {
         "Ref": "WidgetView"
       },
@@ -281,7 +285,9 @@ const GOLDEN: &str = r#"{
       "stream": false,
       "intent": null,
       "params": [],
+      "headers": [],
       "request": null,
+      "raw_body": false,
       "response": {
         "Seq": {
           "Ref": "WidgetView"
@@ -313,7 +319,9 @@ const GOLDEN: &str = r#"{
           }
         }
       ],
+      "headers": [],
       "request": null,
+      "raw_body": false,
       "response": {
         "Ref": "WidgetView"
       },
@@ -332,7 +340,9 @@ const GOLDEN: &str = r#"{
       "stream": true,
       "intent": null,
       "params": [],
+      "headers": [],
       "request": null,
+      "raw_body": false,
       "response": "Null",
       "error": {
         "Ref": "ApiError"
@@ -535,8 +545,8 @@ fn to_human_pins_a_known_routes_type_line() {
     assert!(
         out.contains(
             "  POST /widgets name=create_widget auth=false public_scope=none cross_tenant=false stream=false\n    \
-             params=[] request=Some(Ref(\"CreateWidget\")) response=Ref(\"WidgetView\") \
-             error=Ref(\"ApiError\") emits=[]\n"
+             intent=Idempotency-Key params=[] headers=[] request=Some(Ref(\"CreateWidget\")) \
+             raw_body=false response=Ref(\"WidgetView\") error=Ref(\"ApiError\") emits=[]\n"
         ),
         "{out}"
     );
@@ -978,8 +988,8 @@ fn to_human_pins_a_stream_routes_emits() {
     assert!(
         out.contains(
             "  GET /widgets/feed name=widget_feed auth=false public_scope=none cross_tenant=false stream=true\n    \
-             params=[] request=None response=Null error=Ref(\"ApiError\") \
-             emits=[widget_added->WidgetAdded, widget_removed->WidgetRemoved]\n"
+             intent=none params=[] headers=[] request=None raw_body=false response=Null \
+             error=Ref(\"ApiError\") emits=[widget_added->WidgetAdded, widget_removed->WidgetRemoved]\n"
         ),
         "{out}"
     );
@@ -1662,4 +1672,122 @@ fn describe_names_the_intent_header_of_each_write_route() {
     assert_eq!(intent("list_widgets"), None);
     assert_eq!(intent("widget_feed"), None);
     assert_eq!(intent("widget_hook"), Some("X-Event-Id"));
+}
+
+#[route(POST "/hooks/deliveries", public, headers(sig = "X-Signature", trace = "X-Trace"))]
+fn hook_delivery(
+    tx: &mut Tx,
+    sig: String,
+    trace: Option<String>,
+    body: RawBody,
+) -> Result<String, ApiError> {
+    let _ = (tx, trace, body);
+    Ok(sig)
+}
+
+/// F2 task 6: `describe` says which headers each route reads and whether its
+/// body is bytes, on every route, so a plain JSON route says `[]` and `false`.
+#[test]
+fn describe_lists_declared_headers_and_a_raw_body() {
+    let sim = Sim::with_faults(0x2EC2_0006, FaultConfig::none());
+    let app = App::open(
+        Box::new(sim.disk()),
+        Schema::new().table::<Widget>(),
+        Box::new(sim.entropy()),
+        AppConfig::default(),
+    )
+    .unwrap()
+    .mount(routes![create_widget, hook_delivery]);
+    let json = charpente::describe::to_json(&app.describe());
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let route = |name: &str| {
+        v["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    let hook = route("hook_delivery");
+    assert_eq!(
+        hook["headers"],
+        serde_json::json!([
+            {"name": "X-Signature", "arg": "sig", "required": true},
+            {"name": "X-Trace", "arg": "trace", "required": false},
+        ])
+    );
+    assert_eq!(hook["raw_body"], true);
+    assert_eq!(hook["request"], serde_json::Value::Null);
+    let plain = route("create_widget");
+    assert_eq!(plain["headers"], serde_json::json!([]));
+    assert_eq!(plain["raw_body"], false);
+    assert_ne!(plain["request"], serde_json::Value::Null);
+    let c = app.describe();
+    let h = c.routes.iter().find(|r| r.name == "hook_delivery").unwrap();
+    assert_eq!(
+        h.headers[0],
+        HeaderDecl {
+            name: "X-Signature",
+            arg: "sig",
+            required: true
+        }
+    );
+}
+
+/// The human dump says what a route reads as the JSON does: its intent
+/// header, each declared header (`name->arg`, `?` when optional) and
+/// whether the body is bytes, so a raw-body route does not read as one that
+/// takes no body (`request=None` alone).
+#[test]
+fn to_human_prints_a_routes_intent_headers_and_raw_body() {
+    let sim = Sim::with_faults(0x2EC2_0007, FaultConfig::none());
+    let app = App::open(
+        Box::new(sim.disk()),
+        Schema::new().table::<Widget>(),
+        Box::new(sim.entropy()),
+        AppConfig::default(),
+    )
+    .unwrap()
+    .mount(routes![hook_delivery]);
+    let out = charpente::describe::to_human(&app.describe());
+    assert!(
+        out.contains(
+            "  POST /hooks/deliveries name=hook_delivery auth=false public_scope=none \
+             cross_tenant=false stream=false\n    intent=Idempotency-Key params=[] \
+             headers=[X-Signature->sig, X-Trace->trace?] request=None raw_body=true \
+             response=String error=Ref(\"ApiError\") emits=[]\n"
+        ),
+        "{out}"
+    );
+}
+
+fn string_schema() -> TypeSchema {
+    TypeSchema::String
+}
+
+/// `describe` refuses a `Route` that claims a raw body and a JSON request
+/// type at once. `#[route]` never emits one, so only a hand-built `Route`
+/// can, and the panic names the contract, the route and the fix for that
+/// author (hard rule 5).
+#[test]
+#[should_panic(
+    expected = "a `Route` with `raw_body: true` must have `request: None` — route `hook_delivery` \
+                (`POST /hooks/deliveries`) has both, but a handler takes its body as `RawBody` \
+                bytes or as one JSON type, never both; in the hand-built `Route`, set `request: \
+                None` when the handler takes `RawBody`, or `raw_body: false` when it takes JSON"
+)]
+fn a_route_with_a_raw_body_and_a_request_type_is_refused_by_name() {
+    let mut route = routes![hook_delivery].remove(0);
+    route.request = Some(string_schema);
+    let sim = Sim::with_faults(0x2EC2_0008, FaultConfig::none());
+    let app = App::open(
+        Box::new(sim.disk()),
+        Schema::new().table::<Widget>(),
+        Box::new(sim.entropy()),
+        AppConfig::default(),
+    )
+    .unwrap()
+    .mount(vec![route]);
+    app.describe();
 }

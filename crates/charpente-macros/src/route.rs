@@ -1,13 +1,15 @@
 //! `#[route(METHOD "/path/:param", auth | public | public(Scope)[, cross_tenant][, emits(Ev, …)]
-//! [, intent = header("…")])]` (DESIGN.md §3, specs 2026-07-02-http-layer,
-//! 2026-08-20-ts-client-codegen §2, 2026-08-30-tenant-scoping §3 and
-//! 2026-11-22-retry-safe-writes §4.1):
+//! [, intent = header("…")][, headers(arg = "Name", …)])]` (DESIGN.md §3, specs
+//! 2026-07-02-http-layer, 2026-08-20-ts-client-codegen §2,
+//! 2026-08-30-tenant-scoping §3, 2026-11-22-retry-safe-writes §4.1 and
+//! 2026-12-02-route-headers-raw-body §4):
 //! validates the handler signature against the path and emits typed
 //! extraction glue plus a `RouteDef` marker struct. The argument convention
-//! — `tx`, one arg per `:param` by name in path order, at most one JSON body
-//! arg, an optional `cap: &CrossTenant` on a `cross_tenant` route, optional
-//! trailing `ctx` — is enforced here with errors that name the contract and
-//! the fix.
+//! — `tx`, one arg per `:param` by name in path order, one arg per declared
+//! header by its binding in declaration order, at most one body arg (JSON, or
+//! `RawBody`), an optional `cap: &CrossTenant` on a `cross_tenant` route,
+//! optional trailing `ctx` — is enforced here with errors that name the
+//! contract and the fix.
 
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
@@ -46,6 +48,11 @@ pub(crate) struct RouteArgs {
     /// id from, its sender's own (retry-safe writes spec §4.1). `None` reads
     /// `Idempotency-Key`. Refused on a GET or SSE route in `expand`.
     intent: Option<LitStr>,
+    /// `headers(arg = "Name", …)` — each request header the handler reads,
+    /// as (binding, name) in declaration order (route-headers spec §4). Empty
+    /// when the clause is absent: `headers()` is refused, so non-empty also
+    /// means the clause was given.
+    pub(crate) headers: Vec<(Ident, LitStr)>,
 }
 
 impl Parse for RouteArgs {
@@ -69,6 +76,7 @@ impl Parse for RouteArgs {
         let mut cross_tenant = false;
         let mut emits: Vec<Ident> = Vec::new();
         let mut intent: Option<LitStr> = None;
+        let mut headers: Vec<(Ident, LitStr)> = Vec::new();
         while input.peek(Token![,]) {
             input.parse::<Token![,]>()?;
             let flag: Ident = input.parse().map_err(|e| Error::new(e.span(), FLAGS))?;
@@ -180,12 +188,10 @@ impl Parse for RouteArgs {
                 if !content.is_empty() {
                     return Err(content.error(INTENT_FORM));
                 }
-                // RFC 9110's token: the bytes a header name is made of. A
-                // name outside it is one no request can carry, so the route
-                // would refuse every write with a 400 its sender cannot fix.
+                // A name no request can carry would refuse every write with a
+                // 400 its sender cannot fix.
                 let value = name.value();
-                let tchar = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
-                if value.is_empty() || !value.bytes().all(tchar) {
+                if !is_header_name(&value) {
                     return Err(Error::new(
                         name.span(),
                         format!(
@@ -197,10 +203,7 @@ impl Parse for RouteArgs {
                 // The id is stored raw in the record of answered writes, so
                 // a credential header's value would sit on disk as it was
                 // sent (DESIGN §8). A sender's event id is never one.
-                if ["authorization", "proxy-authorization", "cookie"]
-                    .iter()
-                    .any(|credential| value.eq_ignore_ascii_case(credential))
-                {
+                if is_credential_header(&value) {
                     return Err(Error::new(
                         name.span(),
                         format!(
@@ -213,6 +216,97 @@ impl Parse for RouteArgs {
                     ));
                 }
                 intent = Some(name);
+            } else if flag == "headers" {
+                if !headers.is_empty() {
+                    return Err(Error::new(
+                        flag.span(),
+                        "`headers` given twice — write it once",
+                    ));
+                }
+                // A stream's handler shape is fixed and its path reads no
+                // declared header, so the clause would be dropped in silence.
+                if method == "SSE" {
+                    return Err(Error::new(
+                        flag.span(),
+                        "`headers(…)` is for a GET, POST, PUT, PATCH or DELETE route; an SSE \
+                         route reads no declared header",
+                    ));
+                }
+                // Peeked, as `emits` does: `parenthesized!`'s own error is
+                // syn's, which names no fix (hard rule 5).
+                if !input.peek(syn::token::Paren) {
+                    return Err(Error::new(flag.span(), HEADERS_FORM));
+                }
+                let content;
+                parenthesized!(content in input);
+                if content.is_empty() {
+                    return Err(Error::new(
+                        flag.span(),
+                        "`headers()` names no header — bind one, such as \
+                         `headers(sig = \"X-Signature\")`, or drop it",
+                    ));
+                }
+                let form = |e: Error| Error::new(e.span(), HEADERS_FORM);
+                loop {
+                    let arg: Ident = content.parse().map_err(form)?;
+                    content.parse::<Token![=]>().map_err(form)?;
+                    let name: LitStr = content.parse().map_err(form)?;
+                    let value = name.value();
+                    if RESERVED_ARGS.contains(&arg.to_string().as_str()) {
+                        return Err(Error::new(
+                            arg.span(),
+                            format!(
+                                "`headers({arg} = …)` binds a name the argument convention \
+                                 already uses (`tx`, `cap`, `ctx`) — bind the header to another \
+                                 name"
+                            ),
+                        ));
+                    }
+                    if !is_header_name(&value) {
+                        return Err(Error::new(
+                            name.span(),
+                            format!(
+                                "`headers({arg} = \"{value}\")` names no valid header: a header \
+                                 name is letters, digits and !#$%&'*+-.^_`|~"
+                            ),
+                        ));
+                    }
+                    // The auth ladder resolves a credential and keeps only
+                    // its hash (DESIGN §8); an argument bound to one would
+                    // hand the raw value to app code the ladder never vouched
+                    // for.
+                    if is_credential_header(&value) {
+                        return Err(Error::new(
+                            name.span(),
+                            format!(
+                                "`headers({arg} = \"{value}\")` names a credential header: \
+                                 charpente reads credentials in one place, the auth ladder, and \
+                                 never keeps one raw (DESIGN §8) — declare the route `auth` and \
+                                 read the caller through `ctx.principal()`"
+                            ),
+                        ));
+                    }
+                    if headers
+                        .iter()
+                        .any(|(_, bound)| bound.value().eq_ignore_ascii_case(&value))
+                    {
+                        return Err(Error::new(
+                            name.span(),
+                            format!(
+                                "`headers(…)` names `{value}` twice — one header binds one \
+                                 argument"
+                            ),
+                        ));
+                    }
+                    headers.push((arg, name));
+                    if content.is_empty() {
+                        break;
+                    }
+                    content.parse::<Token![,]>().map_err(form)?;
+                    if content.is_empty() {
+                        break;
+                    }
+                }
             } else {
                 return Err(Error::new(flag.span(), FLAGS));
             }
@@ -229,6 +323,7 @@ impl Parse for RouteArgs {
             cross_tenant,
             emits,
             intent,
+            headers,
         })
     }
 }
@@ -238,17 +333,44 @@ impl Parse for RouteArgs {
 /// one of the flags) so they cannot drift apart. Pinned by
 /// `docs/GUIDE.md`'s error catalog (hard rule 5).
 const FLAGS: &str = "a route flag is `auth`, `public`, `public(<Scope>)`, `cross_tenant`, \
-                     `emits(Ev, …)` or `intent = header(\"…\")` — write \
+                     `emits(Ev, …)`, `intent = header(\"…\")` or `headers(arg = \"…\")` — write \
                      `#[route(GET \"/path\", auth)]`, \
                      `#[route(GET \"/path\", public)]`, \
                      `#[route(GET \"/orgs/:org/status\", public(Org))]`, \
-                     `#[route(SSE \"/path\", emits(NoteAdded, NoteRemoved))]`, or \
-                     `#[route(POST \"/hooks/pay\", public, intent = header(\"X-Event-Id\"))]`";
+                     `#[route(SSE \"/path\", emits(NoteAdded, NoteRemoved))]`, \
+                     `#[route(POST \"/hooks/deliveries\", public, intent = header(\"X-Event-Id\"))]`, \
+                     or `#[route(POST \"/hooks/deliveries\", public, headers(sig = \"X-Signature\"))]`";
 
 /// `intent` written as anything but `intent = header("<name>")`, the one
 /// source of a webhook's id in v1 (retry-safe writes spec §4.1).
 const INTENT_FORM: &str =
     "`intent` takes the header a sender's id arrives in: `intent = header(\"X-Event-Id\")`";
+
+/// `headers` written as anything but `headers(arg = "Name", …)`, spanned at
+/// whatever broke the form.
+const HEADERS_FORM: &str = "`headers` binds each header a route reads to an argument: \
+                            `headers(sig = \"X-Signature\")`";
+
+/// The argument names the convention already gives a meaning, which a header
+/// binding may not take.
+const RESERVED_ARGS: [&str; 3] = ["tx", "cap", "ctx"];
+
+/// The headers that carry a credential, lowercase. Neither `intent` nor
+/// `headers(…)` may name one: charpente reads a credential only through the
+/// auth ladder, which keeps its hash, never the value (DESIGN §8).
+const CREDENTIAL_HEADERS: [&str; 3] = ["authorization", "proxy-authorization", "cookie"];
+
+fn is_credential_header(name: &str) -> bool {
+    CREDENTIAL_HEADERS
+        .iter()
+        .any(|credential| name.eq_ignore_ascii_case(credential))
+}
+
+/// RFC 9110's token: the bytes a header name is made of.
+fn is_header_name(name: &str) -> bool {
+    let tchar = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+    !name.is_empty() && name.bytes().all(tchar)
+}
 
 /// A route answers "who reaches this handler" once. Shared by the two
 /// branches that can see both flags so the wording cannot drift.
@@ -435,11 +557,13 @@ fn expand_http(args: RouteArgs, func: ItemFn) -> syn::Result<TokenStream> {
     };
 
     // The capability token, if the handler takes one: the argument named
-    // `cap`, after the :params and any body, before the optional `ctx`.
-    // Only a SPARE argument can be it — with exactly one argument per
-    // :param there is nothing left over, so a route with a `:cap` param
-    // still binds that param, not a token.
-    let has_cap = non_ctx.len() > params.len()
+    // `cap`, after the :params, headers and any body, before the optional
+    // `ctx`. Only a SPARE argument can be it — with exactly one argument per
+    // :param and bound header there is nothing left over, so a route with a
+    // `:cap` param still binds that param, not a token. (No header binds
+    // `cap`: the parser refuses it.)
+    let bound = params.len() + args.headers.len();
+    let has_cap = non_ctx.len() > bound
         && non_ctx
             .last()
             .is_some_and(|p| arg_name(p).as_deref() == Some("cap"));
@@ -456,17 +580,28 @@ fn expand_http(args: RouteArgs, func: ItemFn) -> syn::Result<TokenStream> {
         non_ctx
     };
 
-    if non_ctx.len() < params.len() || non_ctx.len() > params.len() + 1 {
-        return Err(Error::new(
-            func.sig.span(),
+    if non_ctx.len() < bound || non_ctx.len() > bound + 1 {
+        // A route with no `headers(…)` keeps the text it always had.
+        let message = if args.headers.is_empty() {
             format!(
                 "`{name_str}` takes {} argument(s) after `tx` (excluding `ctx`) but the path \
                  \"{pattern}\" has {} :param(s) — write one argument per :param (same name, \
                  path order) plus at most one JSON body argument",
                 non_ctx.len(),
                 params.len()
-            ),
-        ));
+            )
+        } else {
+            format!(
+                "`{name_str}` takes {} argument(s) after `tx` (excluding `ctx`) but the path \
+                 \"{pattern}\" has {} :param(s) and `headers(…)` binds {} — write one argument \
+                 per :param (same name, path order), then one per bound header (its name, \
+                 declaration order), plus at most one body argument (JSON or `RawBody`)",
+                non_ctx.len(),
+                params.len(),
+                args.headers.len()
+            )
+        };
+        return Err(Error::new(func.sig.span(), message));
     }
     for (i, param) in params.iter().enumerate() {
         let got = arg_name(non_ctx[i]);
@@ -481,7 +616,27 @@ fn expand_http(args: RouteArgs, func: ItemFn) -> syn::Result<TokenStream> {
             ));
         }
     }
-    let has_body = non_ctx.len() == params.len() + 1;
+    for (j, (arg, header)) in args.headers.iter().enumerate() {
+        let at = non_ctx[params.len() + j];
+        let got = arg_name(at);
+        if got.as_deref() != Some(arg.to_string().as_str()) {
+            return Err(Error::new(
+                at.span(),
+                format!(
+                    "`{name_str}` declares the header `{}` as `{arg}`, so this argument must be \
+                     named `{arg}` — got `{}`",
+                    header.value(),
+                    got.unwrap_or_else(|| "<pattern>".to_string())
+                ),
+            ));
+        }
+    }
+    let has_body = non_ctx.len() == bound + 1;
+    // By the type as written, as `Subscription` is read: an alias of
+    // `RawBody` goes down the JSON path, where `RawBody`'s missing
+    // `Deserialize` and `Wire` refuse it, and a type of the app's own named
+    // `RawBody` meets `charpente::http::RawBody::from` and a mismatched type.
+    let raw_body = has_body && last_segment_is(&non_ctx[bound].ty, "RawBody");
 
     let glue_name = format_ident!("__charpente_route_{name}");
     let param_lets: Vec<TokenStream> = params
@@ -491,19 +646,59 @@ fn expand_http(args: RouteArgs, func: ItemFn) -> syn::Result<TokenStream> {
             let ident = format_ident!("{p}");
             let ty = &non_ctx[i].ty;
             quote! {
-                let #ident = <#ty as ::charpente::http::FromParam>::from_param(#p, &captures[#i])?;
+                let #ident = <#ty as ::charpente::http::FromParam>::from_param(
+                    #p, &__charpente_captures[#i]
+                )?;
+            }
+        })
+        .collect();
+    let route_label = format!("{} {pattern}", args.method);
+    let header_lets: Vec<TokenStream> = args
+        .headers
+        .iter()
+        .enumerate()
+        .map(|(j, (arg, header))| {
+            let ty = &non_ctx[params.len() + j].ty;
+            let arg_str = arg.to_string();
+            quote! {
+                let #arg: #ty = ::charpente::http::header_arg::<#ty>(
+                    __charpente_request, #route_label, #header, #arg_str
+                )?;
+            }
+        })
+        .collect();
+    let header_decls: Vec<TokenStream> = args
+        .headers
+        .iter()
+        .enumerate()
+        .map(|(j, (arg, header))| {
+            let ty = &non_ctx[params.len() + j].ty;
+            let arg_str = arg.to_string();
+            quote! {
+                ::charpente::http::HeaderDecl {
+                    name: #header,
+                    arg: #arg_str,
+                    required: <#ty as ::charpente::http::HeaderArg>::REQUIRED,
+                }
             }
         })
         .collect();
     let body_let = if has_body {
-        let pat = non_ctx[params.len()];
+        let pat = non_ctx[bound];
         let ident = format_ident!(
             "{}",
             arg_name(pat)
                 .ok_or_else(|| Error::new(pat.span(), "the body argument must be a plain name"))?
         );
         let ty = &pat.ty;
-        quote! { let #ident: #ty = ::charpente::http::decode_body(body)?; }
+        if raw_body {
+            quote! {
+                let #ident: #ty =
+                    ::charpente::http::RawBody::from(__charpente_request.body.clone());
+            }
+        } else {
+            quote! { let #ident: #ty = ::charpente::http::decode_body(__charpente_body)?; }
+        }
     } else {
         quote!()
     };
@@ -512,11 +707,11 @@ fn expand_http(args: RouteArgs, func: ItemFn) -> syn::Result<TokenStream> {
         let ident = format_ident!("{p}");
         call_args.push(quote!(#ident));
     }
+    for (arg, _) in &args.headers {
+        call_args.push(quote!(#arg));
+    }
     if has_body {
-        let ident = format_ident!(
-            "{}",
-            arg_name(non_ctx[params.len()]).expect("checked above")
-        );
+        let ident = format_ident!("{}", arg_name(non_ctx[bound]).expect("checked above"));
         call_args.push(quote!(#ident));
     }
     if has_cap {
@@ -561,8 +756,10 @@ fn expand_http(args: RouteArgs, func: ItemFn) -> syn::Result<TokenStream> {
         })
         .collect();
 
-    let request_tok = if has_body {
-        let ty = &non_ctx[params.len()].ty;
+    // A raw body is bytes, not a JSON value: it has no schema, and `RawBody`
+    // is not `Wire`.
+    let request_tok = if has_body && !raw_body {
+        let ty = &non_ctx[bound].ty;
         quote! { ::std::option::Option::Some(
             (|| <#ty as ::charpente::wire::Wire>::reference()) as fn() -> _
         ) }
@@ -570,8 +767,8 @@ fn expand_http(args: RouteArgs, func: ItemFn) -> syn::Result<TokenStream> {
         quote! { ::std::option::Option::None }
     };
 
-    let body_register = if has_body {
-        let ty = &non_ctx[params.len()].ty;
+    let body_register = if has_body && !raw_body {
+        let ty = &non_ctx[bound].ty;
         quote! { <#ty as ::charpente::wire::Wire>::register(reg); }
     } else {
         quote! {}
@@ -585,6 +782,12 @@ fn expand_http(args: RouteArgs, func: ItemFn) -> syn::Result<TokenStream> {
         })
         .collect();
 
+    // The glue's own names carry a `__charpente_` prefix: each argument the
+    // handler declares (a :param, a header binding, the body) is a `let` in
+    // this same body, so a glue local named `request` or `body` would be
+    // shadowed by the app's argument of that name and the next read of it
+    // would be a type error naming no contract. `tx` and `ctx` keep their
+    // names: they are passed by name, and neither can be a header binding.
     Ok(quote! {
         #func
 
@@ -593,15 +796,18 @@ fn expand_http(args: RouteArgs, func: ItemFn) -> syn::Result<TokenStream> {
         fn #glue_name(
             tx: &mut ::charpente::Tx,
             ctx: &::charpente::http::Ctx<'_>,
-            captures: &[::std::string::String],
-            body: &[u8],
+            __charpente_captures: &[::std::string::String],
+            __charpente_request: &::charpente::http::Request,
         ) -> ::std::result::Result<::charpente::http::Response, ::charpente::http::ApiError> {
-            let _ = (ctx, captures, body); // routes without params/body/ctx use none of them
+            let __charpente_body = &__charpente_request.body[..];
+            // routes without params/body/ctx use none of them
+            let _ = (ctx, __charpente_captures, __charpente_body);
             #(#param_lets)*
+            #(#header_lets)*
             #body_let
             #cap_let
-            let out = #name(#(#call_args),*)?;
-            ::std::result::Result::Ok(::charpente::http::Response::json(200, &out))
+            let __charpente_out = #name(#(#call_args),*)?;
+            ::std::result::Result::Ok(::charpente::http::Response::json(200, &__charpente_out))
         }
 
         /// Route marker for `routes![…]` — `#[route]` emitted it.
@@ -610,6 +816,7 @@ fn expand_http(args: RouteArgs, func: ItemFn) -> syn::Result<TokenStream> {
 
         impl ::charpente::http::RouteDef for #name {
             fn route() -> ::charpente::http::Route {
+                const HEADERS: &[::charpente::http::HeaderDecl] = &[#(#header_decls),*];
                 ::charpente::http::Route {
                     method: ::charpente::http::Method::#method_variant,
                     pattern: #pattern_lit,
@@ -630,6 +837,8 @@ fn expand_http(args: RouteArgs, func: ItemFn) -> syn::Result<TokenStream> {
                     },
                     emits: &[],
                     intent: #intent,
+                    headers: HEADERS,
+                    raw_body: #raw_body,
                 }
             }
         }
@@ -866,7 +1075,9 @@ fn expand_sse(args: RouteArgs, func: ItemFn) -> syn::Result<TokenStream> {
             let ident = format_ident!("{p}");
             let ty = &rest[i].ty;
             quote! {
-                let #ident = <#ty as ::charpente::http::FromParam>::from_param(#p, &captures[#i])?;
+                let #ident = <#ty as ::charpente::http::FromParam>::from_param(
+                    #p, &__charpente_captures[#i]
+                )?;
             }
         })
         .collect();
@@ -879,7 +1090,7 @@ fn expand_sse(args: RouteArgs, func: ItemFn) -> syn::Result<TokenStream> {
         call_args.push(quote!(cap));
     }
     call_args.push(quote!(ctx));
-    call_args.push(quote!(cursor));
+    call_args.push(quote!(__charpente_cursor));
 
     // See `expand_http`'s `cap_let`.
     let cap_let = if has_cap {
@@ -959,13 +1170,15 @@ fn expand_sse(args: RouteArgs, func: ItemFn) -> syn::Result<TokenStream> {
 
         #[doc(hidden)]
         #[allow(non_snake_case)]
+        // Prefixed as `expand_http`'s glue is, so a :param named `captures`
+        // or `cursor` shadows nothing of the glue's.
         fn #glue_name(
             tx: &mut ::charpente::Tx,
             ctx: &::charpente::http::Ctx<'_>,
-            captures: &[::std::string::String],
-            cursor: ::std::option::Option<::charpente::http::Cursor>,
+            __charpente_captures: &[::std::string::String],
+            __charpente_cursor: ::std::option::Option<::charpente::http::Cursor>,
         ) -> ::std::result::Result<::charpente::http::Subscription, ::charpente::http::ApiError> {
-            let _ = captures; // SSE routes without :params use none of them
+            let _ = __charpente_captures; // SSE routes without :params use none of them
             #(#param_lets)*
             #cap_let
             #name(#(#call_args),*)
@@ -1006,6 +1219,8 @@ fn expand_sse(args: RouteArgs, func: ItemFn) -> syn::Result<TokenStream> {
                     },
                     emits: &[#(#emit_names),*],
                     intent: ::std::option::Option::None,
+                    headers: &[],
+                    raw_body: false,
                 }
             }
         }
@@ -1088,5 +1303,119 @@ mod tests {
         ] {
             assert!(parse(name).is_ok(), "`{name}` is not a credential header");
         }
+    }
+
+    /// `headers(…)` refuses the same three credential headers `intent` does,
+    /// in any case: a handler that read one raw would hold a credential the
+    /// auth ladder never resolved. `compile_fail/route_headers_credential.rs`
+    /// pins the refusal end to end.
+    #[test]
+    fn headers_refuses_each_credential_header_in_any_case() {
+        for name in [
+            "Authorization",
+            "authorization",
+            "PROXY-AUTHORIZATION",
+            "Cookie",
+            "cOOKIE",
+        ] {
+            let Err(err) = syn::parse_str::<RouteArgs>(&format!(
+                r#"POST "/hooks/deliveries", public, headers(sig = "X-Signature", who = "{name}")"#
+            )) else {
+                panic!("`headers(who = \"{name}\")` must be refused");
+            };
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "`headers(who = \"{name}\")` names a credential header: charpente reads \
+                     credentials in one place, the auth ladder, and never keeps one raw (DESIGN \
+                     §8) — declare the route `auth` and read the caller through \
+                     `ctx.principal()`"
+                )
+            );
+        }
+    }
+
+    /// Every way of mis-writing the clause gets the one house text, never
+    /// syn's "expected …", which names no fix (hard rule 5). Only the first
+    /// shape has a `compile_fail` pin (route_headers_not_a_list.rs).
+    #[test]
+    fn headers_written_any_other_way_is_refused_by_its_form() {
+        for clause in [
+            r#"headers = "X-Signature""#,
+            "headers",
+            r#"headers("X-Signature")"#,
+            "headers(sig)",
+            "headers(sig = X)",
+            r#"headers(sig "X-Signature")"#,
+            r#"headers(sig = "X-Signature" trace = "X-Trace")"#,
+            r#"headers(sig = "X-Signature",, trace = "X-Trace")"#,
+        ] {
+            let Err(err) = syn::parse_str::<RouteArgs>(&format!(
+                r#"POST "/hooks/deliveries", public, {clause}"#
+            )) else {
+                panic!("`{clause}` must be refused");
+            };
+            assert_eq!(
+                err.to_string(),
+                "`headers` binds each header a route reads to an argument: \
+                 `headers(sig = \"X-Signature\")`",
+                "{clause}"
+            );
+        }
+        assert!(
+            syn::parse_str::<RouteArgs>(
+                r#"POST "/hooks/deliveries", public, headers(sig = "X-Signature",)"#
+            )
+            .is_ok(),
+            "a trailing comma is the list's, as in `emits(…)`"
+        );
+    }
+
+    /// Each name the argument convention already gives a meaning is refused
+    /// as a binding, not only `ctx`: `headers(cap = …)` on a route that is
+    /// not `cross_tenant` would otherwise compile, and the argument named
+    /// `cap` would read as the capability. `compile_fail/` pins `ctx` end to
+    /// end.
+    #[test]
+    fn headers_refuses_each_reserved_argument_name_as_a_binding() {
+        for arg in ["tx", "cap", "ctx"] {
+            let Err(err) = syn::parse_str::<RouteArgs>(&format!(
+                r#"POST "/hooks/deliveries", public, headers(sig = "X-Signature", {arg} = "X-Other")"#
+            )) else {
+                panic!("`headers({arg} = …)` must be refused");
+            };
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "`headers({arg} = …)` binds a name the argument convention already uses \
+                     (`tx`, `cap`, `ctx`) — bind the header to another name"
+                )
+            );
+        }
+    }
+
+    /// The route's own intent header may also be bound (spec §8: a sender
+    /// whose only per-delivery header is both its id and what the handler
+    /// verifies), and so may `Content-Type`; neither is a credential.
+    #[test]
+    fn headers_admits_the_intent_header_and_content_type() {
+        let parsed = syn::parse_str::<RouteArgs>(
+            r#"POST "/hooks/deliveries", public, intent = header("X-Event-Id"), headers(id = "X-Event-Id", kind = "Content-Type")"#,
+        );
+        let Ok(args) = parsed else {
+            panic!("binding the intent header and Content-Type must parse");
+        };
+        let bound: Vec<(String, String)> = args
+            .headers
+            .iter()
+            .map(|(arg, name)| (arg.to_string(), name.value()))
+            .collect();
+        assert_eq!(
+            bound,
+            [
+                ("id".to_string(), "X-Event-Id".to_string()),
+                ("kind".to_string(), "Content-Type".to_string()),
+            ]
+        );
     }
 }

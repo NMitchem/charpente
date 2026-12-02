@@ -1,0 +1,36 @@
+error[E0277]: a header argument is `String`, or `Option<String>` when a request may omit the header — `u64` is neither
+  --> tests/compile_fail/route_header_arg_type.rs:12:35
+   |
+12 | fn delivery(tx: &mut Tx, attempt: u64) -> Result<(), ApiError> {
+   |                                   ^^^ take a `String` and parse it in the handler
+   |
+   = help: the trait `HeaderArg` is not implemented for `u64`
+help: the following other types implement trait `HeaderArg`
+  --> $WORKSPACE/crates/charpente/src/http/mod.rs
+   |
+   | impl HeaderArg for String {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^ `std::string::String`
+...
+   | impl HeaderArg for Option<String> {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `std::option::Option<std::string::String>`
+note: required by a bound in `charpente::http::header_arg`
+  --> $WORKSPACE/crates/charpente/src/http/mod.rs
+   |
+   | pub fn header_arg<T: HeaderArg>(
+   |                      ^^^^^^^^^ required by this bound in `header_arg`
+
+error[E0277]: a header argument is `String`, or `Option<String>` when a request may omit the header — `u64` is neither
+  --> tests/compile_fail/route_header_arg_type.rs:12:35
+   |
+12 | fn delivery(tx: &mut Tx, attempt: u64) -> Result<(), ApiError> {
+   |                                   ^^^ take a `String` and parse it in the handler
+   |
+   = help: the trait `HeaderArg` is not implemented for `u64`
+help: the following other types implement trait `HeaderArg`
+  --> $WORKSPACE/crates/charpente/src/http/mod.rs
+   |
+   | impl HeaderArg for String {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^ `std::string::String`
+...
+   | impl HeaderArg for Option<String> {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `std::option::Option<std::string::String>`

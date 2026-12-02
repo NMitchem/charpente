@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use charpente::describe::{Contract, RouteInfo};
+use charpente::http::HeaderDecl;
 
 use crate::runtime::APIBASE_MEMBERS;
 use crate::types::ts_type;
@@ -91,17 +92,36 @@ pub(crate) fn check_member_names(c: &Contract) {
     }
 }
 
-/// The typed arguments a route's path params contribute, in path order.
-/// `trailing` names the argument the caller appends after them (`body`,
-/// `opts`) so a path param cannot collide with it; pass `""` when there is
-/// none.
+/// The typed arguments a route's path params contribute, in path order, then
+/// one per declared header, in declaration order. `trailing` names the
+/// argument the caller appends after them (`body`, `opts`) so a path param
+/// cannot collide with it; pass `""` when there is none.
 pub(crate) fn param_args(r: &RouteInfo, trailing: &str) -> Vec<String> {
+    assert!(
+        !r.stream || r.headers.is_empty(),
+        "emit_client: stream route `{}` (`{} {}`) declares the header `{}`, and a generated \
+         subscribe method sends no declared header; `#[route]` refuses `headers(…)` on an SSE \
+         route, so drop it from the hand-built `Route`",
+        r.name,
+        r.method,
+        r.pattern,
+        r.headers[0].name
+    );
+    // The names the generated method itself binds or calls, refused to an
+    // argument only where the method has them (R14): `body` when the route
+    // takes one, `intent` when the method takes `intent?`, and `newIntent`
+    // when it calls `newIntent()` (`intent?`, or an own intent header the
+    // caller may leave `undefined`).
+    let has_body = r.request.is_some() || r.raw_body;
+    let own = own_intent(r);
+    let takes_intent = r.intent.is_some() && own.is_none();
+    let calls_new_intent = r.intent.is_some() && !own.is_some_and(|d| d.required);
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut args = Vec::new();
     for p in &r.params {
         let n = camel(p.name);
         assert!(
-            n != "intent" || r.intent.is_none(),
+            n != "intent" || !takes_intent,
             "emit_client: route `{}` (`{} {}`) has a path param `:{}` whose client argument is \
              `intent`, which collides with the `intent` argument the generated write method \
              already takes; rename the param in the route pattern and handler",
@@ -111,7 +131,7 @@ pub(crate) fn param_args(r: &RouteInfo, trailing: &str) -> Vec<String> {
             p.name
         );
         assert!(
-            n != "newIntent" || r.intent.is_none(),
+            n != "newIntent" || !calls_new_intent,
             "emit_client: route `{}` (`{} {}`) has a path param `:{}` whose client argument is \
              `newIntent`, which shadows the runtime's `newIntent()` that the generated write \
              method calls to mint an intent when none is passed; rename the param in the route \
@@ -144,7 +164,52 @@ pub(crate) fn param_args(r: &RouteInfo, trailing: &str) -> Vec<String> {
         let ctx = format!("path param `:{}` of route `{}`", p.name, r.name);
         args.push(format!("{n}: {}", ts_type(&p.schema, &ctx)));
     }
+    for h in &r.headers {
+        let n = camel(h.arg);
+        let site = format!(
+            "emit_client: route `{}` (`{} {}`) has a header argument `{}` (`{}`) whose client \
+             argument",
+            r.name, r.method, r.pattern, h.arg, h.name
+        );
+        let fix = "rename the argument in `headers(…)` and the handler";
+        assert!(
+            n != "body" || !has_body,
+            "{site} is `body`, the name a generated method gives its request body; {fix}"
+        );
+        assert!(
+            n != "intent" || !takes_intent,
+            "{site} is `intent`, the name a generated write method gives its intent id; {fix}"
+        );
+        assert!(
+            n != "newIntent" || !calls_new_intent,
+            "{site} is `newIntent`, which would shadow the runtime's `newIntent()` that a \
+             generated write method calls to mint an intent id; {fix}"
+        );
+        assert!(
+            seen.insert(n.clone()),
+            "{site} `{n}` is already a path param's or another header's; rename one so their \
+             camelCase names differ (a header's argument in `headers(…)` and the handler, a \
+             path param in the route pattern and the handler)"
+        );
+        // `string | undefined`, not `name?:`: a required body may follow.
+        let ty = if h.required {
+            "string"
+        } else {
+            "string | undefined"
+        };
+        args.push(format!("{n}: {ty}"));
+    }
     args
+}
+
+/// The declared header that is also the route's intent header, if any. Its
+/// argument then carries the intent id, and the method takes no `intent?`
+/// (one writer per header, spec §8).
+fn own_intent(r: &RouteInfo) -> Option<&HeaderDecl> {
+    let intent = r.intent?;
+    r.headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case(intent))
 }
 
 /// The request path as a TypeScript expression: a plain string literal when
@@ -208,30 +273,59 @@ pub(crate) fn emit_methods(c: &Contract) -> String {
     for r in c.routes.iter().filter(|r| !r.stream) {
         let ok = ts_type(&r.response, &format!("response of route `{}`", r.name));
         let err = ts_type(&r.error, &format!("error of route `{}`", r.name));
-        let mut args = param_args(r, if r.request.is_some() { "body" } else { "" });
+        let has_body = r.request.is_some() || r.raw_body;
+        let mut args = param_args(r, if has_body { "body" } else { "" });
         if let Some(req) = &r.request {
             let ctx = format!("request body of route `{}`", r.name);
             args.push(format!("body: {}", ts_type(req, &ctx)));
+        } else if r.raw_body {
+            // `<ArrayBuffer>`: tsc 5.9.3 refuses a bare `Uint8Array` as
+            // `BodyInit`, and fetch sends a view over a `SharedArrayBuffer`
+            // as its comma-joined decimal text (Node v24.13.1, run).
+            args.push("body: string | Uint8Array<ArrayBuffer>".to_string());
         }
-        // A route with no request type must not pass one: `ApiBase.request`
-        // keys `content-type: application/json` off `body !== undefined`, so
-        // forwarding an absent body would announce a body it does not send.
-        let body = if r.request.is_some() { ", body" } else { "" };
-        // A write's id header rides in `request`'s fourth argument; a bodyless
-        // write holds the body slot with `undefined` so it still sends no
-        // `content-type`.
-        let tail = match r.intent {
-            Some(h) => {
+        // `request`'s trailing arguments, in order: the body, the intent
+        // tuple, the declared headers, `raw`. A route with no body must not
+        // pass one: `ApiBase.request` keys `content-type: application/json`
+        // off `body !== undefined`, so forwarding an absent body would
+        // announce a body it does not send. An empty slot is `undefined`,
+        // and trailing empty slots are dropped, so a route that declares no
+        // header and takes no raw body calls `request` exactly as it did
+        // before F2.
+        let own = own_intent(r);
+        let intent = match (r.intent, own) {
+            (None, _) => "undefined".to_string(),
+            (Some(h), None) => {
                 args.push("intent?: string".to_string());
-                let body = if r.request.is_some() {
-                    "body"
-                } else {
-                    "undefined"
-                };
-                format!(", {body}, [{:?}, intent ?? newIntent()]", h.to_lowercase())
+                format!("[{:?}, intent ?? newIntent()]", h.to_lowercase())
             }
-            None => body.to_string(),
+            (Some(h), Some(d)) if d.required => {
+                format!("[{:?}, {}]", h.to_lowercase(), camel(d.arg))
+            }
+            (Some(h), Some(d)) => {
+                format!("[{:?}, {} ?? newIntent()]", h.to_lowercase(), camel(d.arg))
+            }
         };
+        let record: Vec<String> = r
+            .headers
+            .iter()
+            .filter(|h| !own.is_some_and(|d| std::ptr::eq(d, *h)))
+            .map(|h| format!("{:?}: {}", h.name.to_lowercase(), camel(h.arg)))
+            .collect();
+        let mut slots = vec![
+            if has_body { "body" } else { "undefined" }.to_string(),
+            intent,
+            if record.is_empty() {
+                "undefined".to_string()
+            } else {
+                format!("{{ {} }}", record.join(", "))
+            },
+            if r.raw_body { "true" } else { "undefined" }.to_string(),
+        ];
+        while slots.last().is_some_and(|s| s == "undefined") {
+            slots.pop();
+        }
+        let tail: String = slots.iter().map(|s| format!(", {s}")).collect();
         if r.auth {
             out.push_str(AUTH_DOC);
         }
@@ -248,8 +342,10 @@ pub(crate) fn emit_methods(c: &Contract) -> String {
         // `parsed as T` / `parsed as E` verbatim, unchanged since B1a. The
         // common case (no `Int64` anywhere in either half) stays the exact
         // one-line `return this.request(...)` it always was (A5).
-        let ok_expr = crate::revive::revive_expr(&r.response, "r.data", &types, 0);
-        let err_expr = crate::revive::revive_expr(&r.error, "r.error", &types, 0);
+        // `__r`, not `r`: every argument is a camelCased Rust name, which
+        // never holds `_`, so no path param or header can shadow it (R17).
+        let ok_expr = crate::revive::revive_expr(&r.response, "__r.data", &types, 0);
+        let err_expr = crate::revive::revive_expr(&r.error, "__r.error", &types, 0);
         if ok_expr.is_none() && err_expr.is_none() {
             let _ = writeln!(
                 out,
@@ -260,15 +356,15 @@ pub(crate) fn emit_methods(c: &Contract) -> String {
         } else {
             let _ = writeln!(
                 out,
-                "    const r = await this.request<{ok}, {err}>({:?}, {}{tail});",
+                "    const __r = await this.request<{ok}, {err}>({:?}, {}{tail});",
                 r.method,
                 path_expr(r)
             );
-            let data = ok_expr.unwrap_or_else(|| "r.data".to_string());
-            let error = err_expr.unwrap_or_else(|| "r.error".to_string());
+            let data = ok_expr.unwrap_or_else(|| "__r.data".to_string());
+            let error = err_expr.unwrap_or_else(|| "__r.error".to_string());
             let _ = writeln!(
                 out,
-                "    return r.ok ? {{ ok: true, data: {data} }} : {{ ok: false, error: {error} }};"
+                "    return __r.ok ? {{ ok: true, data: {data} }} : {{ ok: false, error: {error} }};"
             );
         }
         out.push_str("  }\n\n");

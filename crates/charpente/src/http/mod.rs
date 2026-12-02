@@ -14,7 +14,8 @@ mod router;
 
 pub use app::{App, AppConfig, Ctx, Handled, Session, StagedDispatch};
 pub use router::{
-    EmittedEvent, Glue, PublicScope, Route, RouteDef, RouteGlue, RouteMatch, Router, SubGlue,
+    EmittedEvent, Glue, HeaderDecl, PublicScope, Route, RouteDef, RouteGlue, RouteMatch, Router,
+    SubGlue,
 };
 
 /// Not public API: the kernel's batched commit-failure tail needs the exact
@@ -124,6 +125,13 @@ impl Request {
 
     pub fn json(mut self, value: &impl serde::Serialize) -> Request {
         self.body = serde_json::to_vec(value).expect("request fixture serializes");
+        self
+    }
+
+    /// Sets the body to the bytes given, unchanged: what a route that takes
+    /// `RawBody` reads, and the only way to send one that is not JSON.
+    pub fn raw(mut self, bytes: impl Into<Vec<u8>>) -> Request {
+        self.body = bytes.into();
         self
     }
 }
@@ -636,6 +644,104 @@ pub fn decode_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Api
         .map_err(|e| ApiError::BadRequest(format!("invalid JSON body for {type_name}: {e}")))
 }
 
+/// A request body as the wire carried it, for a route that checks the bytes
+/// before it parses them (a signature over the raw body). Neither `Wire` nor
+/// `Deserialize`: it is never a JSON body type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawBody(Vec<u8>);
+
+impl From<Vec<u8>> for RawBody {
+    fn from(bytes: Vec<u8>) -> RawBody {
+        RawBody(bytes)
+    }
+}
+
+impl RawBody {
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.0
+    }
+
+    /// Parses the bytes as JSON, answering the platform's own 400s.
+    pub fn json<T: serde::de::DeserializeOwned>(&self) -> Result<T, ApiError> {
+        decode_body(&self.0)
+    }
+}
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for String {}
+    impl Sealed for Option<String> {}
+}
+
+/// What a route's header argument may be: `String` when the request must
+/// carry the header, `Option<String>` when it may omit it.
+#[diagnostic::on_unimplemented(
+    message = "a header argument is `String`, or `Option<String>` when a request may omit the header — `{Self}` is neither",
+    label = "take a `String` and parse it in the handler"
+)]
+pub trait HeaderArg: Sized + sealed::Sealed {
+    const REQUIRED: bool;
+    #[doc(hidden)]
+    fn from_value(value: Option<String>) -> Option<Self>;
+}
+
+impl HeaderArg for String {
+    const REQUIRED: bool = true;
+    fn from_value(value: Option<String>) -> Option<String> {
+        value
+    }
+}
+
+impl HeaderArg for Option<String> {
+    const REQUIRED: bool = false;
+    fn from_value(value: Option<String>) -> Option<Option<String>> {
+        Some(value)
+    }
+}
+
+/// Header reading for the glue `#[route]` generates. `route` is
+/// `"<METHOD> <pattern>"`, `name` the header as declared. Values follow the
+/// wire: spaces and tabs at either end are trimmed, as the HTTP parser trims
+/// them before `serve` sees the value; one holding a non-ASCII byte is the
+/// one `serve` drops, so it reads as missing; one holding a control byte
+/// other than a tab (or DEL) is one hyper's parser refuses before `serve`
+/// sees the request, so it is refused here too, whatever the argument's
+/// type, and a sim cannot run a request production never would.
+#[doc(hidden)]
+pub fn header_arg<T: HeaderArg>(
+    request: &Request,
+    route: &str,
+    name: &str,
+    arg: &str,
+) -> Result<T, ApiError> {
+    let value = request
+        .headers
+        .get(&name.to_ascii_lowercase())
+        .map(|v| v.trim_matches([' ', '\t']));
+    if let Some(v) = value
+        && v.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+    {
+        return Err(ApiError::BadRequest(format!(
+            "the {name} header sent to `{route}` holds a control character other than a tab, \
+             which no HTTP request can carry: the server's HTTP parser refuses such a request \
+             before it reaches charpente, so the kernel refuses it too and nothing runs. Send \
+             the value without the control character."
+        )));
+    }
+    let value = value.filter(|v| v.is_ascii()).map(str::to_string);
+    T::from_value(value).ok_or_else(|| {
+        ApiError::BadRequest(format!(
+            "`{route}` needs the {name} header, read into its handler's `{arg}` argument: a value \
+             holding a non-ASCII byte is dropped and arrives as missing, and a route that serves \
+             requests without it declares `{arg}` as `Option<String>`."
+        ))
+    })
+}
+
 pub(crate) fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
     bytes
@@ -876,6 +982,156 @@ mod tests {
             panic!("wrong variant")
         };
         assert!(bad.contains("CreateNote") && bad.contains("text"), "{bad}");
+    }
+
+    const MISSING_SIG: &str = "`POST /hooks/deliveries` needs the X-Signature header, read into its handler's `sig` argument: a value holding a non-ASCII byte is dropped and arrives as missing, and a route that serves requests without it declares `sig` as `Option<String>`.";
+
+    const CONTROL_SIG: &str = "the X-Signature header sent to `POST /hooks/deliveries` holds a control character other than a tab, which no HTTP request can carry: the server's HTTP parser refuses such a request before it reaches charpente, so the kernel refuses it too and nothing runs. Send the value without the control character.";
+
+    fn bad_request(err: ApiError) -> String {
+        let ApiError::BadRequest(text) = err else {
+            panic!("expected a BadRequest, got {err:?}");
+        };
+        text
+    }
+
+    fn sig<T: HeaderArg>(r: &Request) -> Result<T, ApiError> {
+        header_arg::<T>(r, "POST /hooks/deliveries", "X-Signature", "sig")
+    }
+
+    #[test]
+    fn a_missing_required_header_is_a_400_naming_route_header_and_arg() {
+        let r = Request::new(Method::Post, "/hooks/deliveries");
+        assert_eq!(bad_request(sig::<String>(&r).unwrap_err()), MISSING_SIG);
+    }
+
+    #[test]
+    fn a_missing_optional_header_is_none() {
+        let r = Request::new(Method::Post, "/hooks/deliveries");
+        assert_eq!(sig::<Option<String>>(&r).unwrap(), None);
+    }
+
+    #[test]
+    fn a_header_is_found_whatever_case_it_was_declared_in() {
+        let r = Request::new(Method::Post, "/hooks/deliveries").header("x-SIGNATURE", "abc");
+        assert_eq!(sig::<String>(&r).unwrap(), "abc");
+        assert_eq!(sig::<Option<String>>(&r).unwrap(), Some("abc".to_string()));
+    }
+
+    #[test]
+    fn an_empty_header_value_is_present() {
+        let r = Request::new(Method::Post, "/hooks/deliveries").header("X-Signature", "");
+        assert_eq!(sig::<String>(&r).unwrap(), "");
+        assert_eq!(sig::<Option<String>>(&r).unwrap(), Some(String::new()));
+    }
+
+    /// `serve` drops a value holding a non-ASCII byte at the edge, so the
+    /// kernel reads it as missing too. U+0080 is the first such byte.
+    #[test]
+    fn a_value_holding_a_non_ascii_byte_reads_as_missing() {
+        for v in ["caf\u{e9}", "a\u{80}b"] {
+            let r = Request::new(Method::Post, "/hooks/deliveries").header("X-Signature", v);
+            assert_eq!(
+                bad_request(sig::<String>(&r).unwrap_err()),
+                MISSING_SIG,
+                "{v:?}"
+            );
+            assert_eq!(sig::<Option<String>>(&r).unwrap(), None, "{v:?}");
+        }
+    }
+
+    /// Every byte below 0x20 but a tab, and DEL, is one hyper's parser
+    /// refuses before charpente sees the request, so production never runs
+    /// one: the kernel refuses it by name, for either type. A value that also
+    /// holds a non-ASCII byte is refused, not missing, since the parser
+    /// refuses it first.
+    #[test]
+    fn a_value_holding_a_control_byte_is_refused_by_name_for_either_type() {
+        for v in [
+            "a\u{0}b",
+            "a\u{1}b",
+            "a\nb",
+            "a\rb",
+            "a\u{1f}b",
+            "a\u{7f}b",
+            "caf\u{e9}\u{1}",
+        ] {
+            let r = Request::new(Method::Post, "/hooks/deliveries").header("X-Signature", v);
+            assert_eq!(
+                bad_request(sig::<String>(&r).unwrap_err()),
+                CONTROL_SIG,
+                "{v:?}"
+            );
+            assert_eq!(
+                bad_request(sig::<Option<String>>(&r).unwrap_err()),
+                CONTROL_SIG,
+                "{v:?}"
+            );
+        }
+    }
+
+    /// The bytes either side of each boundary that are admitted: a tab, a
+    /// space (0x20) and `~` (0x7e), inside a value.
+    #[test]
+    fn a_tab_a_space_and_visible_ascii_are_admitted() {
+        for v in ["a\tb", "a b", "~!", "!~"] {
+            let r = Request::new(Method::Post, "/hooks/deliveries").header("X-Signature", v);
+            assert_eq!(sig::<String>(&r).unwrap(), v);
+            assert_eq!(sig::<Option<String>>(&r).unwrap(), Some(v.to_string()));
+        }
+    }
+
+    /// The HTTP parser (httparse 1.10.1) skips spaces and tabs after the
+    /// colon and trims them from the end of a value, so production never
+    /// hands a handler `" abc "`, and a value of only whitespace arrives as
+    /// `""`, present. The kernel trims the same bytes, so a sim or a test
+    /// reads what production would; a tab or space inside stays.
+    #[test]
+    fn spaces_and_tabs_at_either_end_are_trimmed_as_the_parser_trims_them() {
+        for (sent, read) in [
+            (" abc ", "abc"),
+            ("\t", ""),
+            (" \t ", ""),
+            ("\t a\tb \t", "a\tb"),
+            (" ~!", "~!"),
+        ] {
+            let r = Request::new(Method::Post, "/hooks/deliveries").header("X-Signature", sent);
+            assert_eq!(sig::<String>(&r).unwrap(), read, "{sent:?}");
+            assert_eq!(
+                sig::<Option<String>>(&r).unwrap(),
+                Some(read.to_string()),
+                "{sent:?}"
+            );
+        }
+    }
+
+    #[derive(Debug, serde::Deserialize)]
+    struct Note {
+        #[allow(dead_code)]
+        n: u64,
+    }
+
+    /// `into_bytes` hands over exactly the bytes received: non-UTF-8, a NUL
+    /// and a control byte included, and nothing for an empty body.
+    #[test]
+    fn raw_body_into_bytes_returns_exactly_the_bytes_received() {
+        let sent = vec![0xff, 0x00, b'{', 0x01];
+        assert_eq!(RawBody::from(sent.clone()).into_bytes(), sent);
+        assert_eq!(RawBody::from(Vec::new()).into_bytes(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn raw_body_json_answers_the_platform_400s() {
+        let empty = bad_request(RawBody::from(vec![]).json::<Note>().unwrap_err());
+        assert_eq!(empty, "this route requires a JSON body of type Note");
+        let bad = bad_request(RawBody::from(b"{".to_vec()).json::<Note>().unwrap_err());
+        assert!(bad.starts_with("invalid JSON body for Note: "), "{bad}");
+    }
+
+    #[test]
+    fn request_raw_sets_the_body_unchanged() {
+        let r = Request::new(Method::Post, "/x").raw(vec![0xff, 0, b'{']);
+        assert_eq!(r.body, [0xff, 0, b'{']);
     }
 
     #[test]

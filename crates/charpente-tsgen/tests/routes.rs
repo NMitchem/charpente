@@ -4,7 +4,7 @@
 //! reads, so the two files cannot drift apart.
 
 use charpente::describe::{Contract, ParamInfo, RouteInfo};
-use charpente::http::EmittedEvent;
+use charpente::http::{EmittedEvent, HeaderDecl};
 use charpente::wire::{TypeDef, TypeSchema};
 use charpente_tsgen::emit_client;
 
@@ -550,7 +550,9 @@ fn a_stream_route_with_a_path_param_takes_it_before_opts() {
             name: "org_id",
             schema: TypeSchema::String,
         }],
+        headers: Vec::new(),
         request: None,
+        raw_body: false,
         response: TypeSchema::Null,
         error: TypeSchema::Ref("ApiError"),
         emits: vec![EmittedEvent {
@@ -661,7 +663,9 @@ fn a_stream_routes_union_name_colliding_with_a_wire_type_panics_by_name() {
         stream: true,
         intent: None,
         params: Vec::new(),
+        headers: Vec::new(),
         request: None,
+        raw_body: false,
         response: TypeSchema::Null,
         error: TypeSchema::Ref("ApiError"),
         emits: vec![EmittedEvent {
@@ -706,7 +710,9 @@ fn plain_route(name: &'static str, pattern: &'static str) -> RouteInfo {
         stream: false,
         intent: None,
         params: Vec::new(),
+        headers: Vec::new(),
         request: None,
+        raw_body: false,
         response: TypeSchema::Null,
         error: TypeSchema::Ref("ApiError"),
         emits: Vec::new(),
@@ -787,7 +793,9 @@ fn a_path_param_named_intent_is_refused() {
             name: "intent",
             schema: TypeSchema::String,
         }],
+        headers: Vec::new(),
         request: None,
+        raw_body: false,
         response: TypeSchema::Null,
         error: TypeSchema::Null,
         emits: vec![],
@@ -815,10 +823,367 @@ fn a_path_param_named_new_intent_is_refused() {
             name: "new_intent",
             schema: TypeSchema::String,
         }],
+        headers: Vec::new(),
         request: None,
+        raw_body: false,
         response: TypeSchema::Null,
         error: TypeSchema::Null,
         emits: vec![],
     });
+    emit_client(&c);
+}
+
+// ---------------------------------------------------------------------
+// F2: declared headers and a raw body (spec §8). A route that declares
+// neither generates exactly what it did before, which the exact call strings
+// in the tests above pin.
+// ---------------------------------------------------------------------
+
+fn header(name: &'static str, arg: &'static str, required: bool) -> HeaderDecl {
+    HeaderDecl {
+        name,
+        arg,
+        required,
+    }
+}
+
+/// `ts-fixture-app`'s `receive_delivery`: a route whose declared header is
+/// also its intent header, an optional `Content-Type`, and a raw body.
+fn delivery_route() -> RouteInfo {
+    RouteInfo {
+        method: "POST",
+        pattern: "/deliveries",
+        name: "receive_delivery",
+        auth: false,
+        public_scope: None,
+        cross_tenant: false,
+        stream: false,
+        intent: Some("X-Signature"),
+        params: Vec::new(),
+        headers: vec![
+            header("X-Signature", "sig", true),
+            header("Content-Type", "content_type", false),
+        ],
+        request: None,
+        raw_body: true,
+        response: TypeSchema::Null,
+        error: TypeSchema::Ref("ApiError"),
+        emits: Vec::new(),
+    }
+}
+
+#[test]
+fn a_raw_body_route_takes_bytes_and_its_headers() {
+    let mut c = fixture_contract();
+    c.routes.push(delivery_route());
+    let ts = emit_client(&c);
+    let m = method_body(&ts, "receiveDelivery");
+    // `Uint8Array<ArrayBuffer>`, not `Uint8Array`: tsc 5.9.3 refuses the
+    // bare one as `BodyInit`, and fetch sends a view over a
+    // `SharedArrayBuffer` as its comma-joined decimal text (Node v24.13.1).
+    assert!(
+        m.contains(
+            "receiveDelivery(sig: string, contentType: string | undefined, body: string | \
+             Uint8Array<ArrayBuffer>): Promise<Result<null, ApiError>>"
+        ),
+        "{m}"
+    );
+    assert!(
+        !m.contains("intent"),
+        "a route whose own header is its intent takes no `intent?`: {m}"
+    );
+    // The signature is the intent tuple and is left out of the record; the
+    // record carries the other header under its lowercased name; `true` is
+    // `raw`.
+    assert!(
+        m.contains(
+            r#"return this.request<null, ApiError>("POST", "/deliveries", body, ["x-signature", sig], { "content-type": contentType }, true);"#
+        ),
+        "{m}"
+    );
+}
+
+#[test]
+fn an_optional_intent_header_falls_back_to_a_new_intent() {
+    let mut c = fixture_contract();
+    c.routes.push(RouteInfo {
+        method: "POST",
+        pattern: "/keyed-notes",
+        name: "keyed_note",
+        auth: false,
+        public_scope: None,
+        cross_tenant: false,
+        stream: false,
+        intent: Some("Idempotency-Key"),
+        params: Vec::new(),
+        // Spelled in another case than the intent: header names compare
+        // case-insensitively, so this is still the route's own intent header.
+        headers: vec![header("idempotency-key", "key", false)],
+        request: Some(TypeSchema::Ref("CustomerNew")),
+        raw_body: false,
+        response: TypeSchema::Null,
+        error: TypeSchema::Ref("ApiError"),
+        emits: Vec::new(),
+    });
+    let ts = emit_client(&c);
+    let m = method_body(&ts, "keyedNote");
+    assert!(
+        m.contains("keyedNote(key: string | undefined, body: CustomerNew): Promise<"),
+        "{m}"
+    );
+    assert!(
+        m.contains(
+            r#"return this.request<null, ApiError>("POST", "/keyed-notes", body, ["idempotency-key", key ?? newIntent()]);"#
+        ),
+        "an optional intent header falls back to `newIntent()` and sends nothing else: {m}"
+    );
+    assert!(!m.contains("intent?"), "{m}");
+}
+
+/// A GET reads a header and has no body and no intent, so both slots before
+/// the record hold `undefined` and `raw` is left off.
+#[test]
+fn a_bodyless_read_sends_its_header_in_the_record() {
+    let mut c = fixture_contract();
+    let mut r = plain_route("trace", "/trace");
+    r.headers = vec![header("X-Trace-Id", "trace_id", true)];
+    c.routes.push(r);
+    let ts = emit_client(&c);
+    let m = method_body(&ts, "trace");
+    assert!(m.contains("async trace(traceId: string): Promise<"), "{m}");
+    assert!(
+        m.contains(
+            r#"return this.request<null, ApiError>("GET", "/trace", undefined, undefined, { "x-trace-id": traceId });"#
+        ),
+        "{m}"
+    );
+}
+
+/// A write whose headers do not include its intent header keeps `intent?`,
+/// after the body, and sends the header in the record.
+#[test]
+fn a_write_with_another_header_keeps_its_intent_argument() {
+    let mut c = fixture_contract();
+    let mut r = plain_route("stamp", "/stamps/:id");
+    r.method = "POST";
+    r.intent = Some("Idempotency-Key");
+    r.params = vec![ParamInfo {
+        name: "id",
+        schema: TypeSchema::String,
+    }];
+    r.headers = vec![header("X-Timestamp", "sent_at", false)];
+    r.request = Some(TypeSchema::Ref("CustomerNew"));
+    c.routes.push(r);
+    let ts = emit_client(&c);
+    let m = method_body(&ts, "stamp");
+    assert!(
+        m.contains(
+            "async stamp(id: string, sentAt: string | undefined, body: CustomerNew, intent?: \
+             string): Promise<"
+        ),
+        "{m}"
+    );
+    assert!(
+        m.contains(
+            r#"body, ["idempotency-key", intent ?? newIntent()], { "x-timestamp": sentAt });"#
+        ),
+        "{m}"
+    );
+}
+
+fn header_route(arg: &'static str) -> Contract {
+    let mut c = fixture_contract();
+    let mut r = plain_route("read_with_header", "/things/:the_id");
+    r.params = vec![ParamInfo {
+        name: "the_id",
+        schema: TypeSchema::String,
+    }];
+    r.headers = vec![header("X-Thing", arg, false)];
+    c.routes.push(r);
+    c
+}
+
+/// A write with a JSON body that takes `intent?` and calls `newIntent()`:
+/// every one of the three names is the method's own here.
+fn header_write(arg: &'static str) -> Contract {
+    let mut c = fixture_contract();
+    let mut r = plain_route("write_with_header", "/things/:the_id");
+    r.method = "POST";
+    r.intent = Some("Idempotency-Key");
+    r.params = vec![ParamInfo {
+        name: "the_id",
+        schema: TypeSchema::String,
+    }];
+    r.headers = vec![header("X-Thing", arg, false)];
+    r.request = Some(TypeSchema::Ref("CustomerNew"));
+    c.routes.push(r);
+    c
+}
+
+#[test]
+#[should_panic(
+    expected = "emit_client: route `write_with_header` (`POST /things/:the_id`) has a header \
+                argument `body` (`X-Thing`) whose client argument is `body`, the name a generated \
+                method gives its request body; rename the argument in `headers(…)` and the handler"
+)]
+fn a_header_arg_named_body_is_refused_on_a_route_with_a_body() {
+    emit_client(&header_write("body"));
+}
+
+#[test]
+#[should_panic(
+    expected = "has a header argument `intent` (`X-Thing`) whose client argument is `intent`, the \
+                name a generated write method gives its intent id; rename the argument in \
+                `headers(…)` and the handler"
+)]
+fn a_header_arg_named_intent_is_refused_where_the_method_takes_intent() {
+    emit_client(&header_write("intent"));
+}
+
+/// An optional own intent header takes the place of `intent?` but falls back
+/// to `newIntent()`, so the method calls it with no `intent?` argument: a
+/// header argument `newIntent` would shadow it there too.
+#[test]
+#[should_panic(
+    expected = "has a header argument `new_intent` (`X-Thing`) whose client argument is \
+                `newIntent`, which would shadow the runtime's `newIntent()` that a generated write \
+                method calls to mint an intent id; rename the argument in `headers(…)` and the \
+                handler"
+)]
+fn a_header_arg_named_new_intent_is_refused_where_the_method_calls_new_intent() {
+    let mut c = fixture_contract();
+    let mut r = plain_route("keyed_thing", "/keyed-things");
+    r.method = "POST";
+    r.intent = Some("Idempotency-Key");
+    r.headers = vec![
+        header("Idempotency-Key", "key", false),
+        header("X-Thing", "new_intent", false),
+    ];
+    c.routes.push(r);
+    emit_client(&c);
+}
+
+/// The same fall-back reaches a path param: the method calls `newIntent()`
+/// when the own intent header is optional, so `:new_intent` would shadow it.
+#[test]
+#[should_panic(expected = "which shadows the runtime's `newIntent()`")]
+fn a_path_param_named_new_intent_is_refused_where_an_optional_own_header_falls_back() {
+    let mut c = fixture_contract();
+    let mut r = plain_route("keyed_thing", "/keyed-things/:new_intent");
+    r.method = "POST";
+    r.intent = Some("X-Event-Id");
+    r.headers = vec![header("X-Event-Id", "event_id", false)];
+    r.params = vec![ParamInfo {
+        name: "new_intent",
+        schema: TypeSchema::String,
+    }];
+    c.routes.push(r);
+    emit_client(&c);
+}
+
+/// The refusals are for real collisions only (R14): a GET has no body, no
+/// `intent?` and no `newIntent()` call, so a header bound as any of the
+/// three names generates.
+#[test]
+fn a_route_without_the_name_binds_a_header_under_it() {
+    for (arg, ts_arg) in [
+        ("body", "body"),
+        ("intent", "intent"),
+        ("new_intent", "newIntent"),
+    ] {
+        let m = method_body(&emit_client(&header_route(arg)), "readWithHeader");
+        assert!(
+            m.contains(&format!(
+                "async readWithHeader(theId: string, {ts_arg}: string | undefined): Promise<"
+            )),
+            "{m}"
+        );
+        assert!(
+            m.contains(&format!(
+                r#"`/things/${{encodeURIComponent(theId)}}`, undefined, undefined, {{ "x-thing": {ts_arg} }});"#
+            )),
+            "{m}"
+        );
+    }
+}
+
+/// A write whose own intent header is required takes no `intent?` and never
+/// calls `newIntent()`, so a path param `intent` and a header `new_intent`
+/// collide with nothing and generate.
+#[test]
+fn a_write_whose_own_intent_is_required_frees_both_intent_names() {
+    let mut c = fixture_contract();
+    let mut r = plain_route("hook", "/hooks/:intent");
+    r.method = "POST";
+    r.intent = Some("X-Event-Id");
+    r.params = vec![ParamInfo {
+        name: "intent",
+        schema: TypeSchema::String,
+    }];
+    r.headers = vec![
+        header("X-Event-Id", "event_id", true),
+        header("X-Thing", "new_intent", false),
+    ];
+    c.routes.push(r);
+    let m = method_body(&emit_client(&c), "hook");
+    assert!(
+        m.contains(
+            "async hook(intent: string, eventId: string, newIntent: string | undefined): Promise<"
+        ),
+        "{m}"
+    );
+    assert!(
+        m.contains(
+            r#"`/hooks/${encodeURIComponent(intent)}`, undefined, ["x-event-id", eventId], { "x-thing": newIntent });"#
+        ),
+        "{m}"
+    );
+    assert!(!m.contains("newIntent()"), "{m}");
+}
+
+#[test]
+#[should_panic(
+    expected = "has a header argument `the_id` (`X-Thing`) whose client argument `theId` is \
+                already a path param's or another header's; rename one so their camelCase names \
+                differ (a header's argument in `headers(…)` and the handler, a path param in the \
+                route pattern and the handler)"
+)]
+fn a_header_arg_named_like_a_path_param_is_refused_by_name() {
+    emit_client(&header_route("the_id"));
+}
+
+#[test]
+#[should_panic(
+    expected = "has a header argument `sent_at` (`X-Second`) whose client argument `sentAt` is \
+                already a path param's or another header's"
+)]
+fn two_header_args_that_camel_case_alike_are_refused_by_name() {
+    let mut c = fixture_contract();
+    let mut r = plain_route("two_headers", "/two");
+    r.headers = vec![
+        header("X-First", "sentAt", false),
+        header("X-Second", "sent_at", false),
+    ];
+    c.routes.push(r);
+    emit_client(&c);
+}
+
+/// `#[route]` refuses `headers(…)` on an SSE route, and the generated
+/// subscribe sends none, so a hand-built stream route that declares one is
+/// refused rather than given an argument nothing sends.
+#[test]
+#[should_panic(
+    expected = "emit_client: stream route `feed` (`GET /feed`) declares the header `X-Thing`, and a \
+                generated subscribe method sends no declared header; `#[route]` refuses \
+                `headers(…)` on an SSE route, so drop it from the hand-built `Route`"
+)]
+fn a_stream_route_with_a_header_is_refused_by_name() {
+    let mut c = fixture_contract();
+    let feed = c
+        .routes
+        .iter_mut()
+        .find(|r| r.name == "feed")
+        .expect("the fixture mounts `feed`");
+    feed.headers = vec![header("X-Thing", "thing", false)];
     emit_client(&c);
 }
