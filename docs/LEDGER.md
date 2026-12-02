@@ -10717,3 +10717,9 @@ plan `565aacab`. No product code changed.
   - The deferred minors the final review marked LEAVE, each with its reason in `final-review.md`'s triage table: unpinned or vacuous corners of tests, a missing package key on `[[fault_read]]`, and doc nits in a fixture.
   - Two commits, `ddf16259` and `068a0e70`, fail clippy on their own; `282f31be` fixes them. Folding them needs a rebase of 13 commits and would invalidate the shas ledgered here, so whether main must bisect cleanly, by squash or fold, is decided at the landing.
 - **Commits.** `7e481aba` (plan) through `5d75dc04`, and this entry.
+
+## 2026-12-02 — F2 and plan 2 landed and pushed; F1's spec
+
+- **Landing.** Plan 2 fast-forwarded onto main as built (`29b3135a..e30bfc97`), with `ddf16259` and `068a0e70` left as they are: each fails clippy on its own, and tests build at both, so a test bisect still works. Folding them would have invalidated the shas this ledger cites.
+- **CI.** F2, pushed `44a49575..29b3135a`: ci `46977736982` success, 120 `test result: ok` lines, 0 `FAILED`, 2599 passed. Plan 2, pushed `29b3135a..e30bfc97`: ci `46981141616` success, 120 ok lines, 0 `FAILED`, 2644 passed. Both counted from the run logs.
+- **F1's spec.** `docs/superpowers/specs/2026-12-02-route-status-conflict-design.md`: a route declares `status = 201 | 202`, and a route that can refuse returns `Result<T, Conflict<C>>`, answered 409 with `{"conflict": <C>}`. The approach (a typed conflict declared by the return type, over a string-only `ApiError::Conflict`) was chosen against MANIFESTO §3 and §6. A builder check ran on the draft and found three false claims about today's code, each fixed in place. The north-star check then made the kernel hold every glue's answer to its route's declaration, and dropped two refusals of correct code (`status = 200`, a conflict on a GET).
