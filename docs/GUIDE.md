@@ -3735,7 +3735,7 @@ state, or the run count is too low to make it likely.
 ```rust
 use charpente::{Db, DbConfig, Id, Schema, TxError, View, table};
 use charpente_sim::Sim;
-use charpente_sim::checks::{boot_through_fallout, is_fault_fallout, replays_identically};
+use charpente_sim::checks::{Losses, boot_through_fallout, is_fault_fallout, replays_identically};
 
 #[table(global)]
 struct Counter {
@@ -3753,19 +3753,16 @@ charpente_sim::sim_tests! {
 
 /// `sim_tests!` workloads return `Result<(), String>` — this one delegates
 /// to a helper that returns the interesting value instead, so the
-/// determinism checker below can reuse the exact same logic. `None` asserted
-/// nothing, and a pass needs a verdict, so it gives the run up ("Giving
-/// up" below).
+/// determinism checker below can reuse the exact same logic.
 fn counter_roundtrip(sim: &mut Sim) -> Result<(), String> {
-    if counter_roundtrip_result(sim)?.is_none() {
-        sim.give_up("nothing to assert: the write never acked, or a boot never came up", "");
-    }
-    Ok(())
+    counter_roundtrip_result(sim).map(|_| ())
 }
 
 /// `replays_identically` is the determinism oracle: it runs `workload` twice
 /// on two fresh `Sim`s seeded identically and demands both the return value
-/// and the durable end-state match byte-for-byte.
+/// and the durable end-state match byte-for-byte. The helper's give-ups land
+/// on those two worlds, which the harness never reads, so this check always
+/// reaches a verdict.
 fn counter_replays(sim: &mut Sim) -> Result<(), String> {
     replays_identically(sim.seed(), counter_roundtrip_result)
 }
@@ -3774,8 +3771,12 @@ fn counter_replays(sim: &mut Sim) -> Result<(), String> {
 /// it back. Returns `None` — not a failure — when there is nothing to
 /// assert: an injected fault kept the write from its ack, or either
 /// `Db::open` never booted through fault fallout (the harness's own fault
-/// paths, not this workload's contract, are under test elsewhere). Only a
-/// `TxError::Io` can be fallout: the closure's own `App` error, or a
+/// paths, not this workload's contract, are under test elsewhere). Each of
+/// those gives the run up, since a pass needs a verdict ("Giving up" below).
+/// One more `None` is a verdict: the row is absent where recovery cut its
+/// commit, the one absence the platform excuses (`Losses`, under "Giving
+/// up"), and the excuse is on the run's record. Only a `TxError::Io` can be
+/// fallout: the closure's own `App` error, or a
 /// follower's refusal, is this workload's bug. `is_fault_fallout` recognizes the
 /// sim's own injected-fault wording, the WAL/engine poison wording, and
 /// redb's "close and re-open the database" latch; `boot_through_fallout`
@@ -3788,17 +3789,24 @@ fn counter_roundtrip_result(sim: &mut Sim) -> Result<Option<u64>, String> {
     let Some(mut db) = boot_through_fallout(sim, 8, is_fault_fallout, open)
         .map_err(|e| e.to_string())?
     else {
+        sim.give_up("Db::open before the crash never booted in 8 boots", "");
         return Ok(None);
     };
-    let acked = match db.transact(|tx| {
+    let mut losses = Losses::new(sim);
+    let ack = match db.transact(|tx| {
         tx.put(&Counter {
             id: Id::from_raw(1),
             hits: 1,
         });
         Ok::<_, std::io::Error>(())
     }) {
-        Ok(()) => true,
-        Err(TxError::Io(e)) if is_fault_fallout(&e.to_string()) => false,
+        // The ack names the record the write committed: its number is
+        // `last_applied` right after a transaction that wrote one record.
+        Ok(()) => {
+            let seq = db.last_applied().expect("a committed write has a record");
+            Some(losses.acked(&db, seq, "put Counter 1"))
+        }
+        Err(TxError::Io(e)) if is_fault_fallout(&e.to_string()) => None,
         Err(e) => return Err(format!("{e:?}")),
     };
 
@@ -3809,14 +3817,22 @@ fn counter_roundtrip_result(sim: &mut Sim) -> Result<Option<u64>, String> {
     let Some(db) = boot_through_fallout(sim, 8, is_fault_fallout, open)
         .map_err(|e| e.to_string())?
     else {
+        sim.give_up("Db::open after the crash never booted in 8 boots", "");
         return Ok(None);
     };
-    if !acked {
+    // The first open after the power cycle says what recovery cut. `Err` is
+    // an acked commit cut where no durable corruption fired: a finding.
+    losses.opened(&db)?;
+    let Some(ack) = ack else {
+        sim.give_up("the write was never acked, so durability has nothing to prove", "");
         return Ok(None);
-    }
+    };
     let snap = db.snapshot().map_err(|e| e.to_string())?;
     match snap.get::<Counter>(Id::from_raw(1)).map_err(|e| e.to_string())? {
         Some(row) => Ok(Some(row.hits)),
+        // Recovery cut this write's commit, where durable corruption fired:
+        // the absence is excused and the run passes.
+        None if losses.excuse_absence(ack, "Counter 1") => Ok(None),
         None => Err("acked Counter row lost across a crash".to_string()),
     }
 }
