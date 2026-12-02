@@ -80,8 +80,8 @@ use std::path::{Path, PathBuf};
 /// with `#[route]`'s `intent = header(...)` refusals (2026-11-25); 64 with
 /// `Drive::recover`'s corruption give-up (2026-11-26); 65 with the verdict's red
 /// reasons (2026-11-28); 66 with `#[route]`'s `headers(…)` refusals
-/// (2026-12-02).
-const PINNED_FLOOR: usize = 66;
+/// (2026-12-02); 67 with a declared header's missing-header 400 (2026-12-02).
+const PINNED_FLOOR: usize = 67;
 
 /// Below this a fragment is not evidence — `usage:` or `id: 1.0` would match
 /// almost any corpus. Long enough that a coincidental hit is implausible,

@@ -12,7 +12,9 @@ use std::time::Duration;
 
 use charpente::auth::hash_token;
 use charpente::core::intent::{INTENT_RETENTION, IntentReply, IntentRow};
-use charpente::http::{ApiError, App, AppConfig, Ctx, Handled, Method, Request, Response, Route};
+use charpente::http::{
+    ApiError, App, AppConfig, Ctx, Handled, Method, RawBody, Request, Response, Route,
+};
 use charpente::kernel::{INTENT_SWEEP_INTERVAL, Kernel, RequestSource, SimSource, Step, Wake};
 use charpente::repl::protocol::{Msg, decode, encode};
 use charpente::repl::role::Role;
@@ -27,6 +29,7 @@ use charpente_sim::checks::{
 };
 use charpente_sim::rng::{Rng, splitmix64};
 use charpente_sim::{FaultConfig, Sim, run_universes_swarm_with};
+use sha2::{Digest, Sha256};
 
 const SEC: u64 = 1_000_000_000;
 const MIN: u64 = 60 * SEC;
@@ -122,6 +125,34 @@ fn add_mine(tx: &mut Tx, id: Id<Hit>, ctx: &Ctx) -> Result<String, ApiError> {
     Ok(format!("{subject}:{n}"))
 }
 
+/// What `signed` checks a delivery against: the sender signs `SECRET ‖ body`.
+const SECRET: &[u8] = b"intents-test-secret";
+
+/// The hex SHA-256 of `SECRET ‖ body`: a delivery's valid `X-Signature`.
+fn sign(body: &[u8]) -> String {
+    use std::fmt::Write;
+    let digest = Sha256::new()
+        .chain_update(SECRET)
+        .chain_update(body)
+        .finalize();
+    let mut hex = String::new();
+    for byte in digest {
+        write!(hex, "{byte:02x}").unwrap();
+    }
+    hex
+}
+
+/// A signed delivery (F2): the sender's event id is the intent id, and the
+/// declared `X-Signature` must be `sign(body)`. A forged one is refused with
+/// `Err`, so its stage is dropped, record included.
+#[route(POST "/hooks/deliveries", public, intent = header("X-Event-Id"), headers(sig = "X-Signature"))]
+fn signed(tx: &mut Tx, sig: String, body: RawBody) -> Result<WireU64, ApiError> {
+    if sig != sign(body.bytes()) {
+        return Err(ApiError::BadRequest("bad signature".into()));
+    }
+    Ok(WireU64(put_hit(tx, 0, "signed".to_string())?))
+}
+
 fn intent_routes() -> Vec<Route> {
     routes![
         add_hit,
@@ -133,7 +164,8 @@ fn intent_routes() -> Vec<Route> {
         fail,
         count_hits,
         touch,
-        add_mine
+        add_mine,
+        signed
     ]
 }
 
@@ -583,6 +615,101 @@ fn a_malformed_key_draws_no_entropy() {
     let (_sim, mut ran) = intent_app(seed);
     assert_eq!(ran.handle(hit(1, "a").intent("ok")).status, 200);
     assert_ne!(login(&mut ran), expected, "a request that ran drew nothing");
+}
+
+// ------------------------------------- a signed delivery (F2): headers stay out
+
+/// The one delivery every copy below carries, byte for byte.
+const DELIVERY: &[u8] = b"{\"event\":\"delivered\",\"id\":\"evt-1\"}";
+
+/// A copy of the delivery `evt-1` with its signature and timestamp headers.
+/// `signed` reads only `X-Signature`; `X-Timestamp` is a header that differs
+/// between copies, as a sender's re-signing makes it.
+fn delivery(sig: &str, sent_at: &str) -> Request {
+    Request::new(Method::Post, "/hooks/deliveries")
+        .header("X-Event-Id", "evt-1")
+        .header("X-Signature", sig)
+        .header("X-Timestamp", sent_at)
+        .raw(DELIVERY.to_vec())
+}
+
+/// A sender re-signs each delivery, so a copy's signature and timestamp
+/// differ from the first's. Headers are not in the record's "same request"
+/// hash (GUIDE §5), so every copy under the first's id and body is answered
+/// from the record, never refused with 422, including one whose signature
+/// would not verify. A hash over declared headers would refuse every
+/// redelivery.
+#[test]
+fn a_re_signed_redelivery_is_answered_from_the_record() {
+    let (_sim, mut app) = intent_app(0x1D7E_3201);
+    let t = WallTime::from_nanos(5 * SEC);
+    let first = app.handle_at(delivery(&sign(DELIVERY), "1"), t);
+    assert_eq!((first.status, body(&first)), (200, "\"1\"".to_string()));
+    assert_eq!(replayed(&first), None, "the first copy ran");
+    for (sig, sent_at) in [(sign(DELIVERY), "2"), ("re-signed".to_string(), "3")] {
+        let copy = app.handle_at(delivery(&sig, sent_at), t);
+        assert_eq!(
+            (copy.status, body(&copy)),
+            (first.status, body(&first)),
+            "the copy with X-Timestamp {sent_at} was not answered from the record"
+        );
+        assert_eq!(replayed(&copy), Some("true"), "X-Timestamp {sent_at}");
+    }
+    assert_eq!(hits(&app).len(), 1, "the delivery applied more than once");
+    assert_eq!(intents(&app).len(), 1, "one event id, one record");
+}
+
+/// A copy answered from the record runs no handler, so its signature is not
+/// checked again: a forged copy of a delivery that already committed gets
+/// the first reply and applies nothing.
+#[test]
+fn a_copy_answered_from_the_record_is_not_reverified() {
+    let (_sim, mut app) = intent_app(0x1D7E_3202);
+    let t = WallTime::from_nanos(5 * SEC);
+    let first = app.handle_at(delivery(&sign(DELIVERY), "1"), t);
+    assert_eq!(first.status, 200, "{}", body(&first));
+    let forged = app.handle_at(delivery("forged", "1"), t);
+    assert_eq!(
+        (forged.status, body(&forged)),
+        (first.status, body(&first)),
+        "the forged copy was not answered with the first reply"
+    );
+    assert_eq!(replayed(&forged), Some("true"));
+    assert_eq!(hits(&app).len(), 1, "the forged copy applied");
+}
+
+/// A forged delivery returns `Err`, which drops its stage, record included,
+/// so it cannot claim the event id ahead of the real delivery: the valid
+/// copy that follows runs, and applies once.
+#[test]
+fn a_forged_first_delivery_records_nothing() {
+    let (_sim, mut app) = intent_app(0x1D7E_3203);
+    let t = WallTime::from_nanos(5 * SEC);
+    let forged = app.handle_at(delivery("forged", "1"), t);
+    assert_eq!(
+        (forged.status, body(&forged)),
+        (400, "{\"error\":\"bad signature\"}".to_string())
+    );
+    assert_eq!(
+        intents(&app),
+        Vec::new(),
+        "the forged delivery left a record under its event id"
+    );
+    assert_eq!(hits(&app).len(), 0);
+
+    let valid = app.handle_at(delivery(&sign(DELIVERY), "2"), t);
+    assert_eq!(
+        (valid.status, body(&valid)),
+        (200, "\"1\"".to_string()),
+        "the valid delivery after a forged one"
+    );
+    assert_eq!(
+        replayed(&valid),
+        None,
+        "a record answered the valid delivery"
+    );
+    assert_eq!(hits(&app).len(), 1);
+    assert_eq!(intents(&app).len(), 1);
 }
 
 // ------------------------------------------------- retention and the sweep

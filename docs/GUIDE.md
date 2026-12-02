@@ -1464,7 +1464,10 @@ the auth ladder runs:
   the first reply's status, headers and body, plus the header
   `idempotent-replayed: true`. "The same request" means the same method,
   path, query and body; the record stores a SHA-256 of them, not the body.
-  Headers are not part of it.
+  Headers are not part of it. A copy answered from the record runs no
+  handler and reads none of the route's declared headers, so nothing is
+  checked again, a signature included: the copy applies nothing, and its
+  reply is the first copy's.
 
 A write that changed nothing records nothing. The request path asks
 `tx.has_effects()` after your handler returns and records only when it is
@@ -1513,13 +1516,18 @@ fn delivery_settled(tx: &mut Tx, id: Id<Delivery>, status: String) -> Result<(),
 ```
 
 This example is an unauthenticated `public` write that checks no signature, so
-it is not a verified payment webhook: do not copy it as one. A handler reads a
-header it declares with `headers(…)`, and the body's bytes through `RawBody`
-(the argument convention, above).
+it is not a verified webhook: do not copy it as one. "Reading a header and the
+raw body", below, works one that checks its sender's signature before it
+writes.
 
 `intent` does not help a sender whose event id is in the body. Stripe is one:
 its docs dedupe on the event id in the body, name no id header, and say one
 change can arrive as two events with different ids, which are two intents here.
+Over the network a write route needs an intent header, so `charpente::serve`
+refuses every delivery from such a sender with the 400 below until its route
+names, with `intent = header("…")`, a header the sender does send. That
+header's value is then the intent id: each distinct value is its own intent,
+and a value reused with a different body is answered 422.
 Such a route keeps its own table of the deliveries it has handled, keyed as the
 sender's docs say, and checks it in the same transaction as the effect, so the
 row and the effect commit together or not at all.
@@ -1600,6 +1608,151 @@ A copy staged in the same batch as its first copy (group commit, above) reads
 the first copy's record through the batch's shared view and is answered from
 it. If that batch's commit then fails, both copies get the 500: the copy's
 answer came from a record that no durable copy holds.
+
+### Reading a header and the raw body
+
+A route reads a request header only when it declares it, and it can take the
+body as the bytes received instead of a decoded value. A sender that signs its
+requests needs both: the signature arrives in a header, and it was computed
+over the exact bytes of the body, which a decoded value no longer holds.
+
+The declaration is one flag on the `#[route(…)]` line, `headers(arg = "Name",
+…)`, which binds each header to an argument. Those arguments come after the
+:params, in declaration order, each named as its binding (the argument
+convention, above), so the route line stays the whole list of what the route
+reads. The name matches the header in any case, and the value reaches the
+handler as received: nothing is trimmed beyond what the HTTP parser trims, and
+nothing changes case. A header argument has one of two types:
+
+- `String` when a request must carry the header. A request without it is
+  answered 400 before the handler runs, inside the request's transaction, so
+  nothing is written or recorded.
+- `Option<String>` when a request may omit it. A missing header is `None`.
+
+Any other type is a compile error saying to take a `String` and parse it in
+the handler.
+
+A body argument of type `charpente::http::RawBody` takes the bytes as
+received, under the same body cap as a JSON body ("The 1 MiB body cap",
+above). It has three methods. `bytes()` borrows them, `into_bytes()` hands
+them over as a `Vec<u8>`, and `json::<T>()` decodes them with the same named
+400s a JSON body argument gets, so a handler that verifies and then decodes
+keeps the platform's error text and needs no `serde_json` of its own. A route
+takes a JSON body or a `RawBody`, never both.
+
+The 400 for a required header a request lacks, in the usual `{"error": …}`
+body, where `<method> <pattern>` is the route's, `<name>` is the header as
+declared and `<arg>` is its argument:
+
+<!-- pinned -->
+```text
+`<method> <pattern>` needs the <name> header, read into its handler's `<arg>` argument: a value holding a byte other than a tab or visible ASCII is dropped and arrives as missing, and a route that serves requests without it declares `<arg>` as `Option<String>`.
+```
+
+A value counts only when every byte is a tab, a space or a visible ASCII
+character (0x21 to 0x7e). `charpente::serve` drops any other value at the
+edge, as it does an intent id's (the 400 under "Retry-safe writes", above).
+The kernel applies the same rule to a declared header, so a value a test or a
+sim workload sets with any other byte reads as missing too: a `String`
+argument gets the 400 and an `Option<String>` gets `None`, as in production.
+
+In a test or a sim workload, `Request::header(name, value)` sets a header and
+`Request::raw(bytes)` sets the body to the bytes given (§8). `Drive` stamps
+only `Idempotency-Key`, so a workload sets a route's declared headers itself,
+as the sender would.
+
+**A signed webhook.** The sender in this example signs `"{timestamp}.{body}"`
+with HMAC-SHA256, under a secret it shares with you. It puts the timestamp
+(whole seconds since the Unix epoch) in `X-Timestamp`, the MAC in hex in
+`X-Signature`, and its event id in `X-Event-Id`, and it re-sends a delivery
+under the same event id until it sees a 2xx. The route checks the timestamp,
+verifies the signature over the body's exact bytes, and only then decodes the
+body and writes:
+
+```rust
+use charpente::http::{ApiError, RawBody};
+use charpente::{Id, Tx, route, table};
+use hmac::{Hmac, Mac};
+use serde::Deserialize;
+use sha2::Sha256;
+
+// A `const` only until deploy configuration can reach a handler (below).
+const SECRET: &[u8] = b"the secret the sender gave you";
+
+#[table(global)]
+pub struct Parcel {
+    pub id: Id<Parcel>,
+    pub status: String,
+}
+
+// The sender's JSON body.
+#[derive(Deserialize)]
+struct Delivery {
+    parcel: u64,
+    status: String,
+}
+
+#[route(POST "/hooks/deliveries", public, intent = header("X-Event-Id"),
+        headers(sig = "X-Signature", sent_at = "X-Timestamp"))]
+fn delivery(tx: &mut Tx, sig: String, sent_at: String, body: RawBody) -> Result<(), ApiError> {
+    let refuse = |why: &str| ApiError::BadRequest(why.to_string());
+    let sent: u64 = sent_at
+        .parse()
+        .map_err(|_| refuse("X-Timestamp is not whole seconds"))?;
+    let now = tx.now().as_nanos() / 1_000_000_000;
+    if now.abs_diff(sent) > 300 {
+        return Err(refuse("X-Timestamp is more than 300 s from now"));
+    }
+    let tag = from_hex(&sig).ok_or_else(|| refuse("X-Signature is not hex"))?;
+    let mut mac = Hmac::<Sha256>::new_from_slice(SECRET).expect("HMAC takes a key of any length");
+    mac.update(sent_at.as_bytes());
+    mac.update(b".");
+    mac.update(body.bytes());
+    mac.verify_slice(&tag).map_err(|_| refuse("bad signature"))?;
+
+    let event = body.json::<Delivery>()?;
+    tx.put(&Parcel {
+        id: Id::from_raw(event.parcel),
+        status: event.status,
+    });
+    Ok(())
+}
+
+fn from_hex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    let digit = |c: u8| char::from(c).to_digit(16);
+    let mut bytes = Vec::with_capacity(text.len() / 2);
+    for pair in text.as_bytes().chunks(2) {
+        bytes.push((digit(pair[0])? * 16 + digit(pair[1])?) as u8);
+    }
+    Some(bytes)
+}
+```
+
+- The timestamp check uses `tx.now()`, the step's time (§7), and refuses a
+  delivery whose timestamp is more than 300 s from it, so a delivery someone
+  captured cannot be applied again under another event id once 300 s have
+  passed.
+- `verify_slice` compares in constant time, so how long a refusal takes says
+  nothing about how much of a forged MAC was right. Compare a MAC with it,
+  never with `==`.
+- A forged delivery returns `Err`, so its transaction is dropped: nothing is
+  written, and nothing is recorded under its event id. A forgery cannot claim
+  that id ahead of the real delivery, which runs when it arrives.
+- Headers are not in the record's "same request" hash, so a redelivery the
+  sender re-signed with a new timestamp is still the same request. It is
+  answered from the first copy's record, and, as "Retry-safe writes" says, is
+  not verified again.
+
+`SECRET` is a `const` only because there is no sanctioned way yet for deploy
+configuration to reach a handler (PLAN.md's after-launch row "A worked
+first-credential example, and a sanctioned way for deploy-time configuration
+to reach a handler"), and a real secret belongs outside the source. The
+example needs two crates an app adds to its `[dependencies]`, `hmac = "0.12"`
+and `sha2 = "0.10"`; charpente re-exports neither, and the hex decode is a
+short loop rather than a third crate.
 
 ### Starting the server
 
@@ -4785,7 +4938,9 @@ takes each with the offset it arrives at, counted from the instant the app
 booted, and stamps each write that carries no `Idempotency-Key` with one of
 its own; `.intent(id)` sets it by hand. A route that reads its id from its
 sender's header (§5, `intent = header(...)`) gets nothing from the stamp, so
-the workload sets that header itself, as the sender would.
+the workload sets that header itself, as the sender would. A workload sets a
+route's declared headers (`headers(…)`, §5) itself too, as it sets an
+`intent = header(...)` one.
 
 **The end state.** `recovered.kernel` is the tail's kernel, which keeps its
 `App`. `kernel.app().db().snapshot()` reads the durable end-state, and
@@ -7039,6 +7194,13 @@ different request, and the three 409s (a copy of a committed write whose reply
 carried a credential or was over 64 KiB, and an id whose record slot another
 request's id holds) are quoted, each with what it means, in §5's "Retry-safe
 writes".
+
+### A route's declared header (`charpente/src/http/mod.rs`, request time)
+
+The 400 for a request that lacks a header its route reads into a `String`
+argument (a value the server's edge would drop counts as missing) is quoted,
+with the rule for which values count, in §5's "Reading a header and the raw
+body".
 
 ### Schema / replay mismatches (`charpente-core/src/db.rs`)
 
