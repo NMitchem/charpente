@@ -4454,6 +4454,12 @@ requirement that a fault fired goes in `require:` (or, in a `run_universes!` sui
 `excuse_absence`'s to excuse. `SimHost`'s readers stay for routing a durable refusal
 across nodes and wipes, which has no recovered-through for an excuse to key on, since
 `Losses` is single-node: a check that uses one argues it with a `[[fault_read]]` entry.
+Marking cannot close every channel, so these are listed rather than hidden: a clock's
+`offset()` against `sim.true_wall()`, which a clock property needs; `sim.disk_crashed()`,
+which reflects only crashes the workload injected; `sim.subscriber_stall()`, the
+configured rate; a `FaultConfig` rebuilt from `sim.seed()`, which says what could fire,
+not what fired; and any read on a `Sim` the check builds itself, which never reaches the
+run.
 
 The functions and the type:
 
@@ -6650,7 +6656,8 @@ by name and kept. Its fields, in order:
 **Holes** are the places nothing judged, each with its file and line, which are
 workspace-root-relative, as cargo-mutants spells files; a file outside the root
 (a cargo config above it, a platform crate's directory) climbs out of it with
-`..`. There are six kinds:
+`..`. A `faultread` hole is in no file, so its file is its package's name, at line
+0. There are six kinds:
 
 - `survivor`: a mutant no test caught, named as cargo-mutants names it.
 - `timedout`: a mutant whose tests timed out. A timeout is not a catch.
@@ -6677,8 +6684,10 @@ workspace-root-relative, as cargo-mutants spells files; a file outside the root
   (its batch's `read_fault_state`, "The checkers" above), named by the check,
   at its package as the sim section names it, line 0. It is keyed on what the
   runs did, never on a name in the source, so an alias of `sim.coverage` is
-  caught as the call is. Close it by moving the read into `require:` (or
-  `floor:` and `ceiling:`), or by asking `excuse_absence` about an absence.
+  caught as the call is. Close it by moving the read into the check's
+  `require` list, or by letting the platform answer it: `excuse_absence` for
+  an acked write's absence, `durable_refusal` or `boot_through_fallout` for a
+  refused boot, `clock_fallout` for a clock refusal.
 
 **Arguments.** An app argues the holes it accepts in `verdict.toml`, beside the
 `--dir` package's `Cargo.toml`, one entry per hole, each with a `why`:
@@ -6721,10 +6730,14 @@ every fence hole in its file, so the one pasted argues the file's others too. An
 hole the run found is a red reason by name, so an argument cannot outlive its
 hole, and so is an entry whose `why` is blank. It is named only when the stages
 that find its kinds of hole completed: clippy passed, for `[[fence]]`; the
-mutation run ran, for `[[survivor]]`; both, for `[[untested]]` and `[[file]]`;
-the sim batch ran, for `[[fault_read]]`. Where one did not, a hole it would
-have found is missing and the entry may be valid, so it is left alone. Any
-other table is refused, naming the five, and
+mutation run ran, for `[[survivor]]`; both, for `[[untested]]` and `[[file]]`.
+Where one did not, a hole it would have found is missing and the entry may be
+valid, so it is left alone. A `[[fault_read]]` entry is stale only when no sim
+batch has its check: a read behind a guard runs on some seeds and not others,
+so an entry whose check read in no run on this verdict's seed argues nothing and
+is still no reason. A report whose check carries no `read_fault_state` (a
+harness older than the count) is refused by name. Any other table is refused,
+naming the five, and
 so is a file that does not parse, its fix line saying each entry is a
 `[[table]]` line with its key and its `why` on the lines under it.
 
@@ -6738,7 +6751,7 @@ clippy with charpente's fence forced: <error>
 mutation did not run: the sim batch it would judge against is red
 mutation did not run: a test of <packages> outside the sim batch failed at the full count, and the mutation run judges against every test of the app
 <kind> <file>:<line> <name>: unargued: argue it in verdict.toml with <entry> and a why, or close it
-faultread <package>:0 <check>: unargued: argue it in verdict.toml with [[fault_read]] check = "<check>" and a why, or close it: the check reads fault state itself, so move that read into require:, floor: or ceiling:, or ask excuse_absence for an absence
+faultread <package>:0 <check>: unargued: argue it in verdict.toml with [[fault_read]] check = "<check>" and a why, or close it: the check reads fault state itself, so move that read into the check's require: list, or let the platform answer it (excuse_absence for an absence of an acked write, durable_refusal or boot_through_fallout for a refused boot, clock_fallout for a clock refusal)
 verdict.toml: [[<table>]] "<key>" argues a hole this run did not find: delete the entry
 verdict.toml: [[<table>]] "<key>" has no why: say why the hole is acceptable
 ```

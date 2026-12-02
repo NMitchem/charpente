@@ -2321,8 +2321,9 @@ Charpente treats the coding agent as the primary developer persona:
   triage. `--format json` is the machine-readable surface and carries every fact the human
   report does: `runs` and run totals, `coverage`, `missing_coverage` (`{check, key}`
   pairs for `require`d keys never hit), per-check `{check, status, passed, failed, skipped,
-  distinct_inputs, drew_inputs, skipped_reasons}` with every skipped reason and its first
-  run's seed, every
+  distinct_inputs, drew_inputs, skipped_reasons, excused, read_fault_state}` with every
+  skipped reason and its first run's seed, every excused absence, and how many runs read
+  fault state themselves, every
   failure as `{check, seed, config, fired, message, inputs, faults_off, first_message,
   not_shrunk, replays, repro}`, and last the batch's `result` and `exit`, followed in a
   quick pass only by `quick_pass` (`{first_runs, full_runs}`) (GUIDE §8). The verb ships

@@ -600,12 +600,19 @@ pub fn judge(app: &App, master_seed: u64, opts: &RunOpts) -> Result<Record, i32>
     // only bytes that held still from the first stage to the last.
     let after = identity::identify(app, &opts.out, master_seed).map_err(fail)?;
     moved(&identity, &after).map_err(fail)?;
+    // Every check a batch ran, which a `[[fault_read]]` entry must name.
+    let sim_checks: Option<BTreeSet<String>> = (!sim.is_empty()).then(|| {
+        sim.iter()
+            .flat_map(|s| s.report["checks"].as_array().into_iter().flatten())
+            .filter_map(|c| c["check"].as_str().map(str::to_string))
+            .collect()
+    });
     let stale = holes::argue(
         &mut holes,
         &arguments,
         clippy.passed,
         mutation.ran,
-        !sim.is_empty(),
+        sim_checks.as_ref(),
     );
     record::sort_holes(&mut holes);
     let mut record = Record {
@@ -889,6 +896,14 @@ fn reports(app: &App, dir: &Path, master_seed: u64) -> Result<Vec<SimSection>, S
                     env!("CARGO_PKG_VERSION")
                 )
             })?;
+        if let Some(check) = holes::uncounted(&report) {
+            return Err(format!(
+                "charpente verdict: {} reports check \"{check}\" with no `read_fault_state`, so the record could not say whether that check read fault state itself, and a read would go unnamed. Fix: build {} against charpente-sim {}, whose batch counts it for every check.",
+                path.display(),
+                p.name,
+                env!("CARGO_PKG_VERSION")
+            ));
+        }
         if let Some(refusal) = weaker_batch(&p.name, &report, master_seed) {
             return Err(refusal);
         }
@@ -1302,7 +1317,7 @@ mod tests {
     const STAND_IN_SIM: &str = r#"fn main() {
     let seed = std::env::var("CHARPENTE_SIM_MASTER_SEED").unwrap();
     let report = format!(
-        "{{\"master_seed\":\"{seed}\",\"runs\":256,\"checks\":[{{\"check\":\"holds\",\"status\":\"FAILED\",\"passed\":1,\"failed\":1,\"skipped\":0}}],\"failures\":[],\"result\":\"FAILED\",\"exit\":1}}"
+        "{{\"master_seed\":\"{seed}\",\"runs\":256,\"checks\":[{{\"check\":\"holds\",\"status\":\"FAILED\",\"passed\":1,\"failed\":1,\"skipped\":0,\"read_fault_state\":0}}],\"failures\":[],\"result\":\"FAILED\",\"exit\":1}}"
     );
     let dir = std::env::var_os("CHARPENTE_SIM_REPORT_DIR").unwrap();
     std::fs::write(std::path::Path::new(&dir).join("twice.json"), report).unwrap();

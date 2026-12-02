@@ -146,11 +146,11 @@ pub fn decide(r: &Record, stale: &[String]) -> Outcome {
     }
     for h in &r.holes {
         if h.argued.as_deref().is_none_or(|why| why.trim().is_empty()) {
-            // A read of fault state has one way to close it, so the reason
-            // names it.
+            // A read of fault state is closed only by the closers named here,
+            // each one a `sim_tests!` app can use, so the reason names them.
             let how = match h.kind {
                 HoleKind::FaultRead => {
-                    ": the check reads fault state itself, so move that read into require:, floor: or ceiling:, or ask excuse_absence for an absence"
+                    ": the check reads fault state itself, so move that read into the check's require: list, or let the platform answer it (excuse_absence for an absence of an acked write, durable_refusal or boot_through_fallout for a refused boot, clock_fallout for a clock refusal)"
                 }
                 _ => "",
             };
@@ -448,7 +448,7 @@ pub(crate) mod tests {
                 "an unargued read of fault state",
                 Box::new(|r| r.holes.push(hole(HoleKind::FaultRead, "app", 0, "reads_coverage", None))),
                 vec![format!(
-                    "faultread app:0 reads_coverage: {}: the check reads fault state itself, so move that read into require:, floor: or ceiling:, or ask excuse_absence for an absence",
+                    "faultread app:0 reads_coverage: {}: the check reads fault state itself, so move that read into the check's require: list, or let the platform answer it (excuse_absence for an absence of an acked write, durable_refusal or boot_through_fallout for a refused boot, clock_fallout for a clock refusal)",
                     unargued(r#"[[fault_read]] check = "reads_coverage""#)
                 )],
             ),

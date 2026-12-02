@@ -1059,7 +1059,7 @@ fn run(command: &mut Command) -> Run {
 /// excused one absence in another run. Its
 /// `"master_seed":"0x1"` is the stand-in's placeholder for the seed it is
 /// handed, and 256 is the full count the verdict's baseline runs.
-const RED_REPORT: &str = r#"{"master_seed":"0x1","runs":256,"passed":3,"failed":1,"skipped":0,"coverage":{},"missing_coverage":[],"checks":[{"check":"holds","status":"FAILED","passed":3,"failed":1,"skipped":0,"distinct_inputs":1,"drew_inputs":false,"skipped_reasons":[],"excused":[{"seed":"0x2b","ack":0,"label":"POST /x","seq":3,"missing":"row 1"}]}],"failures":[{"check":"holds","seed":"0x2a","message":"it broke","inputs":[],"faults_off":[],"replays":0,"repro":"charpente test --sim --filter holds --seed 0x2a"}],"result":"FAILED","exit":1}"#;
+const RED_REPORT: &str = r#"{"master_seed":"0x1","runs":256,"passed":3,"failed":1,"skipped":0,"coverage":{},"missing_coverage":[],"checks":[{"check":"holds","status":"FAILED","passed":3,"failed":1,"skipped":0,"distinct_inputs":1,"drew_inputs":false,"skipped_reasons":[],"excused":[{"seed":"0x2b","ack":0,"label":"POST /x","seq":3,"missing":"row 1"}],"read_fault_state":0}],"failures":[{"check":"holds","seed":"0x2a","message":"it broke","inputs":[],"faults_off":[],"replays":0,"repro":"charpente test --sim --filter holds --seed 0x2a"}],"result":"FAILED","exit":1}"#;
 
 /// The argument the stand-in's own `std::fs::write` needs.
 const STAND_IN_ARGUMENT: &str = "a stand-in for the sim harness writes its report with std::fs";
@@ -1399,28 +1399,27 @@ fn a_failing_unit_test_is_red_and_the_sim_batch_still_reports() {
 /// `report` with its one check, `holds`, having read fault state itself in
 /// `runs` runs, as `sim_tests!` reports one whose check reads `sim.coverage()`.
 fn reading(report: &str, runs: u64) -> String {
-    let end = "]}],\"failures\"";
-    assert_eq!(report.matches(end).count(), 1, "{report}");
-    report.replacen(
-        end,
-        &format!("],\"read_fault_state\":{runs}}}],\"failures\""),
-        1,
-    )
+    let none = "\"read_fault_state\":0}";
+    assert_eq!(report.matches(none).count(), 1, "{report}");
+    report.replacen(none, &format!("\"read_fault_state\":{runs}}}"), 1)
 }
 
 /// The red reason for check `check` of package `package` reading fault state
 /// unargued (spec §7's accounting).
 fn fault_read_reason(package: &str, check: &str) -> String {
     format!(
-        "faultread {package}:0 {check}: unargued: argue it in verdict.toml with [[fault_read]] check = \"{check}\" and a why, or close it: the check reads fault state itself, so move that read into require:, floor: or ceiling:, or ask excuse_absence for an absence"
+        "faultread {package}:0 {check}: unargued: argue it in verdict.toml with [[fault_read]] check = \"{check}\" and a why, or close it: the check reads fault state itself, so move that read into the check's require: list, or let the platform answer it (excuse_absence for an absence of an acked write, durable_refusal or boot_through_fallout for a refused boot, clock_fallout for a clock refusal)"
     )
 }
 
 /// Spec §7's accounting: a check that read fault state in any of its runs is
-/// a `fault_read` hole named by the check, at its package, line 0, red until
-/// `[[fault_read]]` argues it; an entry naming no such check goes stale by
-/// name. The batch is red, so the record is written without a mutation run;
-/// `a_check_that_reads_fault_state_is_green_once_argued` runs one.
+/// a `faultread` hole named by the check, at its package, line 0, red until
+/// `[[fault_read]]` argues it. The read sits behind a guard, so a fresh seed
+/// may take it in no run: the entry then argues nothing and is still no
+/// reason, since its check is in the batch. An entry naming a check no batch
+/// has goes stale by name. The batch is red, so the record is written without
+/// a mutation run; `a_check_that_reads_fault_state_is_green_once_argued` runs
+/// one.
 #[test]
 fn a_check_that_reads_fault_state_is_a_hole_named_by_the_check() {
     let report = reading(RED_REPORT, 7);
@@ -1502,6 +1501,40 @@ fn a_check_that_reads_fault_state_is_a_hole_named_by_the_check() {
         "{stdout}"
     );
 
+    // A seed on which the guarded read never ran: no hole, and the entry for
+    // a check the batch has is no reason.
+    edit(
+        &app,
+        "tests/sim.rs",
+        "\\\"read_fault_state\\\":7",
+        "\\\"read_fault_state\\\":0",
+    );
+    commit(&app);
+    let (record, _) = judge();
+    assert_eq!(
+        record["sim"][0]["report"]["checks"][0]["read_fault_state"],
+        0
+    );
+    assert!(
+        !record["holes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["kind"] == "faultread"),
+        "{}",
+        record["holes"]
+    );
+    assert_eq!(reasons(&record), red, "an entry for an unread check holds");
+    assert!(
+        record["arguments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["table"] == "fault_read" && a["key"] == "holds"),
+        "and it is still in the record: {}",
+        record["arguments"]
+    );
+
     write(
         &app,
         "verdict.toml",
@@ -1517,6 +1550,31 @@ fn a_check_that_reads_fault_state_is_a_hole_named_by_the_check() {
             .to_string(),
     );
     assert_eq!(reasons(&record), want);
+}
+
+/// A report whose check carries no `read_fault_state` (a harness from before
+/// the count) is refused by name, never read as a check that read nothing.
+#[test]
+fn a_report_without_read_fault_state_is_refused_by_name() {
+    let report = RED_REPORT.replacen(",\"read_fault_state\":0", "", 1);
+    assert_ne!(report, RED_REPORT);
+    let app = stand_in("no-count", Some(&report), 1);
+    let out = app.parent().unwrap().join("verdict.json");
+    let r = run(verdict()
+        .arg("--dir")
+        .arg(&app)
+        .arg("--out")
+        .arg(&out)
+        .env("PATH", mutants_shim(app.parent().unwrap(), 0)));
+    assert_eq!(r.code, 2, "{}", r.stderr);
+    let want = format!(
+        "charpente verdict: {} reports check \"holds\" with no `read_fault_state`, so the record could not say whether that check read fault state itself, and a read would go unnamed. Fix: build stand-in against charpente-sim {}, whose batch counts it for every check.",
+        app.join("target/charpente/stand-in/sim-reports/stand-in.json")
+            .display(),
+        env!("CARGO_PKG_VERSION")
+    );
+    assert!(r.stderr.contains(&want), "{want}\nnot in\n{}", r.stderr);
+    assert!(!out.exists(), "no record");
 }
 
 /// A table `verdict.toml` does not read is refused, naming the five it does.
@@ -1546,20 +1604,15 @@ fn an_unknown_arguments_table_names_the_five() {
 }
 
 /// The same hole end to end with a mutation run: red with that one reason,
-/// green once argued. The stand-in tests nothing, so its own source files are
-/// argued whole.
+/// green once argued, and still green on a seed that never took the read. The
+/// stand-in tests nothing, so its own source files are argued whole.
 #[test]
-#[ignore = "runs cargo-mutants 27.1.0 over a stand-in twice: \
+#[ignore = "runs cargo-mutants 27.1.0 over a stand-in three times: \
             cargo test -p charpente-cli --test verdict -- --ignored a_check_that_reads_fault_state_is_green"]
 #[allow(clippy::disallowed_methods)] // removes its scratch app
 fn a_check_that_reads_fault_state_is_green_once_argued() {
     let _serial = serial();
-    let green = GREEN_REPORT.replace(
-        "\"skipped\":0}]",
-        "\"skipped\":0,\"skipped_reasons\":[],\"excused\":[],\"read_fault_state\":256}]",
-    );
-    assert_ne!(green, GREEN_REPORT);
-    let app = stand_in("fault-read-green", Some(&green), 0);
+    let app = stand_in("fault-read-green", Some(&reading(GREEN_REPORT, 256)), 0);
     let mut arguments = read(&app.join("verdict.toml"));
     for file in ["src/lib.rs", "src/main.rs"] {
         arguments.push_str(&format!(
@@ -1584,6 +1637,21 @@ fn a_check_that_reads_fault_state_is_green_once_argued() {
     let (code, record, stdout) = verdict_of(&app);
     assert_eq!((code, reasons(&record)), (0, Vec::<String>::new()));
     assert!(stdout.contains("verdict: GREEN\n"), "{stdout}");
+
+    edit(
+        &app,
+        "tests/sim.rs",
+        "\\\"read_fault_state\\\":256",
+        "\\\"read_fault_state\\\":0",
+    );
+    commit(&app);
+    let (code, record, stdout) = verdict_of(&app);
+    assert_eq!(
+        (code, reasons(&record)),
+        (0, Vec::<String>::new()),
+        "a seed that never read keeps the argued app green"
+    );
+    assert!(stdout.contains("verdict: GREEN\n"), "{stdout}");
     let _ = std::fs::remove_dir_all(app.parent().unwrap());
 }
 
@@ -1592,7 +1660,7 @@ const ONE_IS_ONE: &str = r#"fn main() {
     let (status, exit) = if stand_in::one() == 1 { ("ok", 0) } else { ("FAILED", 1) };
     let seed = std::env::var("CHARPENTE_SIM_MASTER_SEED").unwrap_or_default();
     let report = format!(
-        "{{\"master_seed\":\"{seed}\",\"runs\":256,\"checks\":[{{\"check\":\"one\",\"status\":\"{status}\",\"passed\":1,\"failed\":0,\"skipped\":0}}],\"failures\":[],\"result\":\"{status}\",\"exit\":{exit}}}"
+        "{{\"master_seed\":\"{seed}\",\"runs\":256,\"checks\":[{{\"check\":\"one\",\"status\":\"{status}\",\"passed\":1,\"failed\":0,\"skipped\":0,\"read_fault_state\":0}}],\"failures\":[],\"result\":\"{status}\",\"exit\":{exit}}}"
     );
     if let Some(dir) = std::env::var_os("CHARPENTE_SIM_REPORT_DIR") {
         std::fs::write(std::path::Path::new(&dir).join("stand-in.json"), report).unwrap();
@@ -1707,7 +1775,7 @@ fn a_sim_harness_that_writes_no_report_is_refused_by_name() {
 }
 
 /// A one-check batch that passes.
-const GREEN_REPORT: &str = r#"{"master_seed":"0x1","runs":256,"checks":[{"check":"holds","status":"ok","passed":4,"failed":0,"skipped":0}],"failures":[],"result":"ok","exit":0}"#;
+const GREEN_REPORT: &str = r#"{"master_seed":"0x1","runs":256,"checks":[{"check":"holds","status":"ok","passed":4,"failed":0,"skipped":0,"read_fault_state":0}],"failures":[],"result":"ok","exit":0}"#;
 
 /// R38: a package whose lib and bin targets compile no file it ships, here a
 /// lib at a path outside the package, leaves the mutation run nothing to
@@ -2483,7 +2551,7 @@ const HARNESS_LIKE: &str = r#"fn main() {
     let first: Option<u64> = std::env::var("CHARPENTE_SIM_FIRST_RUNS").ok().and_then(|n| n.parse().ok());
     let runs = first.map_or(256, |n| n.min(256));
     let quick = first.filter(|&n| n < 256).map_or(String::new(), |n| format!(",\"quick_pass\":{{\"first_runs\":{n},\"full_runs\":256}}"));
-    let report = format!("{{\"master_seed\":\"{seed}\",\"runs\":{runs},\"checks\":[{{\"check\":\"adds\",\"status\":\"{status}\",\"passed\":{runs},\"failed\":0,\"skipped\":0}}],\"failures\":[],\"result\":\"{status}\",\"exit\":{exit}{quick}}}");
+    let report = format!("{{\"master_seed\":\"{seed}\",\"runs\":{runs},\"checks\":[{{\"check\":\"adds\",\"status\":\"{status}\",\"passed\":{runs},\"failed\":0,\"skipped\":0,\"read_fault_state\":0}}],\"failures\":[],\"result\":\"{status}\",\"exit\":{exit}{quick}}}");
     if let Some(dir) = std::env::var_os("CHARPENTE_SIM_REPORT_DIR") {
         std::fs::write(std::path::Path::new(&dir).join("stand-in.json"), report).unwrap();
     }
