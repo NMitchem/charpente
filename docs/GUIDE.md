@@ -1703,11 +1703,12 @@ with you: its event id, the timestamp and the body's exact bytes, joined by
 dots. It puts the event id in `X-Event-Id`, the timestamp (whole seconds since
 the Unix epoch) in `X-Timestamp` and the MAC in hex in `X-Signature`. It
 re-sends a delivery under the same event id until it sees a 2xx, and signs
-each attempt afresh with the time it sends it. The route checks the
-timestamp, verifies the signature, and only then decodes the body and writes:
+each attempt afresh with the time it sends it. The route refuses a delivery
+that carries a credential, checks the timestamp, verifies the signature, and
+only then decodes the body and writes:
 
 ```rust
-use charpente::http::{ApiError, RawBody};
+use charpente::http::{ApiError, Ctx, RawBody};
 use charpente::{Id, Tx, route, table};
 use hmac::{Hmac, Mac};
 use serde::Deserialize;
@@ -1724,7 +1725,7 @@ pub struct Parcel {
 
 // The sender's JSON body.
 #[derive(Deserialize)]
-struct Delivery {
+struct ParcelUpdate {
     parcel: u64,
     status: String,
 }
@@ -1737,8 +1738,12 @@ fn delivery(
     sig: String,
     sent_at: String,
     body: RawBody,
+    ctx: &Ctx,
 ) -> Result<(), ApiError> {
     let refuse = |why: &str| ApiError::BadRequest(why.to_string());
+    if ctx.principal().is_some() {
+        return Err(refuse("a sender's delivery carries no charpente credential: send it without one"));
+    }
     let sent: u64 = sent_at
         .parse()
         .map_err(|_| refuse("X-Timestamp is not whole seconds"))?;
@@ -1755,7 +1760,7 @@ fn delivery(
     mac.update(body.bytes());
     mac.verify_slice(&tag).map_err(|_| refuse("bad signature"))?;
 
-    let event = body.json::<Delivery>()?;
+    let event = body.json::<ParcelUpdate>()?;
     tx.put(&Parcel {
         id: Id::from_raw(event.parcel),
         status: event.status,
@@ -1781,6 +1786,12 @@ fn from_hex(text: &str) -> Option<Vec<u8>> {
   someone captured cannot run under another `X-Event-Id`, and under its own it
   is answered from its record while the record lasts ("How long a record
   lasts", above), applying nothing.
+- The record of answered writes is keyed by the caller as well as the id
+  ("Retry-safe writes", above), and a credential sent to a `public` route
+  still resolves. A captured delivery re-sent under the replayer's own
+  `Authorization` header or session cookie would miss the first copy's record
+  and apply again. The refusal comes first, so every copy that runs carries
+  no credential and lands in the one slot the record keeps for the sender.
 - The timestamp check uses `tx.now()`, the step's time (§7), and refuses a
   delivery whose timestamp is more than 300 s from it, so that capture is
   refused once its record is gone as well. A sender that signs each attempt

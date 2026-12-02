@@ -159,6 +159,24 @@ fn signed(tx: &mut Tx, sig: String, body: RawBody) -> Result<WireU64, ApiError> 
     Ok(WireU64(put_hit(tx, 0, "signed".to_string())?))
 }
 
+/// `signed` with GUIDE §5's credential refusal, first: a sender's delivery
+/// carries no credential, so every copy that runs lands in the one slot the
+/// record keeps for a caller with none.
+#[route(POST "/hooks/sender-only", public, intent = header("X-Event-Id"), headers(sig = "X-Signature"))]
+fn sender_only(tx: &mut Tx, sig: String, body: RawBody, ctx: &Ctx) -> Result<WireU64, ApiError> {
+    if ctx.principal().is_some() {
+        return Err(ApiError::BadRequest(SENDER_ONLY.into()));
+    }
+    if sig != sign(body.bytes()) {
+        return Err(ApiError::BadRequest("bad signature".into()));
+    }
+    Ok(WireU64(put_hit(tx, 0, "sender-only".to_string())?))
+}
+
+/// `sender_only`'s refusal, GUIDE §5's text.
+const SENDER_ONLY: &str =
+    "a sender's delivery carries no charpente credential: send it without one";
+
 fn intent_routes() -> Vec<Route> {
     routes![
         add_hit,
@@ -171,7 +189,8 @@ fn intent_routes() -> Vec<Route> {
         count_hits,
         touch,
         add_mine,
-        signed
+        signed,
+        sender_only
     ]
 }
 
@@ -632,7 +651,11 @@ const DELIVERY: &[u8] = b"{\"event\":\"delivered\",\"id\":\"evt-1\"}";
 /// `signed` reads only `X-Signature`; `X-Timestamp` is a header that differs
 /// between copies, as a sender's re-signing makes it.
 fn delivery(sig: &str, sent_at: &str) -> Request {
-    Request::new(Method::Post, "/hooks/deliveries")
+    delivery_to("/hooks/deliveries", sig, sent_at)
+}
+
+fn delivery_to(path: &str, sig: &str, sent_at: &str) -> Request {
+    Request::new(Method::Post, path)
         .header("X-Event-Id", "evt-1")
         .header("X-Signature", sig)
         .header("X-Timestamp", sent_at)
@@ -716,6 +739,68 @@ fn a_forged_first_delivery_records_nothing() {
     );
     assert_eq!(hits(&app).len(), 1);
     assert_eq!(intents(&app).len(), 1);
+}
+
+/// Mints a session for `subject` and returns its raw token.
+fn session(app: &mut App, subject: &str, t: WallTime) -> String {
+    let reply = app.handle_at(Request::new(Method::Post, "/login").json(&subject), t);
+    assert_eq!(reply.status, 200, "{}", body(&reply));
+    serde_json::from_slice(&reply.body).unwrap()
+}
+
+/// `request` carrying `token` as the session cookie.
+fn with_session(request: Request, token: &str) -> Request {
+    request.header("Cookie", format!("charpente_session={token}"))
+}
+
+/// The record's key covers the caller (spec §4.2), and a credential resolves
+/// on a `public` route (GUIDE §5), so a captured delivery re-sent byte for
+/// byte under the replayer's own session is another intent: it misses the
+/// first copy's record and the handler runs again. GUIDE §5's signed webhook
+/// refuses a delivery that carries a credential for this reason.
+#[test]
+fn a_copy_under_a_credential_misses_the_record() {
+    let (_sim, mut app) = intent_app(0x1D7E_3204);
+    let t = WallTime::from_nanos(5 * SEC);
+    let token = session(&mut app, "replayer", t);
+    let first = app.handle_at(delivery(&sign(DELIVERY), "1"), t);
+    assert_eq!((first.status, body(&first)), (200, "\"1\"".to_string()));
+    let copy = app.handle_at(with_session(delivery(&sign(DELIVERY), "1"), &token), t);
+    assert_eq!(
+        (copy.status, body(&copy)),
+        (200, "\"2\"".to_string()),
+        "the copy under a credential was not run again"
+    );
+    assert_eq!(replayed(&copy), None);
+    assert_eq!(hits(&app).len(), 2, "two hits: the handler ran twice");
+    let mut principals: Vec<_> = intents(&app).into_iter().map(|r| r.principal).collect();
+    principals.sort();
+    assert_eq!(principals, [None, Some("replayer".to_string())]);
+}
+
+/// GUIDE §5's refusal closes that: a route that refuses a delivery carrying
+/// a credential answers the same replay 400 and writes nothing, and a copy
+/// with no credential is still answered from the first copy's record.
+#[test]
+fn a_sender_only_route_refuses_a_copy_under_a_credential() {
+    let (_sim, mut app) = intent_app(0x1D7E_3205);
+    let t = WallTime::from_nanos(5 * SEC);
+    let token = session(&mut app, "replayer", t);
+    let send = || delivery_to("/hooks/sender-only", &sign(DELIVERY), "1");
+    let first = app.handle_at(send(), t);
+    assert_eq!((first.status, body(&first)), (200, "\"1\"".to_string()));
+    let copy = app.handle_at(with_session(send(), &token), t);
+    assert_eq!(
+        (copy.status, body(&copy)),
+        (400, format!("{{\"error\":\"{SENDER_ONLY}\"}}")),
+        "the copy under a credential was not refused"
+    );
+    assert_eq!(hits(&app).len(), 1, "the copy under a credential applied");
+    let bare = app.handle_at(send(), t);
+    assert_eq!((bare.status, &bare.body), (200, &first.body));
+    assert_eq!(replayed(&bare), Some("true"));
+    assert_eq!(hits(&app).len(), 1);
+    assert_eq!(intents(&app).len(), 1, "one record, the sender's");
 }
 
 // ------------------------------------------------- retention and the sweep
