@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use charpente::describe::ParamInfo;
 use charpente::http::{
-    ApiError, App, AppConfig, Ctx, Cursor, EmittedEvent, HeaderDecl, RawBody, Subscription,
+    ApiError, App, AppConfig, Ctx, Cursor, EmittedEvent, GlueError, HeaderDecl, Method, RawBody,
+    Request, Response, Route, RouteGlue, Subscription,
 };
 use charpente::kernel::JobError;
 use charpente::wire::{TypeSchema, WireU64};
@@ -273,6 +274,8 @@ const GOLDEN: &str = r#"{
       "error": {
         "Ref": "ApiError"
       },
+      "status": 200,
+      "conflict": null,
       "emits": []
     },
     {
@@ -296,6 +299,8 @@ const GOLDEN: &str = r#"{
       "error": {
         "Ref": "ApiError"
       },
+      "status": 200,
+      "conflict": null,
       "emits": []
     },
     {
@@ -328,6 +333,8 @@ const GOLDEN: &str = r#"{
       "error": {
         "Ref": "ApiError"
       },
+      "status": 200,
+      "conflict": null,
       "emits": []
     },
     {
@@ -347,6 +354,8 @@ const GOLDEN: &str = r#"{
       "error": {
         "Ref": "ApiError"
       },
+      "status": 200,
+      "conflict": null,
       "emits": [
         {
           "event": "widget_added",
@@ -525,6 +534,73 @@ fn contract_json_shape_is_pinned() {
     assert_eq!(json, GOLDEN);
 }
 
+fn hand_ok(_: &mut Tx, _: &Ctx, _: &[String], _: &Request) -> Result<Response, GlueError> {
+    Ok(Response::json(200, &"ok"))
+}
+
+fn hand_route(
+    pattern: &'static str,
+    name: &'static str,
+    status: u16,
+    conflict: Option<fn() -> TypeSchema>,
+) -> Route {
+    Route {
+        method: Method::Post,
+        pattern,
+        auth: false,
+        public_scope: None,
+        cross_tenant: false,
+        name,
+        glue: RouteGlue::Http(hand_ok),
+        params: &[],
+        request: None,
+        response: || TypeSchema::Null,
+        error: || TypeSchema::String,
+        status,
+        conflict,
+        register_types: |_| {},
+        emits: &[],
+        intent: None,
+        headers: &[],
+        raw_body: false,
+    }
+}
+
+#[test]
+fn a_route_lists_its_status_and_conflict() {
+    let sim = Sim::with_faults(0x2EC2_0F11, FaultConfig::none());
+    let app = App::open(
+        Box::new(sim.disk()),
+        Schema::new().table::<Widget>(),
+        Box::new(sim.entropy()),
+        AppConfig::default(),
+    )
+    .unwrap()
+    .mount(vec![
+        hand_route("/locked", "locked", 201, Some(|| TypeSchema::Ref("Locked"))),
+        hand_route("/plain", "plain", 200, None),
+    ]);
+    let c = app.describe();
+    let json = charpente::describe::to_json(&c);
+    let (locked, plain) = json.split_once("\"name\": \"plain\"").unwrap();
+    assert!(
+        locked.contains(
+            "\"error\": \"String\",\n      \"status\": 201,\n      \"conflict\": {\n        \"Ref\": \"Locked\"\n      },"
+        ),
+        "{json}"
+    );
+    assert!(
+        plain.contains("\"error\": \"String\",\n      \"status\": 200,\n      \"conflict\": null,"),
+        "{json}"
+    );
+    let out = charpente::describe::to_human(&c);
+    assert!(
+        out.contains("status=201 conflict=Some(Ref(\"Locked\"))"),
+        "{out}"
+    );
+    assert!(out.contains("status=200 conflict=None"), "{out}");
+}
+
 #[test]
 fn describe_is_deterministic_across_runs_and_reopens() {
     let a = charpente::describe::to_json(&fixture_app().describe());
@@ -546,7 +622,7 @@ fn to_human_pins_a_known_routes_type_line() {
         out.contains(
             "  POST /widgets name=create_widget auth=false public_scope=none cross_tenant=false stream=false\n    \
              intent=Idempotency-Key params=[] headers=[] request=Some(Ref(\"CreateWidget\")) \
-             raw_body=false response=Ref(\"WidgetView\") error=Ref(\"ApiError\") emits=[]\n"
+             raw_body=false response=Ref(\"WidgetView\") error=Ref(\"ApiError\") status=200 conflict=None emits=[]\n"
         ),
         "{out}"
     );
@@ -989,7 +1065,7 @@ fn to_human_pins_a_stream_routes_emits() {
         out.contains(
             "  GET /widgets/feed name=widget_feed auth=false public_scope=none cross_tenant=false stream=true\n    \
              intent=none params=[] headers=[] request=None raw_body=false response=Null \
-             error=Ref(\"ApiError\") emits=[widget_added->WidgetAdded, widget_removed->WidgetRemoved]\n"
+             error=Ref(\"ApiError\") status=200 conflict=None emits=[widget_added->WidgetAdded, widget_removed->WidgetRemoved]\n"
         ),
         "{out}"
     );
@@ -1756,7 +1832,7 @@ fn to_human_prints_a_routes_intent_headers_and_raw_body() {
             "  POST /hooks/deliveries name=hook_delivery auth=false public_scope=none \
              cross_tenant=false stream=false\n    intent=Idempotency-Key params=[] \
              headers=[X-Signature->sig, X-Trace->trace?] request=None raw_body=true \
-             response=String error=Ref(\"ApiError\") emits=[]\n"
+             response=String error=Ref(\"ApiError\") status=200 conflict=None emits=[]\n"
         ),
         "{out}"
     );

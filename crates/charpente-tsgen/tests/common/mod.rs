@@ -84,6 +84,8 @@ pub fn fixture_contract() -> Contract {
                 raw_body: false,
                 response: TypeSchema::Ref("Order"),
                 error: TypeSchema::Ref("ApiError"),
+                status: 200,
+                conflict: None,
                 emits: Vec::new(),
             },
             RouteInfo {
@@ -101,6 +103,8 @@ pub fn fixture_contract() -> Contract {
                 raw_body: false,
                 response: TypeSchema::Ref("CustomerView"),
                 error: TypeSchema::Ref("ApiError"),
+                status: 200,
+                conflict: None,
                 emits: Vec::new(),
             },
             RouteInfo {
@@ -123,6 +127,8 @@ pub fn fixture_contract() -> Contract {
                 // literal `null` (see `TypeSchema::Null`), measured in task 5.
                 response: TypeSchema::Null,
                 error: TypeSchema::Ref("ApiError"),
+                status: 200,
+                conflict: None,
                 emits: Vec::new(),
             },
             // `#[route(SSE "/feed", emits(InvoicePaid, InvoiceVoided))]`.
@@ -143,6 +149,8 @@ pub fn fixture_contract() -> Contract {
                 raw_body: false,
                 response: TypeSchema::Null,
                 error: TypeSchema::Ref("ApiError"),
+                status: 200,
+                conflict: None,
                 emits: vec![
                     EmittedEvent {
                         event: "invoice_paid",
@@ -172,6 +180,8 @@ pub fn fixture_contract() -> Contract {
                 raw_body: false,
                 response: TypeSchema::Null,
                 error: TypeSchema::Ref("ApiError"),
+                status: 200,
+                conflict: None,
                 emits: Vec::new(),
             },
         ],

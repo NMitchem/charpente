@@ -114,6 +114,11 @@ pub struct RouteInfo {
     pub raw_body: bool,
     pub response: TypeSchema,
     pub error: TypeSchema,
+    /// The success status: 200, 201 or 202.
+    pub status: u16,
+    /// The body type of a typed 409 (`Conflict<C>`), or `None` for a route
+    /// that declares none.
+    pub conflict: Option<TypeSchema>,
     /// Event types a stream route declares via `#[route(SSE …, emits(Ev, …))]`,
     /// in declaration order. Each element carries BOTH names — the
     /// `Event::NAME` an SSE frame's `event:` field uses, and the payload's
@@ -375,6 +380,8 @@ fn route_info(route: &Route) -> RouteInfo {
         raw_body: route.raw_body,
         response: (route.response)(),
         error: (route.error)(),
+        status: route.status,
+        conflict: route.conflict.map(|f| f()),
         emits: route.emits.to_vec(),
     }
 }
@@ -527,13 +534,15 @@ pub fn to_human(c: &Contract) -> String {
         writeln!(
             out,
             "    intent={} params={:?} headers=[{headers}] request={:?} raw_body={} response={:?} \
-             error={:?} emits=[{emits}]",
+             error={:?} status={} conflict={:?} emits=[{emits}]",
             r.intent.unwrap_or("none"),
             r.params,
             r.request,
             r.raw_body,
             r.response,
-            r.error
+            r.error,
+            r.status,
+            r.conflict
         )
         .unwrap();
     }

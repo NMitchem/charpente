@@ -74,6 +74,8 @@ fn route(name: &'static str, response: TypeSchema, error: TypeSchema) -> RouteIn
         raw_body: false,
         response,
         error,
+        status: 200,
+        conflict: None,
         emits: Vec::new(),
     }
 }

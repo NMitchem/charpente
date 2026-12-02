@@ -555,6 +555,8 @@ fn a_stream_route_with_a_path_param_takes_it_before_opts() {
         raw_body: false,
         response: TypeSchema::Null,
         error: TypeSchema::Ref("ApiError"),
+        status: 200,
+        conflict: None,
         emits: vec![EmittedEvent {
             event: "invoice_paid",
             payload: "InvoicePaid",
@@ -668,6 +670,8 @@ fn a_stream_routes_union_name_colliding_with_a_wire_type_panics_by_name() {
         raw_body: false,
         response: TypeSchema::Null,
         error: TypeSchema::Ref("ApiError"),
+        status: 200,
+        conflict: None,
         emits: vec![EmittedEvent {
             event: "invoice_paid",
             payload: "InvoicePaid",
@@ -715,6 +719,8 @@ fn plain_route(name: &'static str, pattern: &'static str) -> RouteInfo {
         raw_body: false,
         response: TypeSchema::Null,
         error: TypeSchema::Ref("ApiError"),
+        status: 200,
+        conflict: None,
         emits: Vec::new(),
     }
 }
@@ -798,6 +804,8 @@ fn a_path_param_named_intent_is_refused() {
         raw_body: false,
         response: TypeSchema::Null,
         error: TypeSchema::Null,
+        status: 200,
+        conflict: None,
         emits: vec![],
     });
     emit_client(&c);
@@ -828,6 +836,8 @@ fn a_path_param_named_new_intent_is_refused() {
         raw_body: false,
         response: TypeSchema::Null,
         error: TypeSchema::Null,
+        status: 200,
+        conflict: None,
         emits: vec![],
     });
     emit_client(&c);
@@ -868,6 +878,8 @@ fn delivery_route() -> RouteInfo {
         raw_body: true,
         response: TypeSchema::Null,
         error: TypeSchema::Ref("ApiError"),
+        status: 200,
+        conflict: None,
         emits: Vec::new(),
     }
 }
@@ -923,6 +935,8 @@ fn an_optional_intent_header_falls_back_to_a_new_intent() {
         raw_body: false,
         response: TypeSchema::Null,
         error: TypeSchema::Ref("ApiError"),
+        status: 200,
+        conflict: None,
         emits: Vec::new(),
     });
     let ts = emit_client(&c);

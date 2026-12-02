@@ -9766,6 +9766,8 @@ memorizing a list:
       "error": {
         "Ref": "ApiError"
       },
+      "status": 200,
+      "conflict": null,
       "emits": []
     },
     {
@@ -9796,6 +9798,8 @@ memorizing a list:
       "error": {
         "Ref": "ApiError"
       },
+      "status": 200,
+      "conflict": null,
       "emits": []
     },
     {
@@ -9824,6 +9828,8 @@ memorizing a list:
       "error": {
         "Ref": "ApiError"
       },
+      "status": 200,
+      "conflict": null,
       "emits": []
     },
     {
@@ -9847,6 +9853,8 @@ memorizing a list:
       "error": {
         "Ref": "ApiError"
       },
+      "status": 200,
+      "conflict": null,
       "emits": []
     },
     {
@@ -9877,6 +9885,8 @@ memorizing a list:
       "error": {
         "Ref": "ApiError"
       },
+      "status": 200,
+      "conflict": null,
       "emits": []
     },
     {
@@ -9905,6 +9915,8 @@ memorizing a list:
       "error": {
         "Ref": "ApiError"
       },
+      "status": 200,
+      "conflict": null,
       "emits": []
     },
     {
@@ -9928,6 +9940,8 @@ memorizing a list:
       "error": {
         "Ref": "ApiError"
       },
+      "status": 200,
+      "conflict": null,
       "emits": []
     },
     {
@@ -9956,6 +9970,8 @@ memorizing a list:
       "error": {
         "Ref": "ApiError"
       },
+      "status": 200,
+      "conflict": null,
       "emits": []
     },
     {
@@ -9984,6 +10000,8 @@ memorizing a list:
       "error": {
         "Ref": "ApiError"
       },
+      "status": 200,
+      "conflict": null,
       "emits": []
     },
     {
@@ -10003,6 +10021,8 @@ memorizing a list:
       "error": {
         "Ref": "ApiError"
       },
+      "status": 200,
+      "conflict": null,
       "emits": []
     },
     {
@@ -10022,6 +10042,8 @@ memorizing a list:
       "error": {
         "Ref": "ApiError"
       },
+      "status": 200,
+      "conflict": null,
       "emits": []
     },
     {
@@ -10048,6 +10070,8 @@ memorizing a list:
       "error": {
         "Ref": "ApiError"
       },
+      "status": 200,
+      "conflict": null,
       "emits": []
     }
   ],
@@ -10420,7 +10444,7 @@ omit it:
 <!-- pinned -->
 ```text
   POST /hooks/deliveries name=hook_delivery auth=false public_scope=none cross_tenant=false stream=false
-    intent=Idempotency-Key params=[] headers=[X-Signature->sig, X-Trace->trace?] request=None raw_body=true response=String error=Ref("ApiError") emits=[]
+    intent=Idempotency-Key params=[] headers=[X-Signature->sig, X-Trace->trace?] request=None raw_body=true response=String error=Ref("ApiError") status=200 conflict=None emits=[]
 ```
 
 ### Outbound jobs and hosts in the contract

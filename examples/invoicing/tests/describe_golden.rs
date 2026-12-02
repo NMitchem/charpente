@@ -219,6 +219,8 @@ const GOLDEN: &str = r#"{
       "error": {
         "Ref": "ApiError"
       },
+      "status": 200,
+      "conflict": null,
       "emits": []
     },
     {
@@ -249,6 +251,8 @@ const GOLDEN: &str = r#"{
       "error": {
         "Ref": "ApiError"
       },
+      "status": 200,
+      "conflict": null,
       "emits": []
     },
     {
@@ -277,6 +281,8 @@ const GOLDEN: &str = r#"{
       "error": {
         "Ref": "ApiError"
       },
+      "status": 200,
+      "conflict": null,
       "emits": []
     },
     {
@@ -300,6 +306,8 @@ const GOLDEN: &str = r#"{
       "error": {
         "Ref": "ApiError"
       },
+      "status": 200,
+      "conflict": null,
       "emits": []
     },
     {
@@ -330,6 +338,8 @@ const GOLDEN: &str = r#"{
       "error": {
         "Ref": "ApiError"
       },
+      "status": 200,
+      "conflict": null,
       "emits": []
     },
     {
@@ -358,6 +368,8 @@ const GOLDEN: &str = r#"{
       "error": {
         "Ref": "ApiError"
       },
+      "status": 200,
+      "conflict": null,
       "emits": []
     },
     {
@@ -381,6 +393,8 @@ const GOLDEN: &str = r#"{
       "error": {
         "Ref": "ApiError"
       },
+      "status": 200,
+      "conflict": null,
       "emits": []
     },
     {
@@ -409,6 +423,8 @@ const GOLDEN: &str = r#"{
       "error": {
         "Ref": "ApiError"
       },
+      "status": 200,
+      "conflict": null,
       "emits": []
     },
     {
@@ -437,6 +453,8 @@ const GOLDEN: &str = r#"{
       "error": {
         "Ref": "ApiError"
       },
+      "status": 200,
+      "conflict": null,
       "emits": []
     },
     {
@@ -456,6 +474,8 @@ const GOLDEN: &str = r#"{
       "error": {
         "Ref": "ApiError"
       },
+      "status": 200,
+      "conflict": null,
       "emits": []
     },
     {
@@ -475,6 +495,8 @@ const GOLDEN: &str = r#"{
       "error": {
         "Ref": "ApiError"
       },
+      "status": 200,
+      "conflict": null,
       "emits": []
     },
     {
@@ -501,6 +523,8 @@ const GOLDEN: &str = r#"{
       "error": {
         "Ref": "ApiError"
       },
+      "status": 200,
+      "conflict": null,
       "emits": []
     }
   ],

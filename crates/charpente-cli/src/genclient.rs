@@ -295,6 +295,8 @@ mod contract {
         raw_body: bool,
         response: TypeSchema,
         error: TypeSchema,
+        status: u16,
+        conflict: Option<TypeSchema>,
         emits: Vec<Emitted>,
     }
 
@@ -517,6 +519,8 @@ mod contract {
             raw_body: r.raw_body,
             response: into_schema(r.response),
             error: into_schema(r.error),
+            status: r.status,
+            conflict: r.conflict.map(into_schema),
             emits: r
                 .emits
                 .into_iter()
@@ -670,11 +674,11 @@ mod tests {
           "params": [{ "name": "id", "schema": { "Id": "Widget" } }],
           "headers": [{ "name": "X-Signature", "arg": "sig", "required": true }],
           "request": { "Ref": "CreateWidget" }, "raw_body": false, "response": { "Ref": "WidgetView" },
-          "error": "String", "emits": [] },
+          "error": "String", "status": 201, "conflict": { "Ref": "Locked" }, "emits": [] },
         { "method": "GET", "pattern": "/feed", "name": "feed", "auth": false,
           "public_scope": "Org", "stream": true, "intent": null, "cross_tenant": true,
           "params": [], "headers": [], "request": null, "raw_body": true, "response": "Null",
-          "error": "String",
+          "error": "String", "status": 200, "conflict": null,
           "emits": [{ "event": "widget_added", "payload": "WidgetAdded" }] }
       ],
       "events": [{ "name": "widget_added", "payload": "WidgetAdded", "scoped_by": "Org" },
