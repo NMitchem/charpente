@@ -1622,7 +1622,7 @@ The declaration is one flag on the `#[route(…)]` line, `headers(arg = "Name",
 convention, above), so the route line stays the whole list of what the route
 reads. The name matches the header in any case, and the value reaches the
 handler as received: nothing is trimmed beyond what the HTTP parser trims, and
-nothing changes case. A header argument has one of two types:
+nothing changes case. A header a request repeats is the exception, below. A header argument has one of two types:
 
 - `String` when a request must carry the header. A request without it is
   answered 400 before the handler runs, inside the request's transaction, so
@@ -1667,6 +1667,27 @@ as production does:
 <!-- pinned -->
 ```text
 the <name> header sent to `<method> <pattern>` holds a control character other than a tab, which no HTTP request can carry: the server's HTTP parser refuses such a request before it reaches charpente, so the kernel refuses it too and nothing runs. Send the value without the control character.
+```
+
+**A header sent on more than one line.** `charpente::serve` joins the lines of a
+repeated header in the order they arrived, with `, `, so a handler declared on
+`X-Trace` reads `a, b` after two lines `a` and `b`. `Cookie` is the one
+exception: its lines join with `; `, so a cookie split across lines still
+finds `charpente_session`. A line holding a non-ASCII byte is dropped before
+joining, and its sibling lines stay. The join happens at the server's edge
+only: `Request::header` in a test or a sim sets the whole value, replacing any
+earlier one, so a workload that wants a joined value sets it joined.
+
+Two consequences. A request with two `Idempotency-Key` lines carries `a, b`,
+which is not a valid intent id, so it gets the 400 under "Retry-safe writes"
+rather than running under one of them. And a request with more than one
+`Authorization` line is refused before it reaches the kernel, where the last
+line used to be the credential. The 400, in the usual `{"error": …}` body,
+where `<n>` is the number of lines:
+
+<!-- pinned -->
+```text
+a request carries at most one Authorization header — this one carried <n>; send one credential
 ```
 
 In a test or a sim workload, `Request::header(name, value)` sets a header and
@@ -7221,6 +7242,17 @@ different request, and the three 409s (a copy of a committed write whose reply
 carried a credential or was over 64 KiB, and an id whose record slot another
 request's id holds) are quoted, each with what it means, in §5's "Retry-safe
 writes".
+
+### Two `Authorization` lines (`charpente/src/serve.rs`, request time)
+
+<!-- pinned -->
+```text
+a request carries at most one Authorization header — this one carried 2; send one credential
+```
+
+`charpente::serve` answers this 400 before the request reaches the kernel,
+when it carries more than one `Authorization` header line. It is §5's "Reading
+a header and the raw body", under "A header sent on more than one line".
 
 ### A route's declared header (`charpente/src/http/mod.rs`, request time)
 

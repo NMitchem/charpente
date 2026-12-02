@@ -7,6 +7,8 @@
 
 - **A hand-built `Route`'s glue takes the `&Request`, and a `Route` names its headers and body kind.** `Glue` is `fn(&mut Tx, &Ctx, &[String], &Request)` (it took the body bytes), and `Route` gains `headers: &'static [HeaderDecl]` and `raw_body: bool`. `#[route]` fills all three; a `Route { … }` literal written by hand adds `headers: &[], raw_body: false` and reads `request.body`.
 
+- **`serve` joins a repeated header's lines instead of keeping the last, and refuses a request with more than one `Authorization` line.** Lines join with `, ` (`Cookie` with `; `). Two `Idempotency-Key` lines now get the intent 400 rather than the last id; two `Authorization` lines get a 400 naming it, where the last credential was used. GUIDE §5.
+
 ### Changed
 - **A sim batch's JSON lists every skipped seed, and `CHARPENTE_SIM_REPORT_DIR` writes it to a file.** Each `skipped_reasons` entry gains `seeds` after `first_seed`: every skipped run's seed in run order (`first_seed` is its first), where only the first was kept. With `CHARPENTE_SIM_REPORT_DIR=<dir>` set, a batch run through `sim_tests!` also writes its `--format json` output to `<dir>/<package>.json` (`HarnessArgs::with_package` names the package; the macro passes `CARGO_PKG_NAME`); stdout is unchanged, a `--seed` replay writes nothing, and a failed write prints `error: could not write the sim report to <path>: <e> — create the directory, or point CHARPENTE_SIM_REPORT_DIR at a writable one` and exits 2. GUIDE §8.
 
