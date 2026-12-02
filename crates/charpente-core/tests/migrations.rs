@@ -484,6 +484,10 @@ fn a_seed_record_cut_where_corruption_fired_excuses_its_rows_and_nothing_else() 
         })
         .unwrap();
         let ack = losses.acked(&db, db.last_applied().unwrap(), "the seed");
+        // The power cycle whose open the empty store stands for: an open
+        // with no restart since the ack cannot have cut it, and
+        // `Losses::opened` refuses one that reads it as cut.
+        sim.restart();
         let empty = Sim::with_faults(0x2EB7_0903, FaultConfig::none());
         let cut = Db::open(
             Box::new(empty.disk()),
@@ -604,6 +608,8 @@ fn a_seed_record_cut_where_corruption_fired_excuses_its_rows_and_nothing_else() 
         .unwrap();
         acks.push(losses.acked(&db, db.last_applied().unwrap(), format!("row {i}")));
     }
+    // The power cycle whose open `reopened` stands for (see `seed_then_cut`).
+    scoped.restart();
     let kept_one = Sim::with_faults(0x2EB7_0905, FaultConfig::none());
     let mut first = Db::open(
         Box::new(kept_one.disk()),

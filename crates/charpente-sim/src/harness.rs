@@ -3521,6 +3521,10 @@ mod tests {
     /// per run, by what the run did. Each public reader of whether or how
     /// often a fault fired marks the run it reads in, an alias of one as much
     /// as a call by name, and a failed or given-up run that read counts too.
+    /// So does a check that writes a `fault:` key (final review M1): the
+    /// corruption gate reads `fault:bit_flip`, so marking it by hand would
+    /// turn a loss the gate fails into an excuse, with no hole named. A mark
+    /// under any other prefix (`marks_only`) is no read.
     #[test]
     fn a_check_that_reads_coverage_is_counted() {
         fn via_alias(sim: &mut Sim) -> Result<(), String> {
@@ -3563,12 +3567,16 @@ mod tests {
             }
             Ok(())
         }
+        fn forges_the_gate(sim: &mut Sim) -> Result<(), String> {
+            sim.cover("fault:bit_flip");
+            Ok(())
+        }
         fn marks_only(sim: &mut Sim) -> Result<(), String> {
             sim.cover("app:marked");
             sim.host("a").crash_now();
             Ok(())
         }
-        let reading: [(&'static str, Check); 8] = [
+        let reading: [(&'static str, Check); 9] = [
             ("via_alias", via_alias),
             ("dir_entry", dir_entry),
             ("host_corruption", host_corruption),
@@ -3577,6 +3585,7 @@ mod tests {
             ("host_dir_entry_count", host_dir_entry_count),
             ("reads_then_gives_up", reads_then_gives_up),
             ("reads_then_fails", reads_then_fails),
+            ("forges_the_gate", forges_the_gate),
         ];
         let not_reading: [(&'static str, Check); 4] = [
             ("always_ok", always_ok),

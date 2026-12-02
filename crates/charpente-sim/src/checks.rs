@@ -581,6 +581,8 @@ struct Ack {
     seq: u64,
     label: String,
     standing: Standing,
+    /// The world's restart count when it was acked (`World::restarts`).
+    restarts: u64,
 }
 
 /// Where an ack stands. Only a `Pending` one is judged at an open.
@@ -633,6 +635,7 @@ impl Losses {
             seq,
             label,
             standing: Standing::Pending,
+            restarts: self.world.restarts(),
         });
         self.acks.len() - 1
     }
@@ -651,6 +654,12 @@ impl Losses {
     /// the run's error. Nothing is marked cut then: those acks leave the
     /// pending set refused, so nothing is ever excused for them, even where
     /// corruption fires later.
+    ///
+    /// Panics when an ack made since the last restart would read as cut: no
+    /// recovery has run since that ack, so `db` was opened before it (a
+    /// handle kept across rounds, or the first open judged after acks made
+    /// through it), and judging it would excuse an absence nothing caused.
+    /// A guard, not a proof: a handle kept across a restart passes it.
     pub fn opened(&mut self, db: &Db) -> Result<(), String> {
         let through = db.recovered_through();
         let cut: Vec<usize> = (0..self.acks.len())
@@ -659,14 +668,29 @@ impl Losses {
                 ack.standing == Standing::Pending && through.is_none_or(|through| ack.seq > through)
             })
             .collect();
+        let shown = match through {
+            Some(through) => through.to_string(),
+            None => "nothing (the log it recovered was empty)".to_string(),
+        };
+        let restarts = self.world.restarts();
+        if let Some(&i) = cut.iter().find(|&&i| self.acks[i].restarts == restarts) {
+            let ack = &self.acks[i];
+            panic!(
+                "Losses::opened(&db): ack {i} (\"{}\") was acknowledged at log sequence {} after \
+                 the disk last restarted, so no recovery since could have cut it, but this Db \
+                 recovered through {shown}, below it: the Db was opened before that ack. Pass \
+                 opened each Db as it opens, the first one after a power cycle before anything \
+                 is acked through it, never a handle kept from before an ack: judged by one, \
+                 every later ack reads as cut, and its absence would be excused though nothing \
+                 lost it",
+                ack.label, ack.seq
+            );
+        }
         if let Some(&first) = cut.first()
             && !self.world.durable_corruption_fired()
         {
             let ack = &self.acks[first];
-            let through = match through {
-                Some(through) => through.to_string(),
-                None => "nothing (the log it recovered was empty)".to_string(),
-            };
+            let through = shown;
             let finding = format!(
                 "{LOSS_WITHOUT_CORRUPTION}: ack {first} (\"{}\") was acknowledged at log \
                  sequence {}, but this open recovered through {through}, so recovery cut \
@@ -2343,6 +2367,49 @@ mod tests {
         losses.acked(&db, 0, "POST /held/1");
     }
 
+    /// Final review M4: a hand driver that keeps a `Db` across rounds and
+    /// judges it again. The round's open is judged as it opens and a write is
+    /// acked through it; the next round restarts nothing and hands `opened`
+    /// the same handle, whose `recovered_through` predates the ack, so the
+    /// ack reads as cut. Durable corruption fired in the run, so the gate
+    /// would let it through and a check would excuse the absence of a write
+    /// nothing lost: the one misuse that errs toward a false excuse. No
+    /// restart since the ack means no recovery could have cut it, so
+    /// `opened` refuses by contract.
+    #[test]
+    #[should_panic(
+        expected = "Losses::opened(&db): ack 1 (\"POST /held/2\") was acknowledged at log \
+                    sequence 1 after the disk last restarted, so no recovery since could have cut \
+                    it, but this Db recovered through 0, below it: the Db was opened before that \
+                    ack. Pass opened each Db as it opens, the first one after a power cycle before \
+                    anything is acked through it, never a handle kept from before an ack: judged \
+                    by one, every later ack reads as cut, and its absence would be excused though \
+                    nothing lost it"
+    )]
+    fn opened_panics_on_a_db_opened_before_an_ack_it_would_cut() {
+        let sim = Sim::with_faults(0x1055_0F06, crate::FaultConfig::none());
+        let mut losses = Losses::new(&sim);
+        let mut db = open_held(&sim).unwrap();
+        assert_eq!(losses.opened(&db), Ok(()));
+        let first = put_held(&mut db, 1);
+        losses.acked(&db, first, "POST /held/1");
+        sim.restart();
+        drop(db);
+        let mut db = open_held(&sim).unwrap();
+        assert_eq!(
+            losses.opened(&db),
+            Ok(()),
+            "the round's open, judged as it opens"
+        );
+        assert_eq!(db.recovered_through(), Some(first));
+        let second = put_held(&mut db, 2);
+        losses.acked(&db, second, "POST /held/2");
+        // The simulator's own mark, as a bit flip leaves it.
+        sim.world.lock().cover("fault:bit_flip");
+        // The next round restarts nothing and judges the handle it kept.
+        let _ = losses.opened(&db);
+    }
+
     /// Review focus 4: sequence numbers are reused after a cut. An ack lost
     /// at the first open and a new ack at the same number on the next
     /// timeline are two acks, and the second open judges only the second.
@@ -2724,7 +2791,9 @@ mod tests {
         assert_eq!(Err(err), calls_have_durable_jobs(&sim, &snap));
         assert_eq!(sim.gave_up(), None, "nothing fired, so nothing excuses it");
 
-        sim.cover("fault:misdirected_write");
+        // The simulator's own mark, as a misdirected write leaves it:
+        // `Sim::cover` of a `fault:` key would mark the run itself.
+        sim.world.lock().cover("fault:misdirected_write");
         assert_eq!(durable_jobs_or_give_up(&sim, &snap), Ok(true));
         assert_eq!(
             sim.gave_up(),

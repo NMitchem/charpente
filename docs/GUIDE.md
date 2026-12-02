@@ -4737,7 +4737,10 @@ logic a fourth time.
 `SimHost`'s `durable_corruption_fired()`, `durable_corruption_count()`,
 `dir_entry_loss_fired()` and `dir_entry_loss_count()` each say whether or how often a
 fault fired, and each marks the run it reads in,
-whatever key it looks at and however it is called (through an alias too). The batch
+whatever key it looks at and however it is called (through an alias too). So does
+`sim.cover` with a `fault:` key, since the platform's corruption gate reads
+`fault:bit_flip` and `fault:misdirected_write` and a check that marks one by hand forges
+the gate's answer; the simulator's own fault marks mark nothing. The batch
 counts those runs per check as `read_fault_state` ("`charpente test --sim`" below),
 and `charpente verdict` names every check that read as a `faultread` hole ("Accepting
 a change" below): a check that can see whether a fault fired can excuse anything
@@ -4894,7 +4897,12 @@ The functions and the type:
     Nothing else may cut an acked commit, so the error is a finding, never
     fallout: return it as the run's error. It marks nothing cut: those acks
     leave the pending set refused, so nothing is ever excused for them, even
-    where corruption fires later.
+    where corruption fires later. It panics when an ack made since the last
+    restart (a power cycle or a process restart) would read as cut: no
+    recovery has run since that ack, so the `Db` was opened before it (a
+    handle kept across rounds, or the first open judged after acks made
+    through it), and judging it would excuse an absence nothing caused. It
+    cannot see a handle kept across a restart.
   - `losses.excuse_absence(ack, missing) -> bool`, when a check finds an acked
     write's effect (a row, a job, an event) missing. It is `true` exactly when
     an open cut that ack, never for one `opened` refused, and then it records

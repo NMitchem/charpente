@@ -879,11 +879,20 @@ struct State {
     intents: u64,
     /// Set by every public reader of whether or how often a fault fired
     /// (`Sim::coverage`, `checks::dir_entry_loss_fired` and `SimHost`'s
-    /// four): this run's check read fault state itself, which the verdict
-    /// names as a `faultread` hole (spec §7). Keyed on the read, never on a
-    /// name in the source, so an alias marks as the call does. The
-    /// simulator's own reads go through `World`'s readers and mark nothing.
+    /// four), and by `Sim::cover` of a `fault:` key, which would forge the
+    /// answer the corruption gate reads: this run's check read fault state
+    /// itself, which the verdict names as a `faultread` hole (spec §7). Keyed
+    /// on the read, never on a name in the source, so an alias marks as the
+    /// call does. The simulator's own reads go through `World`'s readers, and
+    /// its own fault marks through `State::cover`, and mark nothing.
     read_fault_state: bool,
+    /// How many times a disk of this world restarted: a power cycle
+    /// (`Sim::restart`, `SimHost::restart`) or a process restart
+    /// (`Sim::restart_process`). Recovery that cuts an acked commit runs at
+    /// an open after one, so `checks::Losses` takes an ack made since the last
+    /// one as cut by no open, and a `Db` that reads it as cut as opened before
+    /// it. A counter: it draws nothing.
+    restarts: u64,
 }
 
 impl State {
@@ -1030,6 +1039,12 @@ impl World {
     /// Whether this run's check read fault state itself.
     pub(crate) fn read_fault_state(&self) -> bool {
         self.lock().read_fault_state
+    }
+
+    /// How many times a disk of this world has restarted
+    /// (`State::restarts`).
+    pub(crate) fn restarts(&self) -> u64 {
+        self.lock().restarts
     }
 }
 
@@ -1266,6 +1281,7 @@ impl Sim {
                     clock_faults_off: false,
                     intents: 0,
                     read_fault_state: false,
+                    restarts: 0,
                 }),
             }),
         }
@@ -1319,8 +1335,11 @@ impl Sim {
     /// once `quiesce_subscriber_stalls` has been called. A
     /// workload reads this to drive its own `SimSink` stall closure (`charpente`'s
     /// `SimSink` lives outside this crate and has no `Sim` reference of its
-    /// own) at this universe's rate, and marks `fault:subscriber_stall`
-    /// coverage itself when the roll actually fires.
+    /// own) at this universe's rate, and marks coverage itself when the roll
+    /// actually fires. A `fault:` key (`fault:subscriber_stall`, as
+    /// charpente's own realtime suite marks) counts the run as one whose check
+    /// read fault state (`Sim::cover`), so a check `charpente verdict` judges
+    /// marks a key of its own.
     pub fn subscriber_stall(&self) -> f64 {
         if self.world.lock().stalls_off {
             return 0.0;
@@ -1341,8 +1360,21 @@ impl Sim {
 
     /// Marks a named event for sometimes-coverage accounting. Workload-side
     /// marks use an "<area>:" prefix by convention (e.g. `"wal:recovered"`).
+    ///
+    /// A `fault:` key is the simulator's record of a fault that fired, and the
+    /// platform's corruption gate (`checks::Losses`, `durable_refusal`,
+    /// `durable_jobs_or_give_up`) reads `fault:bit_flip` and
+    /// `fault:misdirected_write`. Writing one here would forge the gate's
+    /// answer, so it marks the run as one whose check read fault state itself,
+    /// as `coverage` does (`read_fault_state`; the verdict names a `faultread`
+    /// hole). The simulator's own fault marks go through `State::cover` and
+    /// mark nothing.
     pub fn cover(&self, what: &'static str) {
-        self.world.lock().cover(what);
+        let mut state = self.world.lock();
+        if what.starts_with("fault:") {
+            state.read_fault_state = true;
+        }
+        state.cover(what);
     }
 
     /// The event counts marked so far in this universe (`cover` plus the
@@ -1562,6 +1594,7 @@ impl Sim {
     pub fn restart(&self) {
         let mut guard = self.world.lock();
         guard.cover("restart");
+        guard.restarts += 1;
         let State {
             disk,
             faults,
@@ -1654,6 +1687,7 @@ impl Sim {
              Sim::restart (the power cycle) brings the disk back — call that instead"
         );
         guard.cover("restart:process");
+        guard.restarts += 1;
         guard.disk.epoch += 1;
     }
 
@@ -1921,6 +1955,7 @@ impl SimHost {
         let mut guard = self.world.lock();
         let cfg = self.world.cfg.clone();
         guard.host_mut(&self.name); // asserts the invariant; borrow ends immediately
+        guard.restarts += 1;
         {
             let State {
                 hosts,
