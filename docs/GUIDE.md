@@ -1632,7 +1632,11 @@ below. A header argument has one of two types:
   nothing is written or recorded. A copy of a write that already committed is
   the exception: it is answered from the record ("Retry-safe writes", above),
   which runs no handler and reads no declared header, so it gets the first
-  copy's reply whether it carries the header or not.
+  copy's reply whether it carries the header or not. (When the declared header
+  is the route's own intent header, a request without it is no copy: it carries
+  no intent id, so over the network it gets the intent 400 ("Retry-safe
+  writes", above), and in process it runs as a first send, records nothing and
+  meets this rule.)
 - `Option<String>` when a request may omit it. A missing header is `None`.
 
 Any other type is a compile error saying to take a `String` and parse it in
@@ -1796,7 +1800,7 @@ fn from_hex(text: &str) -> Option<Vec<u8>> {
   ("Retry-safe writes", above), and a credential sent to a `public` route
   still resolves. A captured delivery re-sent under the replayer's own
   `Authorization` header or session cookie would miss the first copy's record
-  and apply again. The refusal comes first, so every copy that runs carries
+  and apply again. The refusal comes first, so every copy that runs applies
   no credential and lands in the one slot the record keeps for the sender.
 - The timestamp check uses `tx.now()`, the step's time (§7), and refuses a
   delivery whose timestamp is more than 300 s from it, so that capture is
@@ -10031,7 +10035,8 @@ Each route carries `intent`: the header a write route reads its intent id from
 (§5), `"Idempotency-Key"` unless the route declared `intent = header("…")`, and
 `null` for a GET and an SSE route, which never read one. The generated client
 (§14) reads it to know which header to send. The human format prints it first on the
-route's second line, `intent=Idempotency-Key`, or `intent=none`.
+route's second line, `intent=Idempotency-Key`, or `intent=none`; a route that
+names its own header prints that name (`intent=X-Event-Id`).
 
 Each route also carries `headers`: the request headers its handler reads, each
 `{"name", "arg", "required"}` in declaration order (§5), where an empty list says the

@@ -1063,6 +1063,24 @@ fn a_header_arg_named_new_intent_is_refused_where_the_method_calls_new_intent() 
     emit_client(&c);
 }
 
+/// The same fall-back reaches a path param: the method calls `newIntent()`
+/// when the own intent header is optional, so `:new_intent` would shadow it.
+#[test]
+#[should_panic(expected = "which shadows the runtime's `newIntent()`")]
+fn a_path_param_named_new_intent_is_refused_where_an_optional_own_header_falls_back() {
+    let mut c = fixture_contract();
+    let mut r = plain_route("keyed_thing", "/keyed-things/:new_intent");
+    r.method = "POST";
+    r.intent = Some("X-Event-Id");
+    r.headers = vec![header("X-Event-Id", "event_id", false)];
+    r.params = vec![ParamInfo {
+        name: "new_intent",
+        schema: TypeSchema::String,
+    }];
+    c.routes.push(r);
+    emit_client(&c);
+}
+
 /// The refusals are for real collisions only (R14): a GET has no body, no
 /// `intent?` and no `newIntent()` call, so a header bound as any of the
 /// three names generates.
