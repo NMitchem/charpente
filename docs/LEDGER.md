@@ -10655,5 +10655,10 @@ plan `565aacab`. No product code changed.
   - M6: no wire test sends exact body bytes, non-UTF-8 among them, through `serve` to a `RawBody` handler, as spec §9 asked. The body path is unchanged code.
   - T3 M8: GUIDE §5's signed-webhook example has no runtime oracle. It compiles under the GUIDE gate; intents.rs's `sender_only` route mirrors its credential refusal and nothing else.
   - The intent id is not trimmed. A test or sim request whose `Idempotency-Key` (or a named intent header) has a space or tab at either end gets the intent 400, where the wire's parser trims it and the request runs. This predates F2; R16 trimmed declared headers only.
+  - `serve.rs:720`'s body-read error guard has no oracle: with the `LengthLimitError` match guard replaced with `true`, every body read error is answered 413 and no test notices (the mutation run's one `serve.rs` survivor, below). It predates F2.
   - For the maintainer (I1): should an intent read from a sender's own header (`intent = header(…)`) be keyed without the caller's subject? Every intent record is keyed by subject today, so a sender-id route must refuse credentials to keep one slot per delivery, as GUIDE §5's example now does. It is a retry-safe-writes design question, not F2's.
-- Mutation run and CI: (controller fills)
+- **Mutation run** (scoped, on a snapshot at `242bc810`):
+  - tsgen `routes.rs` (`--re 'param_args|own_intent|emit_methods'`, `--test-package charpente-tsgen`): 14 total — 13 caught, 0 missed, 1 unviable.
+  - `serve.rs` (`--re to_kernel_request`, `--test-package charpente`): 7 total — 5 caught, 1 missed, 1 unviable. The survivor is the pre-F2 body-read error guard (`serve.rs:720`, the `LengthLimitError` match guard replaced with `true`, so any body read error is answered 413). A follow-up, not F2's.
+  - `http/mod.rs` (`--re 'header_arg|RawBody|HeaderArg|Request::raw'`, `--test-package charpente`): 25 total — 17 caught, 3 missed, 5 unviable. The three missed are `RawBody::into_bytes` replaced with `vec![]`, `vec![0]` and `vec![1]`, which no test called; `raw_body_into_bytes_returns_exactly_the_bytes_received` closes them (each hand-mutated red).
+- route.rs and CI: (controller fills)

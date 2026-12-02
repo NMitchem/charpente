@@ -1111,6 +1111,15 @@ mod tests {
         n: u64,
     }
 
+    /// `into_bytes` hands over exactly the bytes received: non-UTF-8, a NUL
+    /// and a control byte included, and nothing for an empty body.
+    #[test]
+    fn raw_body_into_bytes_returns_exactly_the_bytes_received() {
+        let sent = vec![0xff, 0x00, b'{', 0x01];
+        assert_eq!(RawBody::from(sent.clone()).into_bytes(), sent);
+        assert_eq!(RawBody::from(Vec::new()).into_bytes(), Vec::<u8>::new());
+    }
+
     #[test]
     fn raw_body_json_answers_the_platform_400s() {
         let empty = bad_request(RawBody::from(vec![]).json::<Note>().unwrap_err());
