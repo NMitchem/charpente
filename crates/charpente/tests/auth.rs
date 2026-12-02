@@ -20,9 +20,7 @@ use charpente::{DbConfig, Schema, Tx, route, routes};
 use charpente_core::io::{Clock, Disk};
 use charpente_core::log::WalConfig;
 use charpente_core::table::Id;
-use charpente_sim::checks::{
-    FaultReason, classify, durable_corruption_fired, is_fault_fallout, replays_identically,
-};
+use charpente_sim::checks::{FaultReason, classify, is_fault_fallout, replays_identically};
 use charpente_sim::{FaultConfig, Sim, SimHost, run_universes_swarm_with};
 
 const SEC: u64 = 1_000_000_000;
@@ -387,7 +385,7 @@ fn a_spawn_refused_below_the_horizon_gives_up_only_for_corruption_on_its_own_dis
     file.sync().unwrap();
     q.restart();
     sim.quiesce_disk_faults();
-    assert!(durable_corruption_fired(&sim) && !p.host.durable_corruption_fired());
+    assert!(corruption_fired(&sim) && !p.host.durable_corruption_fired());
     // The reopen persists the store at the log's tail, so the horizon covers
     // every frame written so far.
     recover_auth_node(&sim, &mut p).unwrap();
@@ -898,6 +896,20 @@ fn decode_body(body: &[u8]) -> Result<String, String> {
 
 // ------------------------------------------------------------- flagship
 
+/// Whether durable corruption (`bit_flip` or `misdirected_write`) fired
+/// anywhere in this universe, read off its coverage keys: the universe-wide
+/// question `checks` no longer answers. The flagship's anti-vacuity guard asks
+/// it of a set of acked credentials, on two hosts, with no sequence number in
+/// hand, so it keeps the question; PLAN.md's trigger-gated row "Commit-keyed
+/// excuses for the platform's own event, engine-level and anti-vacuity
+/// suites" records the upgrade.
+fn corruption_fired(sim: &Sim) -> bool {
+    let coverage = sim.coverage();
+    ["fault:bit_flip", "fault:misdirected_write"]
+        .iter()
+        .any(|key| coverage.get(*key).copied().unwrap_or(0) > 0)
+}
+
 /// The workload behind the flagship property AND the determinism check. Mints
 /// sessions and API keys on the primary under the fault matrix, ships them to
 /// a follower over a peer-secret-authenticated link, then scans every durable
@@ -1038,7 +1050,7 @@ fn raw_credentials_universe(sim: &mut Sim) -> Result<(u64, u64, Vec<String>), St
     // Anti-vacuity: at least one acked hash IS on disk. Gated on no media
     // corruption, which can silently cut an acked-but-uncheckpointed row (the
     // above-horizon window); the negative scan above stays unconditional.
-    if !durable_corruption_fired(sim) && !acked_hashes.is_empty() {
+    if !corruption_fired(sim) && !acked_hashes.is_empty() {
         let mut seen = false;
         for h in &acked_hashes {
             if disk_contains(sim, &p_disk, h)? || disk_contains(sim, &f_disk, h)? {
