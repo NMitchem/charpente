@@ -28,12 +28,21 @@ use charpente_core::io::{Clock, Conn, Disk, File, Net};
 use charpente_core::log::{Wal, WalConfig};
 use charpente_core::migration::{MigrationError, SchemaVersion, TableMigration, schema_version_id};
 use charpente_core::table::{Codec, IndexDef, Row, RowShape, Unscoped, View};
-use charpente_sim::checks::{
-    FaultReason, classify, dir_entry_loss_fired, durable_corruption_fired, is_fault_fallout,
-};
+use charpente_sim::checks::{FaultReason, classify, dir_entry_loss_fired, is_fault_fallout};
 use charpente_sim::{FaultConfig, Sim, SimClock, SimHost, run_universes_swarm_with};
 
 // ------------------------------------------------------------- fixtures
+
+/// Whether durable corruption (`bit_flip` or `misdirected_write`) fired
+/// anywhere in this universe, read off its coverage keys. Excuses here are
+/// routed per host (`SimHost::durable_corruption_fired`); a pin asserts this
+/// to show the universe counts as corrupted where one host's disk does not.
+fn corruption_fired(sim: &Sim) -> bool {
+    let coverage = sim.coverage();
+    ["fault:bit_flip", "fault:misdirected_write"]
+        .iter()
+        .any(|key| coverage.get(*key).copied().unwrap_or(0) > 0)
+}
 
 #[table(global)]
 struct Widget {
@@ -6793,8 +6802,8 @@ fn ids_present(node: &KNode, ids: &[u64]) -> Result<Vec<u64>, String> {
 }
 
 /// THE promise (spec §4 property 8): every acked id the follower had converged
-/// on still lives on it. No `durable_corruption_fired` excuse — a converged
-/// follower exists, so this is a hard oracle.
+/// on still lives on it. No corruption excuse — a converged follower exists,
+/// so this is a hard oracle.
 fn assert_survivor_holds(sim: &Sim, node: &mut KNode, ids: &[u64]) -> Result<(), String> {
     retry_read_reopen(sim, node, recover_kernel_node, |node| {
         let db = node
@@ -7810,8 +7819,8 @@ fn a_survivor_corrupted_below_the_horizon_by_an_injected_fault_gives_up() {
 /// durability bug, so it fails by name.
 ///
 /// A real `bit_flip` does fire on `p`'s disk first. That makes the universe
-/// count as corrupted, so this twin also catches an excuse that asks the
-/// universe-wide `checks::durable_corruption_fired` instead of `f`'s own disk.
+/// count as corrupted, so this twin also catches an excuse that asks whether
+/// corruption fired anywhere in the universe instead of on `f`'s own disk.
 #[test]
 fn a_survivor_refused_below_the_horizon_with_no_corruption_fired_fails_by_name() {
     let sim = Sim::with_faults(
@@ -7825,7 +7834,7 @@ fn a_survivor_refused_below_the_horizon_with_no_corruption_fired_fails_by_name()
     p.host.restart();
     sim.quiesce_disk_faults(); // f's reopen below flips nothing
     assert!(
-        durable_corruption_fired(&sim) && p.host.durable_corruption_fired(),
+        corruption_fired(&sim) && p.host.durable_corruption_fired(),
         "a bit flipped on p's disk, so the universe counts as corrupted"
     );
     let disk = f.host.disk();
@@ -8179,7 +8188,7 @@ fn a_reseed_convergence_error_is_routed_by_kind() {
     let (p, _f) = sacrificial_pair(&sim);
     fault_a_bystander(&sim);
     assert!(
-        durable_corruption_fired(&sim) && !p.host.durable_corruption_fired(),
+        corruption_fired(&sim) && !p.host.durable_corruption_fired(),
         "the universe counts as corrupted, p does not"
     );
     let given_up = format!("{INCONCLUSIVE}: f (the designated survivor) faulted: injected");
@@ -8287,7 +8296,7 @@ fn a_restore_needed_refusal_of_p_with_no_fault_on_p_fails_by_name() {
     sim.quiesce_disk_faults(); // p's reopen below flips nothing
     let refused = refuse_p_below_the_horizon_by_hand(&sim, &mut p);
     assert!(
-        durable_corruption_fired(&sim) && !p.host.durable_corruption_fired(),
+        corruption_fired(&sim) && !p.host.durable_corruption_fired(),
         "the universe counts as corrupted, p does not"
     );
     let routed = route_p_error(&sim, &mut p, &mut f, Err(refused.clone()))
