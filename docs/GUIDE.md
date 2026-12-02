@@ -4527,10 +4527,12 @@ route or the workload (above). Keep each step's rule as `Drive` has it:
   it, and re-send in the tail what went unanswered as that same copy;
 - ack each request answered with a success whose own record committed in a
   `Losses` (its slot in `SimSource::commits()`, on the kernel's `Db` before
-  the kernel drops), judge every open after a power cycle with
-  `losses.opened` before anything is acked through that `Db`, and excuse
-  an absence only through `losses.excuse_absence`, never by reading whether a
-  fault fired;
+  the kernel drops), judge every open after an ack with `losses.opened`, in
+  open order, before anything is acked through that `Db` (a process restart's
+  open, such as a `boot_through_fallout` retry's, can cut an acked commit as a
+  power cycle's can), reopen only after a restart (`sim.restart_process()`
+  after the drop models an exit), and excuse an absence only through
+  `losses.excuse_absence`, never by reading whether a fault fired;
 - read a slot `(None, true)` in `SimSource::commits()` as a success answered
   from its intent record, which committed nothing of its own: its effect is
   its first copy's, so map it to that copy's ack, as `Drive` does, or treat it
@@ -4866,7 +4868,7 @@ The functions and the type:
   after its ack: `drive` acks each write in it with the handle the write
   committed on and keeps the index in its `A`; both pass every `Db` they open
   to `losses.opened` before acking through it or reading from it, since any
-  open can be the first after a power cycle (the checker's, or a boot
+  open can be the first after a restart (the checker's power cycle, or a boot
   retry's); and `verify` excuses a missing write only through
   `losses.excuse_absence`. A workload with no `Db` acks nothing in it, so
   nothing of its is excused. **Pass it your own `sim`, not `sim.seed()`** —
@@ -4881,7 +4883,8 @@ The functions and the type:
   frame at or below the store's horizon and cuts the log at one above it,
   never leaving a hole, so a write acked with sequence number `s` was cut
   exactly when `s` is above `Db::recovered_through()` at the first open after
-  the power cycle. `counter_survives` under "Giving up" uses it,
+  a restart, a power cycle's or a process restart's. `counter_survives` under
+  "Giving up" uses it,
   `Drive` runs its phase through one ("An acked request's absence", above),
   and `acked_implies_durable` hands one to both of its closures (above).
   It is single-node: the gate asks whether durable corruption fired anywhere
@@ -4909,11 +4912,13 @@ The functions and the type:
     fallout: return it as the run's error. It marks nothing cut: those acks
     leave the pending set refused, so nothing is ever excused for them, even
     where corruption fires later. It panics when an ack made since the last
-    restart (a power cycle or a process restart) would read as cut: no
-    recovery has run since that ack, so the `Db` was opened before it (a
-    handle kept across rounds, or the first open judged after acks made
-    through it), and judging it would excuse an absence nothing caused. It
-    cannot see a handle kept across a restart.
+    restart (a power cycle or a process restart) would read as cut: the `Db`
+    was opened before that ack (a handle kept across rounds, or the first open
+    judged after acks made through it), and judging it would excuse an
+    absence nothing caused, or it was reopened with no restart since, which
+    can cut legitimately (a store whose close failed) and which the panic
+    cannot tell from a stale handle. Open a `Db` after an ack only after a
+    restart; the panic cannot see a handle kept across one.
   - `losses.excuse_absence(ack, missing) -> bool`, when a check finds an acked
     write's effect (a row, a job, an event) missing. It is `true` exactly when
     an open cut that ack, never for one `opened` refused, and then it records
@@ -5212,7 +5217,7 @@ fn drive() -> impl FnMut(&mut Sim, &mut Losses) -> Result<Vec<Ack>, String> {
         let Some(mut db) = open(sim)? else {
             return Ok(vec![]); // no boot, no promise this round
         };
-        // A boot retry may have power-cycled: judge the open before acking.
+        // A boot retry may have restarted: judge the open before acking.
         losses.opened(&db)?;
         let put = db.transact(|tx| {
             tx.put(&Tally {

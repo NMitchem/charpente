@@ -1320,9 +1320,9 @@ fn checks(
     )?;
     // Which acked writes recovery cut, single-node. Ack each answered write
     // with the handle it committed on and the sequence number its own record
-    // took (a number past `last_applied` panics). After a power cycle, judge
-    // every open before anything is acked through it (`Err`: a cut
-    // where no durable corruption fired), then ask about one missing effect at
+    // took (a number past `last_applied` panics). Judge every open after an
+    // ack, each after a restart, before anything is acked through it (`Err`: a
+    // cut where no durable corruption fired), then ask about one missing effect at
     // a time: `true` records the excuse on the run and the check goes on to
     // its verdict.
     let mut losses: Losses = Losses::new(sim);

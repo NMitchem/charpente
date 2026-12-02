@@ -106,8 +106,10 @@ pub struct FaultConfig {
     /// This field exists purely so a workload can read it back
     /// (`Sim::subscriber_stall`) to drive its own closure at a per-universe
     /// rate, the same way every other extended field varies per universe —
-    /// the roll itself, and the `fault:subscriber_stall` coverage mark, are
-    /// the workload's own responsibility (realtime T6).
+    /// the roll itself, and a coverage mark when it fires, are the workload's
+    /// own responsibility (realtime T6). The mark is a key of the workload's
+    /// own: a `fault:` key (`Sim::cover`) counts the run as one whose check
+    /// read fault state, which `charpente verdict` names as a hole.
     pub subscriber_stall: f64,
     /// P(an outbound call is refused before it reaches the remote — the kernel
     /// sees an immediate `ConnectionRefused`). Rolled from its own stream.
@@ -888,10 +890,11 @@ struct State {
     read_fault_state: bool,
     /// How many times a disk of this world restarted: a power cycle
     /// (`Sim::restart`, `SimHost::restart`) or a process restart
-    /// (`Sim::restart_process`). Recovery that cuts an acked commit runs at
-    /// an open after one, so `checks::Losses` takes an ack made since the last
-    /// one as cut by no open, and a `Db` that reads it as cut as opened before
-    /// it. A counter: it draws nothing.
+    /// (`Sim::restart_process`). Recovery cuts an acked commit at the first
+    /// open after one; a drop and reopen with neither can cut too when the
+    /// store's close failed, which `checks::Losses` refuses by contract, so
+    /// `Losses` reads an ack made since the last one as cut by no open its
+    /// contract allows. A counter: it draws nothing.
     restarts: u64,
 }
 

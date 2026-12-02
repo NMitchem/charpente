@@ -172,9 +172,9 @@ fn acked_counter_survives_rounds(sim: &mut Sim) -> Result<(), String> {
         else {
             return Ok(vec![]);
         };
-        // This open is the first after a power cycle whenever the last
-        // check's boots ran out or a retry here power-cycled, so it is judged
-        // before anything is acked through it.
+        // This open is the first after a restart whenever the last check's
+        // boots ran out or a retry here restarted, so it is judged before
+        // anything is acked through it.
         losses.opened(&db)?;
         match db.transact(|tx| {
             tx.put(&FixtureCounter {

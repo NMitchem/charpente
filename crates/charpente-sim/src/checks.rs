@@ -361,8 +361,8 @@ pub fn replays_identically<T: PartialEq + std::fmt::Debug>(
 /// each write in it with the handle the write committed on (keep the index
 /// in `A`), and both closures pass every `Db` they open to
 /// [`Losses::opened`] before acking through it or reading from it: any of
-/// them can be the first open after a power cycle, the checker's or a boot
-/// retry's. `verify` excuses a missing acked write only through
+/// them can be the first open after a restart, the checker's power cycle or a
+/// boot retry's. `verify` excuses a missing acked write only through
 /// [`Losses::excuse_absence`]. A workload with no `Db` acks nothing in it, so
 /// nothing of its is ever excused.
 ///
@@ -556,7 +556,7 @@ const LOSS_WITHOUT_CORRUPTION: &str =
 /// recovers through numbers a cut ack also had. And a cut ack leaves the
 /// pending set at that open, so a number reused on the next timeline is
 /// never matched to it. An ack that survived stays pending, since a later
-/// power cycle can cut it too.
+/// restart, a power cycle or a process restart, can cut it too.
 ///
 /// Only durable corruption (`bit_flip`, `misdirected_write`) may cut an
 /// acked commit, so [`opened`](Losses::opened) fails the run where none fired,
@@ -641,10 +641,15 @@ impl Losses {
     }
 
     /// Judges one open. Call it with every `Db` opened after an ack, in open
-    /// order, the first one after a power cycle before anything is acked
-    /// through that `Db` (writes through it before the call are fine):
-    /// `recovered_through` is fixed at open, and the first open after a power
-    /// cycle is the one that says what the cut took. Every
+    /// order, each before anything is acked through it (writes through it
+    /// before the call are fine): `recovered_through` is fixed at open, and the
+    /// first open after a restart is the one that says what the cut took,
+    /// after a process restart (`Sim::restart_process`) as after a power
+    /// cycle, since recovery cuts a misdirected frame above the store's
+    /// horizon at either (a process restart keeps the page cache, and a store
+    /// whose close failed, as a kill's does, keeps its last checkpoint's
+    /// horizon). Open a `Db` after an ack only after a restart: to model an
+    /// exit, drop the old handle and call `sim.restart_process()`. Every
     /// pending ack whose number is above `db.recovered_through()` was cut, and
     /// leaves the pending set.
     ///
@@ -655,11 +660,14 @@ impl Losses {
     /// pending set refused, so nothing is ever excused for them, even where
     /// corruption fires later.
     ///
-    /// Panics when an ack made since the last restart would read as cut: no
-    /// recovery has run since that ack, so `db` was opened before it (a
-    /// handle kept across rounds, or the first open judged after acks made
-    /// through it), and judging it would excuse an absence nothing caused.
-    /// A guard, not a proof: a handle kept across a restart passes it.
+    /// Panics when an ack made since the last restart would read as cut:
+    /// either `db` was opened before that ack (a handle kept across rounds,
+    /// or the first open judged after acks made through it), and judging it
+    /// would excuse an absence nothing caused, or it was reopened with no
+    /// restart since, which this contract does not allow: such a reopen can
+    /// cut legitimately (a store whose close failed), and the guard cannot
+    /// tell it from a stale handle. A guard, not a proof: a handle kept
+    /// across a restart passes it.
     pub fn opened(&mut self, db: &Db) -> Result<(), String> {
         let through = db.recovered_through();
         let cut: Vec<usize> = (0..self.acks.len())
@@ -677,12 +685,13 @@ impl Losses {
             let ack = &self.acks[i];
             panic!(
                 "Losses::opened(&db): ack {i} (\"{}\") was acknowledged at log sequence {} after \
-                 the disk last restarted, so no recovery since could have cut it, but this Db \
-                 recovered through {shown}, below it: the Db was opened before that ack. Pass \
-                 opened each Db as it opens, the first one after a power cycle before anything \
-                 is acked through it, never a handle kept from before an ack: judged by one, \
-                 every later ack reads as cut, and its absence would be excused though nothing \
-                 lost it",
+                 the disk last restarted, and this Db recovered through {shown}, below it, with \
+                 no restart since: either the Db was opened before that ack, or it was reopened \
+                 without a restart. Pass opened each Db as it opens, before anything is acked \
+                 through it, never a handle kept from before an ack: judged by one, every later \
+                 ack reads as cut, and its absence would be excused though nothing lost it. Open \
+                 a Db after an ack only after a restart: to model an exit, drop the old handle, \
+                 then call sim.restart_process()",
                 ack.label, ack.seq
             );
         }
@@ -2373,18 +2382,19 @@ mod tests {
     /// the same handle, whose `recovered_through` predates the ack, so the
     /// ack reads as cut. Durable corruption fired in the run, so the gate
     /// would let it through and a check would excuse the absence of a write
-    /// nothing lost: the one misuse that errs toward a false excuse. No
-    /// restart since the ack means no recovery could have cut it, so
-    /// `opened` refuses by contract.
+    /// nothing lost: the one misuse that errs toward a false excuse. With no
+    /// restart since the ack, the `Db` either predates it or was reopened
+    /// without one, which the contract does not allow, so `opened` refuses.
     #[test]
     #[should_panic(
         expected = "Losses::opened(&db): ack 1 (\"POST /held/2\") was acknowledged at log \
-                    sequence 1 after the disk last restarted, so no recovery since could have cut \
-                    it, but this Db recovered through 0, below it: the Db was opened before that \
-                    ack. Pass opened each Db as it opens, the first one after a power cycle before \
+                    sequence 1 after the disk last restarted, and this Db recovered through 0, \
+                    below it, with no restart since: either the Db was opened before that ack, \
+                    or it was reopened without a restart. Pass opened each Db as it opens, before \
                     anything is acked through it, never a handle kept from before an ack: judged \
                     by one, every later ack reads as cut, and its absence would be excused though \
-                    nothing lost it"
+                    nothing lost it. Open a Db after an ack only after a restart: to model an \
+                    exit, drop the old handle, then call sim.restart_process()"
     )]
     fn opened_panics_on_a_db_opened_before_an_ack_it_would_cut() {
         let sim = Sim::with_faults(0x1055_0F06, crate::FaultConfig::none());
@@ -2408,6 +2418,83 @@ mod tests {
         sim.world.lock().cover("fault:bit_flip");
         // The next round restarts nothing and judges the handle it kept.
         let _ = losses.opened(&db);
+    }
+
+    /// The universe `a_process_restart_open_is_judged_and_its_cut_excused`
+    /// runs: the first seed of 0x9000_0000..+256 whose reopen, under that
+    /// test's own setup, cut an acked write. 185 of the 256 reopens cut, each
+    /// one where misdirected_write fired, and none was refused; the same
+    /// writes with the drop before the restart (an exit, whose store close
+    /// succeeds) cut nothing.
+    const PROCESS_CUT_SEED: u64 = 0x9000_0000;
+
+    /// Final re-review, minor 2: a process restart is a restart. Six acked
+    /// `Held` writes under `misdirected_write: 0.2`, then a kill
+    /// (`restart_process` before the drop, so the store's close fails and its
+    /// horizon stays at its last checkpoint) and the reopen: recovery cuts the
+    /// stale frame and everything after it, with no power cycle in the run. The
+    /// open is judged as the first after a restart, and each cut ack's absence
+    /// is excused. Were only power cycles counted, every ack would read as
+    /// made since the last restart, and `opened` would panic.
+    #[test]
+    fn a_process_restart_open_is_judged_and_its_cut_excused() {
+        let sim = Sim::with_faults(
+            PROCESS_CUT_SEED,
+            crate::FaultConfig {
+                misdirected_write: 0.2,
+                ..crate::FaultConfig::none()
+            },
+        );
+        let mut db = open_held(&sim).unwrap();
+        let mut losses = Losses::new(&sim);
+        let (mut acks, mut seqs) = (Vec::new(), Vec::new());
+        for n in 1..=6 {
+            let seq = put_held(&mut db, n);
+            seqs.push(seq);
+            acks.push(losses.acked(&db, seq, format!("POST /held/{n}")));
+        }
+        sim.restart_process();
+        drop(db);
+        let db = open_held(&sim).unwrap();
+        // The scenario: one process restart and no power cycle, the
+        // corruption fired, and recovery cut the last acked write.
+        let coverage = sim.coverage();
+        assert_eq!(coverage.get("restart:process"), Some(&1), "{coverage:?}");
+        assert_eq!(
+            coverage.get("restart"),
+            None,
+            "no power cycle: {coverage:?}"
+        );
+        assert!(
+            coverage
+                .get("fault:misdirected_write")
+                .is_some_and(|&n| n > 0),
+            "the cut's cause fired: {coverage:?}"
+        );
+        let through = db.recovered_through();
+        assert!(
+            through.is_none_or(|through| through < seqs[5]),
+            "recovered through {through:?}, acked {seqs:?}"
+        );
+        assert_eq!(losses.opened(&db), Ok(()));
+        let mut excused = 0;
+        for (k, (&ack, &seq)) in acks.iter().zip(&seqs).enumerate() {
+            let n = k as u64 + 1;
+            let cut = through.is_none_or(|through| seq > through);
+            assert_eq!(
+                held(&db, n),
+                !cut,
+                "Held {n}, recovered through {through:?}"
+            );
+            assert_eq!(
+                losses.excuse_absence(ack, format!("Held {n}")),
+                cut,
+                "ack {ack} at {seq}, recovered through {through:?}"
+            );
+            excused += usize::from(cut);
+        }
+        assert!(excused > 0);
+        assert_eq!(sim.excused().len(), excused);
     }
 
     /// Review focus 4: sequence numbers are reused after a cut. An ack lost
