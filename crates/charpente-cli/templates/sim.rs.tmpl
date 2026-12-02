@@ -1,8 +1,12 @@
 //! Four properties, each honest: each asserts a claim that holds under ANY
 //! fault schedule and gives up — rather than passing — in a run where
 //! injected faults stopped it before the claim could be tested (GUIDE §8).
-//! The notes, their bodies and their order are drawn with `sim.input()`, so a
-//! failure shrinks to the fewest, simplest notes that still fail.
+//! An acked note whose row, job or event is missing is excused only when the
+//! platform says recovery cut that note's commit (`excuse_absence`), and the
+//! run then passes with the excuse on its record; a value that is there but
+//! wrong is never excused. The notes, their bodies and their order are drawn
+//! with `sim.input()`, so a failure shrinks to the fewest, simplest notes that
+//! still fail.
 //!
 //! Each property drives the app with `charpente_sim::drive` (GUIDE §8, "A
 //! fault-free tail for an end-of-run check"), in four steps:
@@ -32,7 +36,7 @@ use charpente::core::table::Codec;
 use charpente::http::{App, Method, Request};
 use charpente::{Id, View};
 use charpente_sim::Sim;
-use charpente_sim::checks::{durable_corruption_fired, events};
+use charpente_sim::checks::events;
 use charpente_sim::drive::{Drive, Recovered};
 use {{ident}}::{Echo, NewNote, Note, NoteAdded, build_app};
 
@@ -48,12 +52,14 @@ fn app(sim: &Sim) -> std::io::Result<App> {
     build_app(Box::new(sim.disk()), Box::new(sim.entropy()))
 }
 
-/// The recovered tail and each note the faulted phase acked, with its body.
-type Acked = (Recovered, Vec<(u64, String)>);
+/// The recovered tail and each note the faulted phase acked: its request's
+/// index in the phase, its id and its body.
+type Acked = (Recovered, Vec<(usize, u64, String)>);
 
 /// POST 1-4 drawn notes (bodies and order drawn too) under faults, crash, and
 /// recover in a fault-free tail. Returns the tail's kernel and each acked
-/// note's id and body — the only notes there is a claim about. A note the
+/// note's request index, id and body — the only notes there is a claim
+/// about. The index is what `Recovered::excuse_absence` asks about. A note the
 /// phase left unanswered may or may not have landed: the tail re-sends it,
 /// and its answer is the tail's (`Recovered::resent`), so no claim names it.
 /// `None` means the run was given up by name.
@@ -93,12 +99,13 @@ fn post_then_crash(sim: &mut Sim) -> Result<Option<Acked>, String> {
         .into_iter()
         .enumerate()
         .filter(|(i, _)| phase.status(*i) == Some(200))
-        .map(|(_, post)| post)
+        .map(|(i, (id, body))| (i, id, body))
         .collect();
     Ok(Some((recovered, acked)))
 }
 
-/// An acked write is durable: after a crash every acked row is still there.
+/// An acked write is durable: after a crash every acked row is still there,
+/// with the body it was acked with.
 fn acked_note_survives_a_restart(sim: &mut Sim) -> Result<(), String> {
     let Some((recovered, acked)) = post_then_crash(sim)? else {
         return Ok(());
@@ -113,7 +120,7 @@ fn acked_note_survives_a_restart(sim: &mut Sim) -> Result<(), String> {
         .db()
         .snapshot()
         .map_err(|e| e.to_string())?;
-    for (id, body) in &acked {
+    for (i, id, body) in &acked {
         match snap.get::<Note>(Id::from_raw(*id)) {
             Ok(Some(note)) if note.body == *body => {}
             Ok(Some(note)) => {
@@ -122,15 +129,10 @@ fn acked_note_survives_a_restart(sim: &mut Sim) -> Result<(), String> {
                     note.body
                 ));
             }
-            // Acked-but-lost is excused ONLY where the harness injected durable
-            // corruption into this run (GUIDE §8, "Giving up").
-            Ok(None) if durable_corruption_fired(sim) => {
-                sim.give_up(
-                    "injected durable corruption fired, so the acked row is excused",
-                    "",
-                );
-                return Ok(());
-            }
+            // The one absence the platform excuses: recovery cut this note's
+            // commit, where injected durable corruption fired (GUIDE §8, "An
+            // acked request's absence"). The rest are still judged.
+            Ok(None) if recovered.excuse_absence(*i, format!("note {id}")) => {}
             Ok(None) => return Err(format!("acked note {id} lost across a crash")),
             Err(e) => return Err(e.to_string()),
         }
@@ -178,16 +180,13 @@ fn acked_post_implies_the_echo_after_recovery(sim: &mut Sim) -> Result<(), Strin
         let echo = Echo::decode(&mut &job.payload[..]).map_err(|e| e.to_string())?;
         *per_note.entry(echo.note.raw()).or_insert(0) += 1;
     }
-    if let Some((id, _)) = acked.iter().find(|(id, _)| !per_note.contains_key(id)) {
-        // Media corruption can cut a record whose reply was already sent
-        // (GUIDE §8, "Giving up"). Only this loss is excused: an
-        // exactly-once violation below fails even where corruption fired.
-        if durable_corruption_fired(sim) {
-            sim.give_up(
-                "injected durable corruption fired, so the acked enqueue is excused",
-                "",
-            );
-            return Ok(());
+    for (i, id, _) in &acked {
+        // Excused only where recovery cut this note's commit (GUIDE §8, "An
+        // acked request's absence"); the exactly-once checks below still run.
+        if per_note.contains_key(id)
+            || recovered.excuse_absence(*i, format!("note {id}'s Echo job"))
+        {
+            continue;
         }
         return Err(format!(
             "ack-durability violated: note {id} was acked with 200 but has no durable Echo job — \
@@ -242,7 +241,7 @@ fn acked_post_implies_its_event_after_recovery(sim: &mut Sim) -> Result<(), Stri
     // Every page of the log, decoded as the app's own type (GUIDE §8, "The
     // checkers").
     let added = events::<NoteAdded>(&snap)?;
-    for (id, _) in &acked {
+    for (i, id, _) in &acked {
         let seen = added.iter().filter(|e| e.note.raw() == *id).count();
         if seen > 1 {
             return Err(format!(
@@ -250,14 +249,9 @@ fn acked_post_implies_its_event_after_recovery(sim: &mut Sim) -> Result<(), Stri
                  each note is posted once, and charpente answers its re-send from the record without running the route (src/lib.rs, add_note)"
             ));
         }
-        if seen == 0 {
-            if durable_corruption_fired(sim) {
-                sim.give_up(
-                    "injected durable corruption fired, so the acked event is excused",
-                    "",
-                );
-                return Ok(());
-            }
+        // Excused only where recovery cut this note's commit (GUIDE §8, "An
+        // acked request's absence").
+        if seen == 0 && !recovered.excuse_absence(*i, format!("note {id}'s NoteAdded event")) {
             return Err(format!(
                 "event-durability violated: note {id} was acked with 200 but its NoteAdded is not in the event log — \
                  the emit did not commit with the row"
@@ -275,11 +269,21 @@ const REFUSED: &str = r#"{"error":"note 1 already holds another body — a note 
 /// POST a request of its own under its own `Idempotency-Key`: a client
 /// posting a note again, and one reusing the id. A re-sent copy of one POST
 /// is charpente's to answer, not the route's.
-/// Whichever body landed first is the note's, through any crash. Each POST
-/// with it is answered 200 with the note's id, each with the other is refused
-/// with the route's 400, and no repeat adds a second `Echo` job or
-/// `NoteAdded` event. A POST's answer is the tail's if the tail re-sent it,
-/// else the phase's.
+///
+/// Each answer is judged in its own timeline, since a crash can cut the
+/// commit an answer rested on:
+/// - The faulted phase's answers that the tail did not re-send ran before the
+///   crash, after the first of them, which found note 1 empty and wrote it.
+///   Each POST with that first body is answered 200 with the note's id, each
+///   with the other body is refused with the route's 400.
+/// - Note 1 holds that first body, through any crash. Where recovery cut the
+///   first POST's commit (`excuse_absence`), note 1 is absent or holds the
+///   body of a POST the tail re-sent and answered 200; any other body is
+///   never excused.
+/// - The tail's answers to what it re-sent are judged against the stored
+///   note, as each one found it.
+///
+/// No repeat adds a second `Echo` job or `NoteAdded` event.
 ///
 /// Turn `==` into `!=` in `add_note` and this goes red with a seed.
 fn a_resent_note_changes_nothing_and_a_conflict_is_refused(sim: &mut Sim) -> Result<(), String> {
@@ -313,34 +317,81 @@ fn a_resent_note_changes_nothing_and_a_conflict_is_refused(sim: &mut Sim) -> Res
         .get::<Note>(Id::from_raw(1))
         .map_err(|e| e.to_string())?
         .map(|note| note.body);
-    for (i, body) in bodies.iter().enumerate() {
-        let got = recovered.resent[i]
-            .as_ref()
-            .or(phase.answers[i].as_ref())
-            .map(|(status, bytes)| format!("{status} {}", String::from_utf8_lossy(bytes)));
-        let want = if stored.as_deref() == Some(*body) {
+    let shown = |answer: Option<&(u16, Vec<u8>)>| {
+        answer.map(|(status, bytes)| format!("{status} {}", String::from_utf8_lossy(bytes)))
+    };
+    let want = |body: &str, holds: Option<&str>| {
+        if holds == Some(body) {
             "200 \"1\"".to_string()
         } else {
             format!("400 {REFUSED}")
-        };
-        if got.as_ref() == Some(&want) {
-            continue;
         }
-        // An acked note that media corruption cut leaves an answer the store
-        // no longer bears out (GUIDE §8, "Giving up"). Only that is excused.
-        if durable_corruption_fired(sim) {
-            sim.give_up(
-                "injected durable corruption fired, so an acked answer is excused",
-                "",
+    };
+    // The phase's own timeline: the first answer the tail did not re-send
+    // found note 1 empty and wrote it, and each later one found that body.
+    let kept: Vec<usize> = (0..bodies.len())
+        .filter(|&i| recovered.resent[i].is_none())
+        .collect();
+    if let Some(&first) = kept.first() {
+        for &i in &kept {
+            let (got, want) = (
+                shown(phase.answers[i].as_ref()),
+                want(bodies[i], Some(bodies[first])),
             );
-            return Ok(());
+            if got.as_ref() != Some(&want) {
+                let found = if i == first {
+                    "it found note 1 empty".to_string()
+                } else {
+                    format!("the first POST answered had stored {:?}", bodies[first])
+                };
+                return Err(format!(
+                    "POST /notes/1 {:?} was answered {}, not {want}, before the crash, when \
+                     {found} — a repeat of the stored body is answered 200 with its id, and \
+                     another body is refused with a 400 (src/lib.rs, add_note)",
+                    bodies[i],
+                    got.as_deref().unwrap_or("nothing")
+                ));
+            }
         }
-        return Err(format!(
-            "POST /notes/1 {body:?} was answered {}, not {want}, and note 1 holds {stored:?} — a \
-             repeat of the stored body is answered 200 with its id, and another body is refused \
-             with a 400 (src/lib.rs, add_note)",
-            got.as_deref().unwrap_or("nothing")
-        ));
+        if stored.as_deref() != Some(bodies[first]) {
+            if !recovered.excuse_absence(first, format!("note 1 with body {:?}", bodies[first])) {
+                return Err(format!(
+                    "note 1 holds {stored:?}, but POST /notes/1 {:?} was answered 200 before the \
+                     crash and recovery cut no commit of it — the first POST to reach an empty \
+                     note stores its body, through any crash (src/lib.rs, add_note)",
+                    bodies[first]
+                ));
+            }
+            let landed = |body: &str| {
+                (0..bodies.len()).any(|i| bodies[i] == body && recovered.status(i) == Some(200))
+            };
+            if let Some(body) = stored.as_deref()
+                && !landed(body)
+            {
+                return Err(format!(
+                    "note 1 holds {body:?}, which no POST the tail re-sent and answered 200 \
+                     carried — recovery cut the first POST's {:?}, so note 1 is absent or holds \
+                     a re-sent body (src/lib.rs, add_note)",
+                    bodies[first]
+                ));
+            }
+        }
+    }
+    // The tail's timeline: each re-sent POST found the note the store holds.
+    for i in (0..bodies.len()).filter(|&i| recovered.resent[i].is_some()) {
+        let (got, want) = (
+            shown(recovered.resent[i].as_ref()),
+            want(bodies[i], stored.as_deref()),
+        );
+        if got.as_ref() != Some(&want) {
+            return Err(format!(
+                "POST /notes/1 {:?} was answered {}, not {want}, and note 1 holds {stored:?} — a \
+                 repeat of the stored body is answered 200 with its id, and another body is \
+                 refused with a 400 (src/lib.rs, add_note)",
+                bodies[i],
+                got.as_deref().unwrap_or("nothing")
+            ));
+        }
     }
     let echoes = snap
         .scan::<JobRow>()

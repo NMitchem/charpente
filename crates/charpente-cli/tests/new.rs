@@ -770,51 +770,129 @@ fn the_scaffold_draws_its_inputs() {
     assert!(!stdout.contains("these checks draw no inputs"), "{stdout}");
 }
 
-/// Hard rule 3: the seed that once failed the echo check falsely. An ack was
-/// followed by media corruption (a misdirected write) that cut the enqueue's
-/// record, and the check blamed the platform. The replay must skip the run
-/// for that reason, by name, and the misdirected write that excuses it must
-/// have fired. A re-keyed fault stream that no longer reaches corruption
-/// fails here rather than passing quietly.
+/// `stdout` parsed as `--format json`'s report.
+fn report_of(stdout: &[u8]) -> serde_json::Value {
+    let text = String::from_utf8_lossy(stdout);
+    serde_json::from_str(text.trim()).unwrap_or_else(|e| panic!("not a JSON report ({e}):\n{text}"))
+}
+
+/// The report's line for `check`.
+fn check_in<'r>(report: &'r serde_json::Value, check: &str) -> &'r serde_json::Value {
+    report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["check"] == check)
+        .unwrap_or_else(|| panic!("no check {check} in the report:\n{report}"))
+}
+
+/// `app`'s `file` with `line` inserted after `anchor`, which it holds once: a
+/// diagnostic the rig prints to stderr, since the report carries no request's
+/// answer. It draws nothing and judges nothing, so the run is the one the
+/// unpatched file runs.
+// Rewriting the scaffold's tests/sim.rs is edge tooling (DESIGN.md §1): the
+// rig reading what a run did, not code the sim exercises.
+#[allow(clippy::disallowed_methods)]
+fn print_after(app: &Path, file: &str, anchor: &str, line: &str) {
+    let text = read(&app.join(file));
+    assert_eq!(
+        text.matches(anchor).count(),
+        1,
+        "{file} holds {anchor:?} once:\n{text}"
+    );
+    std::fs::write(
+        app.join(file),
+        text.replacen(anchor, &format!("{anchor}{line}"), 1),
+    )
+    .unwrap();
+}
+
+/// The one stderr line `print_after`'s diagnostic printed, by its prefix.
+fn printed(stderr: &[u8], prefix: &str) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let lines: Vec<&str> = text.lines().filter(|l| l.starts_with(prefix)).collect();
+    assert_eq!(lines.len(), 1, "one {prefix:?} line:\n{text}");
+    lines[0].to_string()
+}
+
+/// Hard rule 3: the seed that once failed the echo check falsely, and then
+/// gave the run up. An ack was followed by media corruption (a misdirected
+/// write) that cut the note's commit, and with it the note's row, its `Echo`
+/// job and its `NoteAdded` event, which one record carries. The platform says
+/// which acked commit recovery cut (`excuse_absence`), so each of the first
+/// three checks excuses that one note's absence, names it on the run's
+/// record, and passes. The reason is asserted before the outcome: the
+/// misdirected write fired, and all three name the same request. A re-keyed
+/// fault stream that no longer reaches the cut fails here rather than passing
+/// quietly.
 // Seed chosen at the workspace Cargo.lock's versions (the patched scaffold builds against
-// it): `--runs 300` batches under master seeds 1..5, first excused skip with a misdirected
-// write fired (master 5).
+// it): `--runs 300` batches under master seeds 1..5, the first run the old universe-wide
+// excuse gave up with a misdirected write fired (master 5).
 #[test]
-fn the_echo_checks_false_red_seed_replays_as_a_corruption_give_up() {
+fn the_echo_checks_false_red_seed_passes_with_the_cut_notes_absence_excused() {
+    const SEED: &str = "0x48a1018f057f9dc9";
     let app = patched_scaffold("pinned");
     let out = charpente()
         .current_dir(&app)
         .env("CARGO_TARGET_DIR", target_dir())
         .args([
-            "test",
-            "--sim",
-            "--format",
-            "json",
-            "--filter",
-            "acked_post_implies_the_echo_after_recovery",
-            "--seed",
-            "0x48a1018f057f9dc9",
+            "test", "--sim", "--format", "json", "--filter", "acked_", "--seed", SEED,
         ])
         .output()
         .unwrap();
-    let report = String::from_utf8_lossy(&out.stdout);
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "the replay is not a failure:\n{report}"
-    );
-    assert!(report.contains("\"failures\":[]"), "{report}");
+    let report = report_of(&out.stdout);
     assert!(
-        report.contains("\"passed\":0,\"failed\":0,\"skipped\":1,"),
-        "the seed gives up, reaching no verdict:\n{report}"
+        report["coverage"]["fault:misdirected_write"].as_u64() >= Some(1),
+        "the corruption that cut the note fired:\n{report}"
     );
-    assert!(
-        report.contains("\"fault:misdirected_write\":1"),
-        "and the corruption that excuses it fired:\n{report}"
-    );
-    // The human replay prints the skipped reason, and this give-up has a
-    // fixed reason and no detail; its `fired:` line names the misdirected
-    // write that excuses it.
+    let echo = check_in(&report, "acked_post_implies_the_echo_after_recovery");
+    let excused = echo["excused"].as_array().unwrap();
+    assert_eq!(excused.len(), 1, "one note's commit was cut:\n{report}");
+    let (ack, label, seq) = (&excused[0]["ack"], &excused[0]["label"], &excused[0]["seq"]);
+    let id = label
+        .as_str()
+        .and_then(|l| l.strip_prefix("POST /notes/"))
+        .unwrap_or_else(|| panic!("an acked note's POST: {label}"));
+    for (check, missing) in [
+        ("acked_note_survives_a_restart", format!("note {id}")),
+        (
+            "acked_post_implies_the_echo_after_recovery",
+            format!("note {id}'s Echo job"),
+        ),
+        (
+            "acked_post_implies_its_event_after_recovery",
+            format!("note {id}'s NoteAdded event"),
+        ),
+    ] {
+        let line = check_in(&report, check);
+        assert_eq!(
+            line["excused"],
+            serde_json::json!([{ "seed": SEED, "ack": ack, "label": label, "seq": seq, "missing": missing }]),
+            "{check} excuses the same cut request:\n{report}"
+        );
+        assert_eq!(
+            (
+                &line["status"],
+                &line["passed"],
+                &line["failed"],
+                &line["skipped"]
+            ),
+            (
+                &serde_json::json!("ok"),
+                &serde_json::json!(1),
+                &serde_json::json!(0),
+                &serde_json::json!(0)
+            ),
+            "{check} passes, the absence excused:\n{report}"
+        );
+        assert_eq!(
+            line["read_fault_state"], 0,
+            "{check} reads no fault state:\n{report}"
+        );
+    }
+    assert_eq!(report["failures"], serde_json::json!([]), "{report}");
+    assert_eq!(out.status.code(), Some(0), "{report}");
+    // The human replay prints the excuse under the check's line.
     let human = charpente()
         .current_dir(&app)
         .env("CARGO_TARGET_DIR", target_dir())
@@ -824,22 +902,303 @@ fn the_echo_checks_false_red_seed_replays_as_a_corruption_give_up() {
             "--filter",
             "acked_post_implies_the_echo_after_recovery",
             "--seed",
-            "0x48a1018f057f9dc9",
+            SEED,
         ])
         .output()
         .unwrap();
     let human = String::from_utf8_lossy(&human.stdout);
     assert!(
-        human.ends_with(
-            "check acked_post_implies_the_echo_after_recovery ... skipped\n    skipped: injected \
-             durable corruption fired, so the acked enqueue is excused\n    fired:   \
-             crash:torn: 6, fault:misdirected_write: 1, fault:write_error: 1, restart: 1\n\n\
-             sim result: nothing tested. 0 passed; 0 failed; 1 skipped, on seed \
-             0x48a1018f057f9dc9.\n"
-        ),
-        "skipped for corruption, by name:\n{human}"
+        human.contains(&format!(
+            "check acked_post_implies_the_echo_after_recovery ... ok\n  excused: ack {ack} POST /notes/{id} (seq {seq}): note {id}'s Echo job\n"
+        )),
+        "{human}"
     );
-    assert!(!human.contains("detail:"), "{human}");
+}
+
+/// The fourth check's diagnostic: the drawn order, the phase's and the tail's
+/// answers, and what note 1 holds after the tail.
+const RESEND_SCENARIO: &str = r#"    eprintln!(
+        "scenario: {bodies:?} phase {:?} tail {:?} stored {stored:?}",
+        (0..bodies.len()).map(|i| phase.status(i)).collect::<Vec<_>>(),
+        (0..bodies.len()).map(|i| recovered.status(i)).collect::<Vec<_>>(),
+    );
+"#;
+
+/// Census E1: a cut can leave answers no single request's absence explains.
+/// Only the first POST to reach note 1 writes; a repeat answered 200 and a
+/// conflict answered 400 commit nothing, so once recovery cuts that first
+/// write, the answers given before the crash rest on a note that is gone. The
+/// fourth check judges each answer in its own timeline: the phase's against
+/// the first body answered, note 1 against that body unless `excuse_absence`
+/// says recovery cut its commit, and the tail's re-sends against the note as
+/// they found it. Each case pins its universe's reason (the order, the
+/// answers, note 1 after the tail, and the one request whose commit was cut)
+/// before the outcome: a pass, the absence excused. Under the universe-wide
+/// excuse each of these runs gave up.
+/// - [alpha, alpha, bravo], all answered before the crash, alpha's commit cut:
+///   a repeat answered 200 and a conflict answered 400, both resting on a
+///   note recovery cut, and note 1 absent.
+/// - [alpha, bravo, alpha], alpha's commit cut, the other two re-sent: bravo
+///   lands in the tail and the second alpha is refused against it. (The
+///   census's [alpha, bravo, bravo] is this case; the check draws two alphas
+///   and one bravo, so its own order is this one.)
+/// - [bravo, alpha, alpha], the first alpha refused with a 400 before the
+///   crash, bravo's commit cut, and note 1 absent.
+/// - [bravo, alpha, alpha], bravo's commit cut and both alphas re-sent: spec
+///   §7's case, where alpha lands and its presence needs no excuse.
+// Seeds from a one-off search at the workspace Cargo.lock's versions: the
+// check's own drive, the first run of each shape in a `--runs 20000` batch at
+// master seed 0x7a5e0001 (24 runs cut an acked POST; every cut was the first
+// POST's). A second batch of 120000 at 0x7a5e0002 (156 cuts) found no
+// [bravo, alpha, alpha] whose first alpha was refused and whose second was
+// re-sent.
+const RESEND_CUTS: [(&str, &str); 4] = [
+    (
+        "0xadb196b378f116f4",
+        r#"scenario: ["alpha", "alpha", "bravo"] phase [Some(200), Some(200), Some(400)] tail [None, None, None] stored None"#,
+    ),
+    (
+        "0x2fb31ad47085300e",
+        r#"scenario: ["alpha", "bravo", "alpha"] phase [Some(200), None, None] tail [None, Some(200), Some(400)] stored Some("bravo")"#,
+    ),
+    (
+        "0x5c65f98fc8199e96",
+        r#"scenario: ["bravo", "alpha", "alpha"] phase [Some(200), Some(400), Some(400)] tail [None, None, None] stored None"#,
+    ),
+    (
+        "0xbcf32716659feac6",
+        r#"scenario: ["bravo", "alpha", "alpha"] phase [Some(200), None, None] tail [None, Some(200), Some(200)] stored Some("alpha")"#,
+    ),
+];
+
+#[test]
+fn the_resend_checks_cut_orders_pass_with_the_first_posts_absence_excused() {
+    let check = "a_resent_note_changes_nothing_and_a_conflict_is_refused";
+    let app = patched_scaffold("cutorders");
+    print_after(
+        &app,
+        "tests/sim.rs",
+        "        .map(|note| note.body);\n",
+        RESEND_SCENARIO,
+    );
+    for (seed, scenario) in RESEND_CUTS {
+        let out = charpente()
+            .current_dir(&app)
+            .env("CARGO_TARGET_DIR", target_dir())
+            .args([
+                "test", "--sim", "--format", "json", "--filter", check, "--seed", seed,
+            ])
+            .output()
+            .unwrap();
+        let report = report_of(&out.stdout);
+        assert_eq!(printed(&out.stderr, "scenario: "), scenario, "{seed}");
+        let first = scenario
+            .split('"')
+            .nth(1)
+            .expect("the scenario names the first body");
+        let line = check_in(&report, check);
+        let excused = line["excused"].as_array().unwrap();
+        assert_eq!(excused.len(), 1, "{seed}:\n{report}");
+        assert_eq!(
+            (
+                &excused[0]["ack"],
+                &excused[0]["label"],
+                &excused[0]["missing"]
+            ),
+            (
+                &serde_json::json!(0),
+                &serde_json::json!("POST /notes/1"),
+                &serde_json::json!(format!("note 1 with body {first:?}"))
+            ),
+            "{seed}: the first POST's commit was cut:\n{report}"
+        );
+        assert!(
+            report["coverage"]["fault:bit_flip"].as_u64() >= Some(1)
+                || report["coverage"]["fault:misdirected_write"].as_u64() >= Some(1),
+            "{seed}: durable corruption fired:\n{report}"
+        );
+        assert_eq!(
+            (
+                &line["status"],
+                &line["passed"],
+                &line["failed"],
+                &line["skipped"]
+            ),
+            (
+                &serde_json::json!("ok"),
+                &serde_json::json!(1),
+                &serde_json::json!(0),
+                &serde_json::json!(0)
+            ),
+            "{seed} passes:\n{report}"
+        );
+        assert_eq!(line["read_fault_state"], 0, "{seed}:\n{report}");
+        assert_eq!(out.status.code(), Some(0), "{seed}:\n{report}");
+    }
+}
+
+/// `drawn_inputs`' diagnostic: each bid's lab, amount and statuses, one line
+/// each, and the amount each lab holds after the tail.
+const BIDS_SCENARIO: &str = r#"    for (i, b) in bids.iter().enumerate() {
+        eprintln!(
+            "bid {i}: lab {} amount {} phase {:?} tail {:?}",
+            b.lab.raw(),
+            b.amount,
+            phase.status(i),
+            recovered.status(i)
+        );
+    }
+    eprintln!(
+        "held: {:?}",
+        [1u64, 2].map(|lab| snap.get::<Best>(Id::from_raw(lab)).ok().flatten().map(|b| b.amount))
+    );
+"#;
+
+/// The bounded search for `drawn_inputs`' counter-case: a batch's master seed
+/// and run count.
+const BIDS_SEARCH: (&str, &str) = ("0xb1d0001", "8000");
+
+/// Census B/E2, with `examples/drawn_inputs.rs` copied to a scaffold's
+/// `tests/sim.rs`, as its header says to: a bid acked as a no-op (its lab
+/// already held as much) commits nothing, so its claim, that the lab holds at
+/// least its amount, rests on the earlier bid it found. Once recovery cuts that
+/// earlier bid's commit, the no-op's claim is excused by that bid's cut, and
+/// the run passes. The search runs the batch `BIDS_SEARCH` names and takes the
+/// first excuse that cites another bid's commit than the claim's own; the
+/// replay pins its reason (both bids acked before the crash and neither
+/// re-sent, one lab, the earlier one at least as high, the lab holding less
+/// than the later one) before the outcome. Under the universe-wide excuse the
+/// run gave up.
+#[test]
+#[allow(clippy::disallowed_methods)] // copies the example over the scaffold's tests/sim.rs
+fn a_no_op_bids_claim_is_excused_by_the_cut_bid_it_rested_on() {
+    let app = patched_scaffold("noopbid");
+    let ws = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    std::fs::copy(
+        ws.join("crates/charpente/examples/drawn_inputs.rs"),
+        app.join("tests/sim.rs"),
+    )
+    .unwrap();
+    print_after(
+        &app,
+        "tests/sim.rs",
+        "        .snapshot()\n        .map_err(|e| e.to_string())?;\n",
+        BIDS_SCENARIO,
+    );
+    let (base, runs) = BIDS_SEARCH;
+    let batch = charpente()
+        .current_dir(&app)
+        .env("CARGO_TARGET_DIR", target_dir())
+        .args([
+            "test",
+            "--sim",
+            "--format",
+            "json",
+            "--master-seed",
+            base,
+            "--runs",
+            runs,
+        ])
+        .output()
+        .unwrap();
+    let report = report_of(&batch.stdout);
+    let line = check_in(&report, "the_highest_acked_bid_stands");
+    assert_eq!(line["status"], "ok", "{report}");
+    // `missing` is `bid <j>'s claim: lab <lab> holds at least <amount>`.
+    let claim = |missing: &str| -> (usize, u64, u64) {
+        let w: Vec<&str> = missing.split_whitespace().collect();
+        (
+            w[1].trim_end_matches("'s").parse().unwrap(),
+            w[4].parse().unwrap(),
+            w[8].parse().unwrap(),
+        )
+    };
+    let Some(found) = line["excused"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| claim(e["missing"].as_str().unwrap()).0 as u64 != e["ack"].as_u64().unwrap())
+    else {
+        panic!(
+            "no run of the {runs} at master seed {base} excused a bid's claim by an earlier bid's cut:\n{report}"
+        );
+    };
+    let seed = found["seed"].as_str().unwrap();
+    let k = found["ack"].as_u64().unwrap() as usize;
+    let missing = found["missing"].as_str().unwrap();
+    let (j, lab, amount) = claim(missing);
+    println!("the counter-case: seed {seed}, bid {k}'s cut excuses {missing}");
+
+    let out = charpente()
+        .current_dir(&app)
+        .env("CARGO_TARGET_DIR", target_dir())
+        .args(["test", "--sim", "--format", "json", "--seed", seed])
+        .output()
+        .unwrap();
+    let report = report_of(&out.stdout);
+    // `bid <i>: lab <lab> amount <amount> phase <status> tail <status>`.
+    let bid = |i: usize| -> (u64, u64, String) {
+        let line = printed(&out.stderr, &format!("bid {i}: "));
+        let w: Vec<&str> = line.split_whitespace().collect();
+        (
+            w[3].parse().unwrap(),
+            w[5].parse().unwrap(),
+            format!("{} {}", w[7], w[9]),
+        )
+    };
+    let (earlier, later) = (bid(k), bid(j));
+    let held = printed(&out.stderr, "held: ");
+    println!("bid {k}: {earlier:?}; bid {j}: {later:?}; {held}");
+    assert!(k < j, "the cut bid came first");
+    assert_eq!((earlier.0, later.0, later.1), (lab, lab, amount), "one lab");
+    assert!(earlier.1 >= later.1, "the earlier bid is at least as high");
+    assert_eq!(
+        (earlier.2.as_str(), later.2.as_str()),
+        ("Some(200) None", "Some(200) None"),
+        "both acked before the crash, neither re-sent"
+    );
+    let held_at = held
+        .trim_start_matches("held: [")
+        .trim_end_matches(']')
+        .split(", ")
+        .nth(lab as usize - 1)
+        .unwrap()
+        .to_string();
+    assert!(
+        held_at == "None"
+            || held_at
+                .strip_prefix("Some(")
+                .and_then(|h| h.strip_suffix(')'))
+                .and_then(|h| h.parse::<u64>().ok())
+                .is_some_and(|h| h < amount),
+        "lab {lab} holds less than bid {j}'s {amount}: {held}"
+    );
+    let line = check_in(&report, "the_highest_acked_bid_stands");
+    assert!(
+        line["excused"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["ack"] == k && e["missing"] == missing),
+        "the replay excuses bid {j}'s claim by bid {k}'s cut:\n{report}"
+    );
+    assert_eq!(
+        (
+            &line["status"],
+            &line["passed"],
+            &line["failed"],
+            &line["skipped"]
+        ),
+        (
+            &serde_json::json!("ok"),
+            &serde_json::json!(1),
+            &serde_json::json!(0),
+            &serde_json::json!(0)
+        ),
+        "and passes:\n{report}"
+    );
+    assert_eq!(line["read_fault_state"], 0, "{report}");
+    assert_eq!(out.status.code(), Some(0), "{report}");
 }
 
 /// The exactness test's master seed. Under it, the first 32 runs of

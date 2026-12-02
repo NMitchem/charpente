@@ -29,6 +29,16 @@
 //!    client that never saw its ack would, and reports those answers apart.
 //!    This check merges them into its judgement itself.
 //!
+//! Durable corruption can cut an acked bid's commit, and the platform says
+//! which (`excuse_absence`, GUIDE §8, "An acked request's absence"). An acked
+//! bid claims its lab holds at least its amount, and that claim rests on a
+//! write: the bid's own, or, for a bid that wrote nothing because the lab
+//! already held as much, an earlier bid's. That no-op has no commit of its
+//! own to cite, so a claim is excused only by an acked bid on the same lab,
+//! at the same or an earlier request index, of at least its amount, whose
+//! commit recovery cut. Every other claim is judged, and a row above every
+//! amount sent, or holding a memo no bid carried, is never excused.
+//!
 //! The same file is the shape of a `tests/sim.rs`: `sim_tests!` supplies
 //! `main`, which parses `--runs`, `--seed` and the rest, runs the batch and
 //! exits with its code.
@@ -38,7 +48,6 @@ use std::time::Duration;
 use charpente::http::{ApiError, App, AppConfig, Method, Request};
 use charpente::{Id, Schema, Tx, View, Wire, route, routes, table};
 use charpente_sim::Sim;
-use charpente_sim::checks::durable_corruption_fired;
 use charpente_sim::drive::Drive;
 use serde::{Deserialize, Serialize};
 
@@ -91,7 +100,8 @@ fn build_app(sim: &Sim) -> std::io::Result<App> {
 
 /// The highest bid per lab stands, whatever order the bids arrive in, and
 /// through a power cycle. Three claims, none of which names a number:
-/// - a lab with an acked bid holds at least the highest amount acked for it;
+/// - a lab holds at least the amount of each bid acked for it, unless
+///   recovery cut the write that claim rests on (the header says which);
 /// - no lab holds more than the highest amount anyone sent it;
 /// - the memo a lab holds is one that was sent for that lab.
 ///
@@ -153,43 +163,49 @@ fn the_highest_acked_bid_stands(sim: &mut Sim) -> Result<(), String> {
                 .zip(&statuses)
                 .filter(|(b, _)| b.lab.raw() == lab)
         };
-        let acked_max = sent()
-            .filter(|(_, s)| **s == Some(200))
-            .map(|(b, _)| b.amount)
-            .max();
-        let sent_max = sent().map(|(b, _)| b.amount).max();
+        let Some(sent_max) = sent().map(|(b, _)| b.amount).max() else {
+            continue; // no bid was sent to this lab
+        };
         let held = snap
             .get::<Best>(Id::from_raw(lab))
             .map_err(|e| e.to_string())?;
-        let Some(sent_max) = sent_max else {
-            continue; // no bid was sent to this lab
-        };
-        let Some(held) = held else {
-            let Some(acked_max) = acked_max else {
-                continue; // nothing acked, nothing landed: nothing it must hold
-            };
-            // Acked-but-lost is excused ONLY where the harness injected
-            // durable corruption into this run (GUIDE §8, "Giving up").
-            if durable_corruption_fired(sim) {
-                sim.give_up("durable corruption fired, so the acked row is excused", "");
-                return Ok(());
+        // Each acked bid claims the lab holds at least its amount.
+        for (j, bid) in bids.iter().enumerate() {
+            if bid.lab.raw() != lab
+                || statuses[j] != Some(200)
+                || held
+                    .as_ref()
+                    .is_some_and(|held| held.amount >= u64::from(bid.amount))
+            {
+                continue;
             }
-            return Err(format!(
-                "lab {lab} has a bid of {acked_max} acked but no Best row"
-            ));
-        };
-        if let Some(acked_max) = acked_max
-            && held.amount < u64::from(acked_max)
-        {
-            if durable_corruption_fired(sim) {
-                sim.give_up("durable corruption fired, so the acked row is excused", "");
-                return Ok(());
+            // Its basis was cut: its own write, or the earlier one a no-op
+            // found (the header says why only these).
+            let claim = format!("bid {j}'s claim: lab {lab} holds at least {}", bid.amount);
+            if (0..=j).any(|k| {
+                bids[k].lab.raw() == lab
+                    && statuses[k] == Some(200)
+                    && bids[k].amount >= bid.amount
+                    && recovered.excuse_absence(k, &claim)
+            }) {
+                continue;
             }
-            return Err(format!(
-                "lab {lab} holds {} but a bid of {acked_max} was acked: the highest bid must stand, whatever order bids arrive in",
-                held.amount
-            ));
+            return Err(match &held {
+                None => format!(
+                    "lab {lab} has a bid of {} acked but no Best row",
+                    bid.amount
+                ),
+                Some(held) => format!(
+                    "lab {lab} holds {} but a bid of {} was acked: the highest bid must stand, whatever order bids arrive in",
+                    held.amount, bid.amount
+                ),
+            });
         }
+        let Some(held) = held else {
+            // Every acked bid's claim was excused, or none was acked.
+            judged |= sent().any(|(_, s)| *s == Some(200));
+            continue;
+        };
         if held.amount > u64::from(sent_max) {
             return Err(format!(
                 "lab {lab} holds {} but the highest bid sent was {sent_max}",

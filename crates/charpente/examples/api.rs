@@ -1066,9 +1066,10 @@ fn sim(seed: u64) -> io::Result<()> {
     replica.restart();
     let _replica_bytes: u64 = replica.durable_fingerprint();
     // `checks::durable_corruption_fired` and `dir_entry_loss_fired` on this
-    // host alone: a refusal on one node is excused only by a fault on that
-    // node. The counts only grow; read them at a wipe, and excuse a later
-    // refusal only by a fault since.
+    // host alone, to route a durable refusal across nodes: a refusal on one
+    // node is routed only by a fault on that node. The counts only grow; read
+    // them at a wipe, and route a later refusal only by a fault since. Each
+    // marks the run, so a check that calls one is a `faultread` hole.
     let _corrupted: bool = replica.durable_corruption_fired();
     let _lost: bool = replica.dir_entry_loss_fired();
     let _corruptions: u64 = replica.durable_corruption_count();
@@ -1187,13 +1188,14 @@ fn checks(
     let _added: Vec<NoteAdded> = events::<NoteAdded>(snap)?;
     // One tenant's, by its raw id; a `global` event does not compile here.
     let _memos: Vec<MemoAdded> = events_scoped::<MemoAdded>(snap, org.raw())?;
-    // Excuses an acked row's loss only in a run where durable corruption
-    // (`bit_flip`, `misdirected_write`) fired: give the run up, never pass it.
-    // On several nodes, ask the node's `SimHost` instead.
-    let _excused: bool = durable_corruption_fired(sim);
-    // The same, for a directory entry lost or brought back
-    // (`dir_entry_loss`): a missing-segment refusal is excused only there.
-    let _gap_excused: bool = dir_entry_loss_fired(sim);
+    // Whether durable corruption (`bit_flip`, `misdirected_write`) fired
+    // anywhere in the run. It excuses nothing and marks the run, so a check
+    // that calls it is a `faultread` hole: an acked write's missing effect is
+    // `excuse_absence`'s (below), an orphan call `durable_jobs_or_give_up`'s.
+    let _fired: bool = durable_corruption_fired(sim);
+    // The same read for a directory entry lost or brought back
+    // (`dir_entry_loss`), to route a missing-segment refusal to a restore.
+    let _gap: bool = dir_entry_loss_fired(sim);
     // Outbound: every call carries a durable job's key; a key carries one
     // request; and, after the tail, every outbound job due at `at` is Done
     // or Dead (one not yet due, with no attempt made, is not judged).

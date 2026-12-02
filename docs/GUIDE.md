@@ -57,7 +57,7 @@ build-directory name, and an existing path, each by name.
 | `.gitignore` | `/target` and `/data` |
 | `src/lib.rs` | one table, one route, one job, one event, and `build_app` |
 | `src/main.rs` | `charpente::launch(...)` — one line (§13) |
-| `tests/sim.rs` | four properties in the give-up idiom (§8), their inputs drawn with `sim.input()` and the recovery judged in a fault-free tail |
+| `tests/sim.rs` | four properties in the give-up idiom (§8), each excusing an acked note's missing effect only where the platform says recovery cut its commit (`excuse_absence`), their inputs drawn with `sim.input()` and the recovery judged in a fault-free tail |
 | `verdict.toml` | the two holes `charpente verdict` may leave in the scaffold, each argued: `src/main.rs`, which no sim check runs, and `build_app`, whose one mutant cannot compile (§8) |
 
 ### `Cargo.toml`
@@ -3569,9 +3569,9 @@ and jobs.
 
 | Example | File, in the `charpente` crate | It shows |
 |---|---|---|
-| `drawn_inputs` | `examples/drawn_inputs.rs` | bids drawn with `sim.input()` (`between`, `pick`, `shuffle`, `text`), a check that holds for any of them and merges the tail's re-sent answers into its judgement, and a `require` on a key the check marks when it judged something |
+| `drawn_inputs` | `examples/drawn_inputs.rs` | bids drawn with `sim.input()` (`between`, `pick`, `shuffle`, `text`), a check that holds for any of them and merges the tail's re-sent answers into its judgement, a claim excused only by the cut commit it rests on (a bid that wrote nothing rests on an earlier bid's), and a `require` on a key the check marks when it judged something |
 | `modelled_remote` | `examples/modelled_remote.rs` | an outbound job against a `Remote` with its own `Rng`, a calm switch flipped between the faulted phase and the tail, a workload that places one order twice under two keys, and a route that answers an order already stored as placed |
-| `restart_under_faults` | `examples/restart_under_faults.rs` | the recovery drive's four steps over a power cycle, a claim about the faulted phase's acks only, and a `require ["restart"]` |
+| `restart_under_faults` | `examples/restart_under_faults.rs` | the recovery drive's four steps over a power cycle, a claim about the faulted phase's acks only, an acked entry's absence excused per request (`excuse_absence`), and a `require ["restart"]` |
 
 All three drive the app with `charpente_sim::drive` ("A fault-free tail for an
 end-of-run check" below). In all three a skipped run gives a constant `reason`
@@ -4126,11 +4126,17 @@ route's:
   as it was, so the scaffold's three end-state checks pass it. Its fourth,
   `a_resent_note_changes_nothing_and_a_conflict_is_refused`, posts one note
   twice with one body and once with another, each POST under its own key, and
-  judges each answer. A state transition (a pickup, a cancel) can be keyed by
-  the row it moves: under `POST /holds/:id/pickup` a retry of a pickup that
-  landed carries its first copy's key and is answered from the record, and a
-  fresh pickup of a hold already picked up carries a new key and reaches the
-  route, which refuses a hold that is no longer waiting.
+  judges each answer in its own timeline: a repeat answered 200 and a
+  conflict answered 400 commit nothing, so they rest on the first POST's
+  write, and a crash can cut that write after they were answered. The phase's
+  answers are judged against the first body answered, the note against that
+  body unless `excuse_absence` says recovery cut its commit, and the tail's
+  answers against the note as they found it. A state transition (a pickup, a
+  cancel) can be keyed by the row it moves: under `POST /holds/:id/pickup` a
+  retry of a pickup that landed carries its first copy's key and is answered
+  from the record, and a fresh pickup of a hold already picked up carries a
+  new key and reaches the route, which refuses a hold that is no longer
+  waiting.
 
 A route that fails a case its check sends is an app defect, and the check
 goes red with a seed. Fix the route: dropping below the helper hides the
@@ -4558,31 +4564,29 @@ The functions and the type:
   declared fault matrix and crediting coverage nowhere.
 - `durable_corruption_fired(sim: &Sim) -> bool` — true when a
   durable-corruption fault (`bit_flip` or `misdirected_write`) actually
-  fired in this run. Those axes can corrupt an acked WAL record above
+  fired anywhere in this run. Those axes can corrupt an acked WAL record above
   the store's checkpoint horizon, and recovery then legitimately cuts it
   (an invalid frame is a torn tail unless provably below the horizon — the
-  standard WAL convention; the un-checkpointed data had one local copy).
-  Route an acked-durability check's *shortfall* through this so the loss is
-  excused only in runs where corruption was actually injected — the
-  strong oracle stands everywhere else. For the absence of an acked write's
-  effect, use `Losses` (next) instead: it excuses only a write whose own
-  commit recovery cut, and that run passes. This function excuses any
-  shortfall in the run, so **a run it excuses gives up**
-  (`sim.give_up(..)` and stop):
-  the record's durability was not adjudicated, and a pass needs a verdict, so
-  an excuse that returns `Ok` without giving up is a vacuous pass. Never use it
-  to excuse wrong data or a consistency violation (a cut reverts state to a prefix, which stays
-  consistent). Note this is the *single-node* excuse: a workload with a
-  converged follower keeps none of it, because a record the primary lost to
-  media corruption still lives on the follower. In a multi-node workload,
-  ask `SimHost::durable_corruption_fired()` instead. It answers the same
-  question for one host's disk, so a refusal on one node is excused only by
-  corruption that fired on that node, never by a fault on another. A workload
-  that wipes a host's data (a re-seed) reads
-  `SimHost::durable_corruption_count()` and `dir_entry_loss_count()` at the
-  wipe, and excuses a later refusal only when the count has grown since: the
-  wipe deleted every byte an earlier fault touched. This function and each of
-  those `SimHost` readers mark the run (above).
+  standard WAL convention; the un-checkpointed data had one local copy). It
+  reads fault state and excuses nothing: it marks the run, so a check that
+  calls it is a `faultread` hole (above), and it cannot say which write was
+  cut, so a check that excused with it would excuse any shortfall in the run,
+  wrong data included. Let the platform answer instead: an acked write's
+  missing effect is `excuse_absence`'s (`Losses`, next, or
+  `Recovered::excuse_absence` under `Drive`), and the run passes with the
+  excuse on its record; an orphan outbound call is
+  `durable_jobs_or_give_up`'s; a boot refused at the durable horizon is
+  `durable_refusal`'s and `boot_through_fallout`'s.
+  `SimHost::durable_corruption_fired()` asks the same question of one host's
+  disk, and `SimHost::durable_corruption_count()` and `dir_entry_loss_count()`
+  count. They route a durable refusal across nodes and wipes, which has no
+  recovered-through for an excuse to key on: a refusal on one node is routed by
+  corruption that fired on that node, never by a fault on another, and a
+  workload that wipes a host's data (a re-seed) reads the counts at the wipe
+  and routes a later refusal only when a count has grown since then: the wipe
+  deleted every byte an earlier fault touched. Each marks the run as this
+  function does, so a check that routes with one is a `faultread` hole, argued
+  with a `[[fault_read]]` entry ("Accepting a change" below).
 - `Losses` — which acked writes recovery cut: the one rule for excusing an
   acked write's absence. Recovery refuses a bad
   frame at or below the store's horizon and cuts the log at one above it,
@@ -4671,7 +4675,8 @@ The functions and the type:
   never fired is a real regression and must fail loud. In a multi-node
   workload, ask `SimHost::dir_entry_loss_fired()` instead: it answers for one
   host's disk, so one node's gap is never excused by entry loss on another.
-  Both mark the run (above).
+  Both mark the run (above), so a check that routes with one is a `faultread`
+  hole.
 - `calls_have_durable_jobs(sim: &Sim, snap: &Snapshot) -> Result<(), String>` —
   every call that reached a remote (`sim.outbound_deliveries()`) carries the
   key of a job in `snap`, the recovered store, so no call fired for an enqueue
@@ -4679,9 +4684,10 @@ The functions and the type:
   never by where the app put the key in the request. One sim box has one loss
   window, media corruption: a bit flip can cut an acknowledged enqueue whose
   call was already made, and then this check fails. Such a failure gives the
-  run up where durable corruption fired, never passes it, the same rule as
-  any acked-durability shortfall. `durable_jobs_or_give_up` (next) runs it
-  and gives that run up; `Drive::recover` and a hand driver call that.
+  run up where durable corruption fired, never passes it: no request's commit
+  names the enqueue a call came from, so no excuse can be keyed to one write,
+  and the give-up is the run's. `durable_jobs_or_give_up` (next) runs it and
+  gives that run up; `Drive::recover` and a hand driver call that.
 - `durable_jobs_or_give_up(sim: &Sim, snap: &Snapshot) -> Result<bool, String>`
   — `calls_have_durable_jobs` with the one give-up it allows. `Ok(false)`
   when every call carries a durable job's key. `Ok(true)` when one does not

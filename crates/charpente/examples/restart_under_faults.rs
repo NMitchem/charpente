@@ -18,15 +18,19 @@
 //!    switched off, a clock refusal is waited out, and the app boots again.
 //! 4. Re-send: the tail sends again every entry the phase left unanswered.
 //!
-//! The check then reads back every entry the faulted phase acked. Delete the
-//! `tx.put` in `add_entry` and run again to watch it go red with a seed.
+//! The check then reads back every entry the faulted phase acked. An acked
+//! entry that is missing is excused only when the platform says recovery cut
+//! that entry's commit, where injected durable corruption fired
+//! (`excuse_absence`, GUIDE §8, "An acked request's absence"); the run then
+//! passes with the excuse on its record, and an entry with the wrong text is
+//! never excused. Delete the `tx.put` in `add_entry` and run again to watch it
+//! go red with a seed.
 
 use std::time::Duration;
 
 use charpente::http::{ApiError, App, AppConfig, Method, Request};
 use charpente::{Id, Schema, Tx, View, Wire, route, routes, table};
 use charpente_sim::Sim;
-use charpente_sim::checks::durable_corruption_fired;
 use charpente_sim::drive::Drive;
 use serde::{Deserialize, Serialize};
 
@@ -96,11 +100,10 @@ fn an_acked_entry_survives_a_restart(sim: &mut Sim) -> Result<(), String> {
     };
     // An entry with no 200 in the faulted phase may or may not have landed,
     // so there is no claim about it; its re-send is the tail's.
-    let acked: Vec<&(u64, String)> = entries
+    let acked: Vec<(usize, &(u64, String))> = entries
         .iter()
         .enumerate()
         .filter(|(i, _)| phase.status(*i) == Some(200))
-        .map(|(_, entry)| entry)
         .collect();
     if acked.is_empty() {
         sim.give_up("no POST was acked, so durability has nothing to prove", "");
@@ -112,7 +115,7 @@ fn an_acked_entry_survives_a_restart(sim: &mut Sim) -> Result<(), String> {
         .db()
         .snapshot()
         .map_err(|e| e.to_string())?;
-    for (id, text) in acked {
+    for (i, (id, text)) in acked {
         match snap.get::<Entry>(Id::from_raw(*id)) {
             Ok(Some(row)) if row.text == *text => {}
             Ok(Some(row)) => {
@@ -121,12 +124,9 @@ fn an_acked_entry_survives_a_restart(sim: &mut Sim) -> Result<(), String> {
                     row.text
                 ));
             }
-            // Acked-but-lost is excused ONLY where the harness injected
-            // durable corruption into this run (GUIDE §8, "Giving up").
-            Ok(None) if durable_corruption_fired(sim) => {
-                sim.give_up("durable corruption fired, so the acked row is excused", "");
-                return Ok(());
-            }
+            // The one absence the platform excuses: recovery cut this
+            // entry's commit. The rest are still judged.
+            Ok(None) if recovered.excuse_absence(i, format!("entry {id}")) => {}
             Ok(None) => return Err(format!("acked entry {id} lost across a crash")),
             Err(e) => return Err(e.to_string()),
         }
