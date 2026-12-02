@@ -36,8 +36,10 @@
 //! already held as much, an earlier bid's. That no-op has no commit of its
 //! own to cite, so a claim is excused only by an acked bid on the same lab,
 //! at the same or an earlier request index, of at least its amount, whose
-//! commit recovery cut. Every other claim is judged, and a row above every
-//! amount sent, or holding a memo no bid carried, is never excused.
+//! commit recovery cut. A bid the tail answered ran after the cut, on the
+//! store recovery kept, so its claim is never excused. Every other claim is
+//! judged, and a row above every amount sent, or holding a memo no bid
+//! carried, is never excused.
 //!
 //! The same file is the shape of a `tests/sim.rs`: `sim_tests!` supplies
 //! `main`, which parses `--runs`, `--seed` and the rest, runs the batch and
@@ -156,7 +158,8 @@ fn the_highest_acked_bid_stands(sim: &mut Sim) -> Result<(), String> {
         .db()
         .snapshot()
         .map_err(|e| e.to_string())?;
-    let mut judged = false;
+    // A lab whose row was judged, and whether any claim was excused.
+    let (mut judged, mut excused) = (false, false);
     for lab in [1u64, 2] {
         let sent = || {
             bids.iter()
@@ -179,15 +182,18 @@ fn the_highest_acked_bid_stands(sim: &mut Sim) -> Result<(), String> {
             {
                 continue;
             }
-            // Its basis was cut: its own write, or the earlier one a no-op
-            // found (the header says why only these).
+            // A claim the phase answered, whose basis was cut: its own write,
+            // or the earlier one a no-op found (the header says why only these).
             let claim = format!("bid {j}'s claim: lab {lab} holds at least {}", bid.amount);
-            if (0..=j).any(|k| {
-                bids[k].lab.raw() == lab
-                    && statuses[k] == Some(200)
-                    && bids[k].amount >= bid.amount
-                    && recovered.excuse_absence(k, &claim)
-            }) {
+            if recovered.status(j).is_none()
+                && (0..=j).any(|k| {
+                    bids[k].lab.raw() == lab
+                        && statuses[k] == Some(200)
+                        && bids[k].amount >= bid.amount
+                        && recovered.excuse_absence(k, &claim)
+                })
+            {
+                excused = true;
                 continue;
             }
             return Err(match &held {
@@ -202,9 +208,7 @@ fn the_highest_acked_bid_stands(sim: &mut Sim) -> Result<(), String> {
             });
         }
         let Some(held) = held else {
-            // Every acked bid's claim was excused, or none was acked.
-            judged |= sent().any(|(_, s)| *s == Some(200));
-            continue;
+            continue; // every acked bid's claim was excused, or none was acked
         };
         if held.amount > u64::from(sent_max) {
             return Err(format!(
@@ -222,8 +226,10 @@ fn the_highest_acked_bid_stands(sim: &mut Sim) -> Result<(), String> {
     }
     if judged {
         sim.cover("sometimes:judged_a_lab");
-    } else {
+    } else if !excused {
         sim.give_up("no bid landed, so there was nothing to judge", "");
     }
+    // A run whose only claims were excused passes, and marks nothing: no row
+    // was judged.
     Ok(())
 }

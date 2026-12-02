@@ -276,10 +276,10 @@ const REFUSED: &str = r#"{"error":"note 1 already holds another body — a note 
 ///   crash, after the first of them, which found note 1 empty and wrote it.
 ///   Each POST with that first body is answered 200 with the note's id, each
 ///   with the other body is refused with the route's 400.
-/// - Note 1 holds that first body, through any crash. Where recovery cut the
-///   first POST's commit (`excuse_absence`), note 1 is absent or holds the
-///   body of a POST the tail re-sent and answered 200; any other body is
-///   never excused.
+/// - Note 1 holds that first body, through any crash. Any other body fails
+///   unless a POST the tail re-sent and answered 200 carried it, and that
+///   body, or no note at all, is excused only where recovery cut the first
+///   POST's commit (`excuse_absence`).
 /// - The tail's answers to what it re-sent are judged against the stored
 ///   note, as each one found it.
 ///
@@ -354,14 +354,6 @@ fn a_resent_note_changes_nothing_and_a_conflict_is_refused(sim: &mut Sim) -> Res
             }
         }
         if stored.as_deref() != Some(bodies[first]) {
-            if !recovered.excuse_absence(first, format!("note 1 with body {:?}", bodies[first])) {
-                return Err(format!(
-                    "note 1 holds {stored:?}, but POST /notes/1 {:?} was answered 200 before the \
-                     crash and recovery cut no commit of it — the first POST to reach an empty \
-                     note stores its body, through any crash (src/lib.rs, add_note)",
-                    bodies[first]
-                ));
-            }
             let landed = |body: &str| {
                 (0..bodies.len()).any(|i| bodies[i] == body && recovered.status(i) == Some(200))
             };
@@ -369,9 +361,19 @@ fn a_resent_note_changes_nothing_and_a_conflict_is_refused(sim: &mut Sim) -> Res
                 && !landed(body)
             {
                 return Err(format!(
-                    "note 1 holds {body:?}, which no POST the tail re-sent and answered 200 \
-                     carried — recovery cut the first POST's {:?}, so note 1 is absent or holds \
-                     a re-sent body (src/lib.rs, add_note)",
+                    "note 1 holds {body:?}, which neither the first POST answered before the \
+                     crash ({:?}) nor any POST the tail re-sent and answered 200 carried — note 1 \
+                     holds the first body stored, or after a cut, a re-sent one (src/lib.rs, \
+                     add_note)",
+                    bodies[first]
+                ));
+            }
+            // Absent, or a re-sent body: only a cut first commit explains it.
+            if !recovered.excuse_absence(first, format!("note 1 with body {:?}", bodies[first])) {
+                return Err(format!(
+                    "note 1 holds {stored:?}, but POST /notes/1 {:?} was answered 200 before the \
+                     crash and recovery cut no commit of it — the first POST to reach an empty \
+                     note stores its body, through any crash (src/lib.rs, add_note)",
                     bodies[first]
                 ));
             }

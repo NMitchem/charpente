@@ -1201,6 +1201,109 @@ fn a_no_op_bids_claim_is_excused_by_the_cut_bid_it_rested_on() {
     assert_eq!(out.status.code(), Some(0), "{report}");
 }
 
+/// The universe and the bids for `a_bid_the_tail_answered_is_never_excused`:
+/// a seed, and `--inputs` drawing three bids for lab 1 of 500, 300 and 100,
+/// each with the memo "rush".
+// Found with those bids written into the check rather than drawn, under the
+// latest-wins mutation. Bids written in draw nothing, and input draws have a
+// stream of their own, so the faults are the ones `--inputs` replays. 16 of
+// 200,000 runs at master seed 0x7a11e0007 acked bid 0 and cut its commit, and
+// re-sent bids 1 and 2. This is the first of them listed.
+const TAIL_BIDS: (&str, &str) = ("0x93891ea0c5f938a0", "01000000000000f3030000ab020000630000");
+
+/// Review of Task 7: a bid the tail answered ran after recovery's cut, on the
+/// store recovery kept, so its claim is never excused. Here
+/// `examples/drawn_inputs.rs` is copied to a scaffold with its header's
+/// mutation applied (delete `place_bid`'s `>=` arm, so the latest bid wins).
+/// Bid 0 (500) is acked and its commit cut. Bids 1 (300) and 2 (100) go
+/// unanswered, and the tail re-sends them, so the mutant writes 300 and then
+/// 100. Bid 0's claim is excused by its own cut. Bid 1's claim of 300 is
+/// judged, and a correct app holds it. An excuse borrowed from bid 0's cut
+/// passed this run. The reason is asserted before the outcome.
+#[test]
+#[allow(clippy::disallowed_methods)] // writes the mutated example over the scaffold's tests/sim.rs
+fn a_bid_the_tail_answered_is_never_excused() {
+    let app = patched_scaffold("tailbid");
+    let ws = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let example = read(&ws.join("crates/charpente/examples/drawn_inputs.rs"));
+    let arm = "        Some(best) if best.amount >= amount => {}\n";
+    assert_eq!(
+        example.matches(arm).count(),
+        1,
+        "drawn_inputs' place_bid holds its >= arm once:\n{example}"
+    );
+    std::fs::write(app.join("tests/sim.rs"), example.replacen(arm, "", 1)).unwrap();
+    print_after(
+        &app,
+        "tests/sim.rs",
+        "        .snapshot()\n        .map_err(|e| e.to_string())?;\n",
+        BIDS_SCENARIO,
+    );
+    let (seed, inputs) = TAIL_BIDS;
+    let out = charpente()
+        .current_dir(&app)
+        .env("CARGO_TARGET_DIR", target_dir())
+        .args([
+            "test", "--sim", "--format", "json", "--seed", seed, "--inputs", inputs,
+        ])
+        .output()
+        .unwrap();
+    let report = report_of(&out.stdout);
+    let bids: Vec<String> = (0..3)
+        .map(|i| printed(&out.stderr, &format!("bid {i}: ")))
+        .collect();
+    assert_eq!(
+        bids,
+        [
+            "bid 0: lab 1 amount 500 phase Some(200) tail None",
+            "bid 1: lab 1 amount 300 phase Some(500) tail Some(200)",
+            "bid 2: lab 1 amount 100 phase None tail Some(200)",
+        ],
+        "bid 0 acked before the crash, bids 1 and 2 re-sent and acked by the tail"
+    );
+    assert_eq!(
+        printed(&out.stderr, "held: "),
+        "held: [Some(100), None]",
+        "the latest bid won"
+    );
+    let line = check_in(&report, "the_highest_acked_bid_stands");
+    let excused: Vec<(&serde_json::Value, &str)> = line["excused"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| (&e["ack"], e["missing"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        excused,
+        [(
+            &serde_json::json!(0),
+            "bid 0's claim: lab 1 holds at least 500"
+        )],
+        "recovery cut bid 0's commit, and only bid 0's own claim is excused:\n{report}"
+    );
+    assert_eq!(
+        report["failures"][0]["message"],
+        "lab 1 holds 100 but a bid of 300 was acked: the highest bid must stand, whatever order bids arrive in",
+        "{report}"
+    );
+    assert_eq!(
+        (
+            &line["status"],
+            &line["passed"],
+            &line["failed"],
+            &line["skipped"]
+        ),
+        (
+            &serde_json::json!("FAILED"),
+            &serde_json::json!(0),
+            &serde_json::json!(1),
+            &serde_json::json!(0)
+        ),
+        "{report}"
+    );
+    assert_eq!(out.status.code(), Some(1), "{report}");
+}
+
 /// The exactness test's master seed. Under it, the first 32 runs of
 /// `a_value_in_the_band_marks` draw no `v` below 2 and its 256 runs draw one 4
 /// times, so only the full count catches `mark_in_band`'s mutant. Found by hand

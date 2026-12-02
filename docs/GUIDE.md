@@ -3569,7 +3569,7 @@ and jobs.
 
 | Example | File, in the `charpente` crate | It shows |
 |---|---|---|
-| `drawn_inputs` | `examples/drawn_inputs.rs` | bids drawn with `sim.input()` (`between`, `pick`, `shuffle`, `text`), a check that holds for any of them and merges the tail's re-sent answers into its judgement, a claim excused only by the cut commit it rests on (a bid that wrote nothing rests on an earlier bid's), and a `require` on a key the check marks when it judged something |
+| `drawn_inputs` | `examples/drawn_inputs.rs` | bids drawn with `sim.input()` (`between`, `pick`, `shuffle`, `text`), a check that holds for any of them and merges the tail's re-sent answers into its judgement, a claim the faulted phase answered excused only by the cut commit it rests on (a bid that wrote nothing rests on an earlier bid's; one the tail answered ran after the cut and is never excused), and a `require` on a key the check marks when it judged something |
 | `modelled_remote` | `examples/modelled_remote.rs` | an outbound job against a `Remote` with its own `Rng`, a calm switch flipped between the faulted phase and the tail, a workload that places one order twice under two keys, and a route that answers an order already stored as placed |
 | `restart_under_faults` | `examples/restart_under_faults.rs` | the recovery drive's four steps over a power cycle, a claim about the faulted phase's acks only, an acked entry's absence excused per request (`excuse_absence`), and a `require ["restart"]` |
 
@@ -4485,9 +4485,11 @@ The functions and the type:
   else (a real one showed itself only as this refusal in 8 of 21 failing
   bases), and text cannot say which. So it is `false` here, and an open site
   asks `durable_refusal` (below) first, or, for one node of several,
-  `SimHost::durable_corruption_fired()`. `boot_through_fallout` does that for
-  you. **Nor does it excuse the kernel's clock stops or open/promote refusal**,
-  for the same reason: a clock fault or a platform bug produces it, and
+  `SimHost::durable_corruption_fired()`, which marks the run, so the check is
+  a `faultread` hole to argue with a `[[fault_read]]` entry (above).
+  `boot_through_fallout` does the single-node ask for you. **Nor does it
+  excuse the kernel's clock stops or open/promote refusal**, for the same
+  reason: a clock fault or a platform bug produces it, and
   `clock_fallout` (below) tells them apart.
 - `classify(text: &str) -> FaultReason` — the families, typed:
   `Injected`, `Poisoned`, `RedbLatch`, `DurableHorizon`, `ClockRefused`, or
