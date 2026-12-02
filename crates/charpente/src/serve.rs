@@ -679,15 +679,18 @@ async fn to_kernel_request(
     // A value holding a non-ASCII byte fails `to_str` and that line alone is
     // dropped here, so an intent id holding one arrives as missing and gets
     // the same 400. Repeated lines join in arrival order (RFC 9110 §5.3),
-    // `Cookie` with "; " (RFC 6265 §5.4); two `Idempotency-Key` lines thereby
+    // `Cookie` with "; " (RFC 9113 §8.2.3); two `Idempotency-Key` lines thereby
     // fail the intent id's shape rather than the last one winning.
-    let mut authorization_lines = 0;
+    // Every `Authorization` line counts, readable or not: a second credential
+    // the edge cannot read is still a second credential.
+    let authorization_lines = req
+        .headers()
+        .get_all(hyper::header::AUTHORIZATION)
+        .iter()
+        .count();
     for (name, value) in req.headers() {
         let Ok(v) = value.to_str() else { continue };
         let name = name.as_str().to_ascii_lowercase();
-        if name == "authorization" {
-            authorization_lines += 1;
-        }
         let joiner = if name == "cookie" { "; " } else { ", " };
         match request.headers.get_mut(&name) {
             Some(seen) => {
@@ -2277,12 +2280,21 @@ mod tests {
             "GET",
             "/whoami",
             &[
-                ("Cookie", "theme=dark"),
                 ("Cookie", &format!("charpente_session={token}")),
+                ("Cookie", "theme=dark"),
             ],
         );
         assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
         assert_eq!(body_of(&reply), "\"alice\"");
+        // One Authorization line is a credential, not a refusal.
+        let bearer = http1_with(
+            &addr,
+            "GET",
+            "/whoami",
+            &[("Authorization", &format!("Bearer {token}"))],
+        );
+        assert!(bearer.starts_with("HTTP/1.1 200"), "{bearer}");
+        assert_eq!(body_of(&bearer), "\"alice\"");
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2309,12 +2321,41 @@ mod tests {
         );
         let addr = server.local_addr();
         let mut head =
-            b"GET /echo HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nX-Trace: caf".to_vec();
+            b"GET /echo HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nX-Trace: a\r\nX-Trace: caf"
+                .to_vec();
         head.push(0xe9);
-        head.extend_from_slice(b"\r\nX-Trace: ok\r\n\r\n");
+        head.extend_from_slice(b"\r\nX-Trace: b\r\n\r\n");
         let reply = raw_http1(&addr, &head);
         assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
-        assert_eq!(body_of(&reply), "\"ok\"");
+        assert_eq!(body_of(&reply), "\"a, b\"");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_authorization_line_still_counts() {
+        let (server, root, _) = intent_server(
+            "unreadable-auth",
+            vec![glue_route(Method::Get, "/echo", false, echo_glue)],
+        );
+        let addr = server.local_addr();
+        let text = |n: usize| {
+            format!(
+                "{{\"error\":\"a request carries at most one Authorization header \u{2014} this one \
+                 carried {n}; send one credential\"}}"
+            )
+        };
+        let mut two = b"GET /echo HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Bearer one\r\nAuthorization: Bearer caf".to_vec();
+        two.push(0xe9);
+        two.extend_from_slice(b"\r\n\r\n");
+        let reply = raw_http1(&addr, &two);
+        assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
+        assert_eq!(body_of(&reply), text(2));
+        let mut three = b"GET /echo HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Bearer one\r\nAuthorization: Bearer caf".to_vec();
+        three.push(0xe9);
+        three.extend_from_slice(b"\r\nAuthorization: Bearer three\r\n\r\n");
+        let reply = raw_http1(&addr, &three);
+        assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
+        assert_eq!(body_of(&reply), text(3));
         std::fs::remove_dir_all(root).unwrap();
     }
 

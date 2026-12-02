@@ -1678,11 +1678,13 @@ joining, and its sibling lines stay. The join happens at the server's edge
 only: `Request::header` in a test or a sim sets the whole value, replacing any
 earlier one, so a workload that wants a joined value sets it joined.
 
-Two consequences. A request with two `Idempotency-Key` lines carries `a, b`,
-which is not a valid intent id, so it gets the 400 under "Retry-safe writes"
-rather than running under one of them. And a request with more than one
+Two consequences. A write with two lines of its intent header
+(`Idempotency-Key`, or the header a webhook route names with `intent =
+header(…)`) carries `a, b`, which is not a valid intent id, so it gets the 400
+under "Retry-safe writes" rather than running under one of them. And a request with more than one
 `Authorization` line is refused before it reaches the kernel, where the last
-line used to be the credential. The 400, in the usual `{"error": …}` body,
+line used to be the credential. Every line counts, one the server cannot read
+included. The 400, in the usual `{"error": …}` body,
 where `<n>` is the number of lines:
 
 <!-- pinned -->
