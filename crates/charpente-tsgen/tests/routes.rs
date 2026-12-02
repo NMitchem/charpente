@@ -847,9 +847,8 @@ fn header(name: &'static str, arg: &'static str, required: bool) -> HeaderDecl {
     }
 }
 
-/// `ts-fixture-app`'s `receive_delivery`: a signed sender whose signature
-/// header is also its intent header, an optional `Content-Type`, and a raw
-/// body.
+/// `ts-fixture-app`'s `receive_delivery`: a route whose declared header is
+/// also its intent header, an optional `Content-Type`, and a raw body.
 fn delivery_route() -> RouteInfo {
     RouteInfo {
         method: "POST",

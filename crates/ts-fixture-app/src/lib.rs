@@ -434,9 +434,9 @@ pub fn delete_widget(tx: &mut Tx, id: Id<Widget>) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// A signed sender (F2): its signature header is also its intent header, so
-/// the generated method takes `sig` where a write takes `intent?`, and sends
-/// the body as the bytes given. Returns the body's length.
+/// A route whose declared header is also its intent header (F2), so the
+/// generated method takes `sig` where a write takes `intent?`, and sends the
+/// body as the bytes given. Returns the body's length.
 #[route(POST "/deliveries", public, intent = header("X-Signature"),
         headers(sig = "X-Signature", content_type = "Content-Type"))]
 pub fn receive_delivery(

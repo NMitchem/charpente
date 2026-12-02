@@ -1629,7 +1629,10 @@ below. A header argument has one of two types:
 
 - `String` when a request must carry the header. A request without it is
   answered 400 before the handler runs, inside the request's transaction, so
-  nothing is written or recorded.
+  nothing is written or recorded. A copy of a write that already committed is
+  the exception: it is answered from the record ("Retry-safe writes", above),
+  which runs no handler and reads no declared header, so it gets the first
+  copy's reply whether it carries the header or not.
 - `Option<String>` when a request may omit it. A missing header is `None`.
 
 Any other type is a compile error saying to take a `String` and parse it in
@@ -5004,7 +5007,11 @@ its own; `.intent(id)` sets it by hand. A route that reads its id from its
 sender's header (§5, `intent = header(...)`) gets nothing from the stamp, so
 the workload sets that header itself, as the sender would. A workload sets a
 route's declared headers (`headers(…)`, §5) itself too, as it sets an
-`intent = header(...)` one.
+`intent = header(...)` one. `Drive`'s tail re-sends a request byte for byte,
+headers included, and signs nothing again, so a route that checks a timestamp window
+against `tx.now()` judges a tail re-send by its first send's timestamp: a
+workload whose route checks one keeps its tail inside that window, or re-sends
+the request itself, re-signed.
 
 **The end state.** `recovered.kernel` is the tail's kernel, which keeps its
 `App`. `kernel.app().db().snapshot()` reads the durable end-state, and
@@ -10283,8 +10290,8 @@ generic (`Uint8Array<…>`).
 `Idempotency-Key`, or the header its `intent = header("…")` names, matched in any case. That
 argument then carries the intent id, and the method takes no `intent?`. A `String` one is
 the caller's to pass. An `Option<String>` one left `undefined` gets `newIntent()`, as
-`intent?` does. From `ts-fixture/src/generated/client.ts`, a signed sender whose signature
-header is also its intent header (`intent = header("X-Signature")`,
+`intent?` does. From `ts-fixture/src/generated/client.ts`, a route whose declared header is
+also its intent header (`intent = header("X-Signature")`,
 `headers(sig = "X-Signature", content_type = "Content-Type")` and a `RawBody`):
 
 ```ts
