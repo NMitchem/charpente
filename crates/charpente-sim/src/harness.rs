@@ -994,6 +994,9 @@ struct CheckExtras {
     /// Every excused absence of the check's runs, with its run's seed, in run
     /// order (a failed or skipped run's too).
     excused: Vec<(u64, Excused)>,
+    /// How many of the check's runs read fault state themselves
+    /// (`UniverseEnd::read_fault_state`), failed and skipped runs included.
+    read_fault_state: u64,
     /// How many distinct `drawn` lists, values included, the tested runs drew.
     distinct_inputs: u64,
     /// Whether any tested run drew an input.
@@ -1017,6 +1020,8 @@ struct CheckTally {
     reasons: BTreeMap<&'static str, Vec<u64>>,
     /// Each run's excused absences, tallied in run order like `reasons`.
     excused: Vec<(u64, Excused)>,
+    /// How many runs read fault state themselves, whatever their outcome.
+    read_fault_state: u64,
     inputs: BTreeSet<Vec<(&'static str, String)>>,
     details: Vec<String>,
     fired: Vec<String>,
@@ -1031,6 +1036,7 @@ impl CheckTally {
         self.failed += 1;
         self.excused
             .extend(failed.excused.iter().map(|e| (seed, e.clone())));
+        self.read_fault_state += u64::from(failed.read_fault_state);
         self.tested(&failed.drawn);
     }
 
@@ -1048,6 +1054,7 @@ impl CheckTally {
             skipped,
             skipped_seeds,
             excused: self.excused,
+            read_fault_state: self.read_fault_state,
             distinct_inputs: self.inputs.len() as u64,
             drew: self.inputs.iter().any(|drawn| !drawn.is_empty()),
             details: self.details,
@@ -1299,6 +1306,7 @@ fn tally(outcomes: &mut TestOutcomes, check: &mut CheckTally, seed: u64, end: &U
     check
         .excused
         .extend(end.excused.iter().map(|e| (seed, e.clone())));
+    check.read_fault_state += u64::from(end.read_fault_state);
     match &end.outcome {
         Outcome::GaveUp { reason, .. } => {
             outcomes.gave_up += 1;
@@ -1621,7 +1629,7 @@ fn render_json(batch: &Batch) -> String {
             json_escape(&e.missing, &mut out);
             out.push_str("\"}");
         }
-        out.push_str("]}");
+        out.push_str(&format!("],\"read_fault_state\":{}}}", c.read_fault_state));
     }
 
     out.push_str("],\"failures\":[");
@@ -3341,7 +3349,7 @@ mod tests {
              {{\"seed\":\"{seed:#x}\",\"ack\":0,\"label\":\"POST /notes/1\",\"seq\":3,\
              \"missing\":\"a \\\"quoted\\\"\\nrow\"}},\
              {{\"seed\":\"{seed:#x}\",\"ack\":0,\"label\":\"POST /notes/1\",\"seq\":3,\
-             \"missing\":\"its total\"}}]}}"
+             \"missing\":\"its total\"}}],\"read_fault_state\":0}}"
         );
         assert!(json.contains(&want), "{want}\nnot in {json}");
 
@@ -3364,7 +3372,7 @@ mod tests {
             &["--runs", "2", "--master-seed", "0x1", "--format", "json"],
         );
         assert!(
-            json.contains("\"skipped_reasons\":[],\"excused\":[]}"),
+            json.contains("\"skipped_reasons\":[],\"excused\":[],\"read_fault_state\":0}"),
             "{json}"
         );
         let (_, human) = run_to_string(&none, &["--runs", "2", "--master-seed", "0x1"]);
@@ -3466,6 +3474,315 @@ mod tests {
             let seed = format!("{seed:#x}");
             let (_, json) = run_to_string(&[test], &["--seed", &seed, "--format", "json"]);
             assert!(json.contains("\"excused\":[{\"seed\""), "{json}");
+        }
+    }
+
+    /// A check's `read_fault_state` in a batch's JSON. Panics when the batch
+    /// has no such check, or the check carries no count.
+    fn read_fault_state(json: &str, check: &str) -> u64 {
+        let start = format!("{{\"check\":\"{check}\",\"status\"");
+        let at = json
+            .find(&start)
+            .unwrap_or_else(|| panic!("no check {check} in {json}"))
+            + start.len();
+        let key = "\"read_fault_state\":";
+        // The check's own object ends where the next check, or a failure,
+        // begins.
+        let rest = &json[at..];
+        let rest = &rest[..rest.find("{\"check\":\"").unwrap_or(rest.len())];
+        let from = rest
+            .find(key)
+            .unwrap_or_else(|| panic!("check {check} carries no {key} in {json}"))
+            + key.len();
+        let digits: String = rest[from..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        digits.parse().unwrap()
+    }
+
+    /// A coverage key's count in a batch's JSON (the batch's own `coverage`,
+    /// which comes first), 0 when it never fired.
+    fn fired(json: &str, key: &str) -> u64 {
+        let needle = format!("\"{key}\":");
+        json.find(&needle).map_or(0, |at| {
+            json[at + needle.len()..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+                .parse()
+                .unwrap()
+        })
+    }
+
+    type Check = fn(&mut Sim) -> Result<(), String>;
+
+    /// Spec §7's accounting: a check that reads fault state itself is counted
+    /// per run, by what the run did. Each public reader of whether or how
+    /// often a fault fired marks the run it reads in, an alias of one as much
+    /// as a call by name, and a failed or given-up run that read counts too.
+    #[test]
+    fn a_check_that_reads_coverage_is_counted() {
+        fn via_alias(sim: &mut Sim) -> Result<(), String> {
+            let read = Sim::coverage;
+            let _ = read(sim);
+            Ok(())
+        }
+        fn corruption(sim: &mut Sim) -> Result<(), String> {
+            let _ = crate::checks::durable_corruption_fired(sim);
+            Ok(())
+        }
+        fn dir_entry(sim: &mut Sim) -> Result<(), String> {
+            let _ = crate::checks::dir_entry_loss_fired(sim);
+            Ok(())
+        }
+        fn host_corruption(sim: &mut Sim) -> Result<(), String> {
+            let _ = sim.host("a").durable_corruption_fired();
+            Ok(())
+        }
+        fn host_corruption_count(sim: &mut Sim) -> Result<(), String> {
+            let _ = sim.host("a").durable_corruption_count();
+            Ok(())
+        }
+        fn host_dir_entry(sim: &mut Sim) -> Result<(), String> {
+            let _ = sim.host("a").dir_entry_loss_fired();
+            Ok(())
+        }
+        fn host_dir_entry_count(sim: &mut Sim) -> Result<(), String> {
+            let _ = sim.host("a").dir_entry_loss_count();
+            Ok(())
+        }
+        fn reads_then_gives_up(sim: &mut Sim) -> Result<(), String> {
+            let _ = sim.coverage();
+            sim.give_up("after reading", "");
+            Ok(())
+        }
+        fn reads_then_fails(sim: &mut Sim) -> Result<(), String> {
+            let _ = sim.coverage();
+            Err("after reading".into())
+        }
+        fn reads_when_it_draws_a_one(sim: &mut Sim) -> Result<(), String> {
+            if sim.input().between("n", 0, 1) == 1 {
+                let _ = sim.coverage();
+            }
+            Ok(())
+        }
+        fn marks_only(sim: &mut Sim) -> Result<(), String> {
+            sim.cover("app:marked");
+            sim.host("a").crash_now();
+            Ok(())
+        }
+        let reading: [(&'static str, Check); 9] = [
+            ("via_alias", via_alias),
+            ("corruption", corruption),
+            ("dir_entry", dir_entry),
+            ("host_corruption", host_corruption),
+            ("host_corruption_count", host_corruption_count),
+            ("host_dir_entry", host_dir_entry),
+            ("host_dir_entry_count", host_dir_entry_count),
+            ("reads_then_gives_up", reads_then_gives_up),
+            ("reads_then_fails", reads_then_fails),
+        ];
+        let not_reading: [(&'static str, Check); 4] = [
+            ("always_ok", always_ok),
+            ("always_fails", always_fails),
+            ("always_gives_up", always_gives_up),
+            ("marks_only", marks_only),
+        ];
+        let tests: Vec<SimTest> = reading
+            .iter()
+            .chain(&not_reading)
+            .map(|&(name, run)| sim_test(name, run))
+            .collect();
+        let (code, json) = run_to_string(
+            &tests,
+            &["--runs", "6", "--master-seed", "0x5", "--format", "json"],
+        );
+        assert_eq!(code, 1, "two checks fail every run: {json}");
+        for (name, _) in reading {
+            assert_eq!(read_fault_state(&json, name), 6, "{name}: {json}");
+        }
+        for (name, _) in not_reading {
+            assert_eq!(read_fault_state(&json, name), 0, "{name}: {json}");
+        }
+
+        // Counted per run: only the runs that drew a one read.
+        let master = format!("{:#x}", master_with_ones(8, 3));
+        let (_, json) = run_to_string(
+            &[sim_test("some_runs", reads_when_it_draws_a_one)],
+            &["--runs", "8", "--master-seed", &master, "--format", "json"],
+        );
+        assert_eq!(read_fault_state(&json, "some_runs"), 3, "{json}");
+        assert!(
+            json.contains("\"excused\":[],\"read_fault_state\":3}"),
+            "the count follows `excused`: {json}"
+        );
+
+        // A `--seed` replay counts its one run.
+        let (_, json) = run_to_string(
+            &[sim_test("via_alias", via_alias)],
+            &["--seed", "0x1234", "--format", "json"],
+        );
+        assert_eq!(read_fault_state(&json, "via_alias"), 1, "{json}");
+    }
+
+    /// The simulator's own reads of fault state mark nothing: `Drive` (its
+    /// boots through `boot_through_fallout`, `Losses`, the tail's clock wait),
+    /// `clock_fallout`, `durable_refusal` and the harness's end-of-run read.
+    /// Their answers are the platform's, so a check built on them is no hole.
+    /// The batch is pinned where the faults those readers answer for fired,
+    /// and each reader that reads only on a cut or a refusal reached one,
+    /// read from the batch's own coverage, so the 0 is not vacuous; and the
+    /// same check reading `Sim::coverage` once more, over the same universes,
+    /// counts every run, so the count works on this batch.
+    #[test]
+    fn the_platforms_own_reads_mark_nothing() {
+        let batch = |name: &'static str, check: Check| {
+            run_to_string(
+                &[sim_test(name, check)],
+                &[
+                    "--runs",
+                    &platform_reads::RUNS.to_string(),
+                    "--master-seed",
+                    &format!("{:#x}", platform_reads::MASTER),
+                    "--format",
+                    "json",
+                ],
+            )
+        };
+        let (code, json) = batch("through_the_platform", platform_reads::through_the_platform);
+        assert_eq!(code, 0, "{json}");
+        let fired = |key: &str| fired(&json, key);
+        assert!(
+            fired("fault:bit_flip") + fired("fault:misdirected_write") > 0,
+            "durable corruption fired: {json}"
+        );
+        assert!(
+            fired("clock:skewed") + fired("clock:stepped-back") + fired("clock:downtime") > 0,
+            "a clock fault acted: {json}"
+        );
+        assert!(
+            fired("excuse:absence") > 0,
+            "Losses judged a cut, reading whether corruption fired: {json}"
+        );
+        assert!(
+            fired("boot:durable-refusal") > 0,
+            "durable_refusal read where corruption fired: {json}"
+        );
+        assert!(
+            fired("probe:clock-fallout") > 0,
+            "clock_fallout read where a clock fault acted: {json}"
+        );
+        assert_eq!(read_fault_state(&json, "through_the_platform"), 0, "{json}");
+        // The same universes (a lone check's seeds), each reading once more.
+        let (code, json) = batch("and_reads_coverage", platform_reads::and_reads_coverage);
+        assert_eq!(code, 0, "{json}");
+        assert_eq!(
+            read_fault_state(&json, "and_reads_coverage"),
+            platform_reads::RUNS,
+            "{json}"
+        );
+    }
+
+    mod platform_reads {
+        use std::io;
+        use std::time::Duration;
+
+        use charpente::http::{ApiError, App, AppConfig, Method, Request};
+        use charpente::{Id, Schema, Tx, View as _, route, routes, table};
+
+        use crate::Sim;
+        use crate::checks::{boot_through_fallout, clock_fallout};
+        use crate::drive::Drive;
+
+        /// A batch in which recovery cut an acked mark where corruption fired,
+        /// a durable refusal met corruption, and a clock fault acted
+        /// (`the_platforms_own_reads_mark_nothing` asserts each).
+        pub(super) const MASTER: u64 = 0x5ED1;
+        pub(super) const RUNS: u64 = 64;
+
+        #[table(global)]
+        struct Mark {
+            id: Id<Mark>,
+        }
+
+        #[route(POST "/marks/:id", public)]
+        fn add_mark(tx: &mut Tx, id: Id<Mark>) -> Result<Id<Mark>, ApiError> {
+            tx.put(&Mark { id });
+            Ok(id)
+        }
+
+        fn marks(sim: &Sim) -> io::Result<App> {
+            Ok(App::open(
+                Box::new(sim.disk()),
+                Schema::new().table::<Mark>(),
+                Box::new(sim.entropy()),
+                AppConfig::default(),
+            )?
+            .mount(routes![add_mark]))
+        }
+
+        /// Eight marks through `Drive`'s faulted phase and tail, each acked
+        /// mark present or its absence excused; then two readers a hand
+        /// driver asks, on text that makes each read: `clock_fallout` on a
+        /// clock stop, and `boot_through_fallout` on a boot refused at the
+        /// durable horizon, which gives the run up where corruption fired and
+        /// is a finding, dropped here, where none did.
+        pub(super) fn through_the_platform(sim: &mut Sim) -> Result<(), String> {
+            let requests: Vec<(Duration, Request)> = (1..=8u64)
+                .map(|n| {
+                    (
+                        Duration::from_millis(n),
+                        Request::new(Method::Post, format!("/marks/{n}")),
+                    )
+                })
+                .collect();
+            let drive = Drive::new(sim, marks);
+            let phase = drive.faulted_phase(&requests, Duration::from_secs(2))?;
+            let Some(recovered) = drive.recover(&phase, Duration::from_secs(30))? else {
+                return Ok(());
+            };
+            let snap = recovered
+                .kernel
+                .app()
+                .db()
+                .snapshot()
+                .map_err(|e| e.to_string())?;
+            for i in 0..requests.len() {
+                let n = i as u64 + 1;
+                let present = snap
+                    .get::<Mark>(Id::from_raw(n))
+                    .map_err(|e| e.to_string())?
+                    .is_some();
+                let acked = phase.status(i).is_some_and(|s| (200..300).contains(&s));
+                if acked && !present && !recovered.excuse_absence(i, format!("mark {n}")) {
+                    return Err(format!("acked mark {n} is missing"));
+                }
+            }
+            if clock_fallout(sim, "clock went backwards: a probe") {
+                sim.cover("probe:clock-fallout");
+            }
+            let refused = boot_through_fallout(
+                sim,
+                1,
+                |_| false,
+                || {
+                    Err::<(), _>(
+                        "log frame 7 is invalid but at-or-below the store's durable horizon 9",
+                    )
+                },
+            );
+            match refused {
+                Ok(None) | Err(_) => Ok(()),
+                Ok(Some(())) => Err("a refused boot booted".into()),
+            }
+        }
+
+        /// The same, then a read of `Sim::coverage`.
+        pub(super) fn and_reads_coverage(sim: &mut Sim) -> Result<(), String> {
+            through_the_platform(sim)?;
+            let _ = sim.coverage();
+            Ok(())
         }
     }
 
@@ -6541,9 +6858,9 @@ mod tests {
                 "[{{\"check\":\"draws_a_digit\",\"status\":\"FAILED\",\"passed\":{passed},\
                  \"failed\":{failed},\"skipped\":{skipped},\"distinct_inputs\":{distinct},\
                  \"drew_inputs\":true,\"skipped_reasons\":[{{\"reason\":\"drew 7 or more\",\
-                 \"count\":{skipped},\"first_seed\":\"{first_skip:#x}\",\"seeds\":[{skipped_seeds}]}}],\"excused\":[]}},{{\"check\":\"draws_nothing\",\"status\":\"ok\",\
+                 \"count\":{skipped},\"first_seed\":\"{first_skip:#x}\",\"seeds\":[{skipped_seeds}]}}],\"excused\":[],\"read_fault_state\":0}},{{\"check\":\"draws_nothing\",\"status\":\"ok\",\
                  \"passed\":64,\"failed\":0,\"skipped\":0,\"distinct_inputs\":1,\
-                 \"drew_inputs\":false,\"skipped_reasons\":[],\"excused\":[]}}]"
+                 \"drew_inputs\":false,\"skipped_reasons\":[],\"excused\":[],\"read_fault_state\":0}}]"
             )
         );
         assert!(
@@ -6594,7 +6911,7 @@ mod tests {
             format!(
                 "{{\"check\":\"{name}\",\"status\":\"{status}\",\"passed\":{passed},\
                  \"failed\":{failed},\"skipped\":0,\"distinct_inputs\":1,\"drew_inputs\":false,\
-                 \"skipped_reasons\":[],\"excused\":[]}}"
+                 \"skipped_reasons\":[],\"excused\":[],\"read_fault_state\":0}}"
             )
         };
         assert_eq!(
@@ -6868,7 +7185,7 @@ mod tests {
                 "{\"check\":\"gives_up_with_detail\",\"status\":\"untested\",\"passed\":0,\
                  \"failed\":0,\"skipped\":1,\"distinct_inputs\":0,\"drew_inputs\":false,\
                  \"skipped_reasons\":[{\"reason\":\"the store hit fault fallout\",\"count\":1,\
-                 \"first_seed\":\"0x1234\",\"seeds\":[\"0x1234\"],\"detail\":\"seq \\\"14\\\"\"}],\"excused\":[]}"
+                 \"first_seed\":\"0x1234\",\"seeds\":[\"0x1234\"],\"detail\":\"seq \\\"14\\\"\"}],\"excused\":[],\"read_fault_state\":0}"
             ),
             "{json}"
         );
@@ -6960,6 +7277,7 @@ mod tests {
                 skipped: vec![("first", 1, 0x1), ("second", 1, 0x2)],
                 skipped_seeds: vec![vec![0x1], vec![0x2]],
                 excused: Vec::new(),
+                read_fault_state: 0,
                 distinct_inputs: 0,
                 drew: false,
                 details: vec!["the first run's detail".to_string()],

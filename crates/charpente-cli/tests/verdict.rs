@@ -1396,6 +1396,197 @@ fn a_failing_unit_test_is_red_and_the_sim_batch_still_reports() {
     );
 }
 
+/// `report` with its one check, `holds`, having read fault state itself in
+/// `runs` runs, as `sim_tests!` reports one whose check reads `sim.coverage()`.
+fn reading(report: &str, runs: u64) -> String {
+    let end = "]}],\"failures\"";
+    assert_eq!(report.matches(end).count(), 1, "{report}");
+    report.replacen(
+        end,
+        &format!("],\"read_fault_state\":{runs}}}],\"failures\""),
+        1,
+    )
+}
+
+/// The red reason for check `check` of package `package` reading fault state
+/// unargued (spec §7's accounting).
+fn fault_read_reason(package: &str, check: &str) -> String {
+    format!(
+        "faultread {package}:0 {check}: unargued: argue it in verdict.toml with [[fault_read]] check = \"{check}\" and a why, or close it: the check reads fault state itself, so move that read into require:, floor: or ceiling:, or ask excuse_absence for an absence"
+    )
+}
+
+/// Spec §7's accounting: a check that read fault state in any of its runs is
+/// a `fault_read` hole named by the check, at its package, line 0, red until
+/// `[[fault_read]]` argues it; an entry naming no such check goes stale by
+/// name. The batch is red, so the record is written without a mutation run;
+/// `a_check_that_reads_fault_state_is_green_once_argued` runs one.
+#[test]
+fn a_check_that_reads_fault_state_is_a_hole_named_by_the_check() {
+    let report = reading(RED_REPORT, 7);
+    assert!(
+        report.contains("\"missing\":\"row 1\"}],\"read_fault_state\":7}],\"failures\""),
+        "{report}"
+    );
+    let app = stand_in("fault-read", Some(&report), 1);
+    let out = app.parent().unwrap().join("verdict.json");
+    let judge = || {
+        let r = run(verdict()
+            .arg("--dir")
+            .arg(&app)
+            .arg("--out")
+            .arg(&out)
+            .env("PATH", mutants_shim(app.parent().unwrap(), 0)));
+        assert_eq!(r.code, 1, "{}", r.stderr);
+        let record: Value = serde_json::from_str(&read(&out)).unwrap();
+        (record, r.stdout)
+    };
+    let red = [
+        "sim: stand-in: FAILED, 1 check(s) not ok (first: holds FAILED)".to_string(),
+        "mutation did not run: the sim batch it would judge against is red".to_string(),
+    ];
+
+    let (record, stdout) = judge();
+    assert_eq!(
+        record["sim"][0]["report"]["checks"][0]["read_fault_state"],
+        7
+    );
+    let fault_reads: Vec<&Value> = record["holes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|h| h["kind"] == "faultread")
+        .collect();
+    assert_eq!(
+        fault_reads,
+        [
+            &serde_json::json!({ "kind": "faultread", "file": "stand-in", "line": 0, "name": "holds", "argued": null })
+        ]
+    );
+    let mut want = red.to_vec();
+    want.push(fault_read_reason("stand-in", "holds"));
+    assert_eq!(reasons(&record), want);
+    assert!(
+        stdout.contains("  faultread stand-in:0 holds: UNARGUED\n"),
+        "{stdout}"
+    );
+
+    let why = "holds reads the clock axes' keys until its rewrite";
+    let base_arguments = read(&app.join("verdict.toml"));
+    write(
+        &app,
+        "verdict.toml",
+        &format!("{base_arguments}\n[[fault_read]]\ncheck = \"holds\"\nwhy = \"{why}\"\n"),
+    );
+    commit(&app);
+    let (record, stdout) = judge();
+    assert_eq!(reasons(&record), red, "argued, the hole is no reason");
+    let hole = record["holes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["kind"] == "faultread")
+        .unwrap();
+    assert_eq!(hole["argued"], why, "and it stays in the record");
+    assert!(
+        record["arguments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["table"] == "fault_read" && a["key"] == "holds" && a["why"] == why),
+        "{}",
+        record["arguments"]
+    );
+    assert!(
+        stdout.contains(&format!("  faultread stand-in:0 holds: argued: {why}\n")),
+        "{stdout}"
+    );
+
+    write(
+        &app,
+        "verdict.toml",
+        &format!(
+            "{base_arguments}\n[[fault_read]]\ncheck = \"holds\"\nwhy = \"{why}\"\n\n[[fault_read]]\ncheck = \"nope\"\nwhy = \"no such check\"\n"
+        ),
+    );
+    commit(&app);
+    let (record, _) = judge();
+    let mut want = red.to_vec();
+    want.push(
+        "verdict.toml: [[fault_read]] \"nope\" argues a hole this run did not find: delete the entry"
+            .to_string(),
+    );
+    assert_eq!(reasons(&record), want);
+}
+
+/// A table `verdict.toml` does not read is refused, naming the five it does.
+#[test]
+fn an_unknown_arguments_table_names_the_five() {
+    let app = stand_in("unknown-table", Some(RED_REPORT), 1);
+    write(
+        &app,
+        "verdict.toml",
+        "[[faultread]]\ncheck = \"holds\"\nwhy = \"w\"\n",
+    );
+    commit(&app);
+    let r = run(verdict()
+        .arg("--dir")
+        .arg(&app)
+        .arg("--out")
+        .arg(app.parent().unwrap().join("verdict.json"))
+        .env("PATH", mutants_shim(app.parent().unwrap(), 0)));
+    assert_eq!(r.code, 2, "{}", r.stderr);
+    assert!(
+        r.stderr.contains(
+            "fix: it reads five tables, [[untested]], [[survivor]], [[fence]], [[file]] and [[fault_read]], each entry a [[table]] line with its key and its why on the lines under it"
+        ),
+        "{}",
+        r.stderr
+    );
+}
+
+/// The same hole end to end with a mutation run: red with that one reason,
+/// green once argued. The stand-in tests nothing, so its own source files are
+/// argued whole.
+#[test]
+#[ignore = "runs cargo-mutants 27.1.0 over a stand-in twice: \
+            cargo test -p charpente-cli --test verdict -- --ignored a_check_that_reads_fault_state_is_green"]
+#[allow(clippy::disallowed_methods)] // removes its scratch app
+fn a_check_that_reads_fault_state_is_green_once_argued() {
+    let _serial = serial();
+    let green = GREEN_REPORT.replace(
+        "\"skipped\":0}]",
+        "\"skipped\":0,\"skipped_reasons\":[],\"excused\":[],\"read_fault_state\":256}]",
+    );
+    assert_ne!(green, GREEN_REPORT);
+    let app = stand_in("fault-read-green", Some(&green), 0);
+    let mut arguments = read(&app.join("verdict.toml"));
+    for file in ["src/lib.rs", "src/main.rs"] {
+        arguments.push_str(&format!(
+            "\n[[file]]\npath = \"{file}\"\nwhy = \"the stand-in tests nothing\"\n"
+        ));
+    }
+    write(&app, "verdict.toml", &arguments);
+    commit(&app);
+    let (code, record, _) = verdict_of(&app);
+    assert_eq!(code, 1);
+    assert_eq!(record["mutation"]["ran"], true);
+    assert_eq!(
+        reasons(&record),
+        [fault_read_reason("stand-in", "holds")],
+        "the read is the one reason"
+    );
+
+    arguments
+        .push_str("\n[[fault_read]]\ncheck = \"holds\"\nwhy = \"argued while it is rewritten\"\n");
+    write(&app, "verdict.toml", &arguments);
+    commit(&app);
+    let (code, record, stdout) = verdict_of(&app);
+    assert_eq!((code, reasons(&record)), (0, Vec::<String>::new()));
+    assert!(stdout.contains("verdict: GREEN\n"), "{stdout}");
+    let _ = std::fs::remove_dir_all(app.parent().unwrap());
+}
+
 /// A batch whose one check passes exactly when `stand_in::one()` is 1.
 const ONE_IS_ONE: &str = r#"fn main() {
     let (status, exit) = if stand_in::one() == 1 { ("ok", 0) } else { ("FAILED", 1) };

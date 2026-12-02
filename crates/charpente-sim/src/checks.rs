@@ -171,15 +171,16 @@ pub fn clock_refused(text: &str) -> bool {
 /// catches up, and two hosts' skews put one behind times the other recorded.
 /// Where no axis acted, nothing excuses one, and it is a platform bug, the
 /// rule [`durable_refusal`] follows for its family. An app workload's fallout
-/// filter is `|t| is_fault_fallout(t) || clock_fallout(sim, t)`.
+/// filter is `|t| is_fault_fallout(t) || clock_fallout(sim, t)`. The answer is
+/// the platform's, so its read of the clock keys leaves the run unmarked, as
+/// [`durable_refusal`]'s, [`Losses`]' and [`durable_jobs_or_give_up`]'s reads do:
+/// a check built on them is no `faultread` hole.
 pub fn clock_fallout(sim: &Sim, text: &str) -> bool {
     if !clock_refused(text) {
         return false;
     }
-    let coverage = sim.coverage();
-    ["clock:skewed", "clock:stepped-back", "clock:downtime"]
-        .iter()
-        .any(|key| coverage.get(key).copied().unwrap_or(0) > 0)
+    sim.world
+        .fired(&["clock:skewed", "clock:stepped-back", "clock:downtime"])
 }
 
 /// The instant a clock stop or refusal ([`clock_refused`]) names as the one
@@ -302,14 +303,13 @@ pub fn wait_out_clock_refusal<T>(
 /// [`SimHost::durable_corruption_fired`](crate::SimHost::durable_corruption_fired)
 /// instead: it answers for one host's disk, so a refusal on one node is never
 /// excused by a fault on another.
+///
+/// Reading it marks the run, as `Sim::coverage` does: a check that calls it
+/// is a `faultread` hole the verdict names. [`Losses`] answers for an acked
+/// write's absence, and [`durable_refusal`] for a refusal, without marking.
 pub fn durable_corruption_fired(sim: &Sim) -> bool {
-    let coverage = sim.coverage();
-    coverage.get("fault:bit_flip").copied().unwrap_or(0) > 0
-        || coverage
-            .get("fault:misdirected_write")
-            .copied()
-            .unwrap_or(0)
-            > 0
+    sim.world.mark_fault_read();
+    sim.world.durable_corruption_fired()
 }
 
 /// True when the `dir_entry_loss` axis actually fired in this universe — a
@@ -325,9 +325,11 @@ pub fn durable_corruption_fired(sim: &Sim) -> bool {
 /// a multi-node workload, ask
 /// [`SimHost::dir_entry_loss_fired`](crate::SimHost::dir_entry_loss_fired)
 /// instead: it answers for one host's disk, so one node's gap is never
-/// excused by entry loss on another.
+/// excused by entry loss on another. Reading it marks the run, as
+/// `Sim::coverage` does.
 pub fn dir_entry_loss_fired(sim: &Sim) -> bool {
-    sim.coverage().get("fault:dir-entry").copied().unwrap_or(0) > 0
+    sim.world.mark_fault_read();
+    sim.world.fired(&["fault:dir-entry"])
 }
 
 /// Determinism oracle: runs `workload` twice, each on its own fresh
@@ -2684,6 +2686,10 @@ mod tests {
             sim.gave_up_detail(),
             calls_have_durable_jobs(&sim, &snap).err(),
             "the detail is the check's text"
+        );
+        assert!(
+            !sim.world.read_fault_state(),
+            "the platform's give-up asks whether corruption fired without marking the run"
         );
     }
 

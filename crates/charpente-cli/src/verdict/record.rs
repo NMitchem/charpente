@@ -146,8 +146,16 @@ pub fn decide(r: &Record, stale: &[String]) -> Outcome {
     }
     for h in &r.holes {
         if h.argued.as_deref().is_none_or(|why| why.trim().is_empty()) {
+            // A read of fault state has one way to close it, so the reason
+            // names it.
+            let how = match h.kind {
+                HoleKind::FaultRead => {
+                    ": the check reads fault state itself, so move that read into require:, floor: or ceiling:, or ask excuse_absence for an absence"
+                }
+                _ => "",
+            };
             reasons.push(format!(
-                "{} {}:{} {}: unargued: argue it in verdict.toml with {} and a why, or close it",
+                "{} {}:{} {}: unargued: argue it in verdict.toml with {} and a why, or close it{how}",
                 word(&h.kind),
                 h.file,
                 h.line,
@@ -434,6 +442,14 @@ pub(crate) mod tests {
                 vec![format!(
                     "fence .cargo/config.toml:0 build.rustc-wrapper: {}",
                     unargued(r#"[[fence]] at = ".cargo/config.toml""#)
+                )],
+            ),
+            (
+                "an unargued read of fault state",
+                Box::new(|r| r.holes.push(hole(HoleKind::FaultRead, "app", 0, "reads_coverage", None))),
+                vec![format!(
+                    "faultread app:0 reads_coverage: {}: the check reads fault state itself, so move that read into require:, floor: or ceiling:, or ask excuse_absence for an absence",
+                    unargued(r#"[[fault_read]] check = "reads_coverage""#)
                 )],
             ),
             (

@@ -14,6 +14,9 @@ pub enum HoleKind {
     Untested,
     Unmutated,
     Fence,
+    /// A sim check that read fault state itself in any of its runs (spec §7's
+    /// accounting): named by the check, at its package, line 0.
+    FaultRead,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -445,6 +448,8 @@ pub struct Arguments {
     pub fence: Vec<FenceArg>,
     #[serde(default)]
     pub file: Vec<FileArg>,
+    #[serde(default)]
+    pub fault_read: Vec<FaultReadArg>,
 }
 
 /// `function` is `"<file>: <name>"`.
@@ -471,7 +476,8 @@ pub struct FenceArg {
     pub why: String,
 }
 
-/// Argues every hole of any kind in `path`.
+/// Argues every hole of any kind in `path`, but a `fault_read` one, which is
+/// in no file.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileArg {
@@ -479,10 +485,18 @@ pub struct FileArg {
     pub why: String,
 }
 
+/// `check` is a sim check's name, as its batch names it.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FaultReadArg {
+    pub check: String,
+    pub why: String,
+}
+
 pub fn parse_arguments(text: &str) -> Result<Arguments, String> {
     toml::from_str(text).map_err(|e| {
         format!(
-            "verdict.toml: {e}\nfix: it reads four tables, [[untested]], [[survivor]], [[fence]] and [[file]], each entry a [[table]] line with its key and its why on the lines under it"
+            "verdict.toml: {e}\nfix: it reads five tables, [[untested]], [[survivor]], [[fence]], [[file]] and [[fault_read]], each entry a [[table]] line with its key and its why on the lines under it"
         )
     })
 }
@@ -513,6 +527,7 @@ pub fn entry(h: &Hole) -> String {
         }
         HoleKind::Survivor | HoleKind::TimedOut => ("survivor", "mutant", h.name.clone()),
         HoleKind::Fence => ("fence", "at", h.file.clone()),
+        HoleKind::FaultRead => ("fault_read", "check", h.name.clone()),
     };
     format!("[[{table}]] {key} = {}", serde_json::Value::String(value))
 }
@@ -520,15 +535,16 @@ pub fn entry(h: &Hole) -> String {
 /// Sets `argued` on each hole an entry matches. Returns a reason for each entry
 /// whose `why` is blank, and for each that matched nothing when the stages
 /// that find its kinds of hole completed: the fence's clippy (`fence_ran`) for
-/// `[[fence]]`, the mutation run for `[[survivor]]`, and both for
-/// `[[untested]]` (a compiled file no walk reaches is read from clippy's
-/// build) and `[[file]]`. Where one did not, a hole it would have found is
-/// missing, so the entry may be valid.
+/// `[[fence]]`, the mutation run for `[[survivor]]`, both for `[[untested]]`
+/// (a compiled file no walk reaches is read from clippy's build) and
+/// `[[file]]`, and the sim batch (`sim_ran`) for `[[fault_read]]`. Where one
+/// did not, a hole it would have found is missing, so the entry may be valid.
 pub fn argue(
     holes: &mut [Hole],
     args: &Arguments,
     fence_ran: bool,
     mutation_ran: bool,
+    sim_ran: bool,
 ) -> Vec<String> {
     let mut reasons = Vec::new();
     let mut entry = |table: &str, key: &str, why: &str, hit: &mut dyn FnMut(&mut Hole) -> bool| {
@@ -544,6 +560,7 @@ pub fn argue(
         let complete = match table {
             "fence" => fence_ran,
             "survivor" => mutation_ran,
+            "fault_read" => sim_ran,
             _ => fence_ran && mutation_ran,
         };
         if !matched && complete {
@@ -574,9 +591,36 @@ pub fn argue(
         });
     }
     for a in &args.file {
-        entry("file", &a.path, &a.why, &mut |h| h.file == a.path);
+        entry("file", &a.path, &a.why, &mut |h| {
+            h.kind != HoleKind::FaultRead && h.file == a.path
+        });
+    }
+    for a in &args.fault_read {
+        entry("fault_read", &a.check, &a.why, &mut |h| {
+            h.kind == HoleKind::FaultRead && h.name == a.check
+        });
     }
     reasons
+}
+
+/// One `faultread` hole per check of `package`'s sim batch `report` whose
+/// `read_fault_state` is above 0: its runs read fault state themselves, which
+/// the platform answers for them (spec §7). A report without the count (a
+/// harness older than it) has none.
+pub fn fault_reads(package: &str, report: &serde_json::Value) -> Vec<Hole> {
+    report["checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["read_fault_state"].as_u64().is_some_and(|n| n > 0))
+        .map(|c| Hole {
+            kind: HoleKind::FaultRead,
+            file: package.to_string(),
+            line: 0,
+            name: c["check"].as_str().unwrap_or("?").to_string(),
+            argued: None,
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -741,7 +785,7 @@ why = "edge file"
 "#,
         )
         .unwrap();
-        assert!(argue(&mut holes, &args, true, true).is_empty());
+        assert!(argue(&mut holes, &args, true, true, true).is_empty());
         let argued: Vec<Option<&str>> = holes.iter().map(|h| h.argued.as_deref()).collect();
         assert_eq!(
             argued,
@@ -793,7 +837,7 @@ why = "s2"
 "#,
         )
         .unwrap();
-        assert!(argue(&mut holes, &args, true, true).is_empty());
+        assert!(argue(&mut holes, &args, true, true, true).is_empty());
         let argued: Vec<Option<&str>> = holes.iter().map(|h| h.argued.as_deref()).collect();
         assert_eq!(
             argued,
@@ -820,7 +864,7 @@ why = "s2"
         let mut holes = vec![hole(HoleKind::Fence, "src/b.rs", "x")];
         let args = parse_arguments("[[file]]\npath = \"src/z.rs\"\nwhy = \"w\"\n").unwrap();
         assert_eq!(
-            argue(&mut holes, &args, true, true),
+            argue(&mut holes, &args, true, true, true),
             [
                 "verdict.toml: [[file]] \"src/z.rs\" argues a hole this run did not find: delete the entry"
             ]
@@ -832,7 +876,7 @@ why = "s2"
         let mut holes = vec![hole(HoleKind::Fence, "src/b.rs", "x")];
         let args = parse_arguments("[[survivor]]\nmutant = \"m\"\nwhy = \"w\"\n").unwrap();
         assert_eq!(
-            argue(&mut holes, &args, true, true),
+            argue(&mut holes, &args, true, true, true),
             [
                 "verdict.toml: [[survivor]] \"m\" argues a hole this run did not find: delete the entry"
             ]
@@ -844,7 +888,7 @@ why = "s2"
         let mut holes = vec![hole(HoleKind::Fence, "src/b.rs", "x")];
         let args = parse_arguments("[[file]]\npath = \"src/b.rs\"\nwhy = \"  \"\n").unwrap();
         assert_eq!(
-            argue(&mut holes, &args, true, true),
+            argue(&mut holes, &args, true, true, true),
             ["verdict.toml: [[file]] \"src/b.rs\" has no why: say why the hole is acceptable"]
         );
     }
@@ -854,7 +898,7 @@ why = "s2"
     #[test]
     fn a_stale_entry_is_named_only_when_the_stages_that_find_its_holes_completed() {
         let args = parse_arguments(
-            "[[untested]]\nfunction = \"src/a.rs: f\"\nwhy = \"w\"\n\n[[survivor]]\nmutant = \"m\"\nwhy = \"w\"\n\n[[fence]]\nat = \"tests/sim.rs\"\nwhy = \"w\"\n\n[[file]]\npath = \"src/z.rs\"\nwhy = \" \"\n",
+            "[[untested]]\nfunction = \"src/a.rs: f\"\nwhy = \"w\"\n\n[[survivor]]\nmutant = \"m\"\nwhy = \"w\"\n\n[[fence]]\nat = \"tests/sim.rs\"\nwhy = \"w\"\n\n[[file]]\npath = \"src/z.rs\"\nwhy = \" \"\n\n[[fault_read]]\ncheck = \"c\"\nwhy = \"w\"\n",
         )
         .unwrap();
         let stale = |table: &str, key: &str| {
@@ -866,24 +910,43 @@ why = "s2"
             "verdict.toml: [[file]] \"src/z.rs\" has no why: say why the hole is acceptable"
                 .to_string();
         assert_eq!(
-            argue(&mut [], &args, true, true),
+            argue(&mut [], &args, true, true, true),
             [
                 stale("untested", "src/a.rs: f"),
                 stale("survivor", "m"),
                 stale("fence", "tests/sim.rs"),
                 stale("file", "src/z.rs"),
-                blank.clone()
+                blank.clone(),
+                stale("fault_read", "c"),
             ]
         );
         assert_eq!(
-            argue(&mut [], &args, false, true),
-            [stale("survivor", "m"), blank.clone()]
+            argue(&mut [], &args, false, true, true),
+            [
+                stale("survivor", "m"),
+                blank.clone(),
+                stale("fault_read", "c")
+            ]
         );
         assert_eq!(
-            argue(&mut [], &args, true, false),
-            [stale("fence", "tests/sim.rs"), blank.clone()]
+            argue(&mut [], &args, true, false, true),
+            [
+                stale("fence", "tests/sim.rs"),
+                blank.clone(),
+                stale("fault_read", "c")
+            ]
         );
-        assert_eq!(argue(&mut [], &args, false, false), [blank]);
+        assert_eq!(
+            argue(&mut [], &args, true, true, false),
+            [
+                stale("untested", "src/a.rs: f"),
+                stale("survivor", "m"),
+                stale("fence", "tests/sim.rs"),
+                stale("file", "src/z.rs"),
+                blank.clone(),
+            ]
+        );
+        assert_eq!(argue(&mut [], &args, false, false, false), [blank]);
     }
 
     /// O2: the entry a red reason gives for each kind of hole, pasted with its
@@ -921,19 +984,67 @@ why = "s2"
                 hole(HoleKind::Fence, ".cargo/config.toml", "build.rustflags"),
                 r#"[[fence]] at = ".cargo/config.toml""#,
             ),
+            (
+                hole(HoleKind::FaultRead, "app", "reads_coverage"),
+                r#"[[fault_read]] check = "reads_coverage""#,
+            ),
         ];
         for (h, want) in cases {
             assert_eq!(entry(&h), want);
             let pasted = entry(&h).replacen("]] ", "]]\n", 1) + "\nwhy = \"w\"\n";
             let mut holes = vec![h.clone(), hole(HoleKind::Fence, "src/other.rs", "x")];
             let args = parse_arguments(&pasted).unwrap_or_else(|e| panic!("{pasted}\n{e}"));
-            assert!(argue(&mut holes, &args, true, true).is_empty(), "{pasted}");
+            assert!(
+                argue(&mut holes, &args, true, true, true).is_empty(),
+                "{pasted}"
+            );
             assert_eq!(
                 holes.iter().map(|h| h.argued.is_some()).collect::<Vec<_>>(),
                 [true, false],
                 "{pasted}"
             );
         }
+    }
+
+    /// Spec §7's accounting: each check whose runs read fault state is one
+    /// `faultread` hole at its package, line 0; a check that read in no run,
+    /// and a report from a harness without the count, give none.
+    #[test]
+    fn a_check_that_read_fault_state_is_one_hole_at_its_package() {
+        let report = serde_json::json!({ "checks": [
+            { "check": "reads", "read_fault_state": 3 },
+            { "check": "never", "read_fault_state": 0 },
+            { "check": "older" },
+        ]});
+        assert_eq!(
+            fault_reads("app", &report),
+            [Hole {
+                kind: HoleKind::FaultRead,
+                file: "app".into(),
+                line: 0,
+                name: "reads".into(),
+                argued: None,
+            }]
+        );
+        assert_eq!(
+            serde_json::to_value(HoleKind::FaultRead).unwrap(),
+            "faultread"
+        );
+    }
+
+    /// A `faultread` hole is in no file, so `[[file]]` never argues it, even
+    /// one whose path is the package's name; only `[[fault_read]]` does.
+    #[test]
+    fn only_fault_read_argues_a_fault_read_hole() {
+        let mut holes = vec![hole(HoleKind::FaultRead, "app", "reads")];
+        let args = parse_arguments("[[file]]\npath = \"app\"\nwhy = \"w\"\n").unwrap();
+        assert_eq!(
+            argue(&mut holes, &args, true, true, true),
+            [
+                "verdict.toml: [[file]] \"app\" argues a hole this run did not find: delete the entry"
+            ]
+        );
+        assert_eq!(holes[0].argued, None);
     }
 
     /// F1: an entry pasted on one line, as a red reason prints it, does not
@@ -947,15 +1058,15 @@ why = "s2"
         )) + "\nwhy = \"w\"\n";
         let e = parse_arguments(&pasted).unwrap_err();
         assert!(
-            e.ends_with("\nfix: it reads four tables, [[untested]], [[survivor]], [[fence]] and [[file]], each entry a [[table]] line with its key and its why on the lines under it"),
+            e.ends_with("\nfix: it reads five tables, [[untested]], [[survivor]], [[fence]], [[file]] and [[fault_read]], each entry a [[table]] line with its key and its why on the lines under it"),
             "{e}"
         );
     }
 
     #[test]
-    fn an_unknown_table_is_refused_naming_the_four_it_reads() {
+    fn an_unknown_table_is_refused_naming_the_five_it_reads() {
         let e = parse_arguments("[[survivors]]\nmutant = \"m\"\nwhy = \"w\"\n").unwrap_err();
-        for t in ["untested", "survivor", "fence", "file"] {
+        for t in ["untested", "survivor", "fence", "file", "fault_read"] {
             assert!(e.contains(t), "{e}");
         }
         assert!(e.contains("survivors"), "{e}");
@@ -1295,7 +1406,7 @@ mod tests {
             "[[untested]]\nfunction = \"src/lib.rs: macro_rules! define_impl\"\nwhy = \"its impls are the store's schema\"\n",
         )
         .unwrap();
-        assert!(argue(&mut holes, &args, true, true).is_empty());
+        assert!(argue(&mut holes, &args, true, true, true).is_empty());
         let argued: Vec<bool> = holes.iter().map(|h| h.argued.is_some()).collect();
         assert_eq!(argued, [false, true, false, false, false, false]);
     }

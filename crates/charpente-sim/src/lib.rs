@@ -877,6 +877,14 @@ struct State {
     /// universe. A counter, not a stream: each id is drawn from a keyed
     /// stream of its own, so stamping moves no other draw.
     intents: u64,
+    /// Set by every public reader of whether or how often a fault fired
+    /// (`Sim::coverage`, `checks::durable_corruption_fired`,
+    /// `checks::dir_entry_loss_fired` and `SimHost`'s four): this run's check
+    /// read fault state itself, which the verdict names as a `faultread`
+    /// hole (spec §7). Keyed on the read, never on a name in the source, so
+    /// an alias marks as the call does. The simulator's own reads go through
+    /// `World`'s readers and mark nothing.
+    read_fault_state: bool,
 }
 
 impl State {
@@ -994,10 +1002,33 @@ impl World {
     /// one, never through a public reader, so the platform's own reads stay
     /// apart from the reads a check makes.
     pub(crate) fn durable_corruption_fired(&self) -> bool {
+        self.fired(&["fault:bit_flip", "fault:misdirected_write"])
+    }
+
+    /// Whether any of `keys` has been marked in this run. A reader for the
+    /// simulator's own decisions: unlike every public reader of fault state,
+    /// it leaves the run unmarked (`State::read_fault_state`).
+    pub(crate) fn fired(&self, keys: &[&str]) -> bool {
         let state = self.lock();
-        ["fault:bit_flip", "fault:misdirected_write"]
-            .iter()
+        keys.iter()
             .any(|key| state.coverage.get(key).copied().unwrap_or(0) > 0)
+    }
+
+    /// This run's coverage so far, for the simulator's own reads (a run's
+    /// end, a failure's record): `Sim::coverage` without marking the run.
+    pub(crate) fn coverage_unmarked(&self) -> BTreeMap<&'static str, u64> {
+        self.lock().coverage.clone()
+    }
+
+    /// Marks this run as one whose check read fault state itself; see
+    /// `State::read_fault_state`.
+    pub(crate) fn mark_fault_read(&self) {
+        self.lock().read_fault_state = true;
+    }
+
+    /// Whether this run's check read fault state itself.
+    pub(crate) fn read_fault_state(&self) -> bool {
+        self.lock().read_fault_state
     }
 }
 
@@ -1233,6 +1264,7 @@ impl Sim {
                     wall: WallClock::new(seed, "wall", skew),
                     clock_faults_off: false,
                     intents: 0,
+                    read_fault_state: false,
                 }),
             }),
         }
@@ -1315,8 +1347,17 @@ impl Sim {
     /// The event counts marked so far in this universe (`cover` plus the
     /// sim-internal auto-coverage: `fault:*`, `crash:*`, `restart`,
     /// `run:skipped`).
+    ///
+    /// Reading it marks the run as one whose check read fault state itself,
+    /// whatever key it looks at, and the run's batch counts it per check
+    /// (`read_fault_state`); the verdict names such a check as a `faultread`
+    /// hole (GUIDE §8). A requirement on coverage belongs in `require:` (or a
+    /// swarm suite's `floor:` and `ceiling:`), read after the run without
+    /// marking, and an acked write's absence is `Losses::excuse_absence`'s to
+    /// excuse.
     pub fn coverage(&self) -> BTreeMap<&'static str, u64> {
-        self.world.lock().coverage.clone()
+        self.world.mark_fault_read();
+        self.world.coverage_unmarked()
     }
 
     /// Declares that this universe could not adjudicate its property — the
@@ -1823,8 +1864,13 @@ impl SimHost {
     /// below-horizon refusal on one node is fallout only when corruption fired
     /// on that node, and the universe-wide answer would excuse it on the
     /// strength of a fault on another node.
+    ///
+    /// This and the host's other three readers below mark the run, as
+    /// `Sim::coverage` does: they are for routing a durable refusal across
+    /// nodes and wipes, which has no recovered-through to key an excuse on,
+    /// and a check that reads one is a `faultread` hole the verdict names.
     pub fn durable_corruption_fired(&self) -> bool {
-        self.world.lock().host_mut(&self.name).durable_corruption > 0
+        self.durable_corruption_count() > 0
     }
 
     /// True when the `dir_entry_loss` axis actually fired on *this host's*
@@ -1834,7 +1880,7 @@ impl SimHost {
     /// directory on one node is fallout only when entry loss fired on that
     /// node.
     pub fn dir_entry_loss_fired(&self) -> bool {
-        self.world.lock().host_mut(&self.name).entry_loss > 0
+        self.dir_entry_loss_count() > 0
     }
 
     /// How many durable-corruption faults have fired on this host's disk so
@@ -1843,7 +1889,9 @@ impl SimHost {
     /// file) reads it at the wipe and explains a later refusal only by a fault
     /// since then, since the wipe deleted every byte an earlier fault touched.
     pub fn durable_corruption_count(&self) -> u64 {
-        self.world.lock().host_mut(&self.name).durable_corruption
+        let mut state = self.world.lock();
+        state.read_fault_state = true;
+        state.host_mut(&self.name).durable_corruption
     }
 
     /// How many directory entries `dir_entry_loss` has lost on this host's
@@ -1851,7 +1899,9 @@ impl SimHost {
     /// only grows, and is read at a wipe for the reason
     /// `durable_corruption_count` gives.
     pub fn dir_entry_loss_count(&self) -> u64 {
-        self.world.lock().host_mut(&self.name).entry_loss
+        let mut state = self.world.lock();
+        state.read_fault_state = true;
+        state.host_mut(&self.name).entry_loss
     }
 
     /// Injects a crash on the `ops`-th subsequent disk operation *on this
@@ -3077,6 +3127,10 @@ pub struct UniverseEnd {
     pub drawn: Vec<(&'static str, String)>,
     /// Every absence the run excused (`Sim::excused`), in order.
     pub excused: Vec<Excused>,
+    /// Whether the run's check read fault state itself: `Sim::coverage`, or
+    /// any other public reader of whether or how often a fault fired. The
+    /// simulator's own reads never set it.
+    pub read_fault_state: bool,
 }
 
 /// Reads the outcome off the world the workload just ran in. Called only on
@@ -3093,8 +3147,9 @@ fn end_of(sim: &Sim) -> UniverseEnd {
             },
             None => Outcome::Verdict,
         },
-        coverage: sim.coverage(),
+        coverage: sim.world.coverage_unmarked(),
         excused: sim.excused(),
+        read_fault_state: sim.world.read_fault_state(),
     }
 }
 
@@ -3126,8 +3181,8 @@ pub(crate) fn run_universe(
     let mut sim = Sim::with_faults(seed, cfg.clone());
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut sim))) {
         Ok(Ok(())) => Ok(end_of(&sim)),
-        Ok(Err(msg)) => Err((cfg, sim.coverage(), msg)),
-        Err(payload) => Err((cfg, sim.coverage(), panic_message(&*payload))),
+        Ok(Err(msg)) => Err((cfg, sim.world.coverage_unmarked(), msg)),
+        Err(payload) => Err((cfg, sim.world.coverage_unmarked(), panic_message(&*payload))),
     }
 }
 
@@ -3149,6 +3204,9 @@ pub(crate) struct UniverseFailure {
     pub follows_seed: bool,
     /// Every absence the run excused before it failed (`Sim::excused`).
     pub excused: Vec<Excused>,
+    /// Whether the run's check read fault state itself before it failed
+    /// (`UniverseEnd::read_fault_state`).
+    pub read_fault_state: bool,
 }
 
 /// The config one run of `charpente test --sim` runs under: `run_universe`'s
@@ -3194,13 +3252,14 @@ pub(crate) fn run_app_universe(
         };
         UniverseFailure {
             config: cfg.clone(),
-            coverage: sim.coverage(),
+            coverage: sim.world.coverage_unmarked(),
             message,
             choices,
             drawn,
             starts,
             follows_seed,
             excused: sim.excused(),
+            read_fault_state: sim.world.read_fault_state(),
         }
     };
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut sim))) {
@@ -3318,8 +3377,8 @@ fn run_universe_with_adjust(
     let mut sim = Sim::with_faults(seed, cfg.clone());
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut sim))) {
         Ok(Ok(())) => Ok(end_of(&sim)),
-        Ok(Err(msg)) => Err((cfg, sim.coverage(), msg)),
-        Err(payload) => Err((cfg, sim.coverage(), panic_message(&*payload))),
+        Ok(Err(msg)) => Err((cfg, sim.world.coverage_unmarked(), msg)),
+        Err(payload) => Err((cfg, sim.world.coverage_unmarked(), panic_message(&*payload))),
     }
 }
 

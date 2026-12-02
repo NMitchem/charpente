@@ -483,6 +483,9 @@ pub fn judge(app: &App, master_seed: u64, opts: &RunOpts) -> Result<Record, i32>
         mutants::full_count_baseline(&root, &build, &names, master_seed, &report_dir, spawn)
             .map_err(|e| fail(e + &build_note(&dropped())))?;
     let sim = reports(app, &report_dir, master_seed).map_err(fail)?;
+    for s in &sim {
+        holes.extend(holes::fault_reads(&s.package, &s.report));
+    }
 
     let (mutation, timeout_quick, timeout_full) = if baseline.green {
         let files = mutant_files(app, &sources.packaged).map_err(fail)?;
@@ -597,7 +600,13 @@ pub fn judge(app: &App, master_seed: u64, opts: &RunOpts) -> Result<Record, i32>
     // only bytes that held still from the first stage to the last.
     let after = identity::identify(app, &opts.out, master_seed).map_err(fail)?;
     moved(&identity, &after).map_err(fail)?;
-    let stale = holes::argue(&mut holes, &arguments, clippy.passed, mutation.ran);
+    let stale = holes::argue(
+        &mut holes,
+        &arguments,
+        clippy.passed,
+        mutation.ran,
+        !sim.is_empty(),
+    );
     record::sort_holes(&mut holes);
     let mut record = Record {
         format: record::FORMAT,
@@ -822,7 +831,16 @@ fn entries(a: &holes::Arguments) -> Vec<ArgumentEntry> {
         .map(|e| entry("survivor", &e.mutant, &e.why));
     let fence = a.fence.iter().map(|e| entry("fence", &e.at, &e.why));
     let file = a.file.iter().map(|e| entry("file", &e.path, &e.why));
-    untested.chain(survivor).chain(fence).chain(file).collect()
+    let fault_read = a
+        .fault_read
+        .iter()
+        .map(|e| entry("fault_read", &e.check, &e.why));
+    untested
+        .chain(survivor)
+        .chain(fence)
+        .chain(file)
+        .chain(fault_read)
+        .collect()
 }
 
 /// Empties `dir`, creating it if it is absent.

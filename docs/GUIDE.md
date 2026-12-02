@@ -4435,7 +4435,27 @@ retry to the reading it was decided at.
 `charpente_sim::checks` ships nineteen functions and one type. The functions are
 fourteen reusable oracles, two typed event reads, and three idioms, one for a boot and
 two for a tail that waits out a clock refusal. The type, `Losses`, says which acked
-writes recovery cut. Reach for these before hand-rolling the same logic a fourth time:
+writes recovery cut. Reach for these before hand-rolling the same logic a fourth time.
+
+**Reading fault state marks the run.** `sim.coverage()`, `durable_corruption_fired`,
+`dir_entry_loss_fired`, and `SimHost`'s `durable_corruption_fired()`,
+`durable_corruption_count()`, `dir_entry_loss_fired()` and `dir_entry_loss_count()`
+each say whether or how often a fault fired, and each marks the run it reads in,
+whatever key it looks at and however it is called (through an alias too). The batch
+counts those runs per check as `read_fault_state` ("`charpente test --sim`" below),
+and `charpente verdict` names every check that read as a `faultread` hole ("Accepting
+a change" below): a check that can see whether a fault fired can excuse anything
+with it, so the record shows it, as it shows a fence `allow`. The platform's own
+answers mark nothing: `clock_fallout`, `wait_out_clock_refusal`, `durable_refusal`,
+`boot_through_fallout`, `Losses`, `durable_jobs_or_give_up` and `Drive` ask through
+readers of the simulator's own, and the harness reads `require:` after the run. So a
+requirement that a fault fired goes in `require:` (or, in a `run_universes!` suite,
+`floor:` and `ceiling:`), and an acked write's missing effect is
+`excuse_absence`'s to excuse. `SimHost`'s readers stay for routing a durable refusal
+across nodes and wipes, which has no recovered-through for an excuse to key on, since
+`Losses` is single-node: a check that uses one argues it with a `[[fault_read]]` entry.
+
+The functions and the type:
 
 - `is_fault_fallout(text: &str) -> bool` — classifies an error's *text*:
   is this the harness's own injected fault (or its consequences) rather
@@ -4555,7 +4575,8 @@ writes recovery cut. Reach for these before hand-rolling the same logic a fourth
   that wipes a host's data (a re-seed) reads
   `SimHost::durable_corruption_count()` and `dir_entry_loss_count()` at the
   wipe, and excuses a later refusal only when the count has grown since: the
-  wipe deleted every byte an earlier fault touched.
+  wipe deleted every byte an earlier fault touched. This function and each of
+  those `SimHost` readers mark the run (above).
 - `Losses` — which acked writes recovery cut: the one rule for excusing an
   acked write's absence. Recovery refuses a bad
   frame at or below the store's horizon and cuts the log at one above it,
@@ -4644,6 +4665,7 @@ writes recovery cut. Reach for these before hand-rolling the same logic a fourth
   never fired is a real regression and must fail loud. In a multi-node
   workload, ask `SimHost::dir_entry_loss_fired()` instead: it answers for one
   host's disk, so one node's gap is never excused by entry loss on another.
+  Both mark the run (above).
 - `calls_have_durable_jobs(sim: &Sim, snap: &Snapshot) -> Result<(), String>` —
   every call that reached a remote (`sim.outbound_deliveries()`) carries the
   key of a job in `snap`, the recovered store, so no call fired for an enqueue
@@ -5628,7 +5650,7 @@ charpente test --sim [--runs N] [--seed 0x…] [--master-seed 0x…] \
   when the replay was given them, and `faults_off`, the axes `--faults-off`
   turned off in field order, when it was given those. Each of `checks`, in
   registry order, is `{check, status, passed, failed, skipped, distinct_inputs,
-  drew_inputs, skipped_reasons, excused}`: `status` is `ok`, `FAILED` or `untested`
+  drew_inputs, skipped_reasons, excused, read_fault_state}`: `status` is `ok`, `FAILED` or `untested`
   (under `--seed` too, where the human line says `skipped`), and
   `skipped_reasons` lists every reason, uncapped, as `{reason,
   count, first_seed, seeds}` by count descending then reason, `first_seed` being the
@@ -5636,7 +5658,10 @@ charpente test --sim [--runs N] [--seed 0x…] [--master-seed 0x…] \
   seed, ascending by run (`first_seed` is its first), plus `detail` under `--seed`,
   the one run's own text. `excused` lists every excused absence of the
   check's runs, in run order (the same for any `--jobs`), as `{seed, ack,
-  label, seq, missing}`, `[]` when none. A batch also writes this JSON to
+  label, seq, missing}`, `[]` when none. `read_fault_state` counts the check's
+  runs, failed and skipped ones too, that read fault state themselves ("The
+  checkers" above: `sim.coverage()` and the fault-fired readers), 0 when none.
+  A batch also writes this JSON to
   `<dir>/<package>.json` when `CHARPENTE_SIM_REPORT_DIR=<dir>` is set (set by
   `charpente verdict`); stdout is unchanged, a `--seed` replay writes nothing,
   and a write that fails exits 2. Each of `failures` lists every failing run, in seed order, as
@@ -6446,7 +6471,8 @@ default is built, judged and hashed like any other. The run, in order:
    That section carries every excused absence (each check's `excused`), and the
    report prints their count beside each check's passed, failed and skipped
    counts: the platform cannot check which request a missing effect belonged
-   to, so the record keeps them for a reader to judge.
+   to, so the record keeps them for a reader to judge. Each check whose
+   `read_fault_state` is above 0 is a `faultread` hole (below).
    A package with a harness that writes no report is refused by name, and so
    is a report of a weaker batch than the one the record would name: run on
    another master seed than the drawn one, as a replay, as a quick pass, or at
@@ -6624,7 +6650,7 @@ by name and kept. Its fields, in order:
 **Holes** are the places nothing judged, each with its file and line, which are
 workspace-root-relative, as cargo-mutants spells files; a file outside the root
 (a cargo config above it, a platform crate's directory) climbs out of it with
-`..`. There are five kinds:
+`..`. There are six kinds:
 
 - `survivor`: a mutant no test caught, named as cargo-mutants names it.
 - `timedout`: a mutant whose tests timed out. A timeout is not a catch.
@@ -6647,6 +6673,12 @@ workspace-root-relative, as cargo-mutants spells files; a file outside the root
   since the source hash does not cover it. One a build script wrote under its
   `OUT_DIR` is named `$OUT_DIR/<path>`, once for both profiles, with the
   package whose script wrote it, so its argument holds on any machine.
+- `faultread`: a sim check that read fault state itself in any of its runs
+  (its batch's `read_fault_state`, "The checkers" above), named by the check,
+  at its package as the sim section names it, line 0. It is keyed on what the
+  runs did, never on a name in the source, so an alias of `sim.coverage` is
+  caught as the call is. Close it by moving the read into `require:` (or
+  `floor:` and `ceiling:`), or by asking `excuse_absence` about an absence.
 
 **Arguments.** An app argues the holes it accepts in `verdict.toml`, beside the
 `--dir` package's `Cargo.toml`, one entry per hole, each with a `why`:
@@ -6667,6 +6699,10 @@ why = "a test double run outside the deterministic boundary"
 [[file]]
 path = "src/main.rs"
 why = "starts the server from the environment; no sim check runs a binary"
+
+[[fault_read]]
+check = "replicas_converge"
+why = "routes a durable refusal per node with SimHost::durable_corruption_fired"
 ```
 
 `[[untested]]` argues an `untested` or `unmutated` hole, named
@@ -6674,7 +6710,9 @@ why = "starts the server from the environment; no sim check runs a binary"
 the mutant's whole name, as the report prints it. `[[fence]]` argues every
 fence hole in one file, and `[[file]]` every hole of any kind in one file, for a
 binary that only starts the server, a test double, or a data file the lib reads
-with `include_str!`, or in one directory named for a platform crate. The file is hashed into the
+with `include_str!`, or in one directory named for a platform crate. A
+`faultread` hole is in no file, so only `[[fault_read]]` argues it, by the
+check's name. The file is hashed into the
 identity and every entry is copied into the record, so an argued hole always
 shows. An unargued hole's red reason gives the entry that argues it, its
 table and key on one line (`[[fence]] at = ".cargo/config.toml"`): put the
@@ -6683,9 +6721,10 @@ every fence hole in its file, so the one pasted argues the file's others too. An
 hole the run found is a red reason by name, so an argument cannot outlive its
 hole, and so is an entry whose `why` is blank. It is named only when the stages
 that find its kinds of hole completed: clippy passed, for `[[fence]]`; the
-mutation run ran, for `[[survivor]]`; both, for `[[untested]]` and `[[file]]`.
-Where one did not, a hole it would have found is missing and the entry may be
-valid, so it is left alone. Any other table is refused, naming the four, and
+mutation run ran, for `[[survivor]]`; both, for `[[untested]]` and `[[file]]`;
+the sim batch ran, for `[[fault_read]]`. Where one did not, a hole it would
+have found is missing and the entry may be valid, so it is left alone. Any
+other table is refused, naming the five, and
 so is a file that does not parse, its fix line saying each entry is a
 `[[table]]` line with its key and its `why` on the lines under it.
 
@@ -6699,6 +6738,7 @@ clippy with charpente's fence forced: <error>
 mutation did not run: the sim batch it would judge against is red
 mutation did not run: a test of <packages> outside the sim batch failed at the full count, and the mutation run judges against every test of the app
 <kind> <file>:<line> <name>: unargued: argue it in verdict.toml with <entry> and a why, or close it
+faultread <package>:0 <check>: unargued: argue it in verdict.toml with [[fault_read]] check = "<check>" and a why, or close it: the check reads fault state itself, so move that read into require:, floor: or ceiling:, or ask excuse_absence for an absence
 verdict.toml: [[<table>]] "<key>" argues a hole this run did not find: delete the entry
 verdict.toml: [[<table>]] "<key>" has no why: say why the hole is acceptable
 ```
