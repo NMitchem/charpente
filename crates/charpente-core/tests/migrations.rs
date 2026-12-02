@@ -7,11 +7,13 @@
 //! Widget2 (integration test binaries do not share code in this repo —
 //! materialize.rs vs engine.rs precedent) plus a new Widget3 step.
 
+use std::collections::BTreeMap;
 use std::io;
 
 use charpente_core::db::{Db, DbConfig, Refusal, Schema, TxError};
 use charpente_core::migration::{MigrationError, SchemaVersion, TableMigration, schema_version_id};
 use charpente_core::table::{Codec, Id, IndexDef, Row, RowShape, Unscoped, View};
+use charpente_sim::checks::Losses;
 use charpente_sim::{FaultConfig, Sim, run_universes_swarm_with};
 
 struct WidgetV1 {
@@ -215,7 +217,9 @@ fn seed_v1(sim: &Sim, rows: u64) {
 
 /// `seed_v1` with faults mapped to `Err`, wrapped in the same
 /// fault-classified restart loop as the main workload: a faulted universe
-/// can fail the SEED too. `Ok(false)` means the round budget exhausted
+/// can fail the SEED too. `Ok(Some(ack))`: the seed completed, and its one
+/// record is acked in `losses` as `ack`, every row of the seed being that
+/// record's. `Ok(None)` means the round budget exhausted
 /// without ever hitting a non-fallout error — every round was fault-fallout
 /// — so there is no store to migrate and the caller gives the universe up
 /// (S3b item 4: it used to pass as inconclusive): the same harsh-config
@@ -224,9 +228,9 @@ fn seed_v1(sim: &Sim, rows: u64) {
 /// can still, for an unlucky seed, fail every write attempt across the
 /// whole budget). It also means a durable refusal ended the loop, and the
 /// universe is already given up under that name.
-fn seed_v1_result(sim: &Sim, rows: u64) -> Result<bool, String> {
+fn seed_v1_result(sim: &Sim, losses: &mut Losses, rows: u64) -> Result<Option<usize>, String> {
     for _round in 0..SEED_ROUNDS {
-        let attempt: io::Result<()> = (|| {
+        let attempt: io::Result<(Db, u64)> = (|| {
             let mut db = Db::open(
                 Box::new(sim.disk()),
                 cfg(),
@@ -245,14 +249,21 @@ fn seed_v1_result(sim: &Sim, rows: u64) -> Result<bool, String> {
                 TxError::Io(e) => e,
                 other => io::Error::other(format!("unexpected tx error while seeding: {other:?}")),
             })?;
-            db.checkpoint()
+            let seq = db
+                .last_applied()
+                .expect("the seed's transact committed one record");
+            db.checkpoint()?;
+            Ok((db, seq))
         })();
         match attempt {
-            Ok(()) => return Ok(true),
+            Ok((db, seq)) => {
+                let label = format!("the seed: {rows} WidgetV1 rows in one transact");
+                return Ok(Some(losses.acked(&db, seq, label)));
+            }
             Err(e) => {
                 let msg = e.to_string();
                 if charpente_sim::checks::durable_refusal(sim, &msg)? {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 if !charpente_sim::checks::is_fault_fallout(&msg) {
                     return Err(format!("non-injected failure while seeding: {msg}"));
@@ -261,7 +272,7 @@ fn seed_v1_result(sim: &Sim, rows: u64) -> Result<bool, String> {
             }
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// Opens under the `Widget2` schema and runs `migrate_schema`, retrying
@@ -278,8 +289,15 @@ fn seed_v1_result(sim: &Sim, rows: u64) -> Result<bool, String> {
 /// non-convergence; S3b item 4: it used to pass as inconclusive), never
 /// fails it. It also means a durable refusal ended the loop, which no
 /// restart clears, and the universe is already given up under its name
-/// (`checks::durable_refusal`).
-fn open_and_migrate_with_remedy(sim: &Sim, db_cfg: DbConfig) -> Result<Option<Db>, String> {
+/// (`checks::durable_refusal`). Every open that succeeds, the remedy's
+/// included, is judged by `losses.opened` before it migrates anything: a
+/// store rebuilt from a log whose horizon reset can cut the seed at any of
+/// them (Finding 3, below), and `Err` there is the run's failure.
+fn open_and_migrate_with_remedy(
+    sim: &Sim,
+    losses: &mut Losses,
+    db_cfg: DbConfig,
+) -> Result<Option<Db>, String> {
     let mut remedy_pending = false;
     for _round in 0..MIGRATE_ROUNDS {
         if remedy_pending {
@@ -289,6 +307,7 @@ fn open_and_migrate_with_remedy(sim: &Sim, db_cfg: DbConfig) -> Result<Option<Db
                 Schema::new().table::<WidgetV1>(),
             ) {
                 Ok(remedy_db) => {
+                    losses.opened(&remedy_db)?;
                     drop(remedy_db);
                     remedy_pending = false;
                 }
@@ -311,9 +330,14 @@ fn open_and_migrate_with_remedy(sim: &Sim, db_cfg: DbConfig) -> Result<Option<Db
         let schema = Schema::new()
             .table::<Widget2>()
             .migration::<Widget2>("Widget");
-        match Db::open(Box::new(sim.disk()), db_cfg.clone(), schema)
-            .and_then(|mut d| d.migrate_schema().map(|()| d))
-        {
+        let migrated = match Db::open(Box::new(sim.disk()), db_cfg.clone(), schema) {
+            Ok(mut d) => {
+                losses.opened(&d)?;
+                d.migrate_schema().map(|()| d)
+            }
+            Err(e) => Err(e),
+        };
+        match migrated {
             Ok(d) => return Ok(Some(d)),
             Err(e) => {
                 let msg = e.to_string();
@@ -362,141 +386,266 @@ fn migrated_twin(rows: u64) -> Vec<(u64, u32, String)> {
         .collect()
 }
 
-/// True when a durable-corruption-caused loss legitimately explains
-/// `got != twin`: `got` must be a genuine subset of `twin` by FULL row
-/// content (id, count, label) — every row `got` reports also exists,
-/// byte-for-byte, in `twin` — AND `corruption_fired`. A row in `got` that
-/// `twin` does not contain at all (wrong data, or data corruption fired but
-/// something else is also wrong) always refuses, regardless of
-/// `corruption_fired` — the excuse is structurally unable to mask wrong
-/// data or a non-corruption loss (spec: never excuse wrong data, only
-/// missing data; loss is excused ONLY in universes where corruption was
-/// actually injected).
-fn corruption_excuses_the_loss<T: PartialEq>(
-    got: &[T],
-    twin: &[T],
-    corruption_fired: bool,
-) -> bool {
-    corruption_fired && got.iter().all(|row| twin.contains(row))
-}
-
 /// The verdict on a faulted universe whose `what` ("migrated store") is not
-/// its uninterrupted twin. A loss durable corruption explains
-/// (`corruption_excuses_the_loss`) is marked `excused` and GIVES UP: the
-/// migration's result was not adjudicated, and a pass needs a verdict.
-/// Anything else fails.
+/// its uninterrupted twin: `got` against `twin`, whose row `i` the seed wrote
+/// in the record acked as `ack_of(i)`. A row in `got` that `twin` does not
+/// hold, byte for byte, is wrong data, which nothing excuses. A seed record's
+/// rows are absent all together or not at all, since a record commits whole,
+/// and absent only where recovery cut that record's commit
+/// (`Losses::excuse_absence`, asked once per record whose rows are all
+/// missing): then the absence is on the run's record, `excused` is marked,
+/// and the comparison is a verdict. Anything else fails.
 fn judge_divergence<T: PartialEq + std::fmt::Debug>(
     sim: &Sim,
+    losses: &Losses,
     got: &[T],
     twin: &[T],
+    ack_of: impl Fn(usize) -> usize,
     excused: &'static str,
     what: &str,
 ) -> Result<(), String> {
-    if corruption_excuses_the_loss(
-        got,
-        twin,
-        charpente_sim::checks::durable_corruption_fired(sim),
-    ) {
-        sim.cover(excused);
-        sim.give_up(
-            "durable corruption cut rows from the store, every one left intact, so the migration \
-             was not adjudicated",
-            format!(
-                "the {what}: it kept {} of the uninterrupted twin's {} rows",
-                got.len(),
-                twin.len()
-            ),
-        );
-        return Ok(());
+    let diverged =
+        || format!("faulted universe's {what} diverged from the uninterrupted twin: got {got:?}");
+    if got.iter().any(|row| !twin.contains(row)) {
+        return Err(diverged());
     }
-    Err(format!(
-        "faulted universe's {what} diverged from the uninterrupted twin: got {got:?}"
-    ))
+    let mut records: BTreeMap<usize, Vec<&T>> = BTreeMap::new();
+    for (i, row) in twin.iter().enumerate() {
+        records.entry(ack_of(i)).or_default().push(row);
+    }
+    for (ack, rows) in records {
+        let kept = rows.iter().filter(|row| got.contains(row)).count();
+        if kept == rows.len() {
+            continue;
+        }
+        if kept > 0 {
+            return Err(format!(
+                "{}: it kept {kept} of the {} rows the seed record acked as {ack} wrote, and a \
+                 record commits whole",
+                diverged(),
+                rows.len()
+            ));
+        }
+        if !losses.excuse_absence(
+            ack,
+            format!("the {what}'s {} row(s) from this record", rows.len()),
+        ) {
+            return Err(diverged());
+        }
+        sim.cover(excused);
+    }
+    Ok(())
 }
 
-/// A loss durable corruption explains gives up rather than passing, and the
-/// same loss without corruption fails (sweep, 2026-10-01). No swarm universe
+/// A seed record whose commit recovery cut where durable corruption fired
+/// excuses its rows' absence, on the run's record, and the comparison is a
+/// verdict; a record that kept part of its rows, a row the twin does not hold,
+/// and the same loss where no corruption fired, each fail. No swarm universe
 /// reaches this arm (0 of 6,144 over 24 bases for both properties, with
-/// corruption firing in every batch), so it is held on a constructed state.
+/// corruption firing in every batch, sweep 2026-10-01; 0 at both pinned bases
+/// after the excuse was keyed by commit), so it is held on a constructed
+/// state: the seed acked on one store, an open of an empty store standing for
+/// the open that cut it, and `fault:bit_flip` marked by hand, which is what
+/// the ledger's gate reads.
 #[test]
-fn a_loss_durable_corruption_explains_gives_up_rather_than_passing() {
+fn a_seed_record_cut_where_corruption_fired_excuses_its_rows_and_nothing_else() {
     let twin = vec![
         (0u64, 0u32, "migrated".to_string()),
         (1, 1, "migrated".to_string()),
     ];
+    // Seeds two rows in one record on `sim`'s store and acks it, then judges an
+    // open of an empty store: the open after a cut of everything.
+    let seed_then_cut = |sim: &Sim| -> (Losses, usize, Result<(), String>) {
+        let mut losses = Losses::new(sim);
+        let mut db = Db::open(
+            Box::new(sim.disk()),
+            cfg(),
+            Schema::new().table::<WidgetV1>(),
+        )
+        .unwrap();
+        db.transact(|tx| -> Result<(), ()> {
+            for i in 0..2 {
+                tx.put(&WidgetV1 {
+                    id: Id::from_raw(i),
+                    count: i as u32,
+                });
+            }
+            Ok(())
+        })
+        .unwrap();
+        let ack = losses.acked(&db, db.last_applied().unwrap(), "the seed");
+        let empty = Sim::with_faults(0x2EB7_0903, FaultConfig::none());
+        let cut = Db::open(
+            Box::new(empty.disk()),
+            cfg(),
+            Schema::new().table::<WidgetV1>(),
+        )
+        .unwrap();
+        assert_eq!(cut.recovered_through(), None);
+        let judged = losses.opened(&cut);
+        (losses, ack, judged)
+    };
+    let judge = |sim: &Sim, losses: &Losses, ack: usize, got: &[(u64, u32, String)]| {
+        judge_divergence(
+            sim,
+            losses,
+            got,
+            &twin,
+            |_| ack,
+            "migrations:corruption-excused",
+            "migrated store",
+        )
+    };
+
     let sim = Sim::with_faults(0x2EB7_0901, FaultConfig::none());
     sim.cover("fault:bit_flip");
-    let verdict = judge_divergence(
-        &sim,
-        &twin[..1],
-        &twin,
-        "migrations:corruption-excused",
-        "migrated store",
+    let (losses, ack, judged) = seed_then_cut(&sim);
+    assert_eq!(
+        judged,
+        Ok(()),
+        "the cut is excusable where corruption fired"
     );
-    assert_eq!(verdict, Ok(()), "an explained loss is not a failure");
-    let reason = sim
-        .gave_up()
-        .expect("an excused loss must give up, not pass: nothing was adjudicated");
+    // A row the twin does not hold, and a record that kept part of its rows,
+    // fail whatever was cut, and ask nothing.
+    let foreign = judge(&sim, &losses, ack, &[(1, 99, "wrong".to_string())])
+        .expect_err("wrong data is never excused");
     assert!(
-        reason.contains("durable corruption cut rows from the store"),
-        "and it must be THIS give-up: {reason}"
+        foreign.contains("diverged from the uninterrupted twin"),
+        "{foreign}"
     );
-    let detail = sim
-        .gave_up_detail()
-        .expect("the per-run text rides the detail");
+    let partial = judge(&sim, &losses, ack, &twin[..1]).expect_err("a record commits whole");
     assert!(
-        detail.contains("the migrated store: it kept 1 of the uninterrupted twin's 2 rows"),
-        "{detail}"
+        partial.contains(
+            "it kept 1 of the 2 rows the seed record acked as 0 wrote, and a record \
+             commits whole"
+        ),
+        "{partial}"
     );
+    assert!(
+        sim.excused().is_empty(),
+        "neither asked: {:?}",
+        sim.excused()
+    );
+    // The whole record gone: excused, recorded, and a verdict.
+    assert_eq!(
+        judge(&sim, &losses, ack, &[]),
+        Ok(()),
+        "an excused loss is a verdict"
+    );
+    let excused = sim.excused();
+    assert_eq!(excused.len(), 1, "{excused:?}");
+    assert_eq!(
+        (
+            excused[0].ack,
+            excused[0].label.as_str(),
+            excused[0].missing.as_str()
+        ),
+        (
+            ack,
+            "the seed",
+            "the migrated store's 2 row(s) from this record"
+        )
+    );
+    assert_eq!(
+        sim.coverage().get("migrations:corruption-excused"),
+        Some(&1)
+    );
+    assert_eq!(sim.gave_up(), None);
 
+    // The same loss where no corruption fired: the open fails the run, and
+    // the comparison excuses nothing.
     let clean = Sim::with_faults(0x2EB7_0902, FaultConfig::none());
-    let err = judge_divergence(
-        &clean,
-        &twin[..1],
-        &twin,
-        "migrations:corruption-excused",
-        "migrated store",
-    )
-    .expect_err("without corruption the same loss fails");
+    let (losses, ack, judged) = seed_then_cut(&clean);
+    let finding = judged.expect_err("a cut where no corruption fired is a finding");
+    assert!(
+        finding.starts_with(
+            "Losses::opened: an acked commit was lost where no durable corruption fired"
+        ),
+        "{finding}"
+    );
+    let err = judge(&clean, &losses, ack, &[]).expect_err("nothing excuses it");
     assert!(
         err.contains("diverged from the uninterrupted twin"),
         "{err}"
     );
+    assert!(clean.excused().is_empty());
     assert_eq!(clean.gave_up(), None);
-}
 
-#[cfg(test)]
-mod corruption_excuse_tests {
-    use super::corruption_excuses_the_loss;
-
-    fn twin() -> Vec<(u64, u32, String)> {
-        vec![
-            (0, 0, "migrated".to_string()),
-            (1, 1, "migrated".to_string()),
-        ]
+    // The scoped shape, one row per record: the open kept record 0 and cut
+    // record 1, so only row 1's absence is excused, each asked of its own ack.
+    let scoped = Sim::with_faults(0x2EB7_0904, FaultConfig::none());
+    scoped.cover("fault:misdirected_write");
+    let mut losses = Losses::new(&scoped);
+    let mut db = Db::open(
+        Box::new(scoped.disk()),
+        cfg(),
+        Schema::new().table::<WidgetV1>(),
+    )
+    .unwrap();
+    let mut acks = Vec::new();
+    for i in 0..2 {
+        db.transact(|tx| -> Result<(), ()> {
+            tx.put(&WidgetV1 {
+                id: Id::from_raw(i),
+                count: i as u32,
+            });
+            Ok(())
+        })
+        .unwrap();
+        acks.push(losses.acked(&db, db.last_applied().unwrap(), format!("row {i}")));
     }
-
-    #[test]
-    fn refuses_missing_data_without_corruption_having_fired() {
-        assert!(!corruption_excuses_the_loss(&[], &twin(), false));
-    }
-
-    #[test]
-    fn refuses_a_foreign_row_even_when_corruption_fired() {
-        let got = vec![(0, 0, "migrated".to_string()), (1, 99, "wrong".to_string())];
-        assert!(!corruption_excuses_the_loss(&got, &twin(), true));
-    }
-
-    #[test]
-    fn excuses_a_genuine_subset_including_fully_empty_when_corruption_fired() {
-        assert!(corruption_excuses_the_loss(&[], &twin(), true));
-        assert!(corruption_excuses_the_loss(
-            &[twin()[0].clone()],
-            &twin(),
-            true
-        ));
-        assert!(corruption_excuses_the_loss(&twin(), &twin(), true));
-    }
+    let kept_one = Sim::with_faults(0x2EB7_0905, FaultConfig::none());
+    let mut first = Db::open(
+        Box::new(kept_one.disk()),
+        cfg(),
+        Schema::new().table::<WidgetV1>(),
+    )
+    .unwrap();
+    first
+        .transact(|tx| -> Result<(), ()> {
+            tx.put(&WidgetV1 {
+                id: Id::from_raw(0),
+                count: 0,
+            });
+            Ok(())
+        })
+        .unwrap();
+    drop(first);
+    let reopened = Db::open(
+        Box::new(kept_one.disk()),
+        cfg(),
+        Schema::new().table::<WidgetV1>(),
+    )
+    .unwrap();
+    assert_eq!(reopened.recovered_through(), Some(0));
+    assert_eq!(losses.opened(&reopened), Ok(()));
+    let per_row = |got: &[(u64, u32, String)]| {
+        judge_divergence(
+            &scoped,
+            &losses,
+            got,
+            &twin,
+            |i| acks[i],
+            "migrations:scoped-corruption-excused",
+            "migrated scoped store",
+        )
+    };
+    let err = per_row(&[]).expect_err("record 0 survived, so its row's absence is not excused");
+    assert!(
+        err.contains("diverged from the uninterrupted twin"),
+        "{err}"
+    );
+    assert_eq!(per_row(&twin[..1]), Ok(()));
+    let excused: Vec<(usize, String)> = scoped
+        .excused()
+        .into_iter()
+        .map(|e| (e.ack, e.label))
+        .collect();
+    assert_eq!(
+        excused,
+        vec![(1, "row 1".to_string())],
+        "row 1 excused, row 0 never"
+    );
 }
 
 /// A durable refusal while seeding the v1 store gives the universe up at once,
@@ -622,8 +771,11 @@ const SCOPED_COMPLETED_FLOOR: u64 = 127;
 // by f1b711e; the decode-free replay path never runs here — the log is cut
 // empty before replay reaches it). The silent-loss window itself is
 // ledgered as a production follow-up outside this sub-project; here it is
-// excused exactly like every other single-node durable-corruption loss
-// (`corruption_excuses_the_loss` above), never masking wrong data.
+// excused exactly like every other single-node durable-corruption loss: the
+// open that cut the seed is judged (`losses.opened`, at every open, the
+// remedy's included), and the seed's rows are excused only whole and only
+// where its commit was cut (`judge_divergence` above), never masking wrong
+// data.
 #[test]
 fn migration_survives_the_fault_matrix_and_equals_the_uninterrupted_twin() {
     let twin = migrated_twin(20);
@@ -649,16 +801,17 @@ const MIGRATE_NEVER_COMPLETED: &str = "open-and-migrate never completed: every o
 /// One universe of the property above: seed the v1 store, open and migrate it
 /// under the fault matrix, and compare the migrated store with `twin`.
 fn migration_universe(sim: &mut Sim, twin: &[(u64, u32, String)]) -> Result<(), String> {
-    if !seed_v1_result(sim, 20)? {
+    let mut losses = Losses::new(sim);
+    let Some(seed) = seed_v1_result(sim, &mut losses, 20)? else {
         sim.cover("migrations:inconclusive");
         sim.give_up(SEED_NEVER_COMPLETED, "");
         return Ok(());
-    }
+    };
     let db_cfg = DbConfig {
         migration_batch_size: 3,
         ..cfg()
     };
-    let Some(db) = open_and_migrate_with_remedy(sim, db_cfg)? else {
+    let Some(db) = open_and_migrate_with_remedy(sim, &mut losses, db_cfg)? else {
         // Harsh-config non-convergence: every round was fault-fallout or a
         // legitimately-remedied barrier, and the budget ran out before a
         // clean open+migrate. Nothing was compared, so nothing passes.
@@ -678,10 +831,13 @@ fn migration_universe(sim: &mut Sim, twin: &[(u64, u32, String)]) -> Result<(), 
         .map(|r| (r.id.raw(), r.count, r.label))
         .collect();
     if got != twin {
+        // The seed is one record, so only the whole seed can be excused.
         return judge_divergence(
             sim,
+            &losses,
             &got,
             twin,
+            |_| seed,
             "migrations:corruption-excused",
             "migrated store",
         );
@@ -1240,10 +1396,11 @@ fn migration_workload_replays_identically() {
     // seed is fixed, so both runs draw the identical fault schedule and
     // retry/remedy pattern.
     charpente_sim::checks::replays_identically(0x2EB7_0015, |sim: &mut Sim| {
-        if !seed_v1_result(sim, 6)? {
+        let mut losses = Losses::new(sim);
+        if seed_v1_result(sim, &mut losses, 6)?.is_none() {
             return Err("64 restart rounds without a successful seed".to_string());
         }
-        let Some(db) = open_and_migrate_with_remedy(sim, cfg())? else {
+        let Some(db) = open_and_migrate_with_remedy(sim, &mut losses, cfg())? else {
             return Err("128 rounds without a successful open+migrate".to_string());
         };
         let mut rows: Vec<Widget2> = db
@@ -1438,11 +1595,19 @@ fn seed_scoped_v1(sim: &Sim, rows_per_scope: u64, scopes: &[u64]) {
 /// commit a PREFIX of them before a fault interrupts a later one (it is
 /// not one atomic unit the way `Db::transact` is), so a retry resends only
 /// the records past `db.last_applied()`, never restarting the whole batch
-/// at seq 0 (which the log correctly refuses as out of order).
-fn seed_scoped_v1_result(sim: &Sim, rows_per_scope: u64, scopes: &[u64]) -> Result<bool, String> {
+/// at seq 0 (which the log correctly refuses as out of order). Each record
+/// carries its sequence number, so `Ok(Some(acks))` holds the ack of the
+/// record at sequence number `k` as `acks[k]`: the adoption row's at 0,
+/// then each row's (`scoped_seed_records`' order).
+fn seed_scoped_v1_result(
+    sim: &Sim,
+    losses: &mut Losses,
+    rows_per_scope: u64,
+    scopes: &[u64],
+) -> Result<Option<Vec<usize>>, String> {
     let all_records = scoped_seed_records(rows_per_scope, scopes);
     for _round in 0..SEED_ROUNDS {
-        let attempt: io::Result<()> = (|| {
+        let attempt: io::Result<Db> = (|| {
             let mut db = Db::open(
                 Box::new(sim.disk()),
                 cfg(),
@@ -1455,14 +1620,27 @@ fn seed_scoped_v1_result(sim: &Sim, rows_per_scope: u64, scopes: &[u64]) -> Resu
                 .cloned()
                 .collect();
             db.apply_shipped(&remaining)?;
-            db.checkpoint()
+            db.checkpoint()?;
+            Ok(db)
         })();
         match attempt {
-            Ok(()) => return Ok(true),
+            Ok(db) => {
+                let acks = all_records
+                    .iter()
+                    .map(|&(seq, _)| {
+                        let label = match seq {
+                            0 => "the ScopedWidget adoption row".to_string(),
+                            seq => format!("the seed's record {seq}: one ScopedWidgetV1 row"),
+                        };
+                        losses.acked(&db, seq, label)
+                    })
+                    .collect();
+                return Ok(Some(acks));
+            }
             Err(e) => {
                 let msg = e.to_string();
                 if charpente_sim::checks::durable_refusal(sim, &msg)? {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 if !charpente_sim::checks::is_fault_fallout(&msg) {
                     return Err(format!("non-injected failure while seeding: {msg}"));
@@ -1471,11 +1649,15 @@ fn seed_scoped_v1_result(sim: &Sim, rows_per_scope: u64, scopes: &[u64]) -> Resu
             }
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// `open_and_migrate_with_remedy`, scoped: same barrier-remedy shape.
-fn open_and_migrate_scoped_with_remedy(sim: &Sim, db_cfg: DbConfig) -> Result<Option<Db>, String> {
+fn open_and_migrate_scoped_with_remedy(
+    sim: &Sim,
+    losses: &mut Losses,
+    db_cfg: DbConfig,
+) -> Result<Option<Db>, String> {
     let mut remedy_pending = false;
     for _round in 0..MIGRATE_ROUNDS {
         if remedy_pending {
@@ -1485,6 +1667,7 @@ fn open_and_migrate_scoped_with_remedy(sim: &Sim, db_cfg: DbConfig) -> Result<Op
                 Schema::new().table::<ScopedWidgetV1>(),
             ) {
                 Ok(remedy_db) => {
+                    losses.opened(&remedy_db)?;
                     drop(remedy_db);
                     remedy_pending = false;
                 }
@@ -1507,9 +1690,14 @@ fn open_and_migrate_scoped_with_remedy(sim: &Sim, db_cfg: DbConfig) -> Result<Op
         let schema = Schema::new()
             .table::<ScopedWidgetV2>()
             .migration::<ScopedWidgetV2>("ScopedWidget");
-        match Db::open(Box::new(sim.disk()), db_cfg.clone(), schema)
-            .and_then(|mut d| d.migrate_schema().map(|()| d))
-        {
+        let migrated = match Db::open(Box::new(sim.disk()), db_cfg.clone(), schema) {
+            Ok(mut d) => {
+                losses.opened(&d)?;
+                d.migrate_schema().map(|()| d)
+            }
+            Err(e) => Err(e),
+        };
+        match migrated {
             Ok(d) => return Ok(Some(d)),
             Err(e) => {
                 let msg = e.to_string();
@@ -1595,16 +1783,17 @@ fn scoped_migration_universe(
     scopes: &[u64],
     twin: &[(u64, u64, u32, String)],
 ) -> Result<(), String> {
-    if !seed_scoped_v1_result(sim, rows_per_scope, scopes)? {
+    let mut losses = Losses::new(sim);
+    let Some(acks) = seed_scoped_v1_result(sim, &mut losses, rows_per_scope, scopes)? else {
         sim.cover("migrations:scoped-inconclusive");
         sim.give_up(SEED_NEVER_COMPLETED, "");
         return Ok(());
-    }
+    };
     let db_cfg = DbConfig {
         migration_batch_size: 3,
         ..cfg()
     };
-    let Some(db) = open_and_migrate_scoped_with_remedy(sim, db_cfg)? else {
+    let Some(db) = open_and_migrate_scoped_with_remedy(sim, &mut losses, db_cfg)? else {
         sim.cover("migrations:scoped-inconclusive");
         sim.give_up(MIGRATE_NEVER_COMPLETED, "");
         return Ok(());
@@ -1624,10 +1813,19 @@ fn scoped_migration_universe(
         })
         .collect::<Result<_, String>>()?;
     if got != twin {
+        // Each row is its own record, at sequence number 1 + its index in
+        // `twin` (sorted by scope, then id: `scoped_seed_records`' order
+        // while the scopes ascend).
+        assert!(
+            scopes.windows(2).all(|w| w[0] < w[1]) && twin.len() + 1 == acks.len(),
+            "twin row i must be the seed's record 1 + i"
+        );
         return judge_divergence(
             sim,
+            &losses,
             &got,
             twin,
+            |i| acks[1 + i],
             "migrations:scoped-corruption-excused",
             "migrated scoped store",
         );
