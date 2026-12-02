@@ -23,8 +23,8 @@ use charpente::kernel::{
 use charpente::outbound::{Call, Host, IdempotencyKey, Reply};
 use charpente::{Dead, Id, ScopedTx, Tenant, Tx, job, jobs};
 use charpente_sim::checks::{
-    boot_through_fallout, calls_have_durable_jobs, durable_corruption_fired, is_fault_fallout,
-    keys_are_per_effect, outbound_settles_by_horizon,
+    boot_through_fallout, durable_jobs_or_give_up, is_fault_fallout, keys_are_per_effect,
+    outbound_settles_by_horizon,
 };
 use charpente_sim::outbound::{Idempotent, Recorder, from_fn};
 use charpente_sim::{FaultConfig, Sim, run_universes_swarm};
@@ -3315,23 +3315,14 @@ fn outbound_workload(sim: &mut Sim, v: Variant) -> Result<(), String> {
     let snap = kernel.app().db().snapshot().map_err(|e| e.to_string())?;
     keys_are_per_effect(&snap)?;
     outbound_settles_by_horizon(&snap, sim.clock().wall())?;
-    if let Err(e) = calls_have_durable_jobs(sim, &snap) {
-        // One sim box's only loss window is media corruption: a bit flip or
-        // misdirected write on a WAL frame above the checkpoint horizon is cut
-        // at recovery, and a call already made for the cut enqueue keeps its
-        // key while the store loses it (`checks::durable_corruption_fired`).
-        // Excused only where that fired, and as a give-up, never a pass: the
-        // re-seeded pool charges again under fresh keys, so nothing below is
-        // adjudicated.
-        if durable_corruption_fired(sim) {
-            sim.give_up(
-                "durable corruption cut an enqueue whose call had already reached the remote, \
-                 so exactly-once was not adjudicated",
-                e,
-            );
-            return Ok(());
-        }
-        return Err(e);
+    // One sim box's only loss window is media corruption: a bit flip or
+    // misdirected write on a WAL frame above the checkpoint horizon is cut at
+    // recovery, and a call already made for the cut enqueue keeps its key while
+    // the store loses it. The platform's one give-up for that, never a pass:
+    // the re-seeded pool charges again under fresh keys, so nothing below is
+    // adjudicated. `Pay` has no `on_dead` hook, so no failed hook outranks it.
+    if durable_jobs_or_give_up(sim, &snap)? {
+        return Ok(());
     }
     let paid = snap.scan::<Paid>().map_err(|e| e.to_string())?;
     let jobs = snap.scan::<JobRow>().map_err(|e| e.to_string())?;
@@ -3490,6 +3481,8 @@ fn an_outbound_faulted_universe_replays_identically_through_the_kernel() {
 /// it up: found by the property's first batch (2026-10-14). A bit flip at the
 /// first round's restart cut the seeded pool's enqueue after its six calls had
 /// reached the remote, and the next round re-seeded the pool under fresh keys.
+/// The give-up is the platform's (`checks::durable_jobs_or_give_up`), under its
+/// pinned reason, with `calls_have_durable_jobs`' text as the detail.
 #[test]
 fn a_media_cut_enqueue_whose_calls_were_made_gives_the_universe_up() {
     const SEED: u64 = 0x81c2_6254_2dfc_e560;
@@ -3504,8 +3497,7 @@ fn a_media_cut_enqueue_whose_calls_were_made_gives_the_universe_up() {
     let reason = sim.gave_up().expect("excused, so never a pass");
     assert_eq!(
         reason,
-        "durable corruption cut an enqueue whose call had already reached the remote, so \
-         exactly-once was not adjudicated"
+        "injected corruption cut an enqueue after its call reached the remote"
     );
     let detail = sim.gave_up_detail().unwrap_or_default();
     assert!(
