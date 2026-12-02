@@ -14,6 +14,7 @@ use charpente_core::io::{Disk, Entropy, File};
 use charpente_core::job::JobRow;
 use charpente_core::log::{Wal, WalConfig};
 use charpente_core::table::{Codec, Id, Rejection, Row, Snapshot, Store, StoreRejected, Unscoped};
+use charpente_sim::checks::Losses;
 use charpente_sim::{FaultConfig, Sim, run_universes_swarm, run_universes_swarm_with};
 
 /// The re-seed clause every "restore … from a replica or backup" text carries
@@ -569,6 +570,41 @@ const _: () = assert!(FINAL_ATTEMPTS == 64);
 /// 149 and 164, against 243 for the same bases before S5.
 const ROUND_BOOT_TRIES: u32 = 64;
 
+/// Judges one open against every transaction the workload holds durable,
+/// keyed by sequence number (transaction `k`'s record is sequence number `k`):
+/// each one a commit acknowledged, and each record an earlier open recovered,
+/// which is history from then on whatever its commit returned.
+/// `losses.opened` fails the run where a held transaction was cut and no
+/// durable corruption fired. A held transaction at or past `recovered` is
+/// gone, and its absence is excused only where recovery cut its own commit
+/// (`Losses::excuse_absence`); the cut numbers leave `held`, for the next
+/// timeline to reuse. Returns how many absences it excused.
+fn judge_open(
+    losses: &mut Losses,
+    held: &mut BTreeMap<u64, usize>,
+    db: &Db,
+    committed: u64,
+) -> Result<usize, String> {
+    losses.opened(db)?;
+    let recovered = db.last_applied().map_or(0, |s| s + 1);
+    let cut = held.split_off(&recovered);
+    for (&k, &ack) in &cut {
+        if !losses.excuse_absence(ack, format!("txn {k}'s rows and its audit job")) {
+            return Err(format!(
+                "durability violated: {committed} txns acknowledged, {recovered} recovered, and \
+                 nothing excuses txn {k}'s absence"
+            ));
+        }
+    }
+    for k in 0..recovered {
+        if !held.contains_key(&k) {
+            let ack = losses.acked(db, k, format!("txn {k} (recovered at an open)"));
+            held.insert(k, ack);
+        }
+    }
+    Ok(cut.len())
+}
+
 /// One universe: recover → verify against the oracle → mixed commits and
 /// aborts → random checkpoint → crash, everything seeded.
 fn tx_workload(sim: &mut Sim) -> Result<(), String> {
@@ -589,6 +625,8 @@ fn tx_workload_on(sim: &mut Sim, disk: &dyn Fn(&Sim) -> Box<dyn Disk>) -> Result
         ..DbConfig::default()
     };
     let mut committed = 0u64; // acknowledged transactions
+    let mut losses = Losses::new(sim);
+    let mut held: BTreeMap<u64, usize> = BTreeMap::new();
 
     for _round in 0..3 {
         // Sized to redb 4.3.0's disk-op volume per round: DESIGN §1, "countdowns".
@@ -612,29 +650,14 @@ fn tx_workload_on(sim: &mut Sim, disk: &dyn Fn(&Sim) -> Box<dyn Disk>) -> Result
             continue;
         };
 
-        let recovered = db.last_applied().map_or(0, |s| s + 1);
-        if recovered < committed {
-            // Excused ONLY when the harness actually injected durable
-            // corruption in this universe: bit_flip/misdirected_write on a
-            // WAL file above the checkpoint horizon is silently cut at
-            // recovery, by the WAL convention (see
-            // `checks::durable_corruption_fired`); ending the universe here
-            // keeps the strong oracle standing everywhere corruption did
-            // not fire. Ending it is a give-up, never a pass: nothing past
-            // the loss is adjudicated.
-            if charpente_sim::checks::durable_corruption_fired(sim) {
-                sim.give_up(
-                    "durable corruption cut acknowledged transactions at a round's recovery, so \
-                     durability was not adjudicated and the rounds after it never ran",
-                    format!("{committed} acknowledged, {recovered} recovered"),
-                );
-                return Ok(());
-            }
-            return Err(format!(
-                "durability violated: {committed} txns acknowledged, {recovered} recovered"
-            ));
+        // A bit_flip/misdirected_write on a WAL frame above the checkpoint
+        // horizon is silently cut at recovery, by the WAL convention, so an
+        // acknowledged transaction can be gone: excused per transaction, and
+        // the rounds go on to judge the rest on the new timeline.
+        if judge_open(&mut losses, &mut held, &db, committed)? > 0 {
+            sim.cover("tx:cut-excused-at-a-round");
         }
-        committed = recovered; // unacked survivors are history now
+        committed = db.last_applied().map_or(0, |s| s + 1); // unacked survivors are history now
         match db.snapshot() {
             Ok(snap) => {
                 // `db_matches_model`'s own scan/index calls are disk reads
@@ -726,6 +749,9 @@ fn tx_workload_on(sim: &mut Sim, disk: &dyn Fn(&Sim) -> Box<dyn Disk>) -> Result
                 let multi = glen >= 2;
                 match g.commit() {
                     Ok(()) => {
+                        for k in committed..committed + glen {
+                            held.insert(k, losses.acked(&db, k, format!("txn {k}")));
+                        }
                         committed += glen;
                         if multi {
                             sim.cover("batch:multi_record");
@@ -741,7 +767,12 @@ fn tx_workload_on(sim: &mut Sim, disk: &dyn Fn(&Sim) -> Box<dyn Disk>) -> Result
                         // mid-commit, durable or not — the outer
                         // `recovered < committed` check is what catches a
                         // genuine loss, not a text match on this error.
-                        committed += failure.applied as u64;
+                        let applied = failure.applied as u64;
+                        for k in committed..committed + applied {
+                            let label = format!("txn {k} (its group reached the store)");
+                            held.insert(k, losses.acked(&db, k, label));
+                        }
+                        committed += applied;
                         if multi {
                             // Spec §5's "the test that earns §2's claim" is
                             // the FAULTED multi-record commit, not the clean
@@ -770,7 +801,10 @@ fn tx_workload_on(sim: &mut Sim, disk: &dyn Fn(&Sim) -> Box<dyn Disk>) -> Result
                 }
             } else {
                 match db.transact(|tx| apply_txn(tx, i)) {
-                    Ok(()) => committed += 1,
+                    Ok(()) => {
+                        held.insert(i, losses.acked(&db, i, format!("txn {i}")));
+                        committed += 1;
+                    }
                     // a tx read hit an injected fault; nothing was written
                     // (found by seed 0x5e713efe41f78d1a)
                     Err(TxError::App(_)) => break,
@@ -821,22 +855,12 @@ fn tx_workload_on(sim: &mut Sim, disk: &dyn Fn(&Sim) -> Box<dyn Disk>) -> Result
                 ));
             }
         };
-        let recovered = db.last_applied().map_or(0, |s| s + 1);
-        if recovered < committed {
-            // Same excuse-only-if-injected routing, and give-up, as the round
-            // loop above.
-            if charpente_sim::checks::durable_corruption_fired(sim) {
-                sim.give_up(
-                    "durable corruption cut acknowledged transactions at the final recovery, so \
-                     the final state was never checked",
-                    format!("{committed} acknowledged, {recovered} recovered"),
-                );
-                return Ok(());
-            }
-            return Err(format!(
-                "durability violated: {committed} txns acknowledged, {recovered} recovered"
-            ));
+        // Judged as the round loop judges its opens.
+        if judge_open(&mut losses, &mut held, &db, committed)? > 0 {
+            sim.cover("tx:cut-excused-at-the-final-recovery");
         }
+        let recovered = db.last_applied().map_or(0, |s| s + 1);
+        committed = recovered;
         let snap = match db.snapshot() {
             Ok(snap) => snap,
             Err(e) => {
@@ -1020,23 +1044,29 @@ fn a_final_verification_that_never_runs_gives_up_rather_than_passing() {
 }
 
 /// Acknowledged transactions cut by durable corruption are the sanctioned
-/// single-node loss, so the durability oracle cannot run past them: the
-/// universe gives up rather than passing (LEDGER 2026-09-30, follow-up 9's
-/// rule for every arm that ends a universe without a verdict). Seed
-/// `0xfc1e12c7cf3f8019` meets it at a round's recovery (base `0x5E1F_0006`,
-/// universe 133), seed `0x0a51f0d80437e0dc` at the final one (same base,
-/// universe 82). Re-pinned 2026-10-01 for S5 with D1, which re-key every
-/// universe: `0x902dd63b08e51d75` now meets the cut at the final recovery
-/// instead of a round's, and `0x671991ebc8bd4f24` no longer meets durable
-/// corruption. The final arm re-pinned the same day when the round boots were
-/// aimed (S5 review I1): `0xa5c304ecd9f3a44e` no longer reaches it. Found by
-/// scanning the same base for the first universe that gives up for the cut at
-/// each recovery (one of 256 at a round's, four at the final).
+/// single-node loss: each one's absence is excused, on the run's record, by the
+/// commit recovery cut (`Losses`), and the universe goes on to judge the rest.
+/// Until the excuse was keyed by commit, both universes gave up here, having
+/// adjudicated nothing past the loss (LEDGER 2026-09-30, follow-up 9). Seed
+/// `0xfc1e12c7cf3f8019` meets the cut at a round's recovery (base
+/// `0x5E1F_0006`, universe 133), seed `0x0a51f0d80437e0dc` at the final one
+/// (same base, universe 82); the universes are unchanged, since a ledger
+/// draws nothing.
 #[test]
-fn acked_transactions_cut_by_durable_corruption_give_up_rather_than_pass() {
-    for (seed, arm) in [
-        (0xfc1e_12c7_cf3f_8019_u64, "at a round's recovery"),
-        (0x0a51_f0d8_0437_e0dc, "at the final recovery"),
+fn acked_transactions_cut_by_durable_corruption_are_excused_and_judged_past() {
+    for (seed, corruption, arm, cut) in [
+        (
+            0xfc1e_12c7_cf3f_8019_u64,
+            "fault:misdirected_write",
+            "tx:cut-excused-at-a-round",
+            1..=2u64,
+        ),
+        (
+            0x0a51_f0d8_0437_e0dc,
+            "fault:bit_flip",
+            "tx:cut-excused-at-the-final-recovery",
+            1..=1,
+        ),
     ] {
         let mut state = seed;
         let cfg_seed = charpente_sim::rng::splitmix64(&mut state);
@@ -1044,21 +1074,39 @@ fn acked_transactions_cut_by_durable_corruption_give_up_rather_than_pass() {
         charpente_sim::sample_extended_fields(seed, &mut cfg);
         let mut sim = Sim::with_faults(seed, cfg);
 
-        assert_eq!(tx_workload(&mut sim), Ok(()), "seed {seed:#x}");
-        assert!(
-            charpente_sim::checks::durable_corruption_fired(&sim),
-            "seed {seed:#x}"
+        let result = tx_workload(&mut sim);
+
+        // The reason: the corruption key, and the acknowledged transactions
+        // the open it names cut.
+        let coverage = sim.coverage();
+        assert_eq!(
+            coverage.get(corruption),
+            Some(&1),
+            "seed {seed:#x}: {coverage:?}"
         );
-        let reason = sim.gave_up().unwrap_or_else(|| {
-            panic!(
-                "seed {seed:#x}: acked transactions lost to durable corruption must give up, \
-                 not pass"
-            )
-        });
-        assert!(
-            reason.contains("durable corruption cut acknowledged transactions")
-                && reason.contains(arm),
-            "seed {seed:#x} must give up {arm}: {reason}"
+        assert_eq!(coverage.get(arm), Some(&1), "seed {seed:#x}: {coverage:?}");
+        let excused: Vec<(usize, String, u64, String)> = sim
+            .excused()
+            .into_iter()
+            .map(|e| (e.ack, e.label, e.seq, e.missing))
+            .collect();
+        let want: Vec<(usize, String, u64, String)> = cut
+            .map(|k| {
+                (
+                    k as usize,
+                    format!("txn {k}"),
+                    k,
+                    format!("txn {k}'s rows and its audit job"),
+                )
+            })
+            .collect();
+        assert_eq!(excused, want, "seed {seed:#x}");
+        // The outcome: the rest was judged, and held.
+        assert_eq!(result, Ok(()), "seed {seed:#x}");
+        assert_eq!(
+            sim.gave_up(),
+            None,
+            "seed {seed:#x}: a verdict, not a give-up"
         );
     }
 }
