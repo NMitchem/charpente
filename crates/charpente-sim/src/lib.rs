@@ -3075,6 +3075,8 @@ pub struct UniverseEnd {
     /// and each input by name.
     pub choices: Vec<u64>,
     pub drawn: Vec<(&'static str, String)>,
+    /// Every absence the run excused (`Sim::excused`), in order.
+    pub excused: Vec<Excused>,
 }
 
 /// Reads the outcome off the world the workload just ran in. Called only on
@@ -3092,6 +3094,7 @@ fn end_of(sim: &Sim) -> UniverseEnd {
             None => Outcome::Verdict,
         },
         coverage: sim.coverage(),
+        excused: sim.excused(),
     }
 }
 
@@ -3144,6 +3147,8 @@ pub(crate) struct UniverseFailure {
     /// Whether the seed alone draws `choices`: every draw used the choice the
     /// seed's own stream gives it (`InputLog::choose`).
     pub follows_seed: bool,
+    /// Every absence the run excused before it failed (`Sim::excused`).
+    pub excused: Vec<Excused>,
 }
 
 /// The config one run of `charpente test --sim` runs under: `run_universe`'s
@@ -3195,6 +3200,7 @@ pub(crate) fn run_app_universe(
             drawn,
             starts,
             follows_seed,
+            excused: sim.excused(),
         }
     };
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut sim))) {

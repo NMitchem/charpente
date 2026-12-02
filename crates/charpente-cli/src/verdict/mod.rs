@@ -1135,12 +1135,13 @@ fn human(r: &Record, out: &Path, dir: &Path, dropped: &[String]) -> String {
         ));
         for c in rep["checks"].as_array().into_iter().flatten() {
             lines.push(format!(
-                "  check {} {} ({} passed, {} failed, {} skipped)",
+                "  check {} {} ({} passed, {} failed, {} skipped, {} excused)",
                 text(&c["check"]),
                 text(&c["status"]),
                 text(&c["passed"]),
                 text(&c["failed"]),
-                text(&c["skipped"])
+                text(&c["skipped"]),
+                c["excused"].as_array().map_or(0, Vec::len)
             ));
             let first = rep["failures"]
                 .as_array()

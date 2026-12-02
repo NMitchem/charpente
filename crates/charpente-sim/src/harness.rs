@@ -37,8 +37,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::rng::splitmix64;
 use crate::{
-    FAULT_AXES, FaultConfig, Outcome, Sim, UniverseEnd, UniverseFailure, ambient_base_seed,
-    axis_on, run_app_universe,
+    Excused, FAULT_AXES, FaultConfig, Outcome, Sim, UniverseEnd, UniverseFailure,
+    ambient_base_seed, axis_on, run_app_universe,
 };
 
 /// One registered sim workload. `require` lists sometimes-coverage keys that
@@ -991,6 +991,9 @@ struct CheckExtras {
     skipped: Vec<(&'static str, u64, u64)>,
     /// Every skipped run's seed in run order (ascending run index), one list per `skipped` entry.
     skipped_seeds: Vec<Vec<u64>>,
+    /// Every excused absence of the check's runs, with its run's seed, in run
+    /// order (a failed or skipped run's too).
+    excused: Vec<(u64, Excused)>,
     /// How many distinct `drawn` lists, values included, the tested runs drew.
     distinct_inputs: u64,
     /// Whether any tested run drew an input.
@@ -1012,6 +1015,8 @@ struct CheckTally {
     /// `--jobs`; the first seed is the first run's, and the count is the
     /// length.
     reasons: BTreeMap<&'static str, Vec<u64>>,
+    /// Each run's excused absences, tallied in run order like `reasons`.
+    excused: Vec<(u64, Excused)>,
     inputs: BTreeSet<Vec<(&'static str, String)>>,
     details: Vec<String>,
     fired: Vec<String>,
@@ -1022,8 +1027,10 @@ impl CheckTally {
         self.inputs.insert(drawn.to_vec());
     }
 
-    fn failure(&mut self, failed: &UniverseFailure) {
+    fn failure(&mut self, seed: u64, failed: &UniverseFailure) {
         self.failed += 1;
+        self.excused
+            .extend(failed.excused.iter().map(|e| (seed, e.clone())));
         self.tested(&failed.drawn);
     }
 
@@ -1040,6 +1047,7 @@ impl CheckTally {
             failed: self.failed,
             skipped,
             skipped_seeds,
+            excused: self.excused,
             distinct_inputs: self.inputs.len() as u64,
             drew: self.inputs.iter().any(|drawn| !drawn.is_empty()),
             details: self.details,
@@ -1244,7 +1252,7 @@ fn run_single_seed(
                 merge(&mut report.coverage, &end.coverage);
             }
             Err(failed) => {
-                check.failure(&failed);
+                check.failure(seed, &failed);
                 merge_failed(&mut report.coverage, &failed.coverage);
                 let mut failure = Failure::of(test.name, seed, &failed);
                 failure.inputs = inputs.map(<[u64]>::to_vec);
@@ -1288,6 +1296,9 @@ impl Failure {
 /// A run that failed is neither: it never lands here (the failure branch
 /// files a `Failure` instead), so verdicts + gave_up + failures = runs.
 fn tally(outcomes: &mut TestOutcomes, check: &mut CheckTally, seed: u64, end: &UniverseEnd) {
+    check
+        .excused
+        .extend(end.excused.iter().map(|e| (seed, e.clone())));
     match &end.outcome {
         Outcome::GaveUp { reason, .. } => {
             outcomes.gave_up += 1;
@@ -1386,7 +1397,7 @@ fn run_batch(
                     merge(&mut covered, &end.coverage);
                 }
                 Err(failed) => {
-                    check.failure(&failed);
+                    check.failure(seed, &failed);
                     merge_failed(&mut covered, &failed.coverage);
                     report.failures.push(Failure::of(test.name, seed, &failed));
                     if first {
@@ -1595,6 +1606,20 @@ fn render_json(batch: &Batch) -> String {
                 out.push('"');
             }
             out.push('}');
+        }
+        out.push_str("],\"excused\":[");
+        for (j, (seed, e)) in c.excused.iter().enumerate() {
+            if j > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"seed\":\"{seed:#x}\",\"ack\":{},\"label\":\"",
+                e.ack
+            ));
+            json_escape(&e.label, &mut out);
+            out.push_str(&format!("\",\"seq\":{},\"missing\":\"", e.seq));
+            json_escape(&e.missing, &mut out);
+            out.push_str("\"}");
         }
         out.push_str("]}");
     }
@@ -1951,6 +1976,20 @@ fn write_human(batch: &Batch, out: &mut dyn std::io::Write) {
         }
         let dots = ".".repeat(width - o.test.chars().count() + 3);
         let _ = writeln!(out, "check {} {dots} {status}  ({counts})", o.test);
+        if let Some((first, _)) = c.excused.first() {
+            let runs = c
+                .excused
+                .iter()
+                .map(|(seed, _)| seed)
+                .collect::<BTreeSet<_>>()
+                .len();
+            let _ = writeln!(
+                out,
+                "  excused: {} absence(s) of acked writes whose commits recovery cut, in {runs} \
+                 run(s) (first: --seed {first:#x})",
+                c.excused.len()
+            );
+        }
     }
 
     let (word, _) = batch_verdict(batch);
@@ -2023,6 +2062,16 @@ fn write_replay(batch: &Batch, replay: &Replay, out: &mut dyn std::io::Write) {
         };
         let dots = ".".repeat(width - o.test.chars().count() + 3);
         let _ = writeln!(out, "check {} {dots} {status}", o.test);
+        for (_, e) in &c.excused {
+            let _ = writeln!(
+                out,
+                "  excused: ack {} {} (seq {}): {}",
+                e.ack,
+                escape(&e.label),
+                e.seq,
+                escape(&e.missing)
+            );
+        }
         if status == "skipped" {
             for (reason, ..) in &c.skipped {
                 let _ = writeln!(out, "    skipped: {}", escape(reason));
@@ -3242,6 +3291,167 @@ mod tests {
 
     /// JSON keeps the check's `untested` status and ends on the batch's result
     /// and exit code, the human result line's word and the code `run` returns.
+    /// Excuses `n` absences of one ack, as `Losses::excuse_absence` records
+    /// them, when its run draws a one: the runs that excuse are a function of
+    /// the seed alone.
+    fn excuses_two_when_it_draws_a_one(sim: &mut Sim) -> Result<(), String> {
+        if sim.input().between("n", 0, 1) == 1 {
+            let mut world = sim.world.lock();
+            for missing in ["a \"quoted\"\nrow", "its total"] {
+                world.excused.push(crate::Excused {
+                    ack: 0,
+                    label: "POST /notes/1".into(),
+                    seq: 3,
+                    missing: missing.into(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// The first master seed whose `runs` runs of one check draw a one in
+    /// exactly `ones` of them.
+    fn master_with_ones(runs: u64, ones: usize) -> u64 {
+        (1u64..)
+            .find(|&m| {
+                batch_seeds(m, runs)
+                    .into_iter()
+                    .filter(|&s| Sim::new(s).input().between("n", 0, 1) == 1)
+                    .count()
+                    == ones
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn json_lists_every_excused_absence_in_run_order() {
+        let tests = [sim_test("excuses", excuses_two_when_it_draws_a_one)];
+        let master = master_with_ones(2, 1);
+        let seeds = batch_seeds(master, 2);
+        let seed = *seeds
+            .iter()
+            .find(|&&s| Sim::new(s).input().between("n", 0, 1) == 1)
+            .unwrap();
+        let master = format!("{master:#x}");
+        let (code, json) = run_to_string(
+            &tests,
+            &["--runs", "2", "--master-seed", &master, "--format", "json"],
+        );
+        assert_eq!(code, 0, "{json}");
+        let want = format!(
+            "\"skipped_reasons\":[],\"excused\":[\
+             {{\"seed\":\"{seed:#x}\",\"ack\":0,\"label\":\"POST /notes/1\",\"seq\":3,\
+             \"missing\":\"a \\\"quoted\\\"\\nrow\"}},\
+             {{\"seed\":\"{seed:#x}\",\"ack\":0,\"label\":\"POST /notes/1\",\"seq\":3,\
+             \"missing\":\"its total\"}}]}}"
+        );
+        assert!(json.contains(&want), "{want}\nnot in {json}");
+
+        let (code, human) = run_to_string(&tests, &["--runs", "2", "--master-seed", &master]);
+        assert_eq!(code, 0, "{human}");
+        let line = format!(
+            "  excused: 2 absence(s) of acked writes whose commits recovery cut, in 1 run(s) \
+             (first: --seed {seed:#x})\n"
+        );
+        assert!(
+            human.contains(&format!(
+                "check excuses ... ok  (2 tested over 2 distinct inputs)\n{line}"
+            )),
+            "{line}\nnot in {human}"
+        );
+
+        let none = [sim_test("draws_nothing", always_ok)];
+        let (_, json) = run_to_string(
+            &none,
+            &["--runs", "2", "--master-seed", "0x1", "--format", "json"],
+        );
+        assert!(
+            json.contains("\"skipped_reasons\":[],\"excused\":[]}"),
+            "{json}"
+        );
+        let (_, human) = run_to_string(&none, &["--runs", "2", "--master-seed", "0x1"]);
+        assert!(!human.contains("excused:"), "{human}");
+    }
+
+    #[test]
+    fn excused_lists_are_identical_for_any_jobs() {
+        let tests = [
+            sim_test("excuses", excuses_two_when_it_draws_a_one),
+            sim_test("also_excuses", excuses_two_when_it_draws_a_one),
+        ];
+        let json = |jobs: &str| {
+            run_to_string(
+                &tests,
+                &[
+                    "--runs",
+                    "64",
+                    "--master-seed",
+                    "0x77",
+                    "--jobs",
+                    jobs,
+                    "--format",
+                    "json",
+                ],
+            )
+            .1
+        };
+        let (one, four) = (json("1"), json("4"));
+        assert!(
+            one.matches("\"missing\":\"its total\"").count() > 4,
+            "{one}"
+        );
+        assert_eq!(one, four);
+    }
+
+    #[test]
+    fn a_seed_replay_prints_each_excused_absence() {
+        let tests = [sim_test("excuses", excuses_two_when_it_draws_a_one)];
+        let seed = batch_seeds(1, 64)
+            .into_iter()
+            .find(|&s| Sim::new(s).input().between("n", 0, 1) == 1)
+            .unwrap();
+        let seed = format!("{seed:#x}");
+        let (code, out) = run_to_string(&tests, &["--seed", &seed]);
+        assert_eq!(code, 0, "{out}");
+        assert!(
+            out.contains(
+                "check excuses ... ok\n  excused: ack 0 POST /notes/1 (seq 3): a \"quoted\"\\nrow\n  \
+                 excused: ack 0 POST /notes/1 (seq 3): its total\n"
+            ),
+            "{out}"
+        );
+        let (_, json) = run_to_string(&tests, &["--seed", &seed, "--format", "json"]);
+        assert!(
+            json.contains(&format!("\"excused\":[{{\"seed\":\"{seed}\",")),
+            "{json}"
+        );
+    }
+
+    #[test]
+    fn a_failed_or_given_up_run_keeps_its_excused_absences() {
+        fn then_gives_up(sim: &mut Sim) -> Result<(), String> {
+            excuses_two_when_it_draws_a_one(sim)?;
+            sim.give_up("after excusing", "");
+            Ok(())
+        }
+        fn then_fails(sim: &mut Sim) -> Result<(), String> {
+            excuses_two_when_it_draws_a_one(sim)?;
+            Err("after excusing".into())
+        }
+        for test in [
+            sim_test("gives_up", then_gives_up),
+            sim_test("fails", then_fails),
+        ] {
+            let seed = batch_seeds(1, 64)
+                .into_iter()
+                .find(|&s| Sim::new(s).input().between("n", 0, 1) == 1)
+                .unwrap();
+            let seed = format!("{seed:#x}");
+            let (_, json) = run_to_string(&[test], &["--seed", &seed, "--format", "json"]);
+            assert!(json.contains("\"excused\":[{\"seed\""), "{json}");
+        }
+    }
+
     #[test]
     fn json_carries_untested_and_the_batch_exit() {
         let tests = [
@@ -6312,9 +6522,9 @@ mod tests {
                 "[{{\"check\":\"draws_a_digit\",\"status\":\"FAILED\",\"passed\":{passed},\
                  \"failed\":{failed},\"skipped\":{skipped},\"distinct_inputs\":{distinct},\
                  \"drew_inputs\":true,\"skipped_reasons\":[{{\"reason\":\"drew 7 or more\",\
-                 \"count\":{skipped},\"first_seed\":\"{first_skip:#x}\",\"seeds\":[{skipped_seeds}]}}]}},{{\"check\":\"draws_nothing\",\"status\":\"ok\",\
+                 \"count\":{skipped},\"first_seed\":\"{first_skip:#x}\",\"seeds\":[{skipped_seeds}]}}],\"excused\":[]}},{{\"check\":\"draws_nothing\",\"status\":\"ok\",\
                  \"passed\":64,\"failed\":0,\"skipped\":0,\"distinct_inputs\":1,\
-                 \"drew_inputs\":false,\"skipped_reasons\":[]}}]"
+                 \"drew_inputs\":false,\"skipped_reasons\":[],\"excused\":[]}}]"
             )
         );
         assert!(
@@ -6365,7 +6575,7 @@ mod tests {
             format!(
                 "{{\"check\":\"{name}\",\"status\":\"{status}\",\"passed\":{passed},\
                  \"failed\":{failed},\"skipped\":0,\"distinct_inputs\":1,\"drew_inputs\":false,\
-                 \"skipped_reasons\":[]}}"
+                 \"skipped_reasons\":[],\"excused\":[]}}"
             )
         };
         assert_eq!(
@@ -6639,7 +6849,7 @@ mod tests {
                 "{\"check\":\"gives_up_with_detail\",\"status\":\"untested\",\"passed\":0,\
                  \"failed\":0,\"skipped\":1,\"distinct_inputs\":0,\"drew_inputs\":false,\
                  \"skipped_reasons\":[{\"reason\":\"the store hit fault fallout\",\"count\":1,\
-                 \"first_seed\":\"0x1234\",\"seeds\":[\"0x1234\"],\"detail\":\"seq \\\"14\\\"\"}]}"
+                 \"first_seed\":\"0x1234\",\"seeds\":[\"0x1234\"],\"detail\":\"seq \\\"14\\\"\"}],\"excused\":[]}"
             ),
             "{json}"
         );
@@ -6730,6 +6940,7 @@ mod tests {
                 failed: 0,
                 skipped: vec![("first", 1, 0x1), ("second", 1, 0x2)],
                 skipped_seeds: vec![vec![0x1], vec![0x2]],
+                excused: Vec::new(),
                 distinct_inputs: 0,
                 drew: false,
                 details: vec!["the first run's detail".to_string()],

@@ -5628,13 +5628,15 @@ charpente test --sim [--runs N] [--seed 0x…] [--master-seed 0x…] \
   when the replay was given them, and `faults_off`, the axes `--faults-off`
   turned off in field order, when it was given those. Each of `checks`, in
   registry order, is `{check, status, passed, failed, skipped, distinct_inputs,
-  drew_inputs, skipped_reasons}`: `status` is `ok`, `FAILED` or `untested`
+  drew_inputs, skipped_reasons, excused}`: `status` is `ok`, `FAILED` or `untested`
   (under `--seed` too, where the human line says `skipped`), and
   `skipped_reasons` lists every reason, uncapped, as `{reason,
   count, first_seed, seeds}` by count descending then reason, `first_seed` being the
   seed of the reason's first run in run order and `seeds` every skipped run's
   seed, ascending by run (`first_seed` is its first), plus `detail` under `--seed`,
-  the one run's own text. A batch also writes this JSON to
+  the one run's own text. `excused` lists every excused absence of the
+  check's runs, in run order (the same for any `--jobs`), as `{seed, ack,
+  label, seq, missing}`, `[]` when none. A batch also writes this JSON to
   `<dir>/<package>.json` when `CHARPENTE_SIM_REPORT_DIR=<dir>` is set (set by
   `charpente verdict`); stdout is unchanged, a `--seed` replay writes nothing,
   and a write that fails exits 2. Each of `failures` lists every failing run, in seed order, as
@@ -5722,6 +5724,14 @@ and counts beside the verdict. In order:
   (`64 tested: 16 failed`), how many were skipped when any were (`52 tested,
   12 skipped`), and the keys that never occurred (`required "restart" never
   occurred`).
+- **The excused absences**, on a line under each check that excused any:
+  `  excused: <n> absence(s) of acked writes whose commits recovery cut, in <m>
+  run(s) (first: --seed 0x…)`. Each is a `charpente_sim::Excused` that a check
+  recorded through `Losses::excuse_absence` or `Recovered::excuse_absence`
+  ("A fault-free tail for an end-of-run check" above), in a run that passed, failed or gave
+  up. The platform cannot check which request a missing effect belonged to,
+  so it lists every one for a reader to judge. A `--seed` replay prints each
+  as `  excused: ack <i> <label> (seq <s>): <missing>` under its check line.
 - **The result**: `sim result: ok` when every check line reads `ok`, `FAILED`
   when one reads `FAILED` or when one reads `untested` and another `ok`, and
   `nothing tested` when every one reads `untested`. A batch that reads `FAILED`
@@ -6433,6 +6443,10 @@ default is built, judged and hashed like any other. The run, in order:
    judged packages at the full count, with shrinking off. Each `sim_tests!`
    harness writes its batch's JSON ("Reading a batch" above) where the verdict
    reads it, so the batch runs once and its report is the record's sim section.
+   That section carries every excused absence (each check's `excused`), and the
+   report prints their count beside each check's passed, failed and skipped
+   counts: the platform cannot check which request a missing effect belonged
+   to, so the record keeps them for a reader to judge.
    A package with a harness that writes no report is refused by name, and so
    is a report of a weaker batch than the one the record would name: run on
    another master seed than the drawn one, as a replay, as a quick pass, or at

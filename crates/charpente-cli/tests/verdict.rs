@@ -1055,10 +1055,11 @@ fn run(command: &mut Command) -> Run {
     run
 }
 
-/// A batch report as `sim_tests!` writes one: one check that failed once. Its
+/// A batch report as `sim_tests!` writes one: one check that failed once and
+/// excused one absence in another run. Its
 /// `"master_seed":"0x1"` is the stand-in's placeholder for the seed it is
 /// handed, and 256 is the full count the verdict's baseline runs.
-const RED_REPORT: &str = r#"{"master_seed":"0x1","runs":256,"passed":3,"failed":1,"skipped":0,"coverage":{},"missing_coverage":[],"checks":[{"check":"holds","status":"FAILED","passed":3,"failed":1,"skipped":0,"distinct_inputs":1,"drew_inputs":false,"skipped_reasons":[]}],"failures":[{"check":"holds","seed":"0x2a","message":"it broke","inputs":[],"faults_off":[],"replays":0,"repro":"charpente test --sim --filter holds --seed 0x2a"}],"result":"FAILED","exit":1}"#;
+const RED_REPORT: &str = r#"{"master_seed":"0x1","runs":256,"passed":3,"failed":1,"skipped":0,"coverage":{},"missing_coverage":[],"checks":[{"check":"holds","status":"FAILED","passed":3,"failed":1,"skipped":0,"distinct_inputs":1,"drew_inputs":false,"skipped_reasons":[],"excused":[{"seed":"0x2b","ack":0,"label":"POST /x","seq":3,"missing":"row 1"}]}],"failures":[{"check":"holds","seed":"0x2a","message":"it broke","inputs":[],"faults_off":[],"replays":0,"repro":"charpente test --sim --filter holds --seed 0x2a"}],"result":"FAILED","exit":1}"#;
 
 /// The argument the stand-in's own `std::fs::write` needs.
 const STAND_IN_ARGUMENT: &str = "a stand-in for the sim harness writes its report with std::fs";
@@ -1325,7 +1326,7 @@ fn a_red_sim_batch_is_a_red_verdict_with_mutation_not_run() {
         serde_json::json!([{ "package": "stand-in", "name": "stand-in", "sha256": format!("{:x}", sha2::Sha256::digest(&bin)) }])
     );
     for want in [
-        "  check holds FAILED (3 passed, 1 failed, 0 skipped)".to_string(),
+        "  check holds FAILED (3 passed, 1 failed, 0 skipped, 1 excused)".to_string(),
         "    first failure, seed 0x2a: it broke".to_string(),
         // R39: the whole batch again, on its count; `--filter` would draw
         // other seeds for every check but the first.
