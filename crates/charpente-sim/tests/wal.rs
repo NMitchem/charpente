@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use charpente_core::engine::{Engine, StateMachine};
 use charpente_core::io::{Disk, Entropy, File};
 use charpente_core::log::{MAX_RECORD_BYTES, Wal, WalConfig, frame_crc};
-use charpente_sim::checks::{FaultReason, classify, durable_corruption_fired, is_fault_fallout};
+use charpente_sim::checks::{FaultReason, classify, is_fault_fallout};
 use charpente_sim::{
     FaultConfig, Sim, SimDisk, run_universes, run_universes_swarm, run_universes_swarm_with,
 };
@@ -383,6 +383,19 @@ fn wal_survives_hot_axis(sim: &mut Sim) -> Result<(), String> {
     }
 }
 
+/// Whether durable corruption (`bit_flip` or `misdirected_write`) fired
+/// anywhere in this universe, read off its coverage keys: the universe-wide
+/// question `checks` no longer answers. This suite judges the engine with no
+/// `Db`, so it has no commit to key an excuse by; PLAN.md's trigger-gated row
+/// "Commit-keyed excuses for the platform's own event, engine-level and
+/// anti-vacuity suites" records that upgrade.
+fn corruption_fired(sim: &Sim) -> bool {
+    let coverage = sim.coverage();
+    ["fault:bit_flip", "fault:misdirected_write"]
+        .iter()
+        .any(|key| coverage.get(*key).copied().unwrap_or(0) > 0)
+}
+
 /// Whether a recovery `msg` refused at the store's durable horizon is this
 /// file's verdict that the fence held: never silent loss, the corrupted
 /// acknowledged frame refused by name instead of cut. It is that only where
@@ -393,7 +406,7 @@ fn horizon_fence_held(sim: &Sim, msg: &str) -> Result<bool, String> {
     if classify(msg) != FaultReason::DurableHorizon {
         return Ok(false);
     }
-    if !durable_corruption_fired(sim) {
+    if !corruption_fired(sim) {
         return Err(format!(
             "recovery was refused at the durable horizon, but no durable corruption fired in \
              this universe, so the refusal is no fence holding: {msg}"
@@ -884,7 +897,7 @@ fn corruption_below_the_horizon_is_a_hard_error_not_a_cut() {
 /// here, and every workload that retried or gave up on fallout excused it.
 #[test]
 fn a_horizon_refusal_where_no_corruption_fired_is_not_fallout_and_fails_by_name() {
-    use charpente_sim::checks::{FaultReason, classify, durable_corruption_fired, durable_refusal};
+    use charpente_sim::checks::{FaultReason, classify, durable_refusal};
 
     let sim = quiet_sim();
     let records: Vec<Vec<u8>> = (0..40u8).map(|i| vec![i; 300]).collect();
@@ -907,7 +920,7 @@ fn a_horizon_refusal_where_no_corruption_fired_is_not_fallout_and_fails_by_name(
         .to_string();
 
     assert_eq!(classify(&refusal), FaultReason::DurableHorizon, "{refusal}");
-    assert!(!durable_corruption_fired(&sim));
+    assert!(!corruption_fired(&sim));
     assert!(
         !is_fault_fallout(&refusal),
         "a horizon refusal with no corruption fired is a finding, not fallout: {refusal}"
@@ -930,7 +943,7 @@ fn a_horizon_refusal_where_no_corruption_fired_is_not_fallout_and_fails_by_name(
 /// the refusal fails by name, and where it fired it is a verdict, marked, and
 /// no give-up (S3b item 0).
 #[test]
-fn a_horizon_refusal_is_a_held_fence_only_where_durable_corruption_fired() {
+fn a_horizon_refusal_is_a_held_fence_only_where_corruption_fired() {
     const REFUSAL: &str = "log frame 3 is invalid but at-or-below the store's durable horizon 7";
     let sim = quiet_sim();
     assert_eq!(
@@ -955,7 +968,7 @@ fn a_horizon_refusal_is_a_held_fence_only_where_durable_corruption_fired() {
     );
     let file = sim.disk().open("wal/00000000000000000000.log").unwrap();
     file.write_at(0, &[7; 16]).unwrap();
-    assert!(durable_corruption_fired(&sim));
+    assert!(corruption_fired(&sim));
     assert_eq!(horizon_fence_held(&sim, REFUSAL), Ok(true));
     assert_eq!(sim.coverage().get("wal:horizon-fence-held"), Some(&1));
     assert_eq!(sim.gave_up(), None, "a held fence is a verdict");
