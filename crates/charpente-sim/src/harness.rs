@@ -3528,10 +3528,6 @@ mod tests {
             let _ = read(sim);
             Ok(())
         }
-        fn corruption(sim: &mut Sim) -> Result<(), String> {
-            let _ = crate::checks::durable_corruption_fired(sim);
-            Ok(())
-        }
         fn dir_entry(sim: &mut Sim) -> Result<(), String> {
             let _ = crate::checks::dir_entry_loss_fired(sim);
             Ok(())
@@ -3572,9 +3568,8 @@ mod tests {
             sim.host("a").crash_now();
             Ok(())
         }
-        let reading: [(&'static str, Check); 9] = [
+        let reading: [(&'static str, Check); 8] = [
             ("via_alias", via_alias),
-            ("corruption", corruption),
             ("dir_entry", dir_entry),
             ("host_corruption", host_corruption),
             ("host_corruption_count", host_corruption_count),

@@ -53,9 +53,9 @@ use charpente::{
 use charpente_sim::checks::{
     FaultReason, Losses, acked_implies_durable, boot_through_fallout, calls_have_durable_jobs,
     classify, clock_fallout, clock_refused, clock_reopens_after, dead_hooks_succeeded,
-    dir_entry_loss_fired, durable_corruption_fired, durable_jobs_or_give_up, durable_refusal,
-    events, events_scoped, is_fault_fallout, keys_are_per_effect, mark_dead_coverage,
-    outbound_settles_by_horizon, replays_identically, wait_out_clock_refusal,
+    dir_entry_loss_fired, durable_jobs_or_give_up, durable_refusal, events, events_scoped,
+    is_fault_fallout, keys_are_per_effect, mark_dead_coverage, outbound_settles_by_horizon,
+    replays_identically, wait_out_clock_refusal,
 };
 use charpente_sim::drive::{Drive, Phase, Recovered, TAIL_SETTLE_CAP};
 use charpente_sim::object::SimObjectStore;
@@ -1103,9 +1103,10 @@ fn sim(seed: u64) -> io::Result<()> {
     replica.crash_now();
     replica.restart();
     let _replica_bytes: u64 = replica.durable_fingerprint();
-    // `checks::durable_corruption_fired` and `dir_entry_loss_fired` on this
-    // host alone, to route a durable refusal across nodes: a refusal on one
-    // node is routed only by a fault on that node. The counts only grow; read
+    // Whether durable corruption (`bit_flip`, `misdirected_write`) or
+    // `dir_entry_loss` fired on this host alone, to route a durable refusal
+    // across nodes: a refusal on one node is routed only by a fault on that
+    // node. The counts only grow; read
     // them at a wipe, and route a later refusal only by a fault since. Each
     // marks the run, so a check that calls one is a `faultread` hole.
     let _corrupted: bool = replica.durable_corruption_fired();
@@ -1226,13 +1227,12 @@ fn checks(
     let _added: Vec<NoteAdded> = events::<NoteAdded>(snap)?;
     // One tenant's, by its raw id; a `global` event does not compile here.
     let _memos: Vec<MemoAdded> = events_scoped::<MemoAdded>(snap, org.raw())?;
-    // Whether durable corruption (`bit_flip`, `misdirected_write`) fired
-    // anywhere in the run. It excuses nothing and marks the run, so a check
-    // that calls it is a `faultread` hole: an acked write's missing effect is
-    // `excuse_absence`'s (below), an orphan call `durable_jobs_or_give_up`'s.
-    let _fired: bool = durable_corruption_fired(sim);
-    // The same read for a directory entry lost or brought back
-    // (`dir_entry_loss`), to route a missing-segment refusal to a restore.
+    // Whether a directory entry was lost or brought back (`dir_entry_loss`)
+    // anywhere in the run, to route a missing-segment refusal to a restore.
+    // It marks the run, so a check that calls it is a `faultread` hole. No
+    // reader says whether durable corruption fired in the run: an acked
+    // write's missing effect is `excuse_absence`'s (below), an orphan call
+    // `durable_jobs_or_give_up`'s, a refused boot `durable_refusal`'s.
     let _gap: bool = dir_entry_loss_fired(sim);
     // Outbound: every call carries a durable job's key; a key carries one
     // request; and, after the tail, every outbound job due at `at` is Done

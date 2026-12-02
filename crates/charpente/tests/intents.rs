@@ -1386,7 +1386,7 @@ const AGED_OUT_IN_SETTLE: &str = "intent:aged-out-in-settle";
 /// recovery, but to a consistent prefix: a write and its record share one
 /// frame, so a cut can drop both, never one, and the safety and atomicity
 /// checks would hold. Only the end's ack check would have to excuse a cut
-/// acked write (`checks::durable_corruption_fired`). The axes are off for the
+/// acked write (`checks::Losses`). The axes are off for the
 /// house's reason instead: a property that judges something else leaves them
 /// to their own suites, as clock.rs's `clock_axes` and charpente-core's
 /// `the_store_never_outruns_the_log_across_process_restarts_and_power_cycles`

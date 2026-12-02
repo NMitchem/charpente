@@ -4726,15 +4726,17 @@ retry to the reading it was decided at.
 
 ### The checkers
 
-`charpente_sim::checks` ships nineteen functions and one type. The functions are
-fourteen reusable oracles, two typed event reads, and three idioms, one for a boot and
-two for a tail that waits out a clock refusal. The type, `Losses`, says which acked
-writes recovery cut. Reach for these before hand-rolling the same logic a fourth time.
+`charpente_sim::checks` ships functions of three kinds and one type: reusable oracles;
+typed event reads (`events`, `events_scoped`); and idioms, one for a boot
+(`boot_through_fallout`) and two for a tail that waits out a clock refusal
+(`clock_reopens_after`, `wait_out_clock_refusal`). The type, `Losses`, says which acked
+writes recovery cut. Each is listed below. Reach for these before hand-rolling the same
+logic a fourth time.
 
-**Reading fault state marks the run.** `sim.coverage()`, `durable_corruption_fired`,
-`dir_entry_loss_fired`, and `SimHost`'s `durable_corruption_fired()`,
-`durable_corruption_count()`, `dir_entry_loss_fired()` and `dir_entry_loss_count()`
-each say whether or how often a fault fired, and each marks the run it reads in,
+**Reading fault state marks the run.** `sim.coverage()`, `dir_entry_loss_fired`, and
+`SimHost`'s `durable_corruption_fired()`, `durable_corruption_count()`,
+`dir_entry_loss_fired()` and `dir_entry_loss_count()` each say whether or how often a
+fault fired, and each marks the run it reads in,
 whatever key it looks at and however it is called (through an alias too). The batch
 counts those runs per check as `read_fault_state` ("`charpente test --sim`" below),
 and `charpente verdict` names every check that read as a `faultread` hole ("Accepting
@@ -4860,31 +4862,6 @@ The functions and the type:
   own `Sim::new` world, which silently did none of those three things; if you
   have code calling it with `sim.seed()`, that code was running outside its
   declared fault matrix and crediting coverage nowhere.
-- `durable_corruption_fired(sim: &Sim) -> bool` — true when a
-  durable-corruption fault (`bit_flip` or `misdirected_write`) actually
-  fired anywhere in this run. Those axes can corrupt an acked WAL record above
-  the store's checkpoint horizon, and recovery then legitimately cuts it
-  (an invalid frame is a torn tail unless provably below the horizon — the
-  standard WAL convention; the un-checkpointed data had one local copy). It
-  reads fault state and excuses nothing: it marks the run, so a check that
-  calls it is a `faultread` hole (above), and it cannot say which write was
-  cut, so a check that excused with it would excuse any shortfall in the run,
-  wrong data included. Let the platform answer instead: an acked write's
-  missing effect is `excuse_absence`'s (`Losses`, next, or
-  `Recovered::excuse_absence` under `Drive`), and the run passes with the
-  excuse on its record; an orphan outbound call is
-  `durable_jobs_or_give_up`'s; a boot refused at the durable horizon is
-  `durable_refusal`'s and `boot_through_fallout`'s.
-  `SimHost::durable_corruption_fired()` asks the same question of one host's
-  disk, and `SimHost::durable_corruption_count()` and `dir_entry_loss_count()`
-  count. They route a durable refusal across nodes and wipes, which has no
-  recovered-through for an excuse to key on: a refusal on one node is routed by
-  corruption that fired on that node, never by a fault on another, and a
-  workload that wipes a host's data (a re-seed) reads the counts at the wipe
-  and routes a later refusal only when a count has grown since then: the wipe
-  deleted every byte an earlier fault touched. Each marks the run as this
-  function does, so a check that routes with one is a `faultread` hole, argued
-  with a `[[fault_read]]` entry ("Accepting a change" below).
 - `Losses` — which acked writes recovery cut: the one rule for excusing an
   acked write's absence. Recovery refuses a bad
   frame at or below the store's horizon and cuts the log at one above it,
@@ -4964,7 +4941,22 @@ The functions and the type:
   `boot:durable-refusal`, so end the loop. `Err(..)`: a refusal where none
   fired, which nothing excuses, so fail with the text it names. A loop that
   retries a durable refusal spends its whole budget on bytes no restart
-  clears, then gives up claiming the attempts all hit injected faults.
+  clears, then gives up claiming the attempts all hit injected faults. No
+  `checks` function says whether durable corruption fired in the run: the
+  platform asks that itself, here, in `Losses::opened` and in
+  `durable_jobs_or_give_up`. (`checks::durable_corruption_fired` answered it
+  for a check until 0.8.0, and a check that excused with it excused any
+  shortfall in the run, wrong data included.) For one node of several,
+  `SimHost::durable_corruption_fired()` asks it of that host's disk, and
+  `SimHost::durable_corruption_count()` and `dir_entry_loss_count()` count.
+  They route a durable refusal across nodes and wipes, which has no
+  recovered-through for an excuse to key on: a refusal on one node is routed
+  by corruption that fired on that node, never by a fault on another, and a
+  workload that wipes a host's data (a re-seed) reads the counts at the wipe
+  and routes a later refusal only when a count has grown since then: the
+  wipe deleted every byte an earlier fault touched. Each marks the run, so a
+  check that routes with one is a `faultread` hole, argued with a
+  `[[fault_read]]` entry ("Accepting a change" below).
 - `dir_entry_loss_fired(sim: &Sim) -> bool` — the same fire-time-marked
   discipline for the `dir_entry_loss` axis (a pending directory create
   vanished, or a pending removal resurrected). A workload that routes
@@ -5075,8 +5067,6 @@ pub fn wait_out_clock_refusal<T>(
     boot: impl FnMut() -> Result<Option<T>, String>,
 ) -> Result<Option<T>, String>
 
-pub fn durable_corruption_fired(sim: &Sim) -> bool
-
 pub fn dir_entry_loss_fired(sim: &Sim) -> bool
 
 pub fn boot_through_fallout<T, E: std::fmt::Display>(
@@ -5166,6 +5156,8 @@ number its record took, every open judged in the run's `Losses`, and a
 missing row excused only where recovery cut its commit.
 
 ```rust
+use std::collections::BTreeSet;
+
 use charpente::{Db, DbConfig, Id, Schema, TxError, View, table};
 use charpente_sim::Sim;
 use charpente_sim::checks::{Losses, acked_implies_durable, boot_through_fallout, is_fault_fallout};
@@ -5221,43 +5213,54 @@ fn drive() -> impl FnMut(&mut Sim, &mut Losses) -> Result<Vec<Ack>, String> {
     }
 }
 
-fn verify(sim: &mut Sim, losses: &mut Losses, acked: &[Ack]) -> Result<(), String> {
-    if sim.gave_up().is_some() {
-        return Ok(());
-    }
-    let Some(db) = open(sim)? else {
-        sim.give_up("a check's reopen never booted in 8 boots", "");
-        return Ok(());
-    };
-    // The first open after the checker's power cycle says what recovery cut;
-    // `Err` is a cut where no durable corruption fired, a finding.
-    losses.opened(&db)?;
-    for &(round, ack) in acked {
-        match db.snapshot().and_then(|snap| snap.get::<Tally>(Id::from_raw(round))) {
-            Ok(Some(_)) => {}
-            Ok(None) if losses.excuse_absence(ack, format!("Tally {round}")) => {}
-            Ok(None) => return Err(format!("acked Tally {round} lost across a restart")),
-            Err(e) if is_fault_fallout(&e.to_string()) => {
-                sim.give_up("a check's read hit fault fallout", e);
-                return Ok(());
-            }
-            Err(e) => return Err(e.to_string()),
+/// Returns a fresh `verify` closure, which keeps the acks it has excused: no
+/// round puts a row again, so a row cut once is missing at every later check.
+fn verify() -> impl FnMut(&mut Sim, &mut Losses, &[Ack]) -> Result<(), String> {
+    let mut excused = BTreeSet::new();
+    move |sim: &mut Sim, losses: &mut Losses, acked: &[Ack]| {
+        if sim.gave_up().is_some() {
+            return Ok(());
         }
+        let Some(db) = open(sim)? else {
+            sim.give_up("a check's reopen never booted in 8 boots", "");
+            return Ok(());
+        };
+        // The first open after the checker's power cycle says what recovery
+        // cut; `Err` is a cut where no durable corruption fired, a finding.
+        losses.opened(&db)?;
+        for &(round, ack) in acked {
+            if excused.contains(&ack) {
+                continue;
+            }
+            match db.snapshot().and_then(|snap| snap.get::<Tally>(Id::from_raw(round))) {
+                Ok(Some(_)) => {}
+                Ok(None) if losses.excuse_absence(ack, format!("Tally {round}")) => {
+                    excused.insert(ack);
+                }
+                Ok(None) => return Err(format!("acked Tally {round} lost across a restart")),
+                Err(e) if is_fault_fallout(&e.to_string()) => {
+                    sim.give_up("a check's read hit fault fallout", e);
+                    return Ok(());
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 fn tallies_survive_restarts(sim: &mut Sim) -> Result<(), String> {
     // `sim`, not `sim.seed()`: the checker restarts the world you hand it, so
     // the `restart` coverage lands where the harness reads it and your
     // run's fault config is the one the property runs under.
-    acked_implies_durable(sim, 5, drive(), verify)
+    acked_implies_durable(sim, 5, drive(), verify())
 }
 ```
 
-A row cut in round 1 is missing at every later check too, and each check that
-excuses it records an excuse of its own. To record it once, keep the acks
-`verify` has excused and pass over them in later rounds.
+A row cut in round 1 is missing at every later check too. `verify` asks about
+each ack once and passes over the ones it has excused, so each cut row is one
+excuse on the run's record, and the batch's `excused:` line counts rows, not
+checks.
 
 ### Driving the whole app in a sim
 

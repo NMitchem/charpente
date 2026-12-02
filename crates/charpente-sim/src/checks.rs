@@ -1,7 +1,8 @@
 //! Reusable oracles for sim workloads (step-7 spec §Platform-checker
 //! library). v0 shipped exactly three; `durable_corruption_fired` earned
 //! its way in when the durable-corruption fault axes landed (segment-mgmt
-//! T5), `boot_through_fallout` when `Db::open` stopped absorbing an
+//! T5) and left in 0.8.0, when `Losses` keyed the excuse it gave by the cut
+//! commit, `boot_through_fallout` when `Db::open` stopped absorbing an
 //! injected fault inside the table store's open (follow-up 21), and
 //! `calls_have_durable_jobs`, `keys_are_per_effect` and
 //! `outbound_settles_by_horizon` with outbound effects (outbound-effects
@@ -283,40 +284,12 @@ pub fn wait_out_clock_refusal<T>(
     }
 }
 
-/// True when a durable-corruption fault (`bit_flip` or `misdirected_write`)
-/// actually fired in this universe. The oracle companion to those two axes:
-/// an acked record they corrupted ABOVE the store's checkpoint horizon is
-/// silently cut at recovery — the standard WAL convention (an invalid frame
-/// is a torn tail unless provably below the horizon), and bitrot of the
-/// only local copy is unrecoverable by design; v0's answer is M1
-/// replication. So an acked-durability check routes its shortfall through
-/// this: loss is excused ONLY in universes where corruption was actually
-/// injected, and the strong oracle stands in every other universe. This is
-/// the SINGLE-NODE excuse: a workload with a converged follower keeps none
-/// of it — a record the primary lost to media corruption still lives on the
-/// follower, so such a workload asserts the stronger oracle (every acked id
-/// survives on the follower) instead of excusing the loss (spec §4 property
-/// 8, the promise M1 replication makes good). Never use it to excuse wrong
-/// DATA (corruption must surface as loss or a named error, not as different
-/// bytes) or consistency violations (e.g. exactly-once) — a cut reverts
-/// state to a prefix, which stays consistent. In a multi-node workload, ask
-/// [`SimHost::durable_corruption_fired`](crate::SimHost::durable_corruption_fired)
-/// instead: it answers for one host's disk, so a refusal on one node is never
-/// excused by a fault on another.
-///
-/// Reading it marks the run, as `Sim::coverage` does: a check that calls it
-/// is a `faultread` hole the verdict names. [`Losses`] answers for an acked
-/// write's absence, and [`durable_refusal`] for a refusal, without marking.
-pub fn durable_corruption_fired(sim: &Sim) -> bool {
-    sim.world.mark_fault_read();
-    sim.world.durable_corruption_fired()
-}
-
 /// True when the `dir_entry_loss` axis actually fired in this universe — a
 /// pending directory create vanished, or a pending removal resurrected
 /// (`FaultConfig.dir_entry_loss`, coverage key `fault:dir-entry`). The
-/// fire-time-marked companion to that axis, the same discipline as
-/// `durable_corruption_fired`: a workload that routes a recovery gap
+/// fire-time-marked companion to that axis, the discipline
+/// [`durable_refusal`] keeps for a durable-horizon refusal: a workload that
+/// routes a recovery gap
 /// (`Db::open`'s "a segment is missing … refusing to guess") to a restore
 /// path must do so ONLY when entry loss could have gapped the directory. With
 /// the recovery-cut ordering fixed (log.rs), the platform never itself leaves
@@ -536,9 +509,10 @@ pub fn boot_through_fallout<T, E: std::fmt::Display>(
 /// name (S5 re-review R-M2).
 ///
 /// - `Ok(false)`: `text` is no durable refusal; the loop carries on.
-/// - `Ok(true)`: it is one, and durable corruption fired in this universe
-///   ([`durable_corruption_fired`]). The universe is given up under the
-///   refusal's own name and `boot:durable-refusal` is marked; the loop ends.
+/// - `Ok(true)`: it is one, and durable corruption (`bit_flip` or
+///   `misdirected_write`) fired in this universe. The universe is given up
+///   under the refusal's own name and `boot:durable-refusal` is marked; the
+///   loop ends.
 /// - `Err(..)`: it is one, but no durable corruption fired, so nothing
 ///   excuses it. The text names it, and the universe fails.
 pub fn durable_refusal(sim: &Sim, text: &str) -> Result<bool, String> {
@@ -589,7 +563,10 @@ const LOSS_WITHOUT_CORRUPTION: &str =
 /// Single-node: the gate asks whether durable corruption fired anywhere in
 /// the run, so a workload of several nodes must not use one to excuse one
 /// node's loss by a fault on another (each node's disk answers for itself
-/// through `SimHost::durable_corruption_fired`).
+/// through `SimHost::durable_corruption_fired`). A workload with a converged
+/// follower excuses nothing: a record the primary lost to media corruption
+/// still lives on the follower, so it asserts that every acked write survives
+/// there (spec §4 property 8, the promise M1 replication makes good).
 pub struct Losses {
     world: Arc<World>,
     acks: Vec<Ack>,
@@ -845,8 +822,9 @@ fn read_events<E: Event>(
 /// Every call that reached a remote carries the key of a job in `snap`, the
 /// recovered store (outbound-effects spec §10): a call never fires for an
 /// enqueue that is not durable. Single-node. One sim box's only loss window is
-/// media corruption: where [`durable_corruption_fired`], a cut enqueue whose
-/// call was already made fails this check, so such a failure gives the
+/// media corruption: where `bit_flip` or `misdirected_write` fired, a cut
+/// enqueue whose call was already made fails this check, so such a failure
+/// gives the
 /// universe up, never passes it: [`durable_jobs_or_give_up`] runs this
 /// check and gives such a universe up, and `Drive::recover` and a hand
 /// driver call that, once [`dead_hooks_succeeded`] has passed, since a
@@ -1490,15 +1468,18 @@ mod tests {
         );
     }
 
-    // ------------------------------------------- durable_corruption_fired
+    // ------------------------------------------------- the corruption gate
 
+    /// The gate `Losses::opened`, `durable_refusal` and
+    /// `durable_jobs_or_give_up` read: the two corruption axes, and nothing
+    /// else, from the coverage keys they mark at fire time.
     #[test]
-    fn durable_corruption_fired_tracks_the_two_corruption_axes_only() {
+    fn the_corruption_gate_tracks_the_two_corruption_axes_only() {
         use crate::FaultConfig;
 
         // Quiet world: nothing fired.
         let sim = Sim::with_faults(0xD0C_0001, FaultConfig::none());
-        assert!(!durable_corruption_fired(&sim));
+        assert!(!sim.world.durable_corruption_fired());
 
         // A read error is NOT durable corruption (it produces errors, never
         // silent wrongness).
@@ -1514,7 +1495,7 @@ mod tests {
         file.sync().unwrap();
         let mut out = [0u8; 1];
         let _ = file.read_at(0, &mut out);
-        assert!(!durable_corruption_fired(&sim));
+        assert!(!sim.world.durable_corruption_fired());
 
         // A misdirected write in scope IS.
         let sim = Sim::with_faults(
@@ -1526,7 +1507,7 @@ mod tests {
         );
         let file = sim.disk().open("wal/f").unwrap();
         file.write_at(0, b"x").unwrap();
-        assert!(durable_corruption_fired(&sim));
+        assert!(sim.world.durable_corruption_fired());
 
         // A bit flip at restart IS.
         let sim = Sim::with_faults(
@@ -1540,7 +1521,11 @@ mod tests {
         file.write_at(0, b"x").unwrap();
         file.sync().unwrap();
         sim.restart();
-        assert!(durable_corruption_fired(&sim));
+        assert!(sim.world.durable_corruption_fired());
+        assert!(
+            !sim.world.read_fault_state(),
+            "the platform's own reader marks nothing"
+        );
     }
 
     // ------------------------------------------------ dir_entry_loss_fired
@@ -1863,7 +1848,7 @@ mod tests {
         file.sync().unwrap();
         disk.sync_dir("wal/").unwrap();
         sim.restart();
-        assert!(durable_corruption_fired(&sim));
+        assert!(sim.world.durable_corruption_fired());
         let mut calls = 0;
         let refused = boot_through_fallout(&sim, 8, is_fault_fallout, || {
             calls += 1;
@@ -1961,7 +1946,7 @@ mod tests {
         );
         let file = sim.disk().open("wal/00000000000000000000.log").unwrap();
         file.write_at(0, &[7; 16]).unwrap();
-        assert!(durable_corruption_fired(&sim));
+        assert!(sim.world.durable_corruption_fired());
         assert_eq!(durable_refusal(&sim, REFUSAL), Ok(true));
         assert_eq!(sim.coverage().get("boot:durable-refusal"), Some(&1));
         let reason = sim

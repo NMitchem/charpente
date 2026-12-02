@@ -7773,7 +7773,7 @@ fn conv_engine_poisoned(db: &Db) -> bool {
 
 /// The disk-error axes that can latch `Store::failed`, summed. Read across a
 /// single `arc.step()` so the excusal below is STEP-scoped — the same
-/// doctrine as `checks::durable_corruption_fired` and
+/// doctrine as `checks::durable_refusal`'s corruption gate and
 /// `checks::dir_entry_loss_fired` ("excuse an outcome only when the axis that
 /// could cause it actually fired"), narrowed from their universe-wide gate to
 /// the one step that has to have caused it.
@@ -9064,8 +9064,8 @@ fn archive_convergence_universe(sim: &mut Sim, mode: ConvMode) -> Result<(), Str
 /// specific to what this property compares.
 ///
 /// `bit_flip` and `misdirected_write` model bitrot of the ONLY LOCAL COPY
-/// (`checks::durable_corruption_fired`: "unrecoverable by design; v0's answer
-/// is M1 replication"). On the SOURCE that is a fine thing to fault and this
+/// ("unrecoverable by design; v0's answer is M1 replication", DESIGN §1's
+/// durable-corruption axes). On the SOURCE that is a fine thing to fault and this
 /// property tolerates it — the archive is the second copy, and it refuses to
 /// ship a frame that fails verification rather than shipping corruption. On
 /// the RESTORE DESTINATION it is something else: `restore` writes the whole
@@ -9124,8 +9124,8 @@ fn no_media_corruption_on_either_side(cfg: &mut FaultConfig) {
 /// spec §8's first bullet now says so and states the residual. `conv_step`
 /// counts it (`archive:step_discovered_disk_fault`) instead of failing on it
 /// — **but only when a disk-error axis actually fired during that step**
-/// (`conv_disk_faults`), which is `checks::durable_corruption_fired`'s
-/// doctrine narrowed from the universe to the step. A latch with the disk
+/// (`conv_disk_faults`), which is `checks::durable_refusal`'s corruption
+/// gate's doctrine narrowed from the universe to the step. A latch with the disk
 /// quiet is the fourth path into `Db::poisoned()` and stays a violation. The
 /// key is reported and deliberately NOT in `require:`: it is 0 in 256 at this
 /// base and 2 in 768 across three fresh bases (`0xD9E3_0001`, `0x5B71_0001`,

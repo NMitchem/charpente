@@ -163,9 +163,10 @@ checksums. `read_error` and `dir_entry_loss` stay global, because they produce e
 silent wrongness. Even inside the scope, the horizon fence only defends checkpointed data.
 Corruption of an acked frame above `applied_seq` is indistinguishable from a torn tail and
 is legitimately cut. That is the standard WAL convention: un-checkpointed data has one local
-copy, and M1 replication is the answer. So acked-durability workloads route their shortfall
-through `checks::durable_corruption_fired`, and loss is excused only in universes where a
-durable-corruption fault actually fired.
+copy, and M1 replication is the answer. So an acked-durability workload acks each write's
+sequence number in a `checks::Losses`, which judges the first open after each power cycle:
+an acked write's absence is excused only where recovery cut that write's own commit and a
+durable-corruption fault actually fired, and a cut where none fired fails the run.
 
 Two wire-scoped axes landed with M1 replication's second sub-project. They are sampled from
 the same field-keyed sub-streams and rolled at `Conn::send` on the global fault stream,
@@ -2280,8 +2281,10 @@ Charpente treats the coding agent as the primary developer persona:
 - **`charpente new` (v0, implemented; `crates/charpente-cli/src/new.rs`).** The scaffold a
   stranger starts from has seven files: the GUIDE §1 manifest byte for byte, hard rule 1's
   standard-library fence as the app's own `clippy.toml`, one table/route/job/event, a
-  one-line `launch` main, and four sim properties in the give-up idiom, driven through
-  `charpente_sim::drive`, the second of which is DEMO.md's outbox oracle. Its templates are
+  one-line `launch` main, and four sim properties driven through `charpente_sim::drive`,
+  the second of which is DEMO.md's outbox oracle. An acked note's missing row, job or
+  event is excused only where `Recovered::excuse_absence` says recovery cut its request's
+  commit. Its templates are
   compiled, linted under their own fence and run under the sim on every push
   (`tests/new.rs`), its `verdict.toml` argues the two holes no property can reach, and refusals name the rule and the fix (docs/GUIDE.md §1).
 - **Errors an agent can act on.** Compile-time and sim-failure output is structured for
@@ -2352,14 +2355,18 @@ Charpente treats the coding agent as the primary developer persona:
   attempt made and a later due time is not yet due, and is not judged.
   `dead_hooks_succeeded` checks that no Dead row's `last_error` carries the prefix only a
   failed `on_dead` hook's Dead mark writes. `mark_dead_coverage` marks `dead:<job>` once
-  per Dead row, so a sim can `require:` that a job's Dead path ran. The two
-  fire-time-marked axis companions, `durable_corruption_fired` and `dir_entry_loss_fired`,
-  excuse a shortfall only in universes where that fault actually fired.
-  `SimHost::durable_corruption_fired` and `SimHost::dir_entry_loss_fired` are the same
-  two scoped to a host, for a multi-node workload whose excuse must name the node the
-  fault fired on. `SimHost::durable_corruption_count`/`dir_entry_loss_count` are their
-  counts, so a workload that wipes a host's data reads them at the wipe and excuses a later
-  refusal only by a fault since then. `charpente_sim::drive`'s `Drive::recover` tail is
+  per Dead row, so a sim can `require:` that a job's Dead path ran. `Losses` says which
+  acked writes recovery cut (verdict spec §7): a workload acks each write's sequence
+  number and passes every open to it, and `excuse_absence` excuses one ack's absence at a
+  time, only where an open cut its commit and durable corruption fired, recording each
+  excuse on the run. `dir_entry_loss_fired` routes a gapped log directory only in a
+  universe where that axis actually fired. `SimHost::durable_corruption_fired` and
+  `SimHost::dir_entry_loss_fired` answer for one host's disk, for a multi-node workload
+  that routes a refusal by the node the fault fired on, and
+  `SimHost::durable_corruption_count`/`dir_entry_loss_count` are their counts, so a
+  workload that wipes a host's data reads them at the wipe and routes a later refusal only
+  by a fault since then. Each of these readers, and `Sim::coverage`, marks the run, so a
+  check that reads one is a `faultread` hole the verdict names. `charpente_sim::drive`'s `Drive::recover` tail is
   free of per-call faults, while a drawn provider outage runs to its end. The tail runs on
   past its horizon until every outbound job is Done, Dead or not yet due at the greater of
   the clock's reading and the kernel's held wall. A re-issue is the dead job's effect still

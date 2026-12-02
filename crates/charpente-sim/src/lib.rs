@@ -878,8 +878,8 @@ struct State {
     /// stream of its own, so stamping moves no other draw.
     intents: u64,
     /// Set by every public reader of whether or how often a fault fired
-    /// (`Sim::coverage`, `checks::durable_corruption_fired`,
-    /// `checks::dir_entry_loss_fired` and `SimHost`'s four): this run's check
+    /// (`Sim::coverage`, `checks::dir_entry_loss_fired` and `SimHost`'s
+    /// four): this run's check
     /// read fault state itself, which the verdict names as a `faultread`
     /// hole (spec §7). Keyed on the read, never on a name in the source, so
     /// an alias marks as the call does. The simulator's own reads go through
@@ -997,10 +997,12 @@ impl World {
     }
 
     /// Whether `bit_flip` or `misdirected_write` fired anywhere in this run,
-    /// read from the coverage keys they mark (`checks::durable_corruption_fired`
-    /// answers the same, publicly). The simulator's own code asks through this
-    /// one, never through a public reader, so the platform's own reads stay
-    /// apart from the reads a check makes.
+    /// read from the coverage keys they mark: the gate `checks::Losses`,
+    /// `durable_refusal` and `durable_jobs_or_give_up` read. No public reader
+    /// answers it for the run (a check that wants it reads `Sim::coverage`,
+    /// and is marked). The simulator's own code asks through this one, never
+    /// through a public reader, so the platform's own reads stay apart from
+    /// the reads a check makes.
     pub(crate) fn durable_corruption_fired(&self) -> bool {
         self.fired(&["fault:bit_flip", "fault:misdirected_write"])
     }
@@ -1859,8 +1861,8 @@ impl SimHost {
     }
 
     /// True when a durable-corruption fault (`bit_flip` or `misdirected_write`)
-    /// actually fired on *this host's* disk: `checks::durable_corruption_fired`
-    /// scoped to one host. A multi-node workload needs this form. A
+    /// actually fired on *this host's* disk. A multi-node workload needs this
+    /// form. A
     /// below-horizon refusal on one node is fallout only when corruption fired
     /// on that node, and the universe-wide answer would excuse it on the
     /// strength of a fault on another node.
