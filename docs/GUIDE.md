@@ -1465,9 +1465,9 @@ the auth ladder runs:
   `idempotent-replayed: true`. "The same request" means the same method,
   path, query and body; the record stores a SHA-256 of them, not the body.
   Headers are not part of it. A copy answered from the record runs no
-  handler and reads none of the route's declared headers, so nothing is
-  checked again, a signature included: the copy applies nothing, and its
-  reply is the first copy's.
+  handler and reads none of the route's declared headers, so none of the
+  handler's own checks runs again, a signature's included: the copy applies
+  nothing, and its reply is the first copy's.
 
 A write that changed nothing records nothing. The request path asks
 `tx.has_effects()` after your handler returns and records only when it is
@@ -1646,28 +1646,42 @@ declared and `<arg>` is its argument:
 
 <!-- pinned -->
 ```text
-`<method> <pattern>` needs the <name> header, read into its handler's `<arg>` argument: a value holding a byte other than a tab or visible ASCII is dropped and arrives as missing, and a route that serves requests without it declares `<arg>` as `Option<String>`.
+`<method> <pattern>` needs the <name> header, read into its handler's `<arg>` argument: a value holding a non-ASCII byte is dropped and arrives as missing, and a route that serves requests without it declares `<arg>` as `Option<String>`.
 ```
 
-A value counts only when every byte is a tab, a space or a visible ASCII
-character (0x21 to 0x7e). `charpente::serve` drops any other value at the
-edge, as it does an intent id's (the 400 under "Retry-safe writes", above).
-The kernel applies the same rule to a declared header, so a value a test or a
-sim workload sets with any other byte reads as missing too: a `String`
-argument gets the 400 and an `Option<String>` gets `None`, as in production.
+A value counts when every byte is a tab, a space or a visible ASCII character
+(0x21 to 0x7e). Any other byte is one of two kinds, and the kernel treats each
+as production does:
+
+- A non-ASCII byte (0x80 and up). `charpente::serve` drops such a value at the
+  edge, as it does an intent id's (the 400 under "Retry-safe writes", above),
+  and the kernel drops it from a declared header too. A value a test or a sim
+  workload sets with one reads as missing: a `String` argument gets the 400
+  above and an `Option<String>` gets `None`.
+- A control character other than a tab (a byte below 0x20, or DEL). No request
+  carrying one reaches charpente in production, because the HTTP parser
+  refuses it with its own bare 400 first. The kernel refuses such a value by
+  name, whatever the argument's type, so a sim cannot run a request production
+  could not, and nothing runs:
+
+<!-- pinned -->
+```text
+the <name> header sent to `<method> <pattern>` holds a control character other than a tab, which no HTTP request can carry: the server's HTTP parser refuses such a request before it reaches charpente, so the kernel refuses it too and nothing runs. Send the value without the control character.
+```
 
 In a test or a sim workload, `Request::header(name, value)` sets a header and
 `Request::raw(bytes)` sets the body to the bytes given (§8). `Drive` stamps
 only `Idempotency-Key`, so a workload sets a route's declared headers itself,
 as the sender would.
 
-**A signed webhook.** The sender in this example signs `"{timestamp}.{body}"`
-with HMAC-SHA256, under a secret it shares with you. It puts the timestamp
-(whole seconds since the Unix epoch) in `X-Timestamp`, the MAC in hex in
-`X-Signature`, and its event id in `X-Event-Id`, and it re-sends a delivery
-under the same event id until it sees a 2xx. The route checks the timestamp,
-verifies the signature over the body's exact bytes, and only then decodes the
-body and writes:
+**A signed webhook.** The sender in this example signs
+`"{event_id}.{timestamp}.{body}"` with HMAC-SHA256, under a secret it shares
+with you: its event id, the timestamp and the body's exact bytes, joined by
+dots. It puts the event id in `X-Event-Id`, the timestamp (whole seconds since
+the Unix epoch) in `X-Timestamp` and the MAC in hex in `X-Signature`. It
+re-sends a delivery under the same event id until it sees a 2xx, and signs
+each attempt afresh with the time it sends it. The route checks the
+timestamp, verifies the signature, and only then decodes the body and writes:
 
 ```rust
 use charpente::http::{ApiError, RawBody};
@@ -1693,8 +1707,14 @@ struct Delivery {
 }
 
 #[route(POST "/hooks/deliveries", public, intent = header("X-Event-Id"),
-        headers(sig = "X-Signature", sent_at = "X-Timestamp"))]
-fn delivery(tx: &mut Tx, sig: String, sent_at: String, body: RawBody) -> Result<(), ApiError> {
+        headers(event_id = "X-Event-Id", sig = "X-Signature", sent_at = "X-Timestamp"))]
+fn delivery(
+    tx: &mut Tx,
+    event_id: String,
+    sig: String,
+    sent_at: String,
+    body: RawBody,
+) -> Result<(), ApiError> {
     let refuse = |why: &str| ApiError::BadRequest(why.to_string());
     let sent: u64 = sent_at
         .parse()
@@ -1705,6 +1725,8 @@ fn delivery(tx: &mut Tx, sig: String, sent_at: String, body: RawBody) -> Result<
     }
     let tag = from_hex(&sig).ok_or_else(|| refuse("X-Signature is not hex"))?;
     let mut mac = Hmac::<Sha256>::new_from_slice(SECRET).expect("HMAC takes a key of any length");
+    mac.update(event_id.as_bytes());
+    mac.update(b".");
     mac.update(sent_at.as_bytes());
     mac.update(b".");
     mac.update(body.bytes());
@@ -1731,10 +1753,15 @@ fn from_hex(text: &str) -> Option<Vec<u8>> {
 }
 ```
 
+- The route reads `X-Event-Id` as a declared header as well as naming it as
+  its intent header, because the event id is in the signed text. A delivery
+  someone captured cannot run under another `X-Event-Id`, and under its own it
+  is answered from its record while the record lasts ("How long a record
+  lasts", above), applying nothing.
 - The timestamp check uses `tx.now()`, the step's time (§7), and refuses a
-  delivery whose timestamp is more than 300 s from it, so a delivery someone
-  captured cannot be applied again under another event id once 300 s have
-  passed.
+  delivery whose timestamp is more than 300 s from it, so that capture is
+  refused once its record is gone as well. A sender that signs each attempt
+  afresh keeps its own late retries inside the window.
 - `verify_slice` compares in constant time, so how long a refusal takes says
   nothing about how much of a forged MAC was right. Compare a MAC with it,
   never with `==`.
@@ -7197,10 +7224,20 @@ writes".
 
 ### A route's declared header (`charpente/src/http/mod.rs`, request time)
 
-The 400 for a request that lacks a header its route reads into a `String`
-argument (a value the server's edge would drop counts as missing) is quoted,
-with the rule for which values count, in §5's "Reading a header and the raw
-body".
+<!-- pinned -->
+```text
+`POST /hooks/deliveries` needs the X-Signature header, read into its handler's `sig` argument: a value holding a non-ASCII byte is dropped and arrives as missing, and a route that serves requests without it declares `sig` as `Option<String>`.
+the X-Signature header sent to `POST /hooks/deliveries` holds a control character other than a tab, which no HTTP request can carry: the server's HTTP parser refuses such a request before it reaches charpente, so the kernel refuses it too and nothing runs. Send the value without the control character.
+```
+
+The first is a request that lacks a header its route reads into a `String`
+argument; a value holding a non-ASCII byte, which the server's edge drops,
+counts as missing. The second is a declared header holding a control
+character other than a tab, refused for a `String` or an `Option<String>`
+argument alike: no such request reaches charpente in production, since the
+HTTP parser refuses it first, so the kernel refuses it rather than run it.
+Both, with the rule for which values count, are in §5's "Reading a header and
+the raw body".
 
 ### Schema / replay mismatches (`charpente-core/src/db.rs`)
 

@@ -408,9 +408,32 @@ fn a_missing_required_header_is_the_named_400_and_the_handler_does_not_run() {
     assert_eq!(
         error_text(&resp),
         "`POST /hooks/deliveries` needs the X-Signature header, read into its handler's `sig` \
-         argument: a value holding a byte other than a tab or visible ASCII is dropped and \
-         arrives as missing, and a route that serves requests without it declares `sig` as \
-         `Option<String>`."
+         argument: a value holding a non-ASCII byte is dropped and arrives as missing, and a \
+         route that serves requests without it declares `sig` as `Option<String>`."
+    );
+    assert_eq!(app.db().last_applied(), None, "the handler did not run");
+}
+
+/// A control byte in a declared header is a request production never runs
+/// (hyper's parser refuses it before charpente sees it), so the kernel
+/// refuses it by name even for an `Option<String>` argument, where reading
+/// it as missing would run the handler.
+#[test]
+fn a_control_byte_in_an_optional_header_is_the_named_400_and_the_handler_does_not_run() {
+    let (_sim, mut app) = hook_app(0xF2_0009, AppConfig::default());
+    let resp = app.handle(
+        Request::new(Method::Post, "/hooks/deliveries")
+            .header("X-Signature", "abc")
+            .header("X-Trace", "t\u{1}1")
+            .raw(b"hello".to_vec()),
+    );
+    assert_eq!(resp.status, 400, "{}", body_text(&resp));
+    assert_eq!(
+        error_text(&resp),
+        "the X-Trace header sent to `POST /hooks/deliveries` holds a control character other \
+         than a tab, which no HTTP request can carry: the server's HTTP parser refuses such a \
+         request before it reaches charpente, so the kernel refuses it too and nothing runs. \
+         Send the value without the control character."
     );
     assert_eq!(app.db().last_applied(), None, "the handler did not run");
 }

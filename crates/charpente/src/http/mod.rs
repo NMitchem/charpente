@@ -704,9 +704,12 @@ impl HeaderArg for Option<String> {
 }
 
 /// Header reading for the glue `#[route]` generates. `route` is
-/// `"<METHOD> <pattern>"`, `name` the header as declared. A value holding a
-/// byte other than a tab or visible ASCII is the one the wire drops, so it
-/// reads as missing.
+/// `"<METHOD> <pattern>"`, `name` the header as declared. Values follow the
+/// wire: one holding a non-ASCII byte is the one `serve` drops, so it reads
+/// as missing; one holding a control byte other than a tab (or DEL) is one
+/// hyper's parser refuses before `serve` sees the request, so it is refused
+/// here too, whatever the argument's type, and a sim cannot run a request
+/// production never would.
 #[doc(hidden)]
 pub fn header_arg<T: HeaderArg>(
     request: &Request,
@@ -714,16 +717,23 @@ pub fn header_arg<T: HeaderArg>(
     name: &str,
     arg: &str,
 ) -> Result<T, ApiError> {
-    let value = request
-        .headers
-        .get(&name.to_ascii_lowercase())
-        .filter(|v| v.bytes().all(|b| b == b'\t' || (0x20..=0x7e).contains(&b)))
-        .cloned();
+    let value = request.headers.get(&name.to_ascii_lowercase());
+    if let Some(v) = value
+        && v.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+    {
+        return Err(ApiError::BadRequest(format!(
+            "the {name} header sent to `{route}` holds a control character other than a tab, \
+             which no HTTP request can carry: the server's HTTP parser refuses such a request \
+             before it reaches charpente, so the kernel refuses it too and nothing runs. Send \
+             the value without the control character."
+        )));
+    }
+    let value = value.filter(|v| v.is_ascii()).cloned();
     T::from_value(value).ok_or_else(|| {
         ApiError::BadRequest(format!(
             "`{route}` needs the {name} header, read into its handler's `{arg}` argument: a value \
-             holding a byte other than a tab or visible ASCII is dropped and arrives as missing, \
-             and a route that serves requests without it declares `{arg}` as `Option<String>`."
+             holding a non-ASCII byte is dropped and arrives as missing, and a route that serves \
+             requests without it declares `{arg}` as `Option<String>`."
         ))
     })
 }
@@ -970,7 +980,9 @@ mod tests {
         assert!(bad.contains("CreateNote") && bad.contains("text"), "{bad}");
     }
 
-    const MISSING_SIG: &str = "`POST /hooks/deliveries` needs the X-Signature header, read into its handler's `sig` argument: a value holding a byte other than a tab or visible ASCII is dropped and arrives as missing, and a route that serves requests without it declares `sig` as `Option<String>`.";
+    const MISSING_SIG: &str = "`POST /hooks/deliveries` needs the X-Signature header, read into its handler's `sig` argument: a value holding a non-ASCII byte is dropped and arrives as missing, and a route that serves requests without it declares `sig` as `Option<String>`.";
+
+    const CONTROL_SIG: &str = "the X-Signature header sent to `POST /hooks/deliveries` holds a control character other than a tab, which no HTTP request can carry: the server's HTTP parser refuses such a request before it reaches charpente, so the kernel refuses it too and nothing runs. Send the value without the control character.";
 
     fn bad_request(err: ApiError) -> String {
         let ApiError::BadRequest(text) = err else {
@@ -1009,9 +1021,11 @@ mod tests {
         assert_eq!(sig::<Option<String>>(&r).unwrap(), Some(String::new()));
     }
 
+    /// `serve` drops a value holding a non-ASCII byte at the edge, so the
+    /// kernel reads it as missing too. U+0080 is the first such byte.
     #[test]
-    fn a_value_holding_a_byte_the_wire_drops_reads_as_missing() {
-        for v in ["caf\u{e9}", "a\u{7f}b", "a\u{1}b", "a\nb"] {
+    fn a_value_holding_a_non_ascii_byte_reads_as_missing() {
+        for v in ["caf\u{e9}", "a\u{80}b"] {
             let r = Request::new(Method::Post, "/hooks/deliveries").header("X-Signature", v);
             assert_eq!(
                 bad_request(sig::<String>(&r).unwrap_err()),
@@ -1020,9 +1034,46 @@ mod tests {
             );
             assert_eq!(sig::<Option<String>>(&r).unwrap(), None, "{v:?}");
         }
-        for v in ["a\tb", "a b"] {
+    }
+
+    /// Every byte below 0x20 but a tab, and DEL, is one hyper's parser
+    /// refuses before charpente sees the request, so production never runs
+    /// one: the kernel refuses it by name, for either type. A value that also
+    /// holds a non-ASCII byte is refused, not missing, since the parser
+    /// refuses it first.
+    #[test]
+    fn a_value_holding_a_control_byte_is_refused_by_name_for_either_type() {
+        for v in [
+            "a\u{0}b",
+            "a\u{1}b",
+            "a\nb",
+            "a\rb",
+            "a\u{1f}b",
+            "a\u{7f}b",
+            "caf\u{e9}\u{1}",
+        ] {
+            let r = Request::new(Method::Post, "/hooks/deliveries").header("X-Signature", v);
+            assert_eq!(
+                bad_request(sig::<String>(&r).unwrap_err()),
+                CONTROL_SIG,
+                "{v:?}"
+            );
+            assert_eq!(
+                bad_request(sig::<Option<String>>(&r).unwrap_err()),
+                CONTROL_SIG,
+                "{v:?}"
+            );
+        }
+    }
+
+    /// The bytes either side of each boundary that are admitted: a tab, a
+    /// space (0x20) and `~` (0x7e).
+    #[test]
+    fn a_tab_a_space_and_visible_ascii_are_admitted() {
+        for v in ["a\tb", "a b", "\t", " ~!"] {
             let r = Request::new(Method::Post, "/hooks/deliveries").header("X-Signature", v);
             assert_eq!(sig::<String>(&r).unwrap(), v);
+            assert_eq!(sig::<Option<String>>(&r).unwrap(), Some(v.to_string()));
         }
     }
 

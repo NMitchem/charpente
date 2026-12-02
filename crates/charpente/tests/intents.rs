@@ -129,6 +129,9 @@ fn add_mine(tx: &mut Tx, id: Id<Hit>, ctx: &Ctx) -> Result<String, ApiError> {
 const SECRET: &[u8] = b"intents-test-secret";
 
 /// The hex SHA-256 of `SECRET ‖ body`: a delivery's valid `X-Signature`.
+/// A test stand-in, not a MAC, and `signed` compares it with `!=`: do not
+/// copy either. GUIDE §5's signed-webhook example shows the real check, an
+/// HMAC compared with `verify_slice` in constant time.
 fn sign(body: &[u8]) -> String {
     use std::fmt::Write;
     let digest = Sha256::new()
