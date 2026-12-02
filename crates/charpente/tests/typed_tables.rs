@@ -426,9 +426,10 @@ fn store_matches_model(
 /// Whether durable corruption (`bit_flip` or `misdirected_write`) fired
 /// anywhere in this universe, read off its coverage keys: the universe-wide
 /// question `checks` no longer answers. This suite judges the engine with no
-/// `Db`, so it keeps the question while its records' sequence numbers are in
-/// hand; PLAN.md's trigger-gated row "Commit-keyed excuses for the platform's
-/// own event, engine-level and anti-vacuity suites" records that upgrade.
+/// `Db`, so it keeps the question, though its records' sequence numbers are
+/// in hand; PLAN.md's trigger-gated row "Commit-keyed excuses for the
+/// platform's own event, engine-level and anti-vacuity suites" records that
+/// upgrade.
 fn corruption_fired(sim: &Sim) -> bool {
     let coverage = sim.coverage();
     ["fault:bit_flip", "fault:misdirected_write"]

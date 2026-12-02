@@ -7,7 +7,7 @@
 //! Widget2 (integration test binaries do not share code in this repo —
 //! materialize.rs vs engine.rs precedent) plus a new Widget3 step.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
 use charpente_core::db::{Db, DbConfig, Refusal, Schema, TxError};
@@ -394,7 +394,8 @@ fn migrated_twin(rows: u64) -> Vec<(u64, u32, String)> {
 /// and absent only where recovery cut that record's commit
 /// (`Losses::excuse_absence`, asked once per record whose rows are all
 /// missing): then the absence is on the run's record, `excused` is marked,
-/// and the comparison is a verdict. Anything else fails.
+/// and `got` must be exactly the twin rows of every record not excused, in
+/// twin order, so a row read twice fails too. Anything else fails.
 fn judge_divergence<T: PartialEq + std::fmt::Debug>(
     sim: &Sim,
     losses: &Losses,
@@ -413,6 +414,7 @@ fn judge_divergence<T: PartialEq + std::fmt::Debug>(
     for (i, row) in twin.iter().enumerate() {
         records.entry(ack_of(i)).or_default().push(row);
     }
+    let mut cut = BTreeSet::new();
     for (ack, rows) in records {
         let kept = rows.iter().filter(|row| got.contains(row)).count();
         if kept == rows.len() {
@@ -433,6 +435,14 @@ fn judge_divergence<T: PartialEq + std::fmt::Debug>(
             return Err(diverged());
         }
         sim.cover(excused);
+        cut.insert(ack);
+    }
+    let kept: Vec<&T> = (0..twin.len())
+        .filter(|&i| !cut.contains(&ack_of(i)))
+        .map(|i| &twin[i])
+        .collect();
+    if got.iter().collect::<Vec<&T>>() != kept {
+        return Err(diverged());
     }
     Ok(())
 }
@@ -646,6 +656,33 @@ fn a_seed_record_cut_where_corruption_fired_excuses_its_rows_and_nothing_else() 
         vec![(1, "row 1".to_string())],
         "row 1 excused, row 0 never"
     );
+
+    // Every row a twin row and every record whole, yet not the twin: a row
+    // read twice, with nothing cut. Nothing explains it, so it fails.
+    let quiet = Sim::with_faults(0x2EB7_0906, FaultConfig::none());
+    let mut losses = Losses::new(&quiet);
+    let mut db = Db::open(
+        Box::new(quiet.disk()),
+        cfg(),
+        Schema::new().table::<WidgetV1>(),
+    )
+    .unwrap();
+    db.transact(|tx| -> Result<(), ()> {
+        tx.put(&WidgetV1 {
+            id: Id::from_raw(0),
+            count: 0,
+        });
+        Ok(())
+    })
+    .unwrap();
+    let ack = losses.acked(&db, db.last_applied().unwrap(), "the seed");
+    let doubled = [twin[0].clone(), twin[0].clone(), twin[1].clone()];
+    let err = judge(&quiet, &losses, ack, &doubled).expect_err("a row read twice is no twin");
+    assert!(
+        err.contains("diverged from the uninterrupted twin"),
+        "{err}"
+    );
+    assert!(quiet.excused().is_empty(), "{:?}", quiet.excused());
 }
 
 /// A durable refusal while seeding the v1 store gives the universe up at once,

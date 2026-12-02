@@ -575,8 +575,9 @@ const ROUND_BOOT_TRIES: u32 = 64;
 /// each one a commit acknowledged, and each record an earlier open recovered,
 /// which is history from then on whatever its commit returned.
 /// `losses.opened` fails the run where a held transaction was cut and no
-/// durable corruption fired. A held transaction at or past `recovered` is
-/// gone, and its absence is excused only where recovery cut its own commit
+/// durable corruption fired. A held transaction past what the open recovered
+/// (`Db::recovered_through`, the reading `Losses` cuts by) is gone, and its
+/// absence is excused only where recovery cut its own commit
 /// (`Losses::excuse_absence`); the cut numbers leave `held`, for the next
 /// timeline to reuse. Returns how many absences it excused.
 fn judge_open(
@@ -586,7 +587,7 @@ fn judge_open(
     committed: u64,
 ) -> Result<usize, String> {
     losses.opened(db)?;
-    let recovered = db.last_applied().map_or(0, |s| s + 1);
+    let recovered = db.recovered_through().map_or(0, |s| s + 1);
     let cut = held.split_off(&recovered);
     for (&k, &ack) in &cut {
         if !losses.excuse_absence(ack, format!("txn {k}'s rows and its audit job")) {

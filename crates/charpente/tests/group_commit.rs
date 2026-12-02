@@ -2104,7 +2104,8 @@ fn drive_burst(kernel: &mut Kernel, source: &mut SimSource, sim: &Sim) -> io::Re
 /// at or past a failed commit's `applied` cutoff gets its 500, never a 200)
 /// means every 200 this workload ever sees was for a genuinely durable
 /// write, so whatever the highest such count promised must survive every
-/// crash and reopen from then on — "no acked write is lost across
+/// crash and reopen from then on, unless recovery cut its commit where
+/// durable corruption fired — "no acked write is lost across
 /// crash/restart", and "acked requests are durable", the other two halves
 /// of RULING 2's stated invariant. The batch-of-1 identity (the invariant's
 /// third half) is NOT exercised here, and the earlier claim that it was is
@@ -2147,16 +2148,54 @@ const _: () = assert!(CODA_REOPENS == 64);
 /// cost +27% before S5, when every failed reopen rebuilt the table store.
 const ROUND_REOPENS: u32 = 64;
 
+/// An acked request no open has cut: its ack in the run's `Losses`, the log
+/// record its 200 stands for, and the count the 200 reported.
+struct Promised {
+    ack: usize,
+    seq: u64,
+    count: u64,
+}
+
+/// Judges one open: `losses.opened`, since it may be the first after a power
+/// cycle, then every standing request whose record is above what the open
+/// recovered (`Db::recovered_through`) leaves `standing`, its absence excused
+/// on the run's record (`Losses::excuse_absence`). So each cut request is
+/// excused once, at the open that cut it, and every request still standing
+/// was kept by every open since its ack. Called at each round's boot and each
+/// check's reopen, the only opens this workload makes.
+fn judge_open(
+    sim: &Sim,
+    losses: &mut Losses,
+    standing: &mut Vec<Promised>,
+    db: &Db,
+) -> Result<(), String> {
+    losses.opened(db)?;
+    let through = db.recovered_through();
+    let mut kept = Vec::with_capacity(standing.len());
+    for p in standing.drain(..) {
+        if through.is_some_and(|through| p.seq <= through) {
+            kept.push(p);
+        } else if losses.excuse_absence(p.ack, format!("Hit 1's increment to {}", p.count)) {
+            sim.cover("oracle:cut-excused");
+        } else {
+            return Err(format!(
+                "the open recovered through {through:?}, below POST /hit/1's record {} (count \
+                 {}), and nothing excuses its absence",
+                p.seq, p.count
+            ));
+        }
+    }
+    *standing = kept;
+    Ok(())
+}
+
 /// Reopens (retrying past injected faults, exactly as `kernel_workload`'s
 /// final verification does), reads the durable count, and compares it
-/// against everything a 200 has promised SO FAR: `standing` holds each acked
-/// request's ack in `losses` and the count its 200 reported, and the
-/// watermark is the highest of those counts. Every open that succeeds is
-/// judged by `losses.opened` first, since it may be the first after a power
-/// cycle. A standing request whose count is above the durable one is gone,
-/// and its absence is excused only where recovery cut its own commit
-/// (`Losses::excuse_absence`); an excused request leaves `standing`, so it is
-/// asked about once.
+/// against everything a 200 has promised SO FAR: `standing`, whose highest
+/// count is the watermark. The open is judged first (`judge_open`), so the
+/// requests recovery cut are excused and gone; a request still standing
+/// whose count is above the durable one was kept by every open, and is a
+/// lost acked write.
 ///
 /// **Called at every round boundary, not only at the end, and that cadence
 /// is the load-bearing part** (T8b review I-2). `watermark` is a running
@@ -2173,7 +2212,7 @@ const ROUND_REOPENS: u32 = 64;
 fn verify_watermark(
     sim: &Sim,
     losses: &mut Losses,
-    standing: &mut Vec<(usize, u64)>,
+    standing: &mut Vec<Promised>,
     reopens: u32,
 ) -> Result<Verify, String> {
     for _attempt in 0..reopens {
@@ -2184,7 +2223,7 @@ fn verify_watermark(
             AppConfig::default(),
         ) {
             Ok(mut app) => {
-                losses.opened(app.db())?;
+                judge_open(sim, losses, standing, app.db())?;
                 // The checker's own reads are disk ops too — same
                 // classify-and-reopen treatment as `kernel_workload`'s
                 // `exactly_once_holds` call needs (found by seed
@@ -2224,27 +2263,20 @@ fn verify_watermark(
                 // open, and this workload reopens every round. So only the
                 // CURRENT round's uncheckpointed tail sits in the silent-cut
                 // window M1 sub-project 1 documented, and a request cut there
-                // is excused per request; corruption below the horizon
-                // surfaces as the loud, named `DurableHorizon` hard error
-                // instead, which ends the reopens at once, excused only where
-                // durable corruption fired (`durable_refusal`, below), and
-                // which fires in 3 of 256 universes (measured — T8b review
-                // M-1 disproved the "every record is above the horizon"
-                // reasoning this comment used to carry).
-                let mut kept = Vec::with_capacity(standing.len());
-                for &(ack, count) in standing.iter() {
-                    if durable >= count {
-                        kept.push((ack, count));
-                    } else if losses.excuse_absence(ack, format!("Hit 1's increment to {count}")) {
-                        sim.cover("oracle:cut-excused");
-                    } else {
-                        return Err(format!(
-                            "acked-implies-durable violated: a 200 promised count {count} \
-                             but the durable count is only {durable}"
-                        ));
-                    }
+                // was excused per request (`judge_open`); corruption below
+                // the horizon surfaces as the loud, named `DurableHorizon`
+                // hard error instead, which ends the reopens at once, excused
+                // only where durable corruption fired (`durable_refusal`,
+                // below), and which fires in 3 of 256 universes (measured —
+                // T8b review M-1 disproved the "every record is above the
+                // horizon" reasoning this comment used to carry).
+                if let Some(p) = standing.iter().find(|p| durable < p.count) {
+                    return Err(format!(
+                        "acked-implies-durable violated: a 200 promised count {} but the \
+                         durable count is only {durable}",
+                        p.count
+                    ));
                 }
-                *standing = kept;
                 return Ok(Verify::Checked);
             }
             Err(e) => {
@@ -2274,9 +2306,8 @@ const ROUND_BOOT_TRIES: u32 = 64;
 fn burst_workload(sim: &mut Sim) -> Result<(), String> {
     let entropy = sim.entropy();
     let mut losses = Losses::new(sim);
-    // Each acked request no check has excused yet: its ack, and the count
-    // its 200 reported.
-    let mut standing: Vec<(usize, u64)> = Vec::new();
+    // Each acked request no open has cut.
+    let mut standing: Vec<Promised> = Vec::new();
     let mut acked_any = false;
 
     for _round in 0..4 {
@@ -2301,7 +2332,11 @@ fn burst_workload(sim: &mut Sim) -> Result<(), String> {
         };
         // The first open after the restart may be this one, when the
         // boundary check before it never opened.
-        losses.opened(app.db())?;
+        let promised = standing.len();
+        judge_open(sim, &mut losses, &mut standing, app.db())?;
+        if standing.len() < promised {
+            sim.cover("oracle:cut-excused-at-a-boot");
+        }
         let app = app.mount(hit_routes());
 
         let now = sim.now().as_nanos();
@@ -2370,7 +2405,8 @@ fn burst_workload(sim: &mut Sim) -> Result<(), String> {
                 acked_any = true;
             }
             let label = format!("POST /hit/1 (count {count})");
-            standing.push((losses.acked(kernel.app().db(), seq, label), count));
+            let ack = losses.acked(kernel.app().db(), seq, label);
+            standing.push(Promised { ack, seq, count });
         }
 
         if let Err(e) = run
@@ -2384,7 +2420,7 @@ fn burst_workload(sim: &mut Sim) -> Result<(), String> {
         // later round that pushes the count back above the watermark — see
         // `verify_watermark`'s doc for the measurement. `Unreachable` here is
         // that window left open for the count: no later check compares it
-        // (the next round's boot still judges the open, `losses.opened`). It
+        // (the next round's boot still judges the open, `judge_open`). It
         // is not a give-up (that would discard the coda's verdict); it is
         // counted, and capped batch-wide on the property.
         match verify_watermark(sim, &mut losses, &mut standing, ROUND_REOPENS)? {
@@ -2436,17 +2472,20 @@ const BURST_GAVE_UP_CEILING: u64 = 16;
 /// aiming; over ten fresh bases the mean went 22.6 -> 18.3.
 const BURST_ROUND_UNREACHABLE_CEILING: u64 = 6;
 
-/// The reach floor, exact at the pinned base: 1,090 round boundaries and
+/// The reach floor, exact at the pinned base: 1,089 round boundaries and
 /// codas verified the watermark since an acked request recovery cut is
-/// excused per request and its universe goes on to check the rest
-/// (2026-12-02; 53 absences excused in 11 universes, which ended at the cut
-/// before, when the floor was 1,063). 1,063 round boundaries and codas
+/// excused per request, at the open that cut it, and its universe goes on to
+/// check the rest (2026-12-02; 53 absences excused in 11 universes, which
+/// ended at the cut before, when the floor was 1,063). It was 1,090 while the
+/// excuse ran after the comparison's coverage: one check in universe 190
+/// (`0x4ca11592a26e0314`) had every standing request cut, so it compares
+/// nothing and is no longer counted. 1,063 round boundaries and codas
 /// verified the watermark in two identical batches (2026-10-01, S5 review
 /// I1). A cap bounds what the property fails to conclude; this bounds
 /// what it checks, which S5 cut by 8.9% before the round boots were aimed
 /// with no cap noticing. Over ten fresh bases the mean is 1,055.1 against
 /// 810.6 at S5's parent.
-const BURST_VERIFIED_FLOOR: u64 = 1090;
+const BURST_VERIFIED_FLOOR: u64 = 1089;
 
 /// The flagship request-arm batching property under the full fault matrix.
 /// `0x60C1_0009` (`docs/superpowers/plans/2026-08-10-group-commit.md`'s
@@ -2580,6 +2619,60 @@ fn a_coda_that_never_verifies_gives_up_rather_than_passing() {
         reason.contains("the final coda never verified the watermark"),
         "and it must be THIS give-up: {reason}"
     );
+}
+
+/// A request whose commit a round's boot cut is excused at that boot, the
+/// open that cut it (task 9 review, Minor 2). Seed `0x5fb0f01751bb8ff2`,
+/// drawn from base `0x5`: a round's boundary check never opened
+/// (`oracle:round-unreachable`), so the next round's boot was the first open
+/// after the crash, and it recovered where `misdirected_write` fired and cut
+/// the records of the 200s for counts 4 and 5. The boot used to judge the
+/// open and leave both standing, so a later check could excuse them at an
+/// open that cut nothing. None of the flagship's 256 universes cuts a request
+/// at a boot; this is the one universe of 3,072, drawn from twelve other
+/// bases, that does.
+#[test]
+fn a_request_a_round_boot_cut_is_excused_at_that_boot() {
+    const SEED: u64 = 0x5fb0_f017_51bb_8ff2;
+    let mut state = SEED;
+    let cfg_seed = charpente_sim::rng::splitmix64(&mut state);
+    let mut cfg = FaultConfig::swarm(&mut charpente_sim::rng::Rng::new(cfg_seed));
+    charpente_sim::sample_extended_fields(SEED, &mut cfg);
+    let mut sim = Sim::with_faults(SEED, cfg);
+
+    let outcome = burst_workload(&mut sim);
+    let coverage = sim.coverage();
+    for (key, want) in [
+        ("fault:misdirected_write", 1),
+        ("oracle:round-unreachable", 1),
+        ("oracle:cut-excused-at-a-boot", 1),
+        ("oracle:cut-excused", 2),
+    ] {
+        assert_eq!(
+            coverage.get(key),
+            Some(&want),
+            "seed {SEED:#x}: {key} in {coverage:?}"
+        );
+    }
+    let excused: Vec<(usize, String, u64, String)> = sim
+        .excused()
+        .into_iter()
+        .map(|e| (e.ack, e.label, e.seq, e.missing))
+        .collect();
+    let want: Vec<(usize, String, u64, String)> = [(3, 4, 6), (4, 5, 7)]
+        .into_iter()
+        .map(|(ack, count, seq)| {
+            (
+                ack,
+                format!("POST /hit/1 (count {count})"),
+                seq,
+                format!("Hit 1's increment to {count}"),
+            )
+        })
+        .collect();
+    assert_eq!(excused, want, "seed {SEED:#x}");
+    assert_eq!(outcome, Ok(()), "seed {SEED:#x}");
+    assert_eq!(sim.gave_up(), None, "seed {SEED:#x}");
 }
 
 /// Seed `0xba295932911b917c` (universe 12 of the pinned base `0x60C1_0009`)

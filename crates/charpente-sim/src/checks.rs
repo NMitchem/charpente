@@ -1,22 +1,28 @@
 //! Reusable oracles for sim workloads (step-7 spec §Platform-checker
-//! library). v0 shipped exactly three; `durable_corruption_fired` earned
-//! its way in when the durable-corruption fault axes landed (segment-mgmt
-//! T5) and left in 0.8.0, when `Losses` keyed the excuse it gave by the cut
-//! commit, `boot_through_fallout` when `Db::open` stopped absorbing an
-//! injected fault inside the table store's open (follow-up 21), and
-//! `calls_have_durable_jobs`, `keys_are_per_effect` and
-//! `outbound_settles_by_horizon` with outbound effects (outbound-effects
-//! spec §10), and `clock_refused`, `clock_fallout` and `clock_reopens_after`
-//! with the sim's clock axes (0.3.0), and `wait_out_clock_refusal` once the
-//! tail loop that uses the last two had five copies (0.3.0), and `events` and
-//! `events_scoped` when sim tests kept decoding `EventRow` by hand (0.4.0), and
-//! `dead_hooks_succeeded` with the `on_dead` hook, whose failure leaves only a
-//! prefix in a Dead row, and `mark_dead_coverage` once a sim could reach Dead
-//! and `require:` that it did (0.5.0), and `Losses` when an excuse for a
-//! missing acked write had to name the write's own commit, not any fault in
-//! the run, and `durable_jobs_or_give_up` once `Drive` and every hand driver
-//! needed the one give-up an orphan call allows (0.8.0) — more earn their way
-//! in the same way.
+//! library). v0 shipped exactly three. The rest earned their way in, each
+//! when something needed it, and more will in the same way:
+//!
+//! - `boot_through_fallout`, when `Db::open` stopped absorbing an injected
+//!   fault inside the table store's open (follow-up 21);
+//! - `calls_have_durable_jobs`, `keys_are_per_effect` and
+//!   `outbound_settles_by_horizon`, with outbound effects (outbound-effects
+//!   spec §10);
+//! - `clock_refused`, `clock_fallout` and `clock_reopens_after`, with the
+//!   sim's clock axes, and `wait_out_clock_refusal` once the tail loop that
+//!   uses the last two had five copies (0.3.0);
+//! - `events` and `events_scoped`, when sim tests kept decoding `EventRow` by
+//!   hand (0.4.0);
+//! - `dead_hooks_succeeded`, with the `on_dead` hook, whose failure leaves
+//!   only a prefix in a Dead row, and `mark_dead_coverage`, once a sim could
+//!   reach Dead and `require:` that it did (0.5.0);
+//! - `Losses`, when an excuse for a missing acked write had to name the
+//!   write's own commit, not any fault in the run, and
+//!   `durable_jobs_or_give_up`, once `Drive` and every hand driver needed the
+//!   one give-up an orphan call allows (0.8.0).
+//!
+//! `durable_corruption_fired` came in with the durable-corruption fault axes
+//! (segment-mgmt T5) and left in 0.8.0, when `Losses` keyed the excuse it
+//! gave by the cut commit.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -289,13 +295,12 @@ pub fn wait_out_clock_refusal<T>(
 /// (`FaultConfig.dir_entry_loss`, coverage key `fault:dir-entry`). The
 /// fire-time-marked companion to that axis, the discipline
 /// [`durable_refusal`] keeps for a durable-horizon refusal: a workload that
-/// routes a recovery gap
-/// (`Db::open`'s "a segment is missing … refusing to guess") to a restore
-/// path must do so ONLY when entry loss could have gapped the directory. With
-/// the recovery-cut ordering fixed (log.rs), the platform never itself leaves
-/// a durable gap, so a gap without this axis firing is a genuine platform
-/// regression that must fail loud — not be masked as a routine restore. In
-/// a multi-node workload, ask
+/// routes a recovery gap (`Db::open`'s "a segment is missing … refusing to
+/// guess") to a restore path must do so ONLY when entry loss could have
+/// gapped the directory. With the recovery-cut ordering fixed (log.rs), the
+/// platform never itself leaves a durable gap, so a gap without this axis
+/// firing is a genuine platform regression that must fail loud — not be
+/// masked as a routine restore. In a multi-node workload, ask
 /// [`SimHost::dir_entry_loss_fired`](crate::SimHost::dir_entry_loss_fired)
 /// instead: it answers for one host's disk, so one node's gap is never
 /// excused by entry loss on another. Reading it marks the run, as
@@ -824,12 +829,11 @@ fn read_events<E: Event>(
 /// enqueue that is not durable. Single-node. One sim box's only loss window is
 /// media corruption: where `bit_flip` or `misdirected_write` fired, a cut
 /// enqueue whose call was already made fails this check, so such a failure
-/// gives the
-/// universe up, never passes it: [`durable_jobs_or_give_up`] runs this
-/// check and gives such a universe up, and `Drive::recover` and a hand
+/// gives the universe up, never passes it: [`durable_jobs_or_give_up`] runs
+/// this check and gives such a universe up, and `Drive::recover` and a hand
 /// driver call that, once [`dead_hooks_succeeded`] has passed, since a
-/// failure outranks the give-up. Attributes by
-/// `OutboundCall::key`, never by where the app put the key.
+/// failure outranks the give-up. Attributes by `OutboundCall::key`, never by
+/// where the app put the key.
 pub fn calls_have_durable_jobs(sim: &Sim, snap: &Snapshot) -> Result<(), String> {
     let keys: BTreeSet<[u8; 16]> = snap
         .scan::<JobRow>()

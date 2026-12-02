@@ -1569,10 +1569,11 @@ const ROUND_BOOT_TRIES: u32 = 64;
 /// sequence number (request `k`'s record is sequence number `k`): each request
 /// a 200 acked, and each record an earlier open recovered, which is history
 /// from then on whatever its answer was. `losses.opened` fails the run where a
-/// held write was cut and no durable corruption fired. A held write at or past
-/// `recovered` is gone, and its absence is excused only where recovery cut its
-/// own commit (`Losses::excuse_absence`); the cut numbers leave `held`, for the
-/// next timeline to reuse. Returns how many absences it excused.
+/// held write was cut and no durable corruption fired. A held write past what
+/// the open recovered (`Db::recovered_through`, the reading `Losses` cuts by)
+/// is gone, and its absence is excused only where recovery cut its own commit
+/// (`Losses::excuse_absence`); the cut numbers leave `held`, for the next
+/// timeline to reuse. Returns how many absences it excused.
 fn judge_open(
     losses: &mut Losses,
     held: &mut BTreeMap<u64, usize>,
@@ -1580,7 +1581,7 @@ fn judge_open(
     acked: u64,
 ) -> Result<usize, String> {
     losses.opened(db)?;
-    let recovered = db.last_applied().map_or(0, |s| s + 1);
+    let recovered = db.recovered_through().map_or(0, |s| s + 1);
     let cut = held.split_off(&recovered);
     for (&k, &ack) in &cut {
         if !losses.excuse_absence(ack, format!("Item {k} and its ping job")) {

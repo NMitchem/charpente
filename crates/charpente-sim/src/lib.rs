@@ -879,11 +879,10 @@ struct State {
     intents: u64,
     /// Set by every public reader of whether or how often a fault fired
     /// (`Sim::coverage`, `checks::dir_entry_loss_fired` and `SimHost`'s
-    /// four): this run's check
-    /// read fault state itself, which the verdict names as a `faultread`
-    /// hole (spec §7). Keyed on the read, never on a name in the source, so
-    /// an alias marks as the call does. The simulator's own reads go through
-    /// `World`'s readers and mark nothing.
+    /// four): this run's check read fault state itself, which the verdict
+    /// names as a `faultread` hole (spec §7). Keyed on the read, never on a
+    /// name in the source, so an alias marks as the call does. The
+    /// simulator's own reads go through `World`'s readers and mark nothing.
     read_fault_state: bool,
 }
 
@@ -1862,10 +1861,9 @@ impl SimHost {
 
     /// True when a durable-corruption fault (`bit_flip` or `misdirected_write`)
     /// actually fired on *this host's* disk. A multi-node workload needs this
-    /// form. A
-    /// below-horizon refusal on one node is fallout only when corruption fired
-    /// on that node, and the universe-wide answer would excuse it on the
-    /// strength of a fault on another node.
+    /// form. A below-horizon refusal on one node is fallout only when
+    /// corruption fired on that node, and a universe-wide answer would excuse
+    /// it on the strength of a fault on another node.
     ///
     /// This and the host's other three readers below mark the run, as
     /// `Sim::coverage` does: they are for routing a durable refusal across
