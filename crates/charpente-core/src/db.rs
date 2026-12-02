@@ -3687,6 +3687,9 @@ pub struct Db {
     /// first-write adoption): rebuilt from the store at open and by
     /// `migrate_schema`. Omitted from `Debug` like `retention_pins`.
     adopted: BTreeSet<String>,
+    /// The engine's `last_applied` the moment recovery finished in `Db::open`,
+    /// before anything on this handle committed.
+    recovered_through: Option<u64>,
 }
 
 impl fmt::Debug for Db {
@@ -3999,6 +4002,7 @@ impl Db {
             );
         }
         let replayed = engine.last_applied() != skip_through;
+        let recovered_through = engine.last_applied();
         let mut db = Db {
             engine,
             cfg,
@@ -4006,6 +4010,7 @@ impl Db {
             records_since_checkpoint: 0,
             gate: WriteGate::Allowed,
             adopted: BTreeSet::new(),
+            recovered_through,
         };
         // Post-replay: the authoritative pure checks against the now-current
         // store (a drifted/downgraded table with a CLEAN tail still refuses;
@@ -4531,6 +4536,18 @@ impl Db {
 
     pub fn last_applied(&self) -> Option<u64> {
         self.engine.last_applied()
+    }
+
+    /// The last sequence number recovery left applied when this handle
+    /// opened, `None` for an empty log; it never changes for the handle's
+    /// life. Recovery refuses a bad frame at or below the store's horizon and
+    /// cuts at one above it, never leaving a hole, so every record of the
+    /// pre-crash timeline at or below this value survived and every one above
+    /// it was cut. Sequence numbers are reused after a cut (the new timeline's
+    /// next record takes the first cut number), so a number names a pre-crash
+    /// record only as read against this value at this open.
+    pub fn recovered_through(&self) -> Option<u64> {
+        self.recovered_through
     }
 
     /// The lowest seq the local WAL still retains (`0` until `checkpoint`'s GC
@@ -5396,6 +5413,13 @@ impl<'a> Group<'a> {
             self.staged_adoptions.insert(table.to_string());
         }
         Ok(out)
+    }
+
+    /// The log sequence number the group's first staged record takes when it
+    /// commits: one past the engine's last applied number, `0` on an empty
+    /// log. Record `k` of the group takes `first_seq() + k`.
+    pub fn first_seq(&self) -> u64 {
+        self.db.engine.last_applied().map_or(0, |s| s + 1)
     }
 
     /// Records staged into this group and awaiting `commit`.

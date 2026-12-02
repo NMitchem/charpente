@@ -909,3 +909,62 @@ fn an_outbound_record_without_its_key_is_refused() {
         Ok::<_, ()>(())
     });
 }
+
+fn put_one(db: &mut Db, id: u64) {
+    db.transact(|tx| {
+        tx.put(&Widget {
+            id: Id::from_raw(id),
+            count: 1,
+        });
+        Ok::<_, ()>(())
+    })
+    .expect("commits");
+}
+
+#[test]
+fn a_groups_records_take_first_seq_onward() {
+    let mut db = fresh_db(0x60C0_0F01);
+    put_one(&mut db, 1);
+    let first = db.last_applied().unwrap() + 1;
+    let mut g = db.begin_group().expect("group");
+    assert_eq!(g.first_seq(), first);
+    for id in 10..13 {
+        g.stage(|tx| {
+            tx.put(&Widget {
+                id: Id::from_raw(id),
+                count: 1,
+            });
+            Ok::<_, ()>(())
+        })
+        .expect("stages");
+    }
+    g.commit().expect("commit");
+    assert_eq!(db.last_applied(), Some(first + 2));
+}
+
+#[test]
+fn first_seq_follows_what_the_log_holds() {
+    let mut db = fresh_db(0x60C0_0F02);
+    let want = db.last_applied().map_or(0, |s| s + 1);
+    assert_eq!(db.begin_group().expect("group").first_seq(), want);
+}
+
+#[test]
+fn recovered_through_is_fixed_at_open() {
+    let sim = Sim::with_faults(0x60C0_0F03, FaultConfig::none());
+    let schema = || Schema::new().table::<Widget>();
+    let mut db = Db::open(Box::new(sim.disk()), cfg(), schema()).unwrap();
+    assert_eq!(db.recovered_through(), None, "an empty log kept nothing");
+    for id in 1..=3 {
+        put_one(&mut db, id);
+    }
+    let before = db.last_applied();
+    drop(db);
+    sim.restart();
+    let mut db = Db::open(Box::new(sim.disk()), cfg(), schema()).unwrap();
+    assert_eq!(db.recovered_through(), before);
+    assert_eq!(db.recovered_through(), db.last_applied());
+    put_one(&mut db, 4);
+    assert_eq!(db.recovered_through(), before, "never moves after open");
+    assert_eq!(db.last_applied(), Some(before.unwrap() + 1));
+}

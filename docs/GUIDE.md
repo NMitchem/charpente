@@ -7079,6 +7079,14 @@ follower, so a failover can lose the records the primary acked but had not yet
 shipped (the bounded-loss window, named in the `promote` reply). There is no
 sharding and no multi-master — that stance is fixed.
 
+A record's place in the log is a sequence number. `Group::first_seq()` is the
+number the group's first staged record takes at commit (`0` on an empty log), and
+record `k` takes `first_seq() + k`. `Db::recovered_through()` is the
+`last_applied` recovery left when the handle opened (`None` for an empty log),
+fixed for the handle's life: everything at or below it survived, everything
+above it was cut, and the cut numbers are reused, so a number names a pre-crash
+record only against this value.
+
 
 ### A peer from another release is refused
 

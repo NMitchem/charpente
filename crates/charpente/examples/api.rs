@@ -773,6 +773,9 @@ fn app(sim: &Sim, oidc: OidcConfig) -> io::Result<()> {
     let _intents: IntentAccess = group.intent_access();
     // Records awaiting `commit`: a stage that returned `Err` or wrote
     // nothing adds none.
+    // The sequence number the group's first record takes at commit (`0` on
+    // an empty log); record `k` takes `first_seq() + k`.
+    let _first: u64 = group.first_seq();
     let _records: usize = group.len();
     let _nothing: bool = group.is_empty();
     // On `Err`, whether a request that ran when the group held
