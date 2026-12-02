@@ -2036,9 +2036,7 @@ fn adopted_state_survives_a_commit_failure_correctly_per_arm() {
 // ======================================================================
 
 use charpente_core::io::Entropy;
-use charpente_sim::checks::{
-    boot_through_fallout, durable_corruption_fired, durable_refusal, is_fault_fallout,
-};
+use charpente_sim::checks::{Losses, boot_through_fallout, durable_refusal, is_fault_fallout};
 use charpente_sim::run_universes_swarm_with;
 
 /// Drives `source` to completion via `Kernel::step`, not `run` — the
@@ -2122,10 +2120,11 @@ fn drive_burst(kernel: &mut Kernel, source: &mut SimSource, sim: &Sim) -> io::Re
 /// which the coverage gate below turns into a batch-level requirement.
 /// `Refused` is a reopen refused for durable corruption at or below the
 /// store's horizon, which no reopen clears: the universe is already given up
-/// under that name (`checks::durable_refusal`, S5 re-review R-M2).
+/// under that name (`checks::durable_refusal`, S5 re-review R-M2). An
+/// excused absence is no outcome of its own: the check goes on to judge the
+/// rest, and its verdict is `Checked`.
 enum Verify {
     Checked,
-    Excused,
     Unreachable,
     Refused,
 }
@@ -2150,7 +2149,14 @@ const ROUND_REOPENS: u32 = 64;
 
 /// Reopens (retrying past injected faults, exactly as `kernel_workload`'s
 /// final verification does), reads the durable count, and compares it
-/// against everything a 200 has promised SO FAR.
+/// against everything a 200 has promised SO FAR: `standing` holds each acked
+/// request's ack in `losses` and the count its 200 reported, and the
+/// watermark is the highest of those counts. Every open that succeeds is
+/// judged by `losses.opened` first, since it may be the first after a power
+/// cycle. A standing request whose count is above the durable one is gone,
+/// and its absence is excused only where recovery cut its own commit
+/// (`Losses::excuse_absence`); an excused request leaves `standing`, so it is
+/// asked about once.
 ///
 /// **Called at every round boundary, not only at the end, and that cadence
 /// is the load-bearing part** (T8b review I-2). `watermark` is a running
@@ -2164,7 +2170,12 @@ const ROUND_REOPENS: u32 = 64;
 /// (`checks.rs:170-191`), `tx_workload` (`transactions.rs:519-560`) and
 /// `kernel_workload` (`kernel.rs:1393`, which also keeps a final coda, as
 /// this workload does).
-fn verify_watermark(sim: &Sim, watermark: u64, reopens: u32) -> Result<Verify, String> {
+fn verify_watermark(
+    sim: &Sim,
+    losses: &mut Losses,
+    standing: &mut Vec<(usize, u64)>,
+    reopens: u32,
+) -> Result<Verify, String> {
     for _attempt in 0..reopens {
         match App::open(
             Box::new(sim.disk()),
@@ -2173,6 +2184,7 @@ fn verify_watermark(sim: &Sim, watermark: u64, reopens: u32) -> Result<Verify, S
             AppConfig::default(),
         ) {
             Ok(mut app) => {
+                losses.opened(app.db())?;
                 // The checker's own reads are disk ops too — same
                 // classify-and-reopen treatment as `kernel_workload`'s
                 // `exactly_once_holds` call needs (found by seed
@@ -2195,45 +2207,44 @@ fn verify_watermark(sim: &Sim, watermark: u64, reopens: u32) -> Result<Verify, S
                     Err(e) => return Err(e.to_string()),
                 };
                 // Covered only when the comparison is NON-TRIVIAL. A
-                // universe that never acked anything has `watermark == 0`,
-                // and `0 < 0` is false — it passes this check without
-                // comparing anything, which is 50 of 256 universes as
-                // shipped (T8b review I-3). Keying the gate on `> 0` is
-                // what makes the `require:` below mean "the oracle really
-                // ran somewhere", not "the code path was entered".
-                if watermark > 0 {
+                // universe that never acked anything has nothing standing,
+                // and it passes this check without comparing anything,
+                // which is 50 of 256 universes as shipped (T8b review I-3).
+                // Keying the gate on a standing request is what makes the
+                // `require:` below mean "the oracle really ran somewhere",
+                // not "the code path was entered".
+                if !standing.is_empty() {
                     sim.cover("oracle:verified");
                 }
-                if durable < watermark {
-                    // Excused ONLY when the harness actually injected
-                    // durable corruption in this universe (`tx_workload`'s
-                    // identical idiom, `transactions.rs:543-553`), and it
-                    // keys on FIRE-TIME coverage, not on the sampled
-                    // config, so a universe that merely had the axis
-                    // configured is not excused. `Db::checkpoint` never
-                    // runs in this workload (`checkpoint_every: 4096`, and
-                    // `drive_burst` skips `Kernel::run`'s shutdown
-                    // checkpoint), but `Db::open`'s `persist_store_at_open`
-                    // (`db.rs:1399`) advances the durable `applied_seq` —
-                    // the recovery horizon — on every replaying open, and
-                    // this workload reopens every round. So only the
-                    // CURRENT round's uncheckpointed tail sits in the
-                    // silent-cut window M1 sub-project 1 documented;
-                    // corruption below the horizon surfaces as the loud,
-                    // named `DurableHorizon` hard error instead, which ends
-                    // the reopens at once, excused only where durable
-                    // corruption fired (`durable_refusal`, below), and which
-                    // fires in 3 of 256 universes (measured — T8b review M-1
-                    // disproved the "every record is above the horizon"
-                    // reasoning this comment used to carry).
-                    if durable_corruption_fired(sim) {
-                        return Ok(Verify::Excused);
+                // `Db::checkpoint` never runs in this workload
+                // (`checkpoint_every: 4096`, and `drive_burst` skips
+                // `Kernel::run`'s shutdown checkpoint), but `Db::open`'s
+                // `persist_store_at_open` (`db.rs:1399`) advances the durable
+                // `applied_seq`, the recovery horizon, on every replaying
+                // open, and this workload reopens every round. So only the
+                // CURRENT round's uncheckpointed tail sits in the silent-cut
+                // window M1 sub-project 1 documented, and a request cut there
+                // is excused per request; corruption below the horizon
+                // surfaces as the loud, named `DurableHorizon` hard error
+                // instead, which ends the reopens at once, excused only where
+                // durable corruption fired (`durable_refusal`, below), and
+                // which fires in 3 of 256 universes (measured — T8b review
+                // M-1 disproved the "every record is above the horizon"
+                // reasoning this comment used to carry).
+                let mut kept = Vec::with_capacity(standing.len());
+                for &(ack, count) in standing.iter() {
+                    if durable >= count {
+                        kept.push((ack, count));
+                    } else if losses.excuse_absence(ack, format!("Hit 1's increment to {count}")) {
+                        sim.cover("oracle:cut-excused");
+                    } else {
+                        return Err(format!(
+                            "acked-implies-durable violated: a 200 promised count {count} \
+                             but the durable count is only {durable}"
+                        ));
                     }
-                    return Err(format!(
-                        "acked-implies-durable violated: a 200 promised count {watermark} \
-                         but the durable count is only {durable}"
-                    ));
                 }
+                *standing = kept;
                 return Ok(Verify::Checked);
             }
             Err(e) => {
@@ -2262,7 +2273,11 @@ const ROUND_BOOT_TRIES: u32 = 64;
 
 fn burst_workload(sim: &mut Sim) -> Result<(), String> {
     let entropy = sim.entropy();
-    let mut watermark: u64 = 0;
+    let mut losses = Losses::new(sim);
+    // Each acked request no check has excused yet: its ack, and the count
+    // its 200 reported.
+    let mut standing: Vec<(usize, u64)> = Vec::new();
+    let mut acked_any = false;
 
     for _round in 0..4 {
         // Sized to redb 4.3.0's disk-op volume per round: DESIGN §1, "countdowns".
@@ -2284,6 +2299,9 @@ fn burst_workload(sim: &mut Sim) -> Result<(), String> {
             sim.restart();
             continue;
         };
+        // The first open after the restart may be this one, when the
+        // boundary check before it never opened.
+        losses.opened(app.db())?;
         let app = app.mount(hit_routes());
 
         let now = sim.now().as_nanos();
@@ -2295,7 +2313,8 @@ fn burst_workload(sim: &mut Sim) -> Result<(), String> {
         for _ in 0..burst {
             source.push_at(now, Request::new(Method::Post, "/hit/1"));
         }
-        let responses = source.responses();
+        let answers = source.answers();
+        let commits = source.commits();
 
         let mut kernel = match Kernel::new(app, Box::new(sim.clock())) {
             Ok(k) => k,
@@ -2312,32 +2331,46 @@ fn burst_workload(sim: &mut Sim) -> Result<(), String> {
 
         // Harvest every 200's reported count regardless of how the round
         // ended: a mid-batch fault legally acks a PREFIX of the batch
-        // (`invalidates`), and those acks are exactly what the watermark
-        // must hold onto.
-        for (status, body) in responses
+        // (`invalidates`), and those acks are exactly what the checks must
+        // hold onto. Each is acked at the record its slot names.
+        let answers = answers
             .lock()
-            .expect("responses lock poisoned by an earlier panic")
-            .iter()
-        {
-            if *status == 200 {
-                // `hit` returns `WireU64` (task 5): a 64-bit integer is
-                // always string-encoded on the wire, so the body is the
-                // JSON string `"N"`, not the bare number `N`.
-                let count: u64 = String::from_utf8_lossy(body)
-                    .trim()
-                    .trim_matches('"')
-                    .parse()
-                    .unwrap_or_else(|e| panic!("a /hit/:id 200 body must be a wire u64: {e}"));
-                if watermark == 0 && count > 0 {
-                    // 80 of 256 universes as shipped never acked ANY
-                    // request, so their oracle compared 0 against 0 (T8b
-                    // review I-3). Requiring this key batch-wide means a
-                    // change that 500'd every request could no longer leave
-                    // the property green while asserting nothing.
-                    sim.cover("request:acked");
-                }
-                watermark = watermark.max(count);
+            .expect("answers lock poisoned by an earlier panic")
+            .clone();
+        let commits = commits
+            .lock()
+            .expect("commits lock poisoned by an earlier panic")
+            .clone();
+        for (slot, answer) in answers.iter().enumerate() {
+            let Some((200, body)) = answer else {
+                continue;
+            };
+            // `hit` returns `WireU64` (task 5): a 64-bit integer is
+            // always string-encoded on the wire, so the body is the
+            // JSON string `"N"`, not the bare number `N`.
+            let count: u64 = String::from_utf8_lossy(body)
+                .trim()
+                .trim_matches('"')
+                .parse()
+                .unwrap_or_else(|e| panic!("a /hit/:id 200 body must be a wire u64: {e}"));
+            let (Some(seq), false) = commits[slot] else {
+                return Err(format!(
+                    "POST /hit/1 in slot {slot} was answered 200 (count {count}), but its \
+                     commit record is {:?}: every /hit write stages one record of its own",
+                    commits[slot]
+                ));
+            };
+            if !acked_any {
+                // 80 of 256 universes as shipped never acked ANY
+                // request, so their oracle compared 0 against 0 (T8b
+                // review I-3). Requiring this key batch-wide means a
+                // change that 500'd every request could no longer leave
+                // the property green while asserting nothing.
+                sim.cover("request:acked");
+                acked_any = true;
             }
+            let label = format!("POST /hit/1 (count {count})");
+            standing.push((losses.acked(kernel.app().db(), seq, label), count));
         }
 
         if let Err(e) = run
@@ -2350,11 +2383,12 @@ fn burst_workload(sim: &mut Sim) -> Result<(), String> {
         // The round-boundary check. Without it a loss here is erased by any
         // later round that pushes the count back above the watermark — see
         // `verify_watermark`'s doc for the measurement. `Unreachable` here is
-        // that window left open: no later check covers it. It is not a give-up
-        // (that would discard the coda's verdict); it is counted, and capped
-        // batch-wide on the property.
-        match verify_watermark(sim, watermark, ROUND_REOPENS)? {
-            Verify::Excused | Verify::Refused => return Ok(()),
+        // that window left open for the count: no later check compares it
+        // (the next round's boot still judges the open, `losses.opened`). It
+        // is not a give-up (that would discard the coda's verdict); it is
+        // counted, and capped batch-wide on the property.
+        match verify_watermark(sim, &mut losses, &mut standing, ROUND_REOPENS)? {
+            Verify::Refused => return Ok(()),
             Verify::Unreachable => sim.cover("oracle:round-unreachable"),
             Verify::Checked => {}
         }
@@ -2363,20 +2397,16 @@ fn burst_workload(sim: &mut Sim) -> Result<(), String> {
     // The final coda, kept alongside the per-round checks exactly as
     // `kernel_workload` keeps its own (`kernel.rs:1393` and again at the
     // end): the last round's writes have no round boundary after them.
-    match verify_watermark(sim, watermark, CODA_REOPENS)? {
-        // A zero watermark means no request was ever acknowledged, and a
-        // durable count is never below 0: that check could not have failed,
-        // so it is no verdict (review M3).
-        Verify::Checked if watermark == 0 => sim.give_up(
+    match verify_watermark(sim, &mut losses, &mut standing, CODA_REOPENS)? {
+        // No request was ever acknowledged, and a durable count is never
+        // below 0: that check could not have failed, so it is no verdict
+        // (review M3).
+        Verify::Checked if !acked_any => sim.give_up(
             "no request was ever acknowledged, so the final check compared the durable count \
              with 0 and could not have failed",
             "",
         ),
         Verify::Checked => {}
-        // The durable-corruption excuse stays a pass: the fault it excuses
-        // fired and is on record under its own fire-time key
-        // (`durable_corruption_fired`), unlike a check that never ran.
-        Verify::Excused => {}
         Verify::Unreachable => sim.give_up(
             "the final coda never verified the watermark: every one of 64 reopens hit injected faults, so \
              the last round's acked requests were never checked",
@@ -2387,11 +2417,16 @@ fn burst_workload(sim: &mut Sim) -> Result<(), String> {
     Ok(())
 }
 
-/// The give-up cap, exact at the pinned base: 15 universes gave up in two
+/// The give-up cap, exact at the pinned base: 16 universes give up since an
+/// acked request recovery cut is excused per request and the universe goes on
+/// (2026-12-02). It was 15, when such a universe ended at the cut as a pass:
+/// going on, `0xb2e9695824828a41` (universe 125) excuses one request and then
+/// meets a boot refused for corruption at or below the store's horizon, which
+/// gives it up under that refusal's name. 15 universes gave up in two
 /// identical batches with the round boots aimed (2026-10-01, S5 review I1). It
 /// was 38 at S5's parent (796bff2) and at S5 before the aiming; over ten fresh
 /// bases the mean went 35.0 -> 16.0.
-const BURST_GAVE_UP_CEILING: u64 = 15;
+const BURST_GAVE_UP_CEILING: u64 = 16;
 /// The skipped-boundary cap, exact at the pinned base: 6 round-boundary
 /// checks were unreachable in two identical batches (2026-10-01, S5 re-review
 /// R-M2). It was 11 with the round boots aimed and 64 round reopens (S5 review
@@ -2401,13 +2436,17 @@ const BURST_GAVE_UP_CEILING: u64 = 15;
 /// aiming; over ten fresh bases the mean went 22.6 -> 18.3.
 const BURST_ROUND_UNREACHABLE_CEILING: u64 = 6;
 
-/// The reach floor, exact at the pinned base: 1,063 round boundaries and
-/// codas verified the watermark in two identical batches (2026-10-01, S5
-/// review I1). A cap bounds what the property fails to conclude; this bounds
+/// The reach floor, exact at the pinned base: 1,090 round boundaries and
+/// codas verified the watermark since an acked request recovery cut is
+/// excused per request and its universe goes on to check the rest
+/// (2026-12-02; 53 absences excused in 11 universes, which ended at the cut
+/// before, when the floor was 1,063). 1,063 round boundaries and codas
+/// verified the watermark in two identical batches (2026-10-01, S5 review
+/// I1). A cap bounds what the property fails to conclude; this bounds
 /// what it checks, which S5 cut by 8.9% before the round boots were aimed
 /// with no cap noticing. Over ten fresh bases the mean is 1,055.1 against
 /// 810.6 at S5's parent.
-const BURST_VERIFIED_FLOOR: u64 = 1063;
+const BURST_VERIFIED_FLOOR: u64 = 1090;
 
 /// The flagship request-arm batching property under the full fault matrix.
 /// `0x60C1_0009` (`docs/superpowers/plans/2026-08-10-group-commit.md`'s
@@ -2439,7 +2478,10 @@ const BURST_VERIFIED_FLOOR: u64 = 1063;
 /// non-zero watermark. Without the last two, a change that 500'd every
 /// request — or that made every verification reopen fail — would satisfy
 /// every remaining key and pass 256 universes without comparing anything
-/// (T8b review I-3).
+/// (T8b review I-3). `oracle:cut-excused` proves the per-request excuse ran:
+/// at this base 11 universes excuse an acked request recovery cut, so a
+/// change that stopped acking through `SimSource::commits()`, or stopped
+/// asking, would no longer pass.
 /// A durable refusal at a round boundary's check ends it at once, by name (S5
 /// re-review R-M2). Seed `0xf9fda70a755de95b`, at the batch's base, meets one
 /// there. No restart clears it, and the check used to spend all 64 reopens on
@@ -2492,6 +2534,7 @@ fn contended_request_bursts_survive_the_fault_matrix() {
             "request:contended",
             "request:acked",
             "oracle:verified",
+            "oracle:cut-excused",
             "boot:booted-after-retry",
             "fault:crash",
             "crash:torn",
