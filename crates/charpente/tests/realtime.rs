@@ -31,8 +31,7 @@ use charpente_core::io::{Clock, Conn, Disk, Entropy, Net};
 use charpente_core::log::WalConfig;
 use charpente_core::table::{Codec, Row, Unscoped, View};
 use charpente_sim::checks::{
-    FaultReason, boot_through_fallout, classify, durable_corruption_fired, durable_refusal,
-    is_fault_fallout,
+    FaultReason, boot_through_fallout, classify, durable_refusal, is_fault_fallout,
 };
 use charpente_sim::{FaultConfig, Sim, SimEntropy, SimHost, run_universes_swarm_with};
 use serde::{Deserialize, Serialize};
@@ -1452,6 +1451,20 @@ enum MatchOutcome {
 /// tenant, the exact JSON a delivery would carry).
 type Ledger = BTreeMap<u64, (&'static str, Option<String>, Option<u64>, String)>;
 
+/// Whether durable corruption (`bit_flip` or `misdirected_write`) fired
+/// anywhere in this universe, read off its coverage keys: the universe-wide
+/// question `checks` no longer answers, and the single-node workloads'
+/// `Client::cut_explained`. The event ledger holds no event's sequence number,
+/// so a cut is explained for the run rather than per event; PLAN.md's
+/// trigger-gated row "Commit-keyed excuses for the platform's own event,
+/// engine-level and anti-vacuity suites" records that upgrade.
+fn corruption_fired(sim: &Sim) -> bool {
+    let coverage = sim.coverage();
+    ["fault:bit_flip", "fault:misdirected_write"]
+        .iter()
+        .any(|key| coverage.get(*key).copied().unwrap_or(0) > 0)
+}
+
 /// The reconnecting client's accumulated state across every epoch and
 /// reconnect in one universe: the ledger it must eventually match (keyed by
 /// event id — see below), every delivered-but-not-yet-content-verified
@@ -1526,7 +1539,7 @@ struct Client {
     last_id: Option<u64>,
     trace: Vec<(u64, &'static str, String)>,
     /// Whether a fault explains a cut of this client's node's timeline: one
-    /// that removed a ledgered event. `durable_corruption_fired` for the
+    /// that removed a ledgered event. `corruption_fired` for the
     /// single-node workloads; the follower property asks its tail node's own
     /// disk. Only where it answers true is a cut re-synced (`resync_if_cut`);
     /// a cut nothing explains is a lost event, and the universe fails where it
@@ -1560,7 +1573,7 @@ impl Client {
             frames_consumed: 0,
             last_id: None,
             trace: Vec::new(),
-            cut_explained: durable_corruption_fired,
+            cut_explained: corruption_fired,
         }
     }
 
@@ -1662,7 +1675,7 @@ impl Client {
     /// timeline. On one node, durable corruption (`bit_flip`,
     /// `misdirected_write`) of a frame above the store's checkpoint horizon is
     /// cut at recovery like a torn tail: the sanctioned single-node
-    /// media-corruption window (`durable_corruption_fired`'s doc). On a
+    /// media-corruption window (`checks::Losses`' doc). On a
     /// replicated node, a failover can also lose it inside the replication loss
     /// window. Either way a replacement record may then re-mint the SAME id,
     /// and — when the cut returned the log to the same position — the same seq,
@@ -1766,7 +1779,7 @@ impl Client {
         // tail owes nothing about it, so the first re-mint it delivers may sit
         // at or below an id delivered before the cut. The trim is exactly as
         // safe as `cut_explained` is precise: the flagship's judge is
-        // `durable_corruption_fired`, true from the node's FIRST durable
+        // `corruption_fired`, true from the node's FIRST durable
         // corruption on, so it excuses every later cut whatever caused it, and
         // a lost event after that point loses this check's backstop too.
         if self.last_id >= Some(head) {
@@ -2237,11 +2250,11 @@ fn settle_boot(sim: &Sim) -> Result<Option<Kernel>, String> {
 /// observed frame trace (id, name, json) — the determinism check's oracle —
 /// on success.
 fn realtime_workload(sim: &mut Sim) -> Result<Vec<(u64, &'static str, String)>, String> {
-    realtime_workload_judged(sim, durable_corruption_fired)
+    realtime_workload_judged(sim, corruption_fired)
 }
 
 /// `realtime_workload`, its client asking `cut_explained` whether a fault
-/// explains a cut: `durable_corruption_fired` for the property, a check that
+/// explains a cut: `corruption_fired` for the property, a check that
 /// explains nothing for the pins that stand a cut in for a platform durability
 /// bug (S3b item 1; `scoped_realtime_workload_judged`'s reason).
 fn realtime_workload_judged(
@@ -2578,7 +2591,7 @@ fn a_bare_tail_after_a_cut_may_start_below_the_last_id_the_client_saw() {
          longer pins the scenario"
     );
     assert!(
-        durable_corruption_fired(&sim) && sim.coverage().contains_key("realtime:ledger-resynced"),
+        corruption_fired(&sim) && sim.coverage().contains_key("realtime:ledger-resynced"),
         "this universe's reason is a cut by durable corruption, seen and re-synced: {:?}",
         sim.coverage()
     );
@@ -2723,7 +2736,7 @@ fn a_ledgered_event_cut_and_re_minted_is_resynced_and_its_re_mint_is_owed() {
         "re-synced to the node's timeline, it reaches a verdict"
     );
     assert!(
-        durable_corruption_fired(&sim) && sim.coverage().contains_key("realtime:ledger-resynced"),
+        corruption_fired(&sim) && sim.coverage().contains_key("realtime:ledger-resynced"),
         "this universe's reason is a cut by durable corruption, seen and re-synced: {:?}",
         sim.coverage()
     );
@@ -2998,7 +3011,7 @@ fn the_below_floor_confirm_resolves_only_received_frames() {
 /// corruption-free universe the gate must stay OFF — `Client::absorb` still
 /// hard-fails, proving the excuse can never mask a real (non-corruption)
 /// loss. `FaultConfig::none()` never touches `bit_flip`/`misdirected_write`,
-/// so `durable_corruption_fired` reads `false` and the new arm's guard
+/// so `corruption_fired` reads `false` and the new arm's guard
 /// doesn't match — the response falls through to the same catch-all `Err`
 /// every unrecognized subscribe status hits.
 #[test]
@@ -3012,7 +3025,7 @@ fn the_harness_refuses_a_diverged_409_without_durable_corruption() {
     )
     .unwrap();
     assert!(
-        !durable_corruption_fired(&sim),
+        !corruption_fired(&sim),
         "a fresh, fault-free sim must not report durable corruption"
     );
 
@@ -4445,7 +4458,7 @@ fn a_spawn_refused_below_the_horizon_gives_up_only_for_corruption_on_its_own_dis
     file.sync().unwrap();
     q.restart();
     sim.quiesce_disk_faults();
-    assert!(durable_corruption_fired(&sim) && !p.host.durable_corruption_fired());
+    assert!(corruption_fired(&sim) && !p.host.durable_corruption_fired());
     // The reopen persists the store at the log's tail, so the horizon covers
     // every frame written so far.
     recover_rt_node(&sim, &mut p).unwrap();
@@ -4838,9 +4851,10 @@ fn multi_node_realtime_universe(sim: &mut Sim) -> Result<(), String> {
     let (path, mode_names, mode_key) = mode_for(sim.seed());
     let mut client = Client::new(mode_names, mode_key);
     // The client tails `f` in every phase, so only a fault on `f`'s own disk
-    // can explain a cut of its timeline. This property turns the
-    // durable-corruption axes off, so none can (S3b item 1).
-    client.cut_explained = |sim| sim.host("f").durable_corruption_fired();
+    // could explain a cut of its timeline, and both properties that run this
+    // universe turn the durable-corruption axes off (`no_media_corruption`),
+    // so none can: nothing explains a cut here (S3b item 1).
+    client.cut_explained = |_| false;
 
     // ---------------------------------------------------- Phase 1: follower-tail
     drive_client_to_settled(sim, &mut [&mut p, &mut f], 1, &mut client, path)?;
@@ -6101,11 +6115,11 @@ fn scoped_settle_boot(sim: &Sim) -> Result<Option<Kernel>, String> {
 /// arms `Client` cannot have.
 /// Returns the frame trace, so the replay check has an oracle.
 fn scoped_realtime_workload(sim: &mut Sim) -> Result<ScopedTrace, String> {
-    scoped_realtime_workload_judged(sim, durable_corruption_fired)
+    scoped_realtime_workload_judged(sim, corruption_fired)
 }
 
 /// `scoped_realtime_workload`, its client asking `cut_explained` whether a
-/// fault explains a cut. The property passes `durable_corruption_fired`. A pin
+/// fault explains a cut. The property passes `corruption_fired`. A pin
 /// passes a check that explains nothing, so every cut stands in for one no
 /// injected fault explains, which is the S3 re-review's stand-in (re-sync
 /// disabled) for a platform durability bug (S3b item 1).
@@ -6535,7 +6549,7 @@ fn a_ledgered_event_cut_by_durable_corruption_and_re_minted_elsewhere_is_resynce
         "re-synced to the node's timeline, it reaches a verdict on what A was owed"
     );
     assert!(
-        durable_corruption_fired(&sim) && sim.coverage().contains_key("realtime:ledger-resynced"),
+        corruption_fired(&sim) && sim.coverage().contains_key("realtime:ledger-resynced"),
         "this universe's reason is a cut by durable corruption, seen and re-synced: {:?}",
         sim.coverage()
     );
@@ -8582,10 +8596,10 @@ mod tenancy_feeds {
         ledger: Ledger,
         clients: Vec<FeedClient>,
         /// `Client::cut_explained`: whether a fault explains a cut of this
-        /// node's timeline. The property passes `durable_corruption_fired`; a
+        /// node's timeline. The property passes `corruption_fired`; a
         /// pinned seed passes `|_| false` to stand a cut in for one nothing
         /// explains (Step 4c). It is not a per-cut judge:
-        /// `durable_corruption_fired` holds from the node's first durable
+        /// `corruption_fired` holds from the node's first durable
         /// corruption on, so it explains every later cut, whatever caused it
         /// (LEDGER 2026-10-02, D5's per-cut-judge follow-up).
         cut_explained: fn(&Sim) -> bool,
@@ -9113,9 +9127,9 @@ mod tenancy_feeds {
         Ok(None)
     }
 
-    /// One universe, with `durable_corruption_fired` explaining a cut.
+    /// One universe, with `corruption_fired` explaining a cut.
     fn tenancy_universe(sim: &mut Sim) -> Result<TenancyTrace, String> {
-        tenancy_universe_judged(sim, durable_corruption_fired)
+        tenancy_universe_judged(sim, corruption_fired)
     }
 
     /// One universe. It has `realtime_workload_judged`'s shape:
@@ -10198,8 +10212,7 @@ mod tenancy_feeds {
             "re-synced to the node's timeline, it reaches a verdict"
         );
         assert!(
-            durable_corruption_fired(&sim)
-                && sim.coverage().contains_key("realtime:ledger-resynced"),
+            corruption_fired(&sim) && sim.coverage().contains_key("realtime:ledger-resynced"),
             "this universe's reason is a cut by durable corruption, seen and re-synced: {:?}",
             sim.coverage()
         );
@@ -10225,7 +10238,7 @@ mod tenancy_feeds {
             "{err}"
         );
         assert!(
-            durable_corruption_fired(&sim),
+            corruption_fired(&sim),
             "the stand-in hides a reason that did fire"
         );
         assert_eq!(
