@@ -63,6 +63,10 @@ pub trait Respond: Send {
     /// The SSE upgrade: deliver the stream-opening response, return the sink
     /// the kernel pushes frames into for the rest of the connection.
     fn stream(self: Box<Self>, response: Response) -> Box<dyn EventSink>;
+    /// Called before `send`/`stream` with the log sequence number of the record
+    /// this request staged, only when it staged one and its answer stands
+    /// after the commit. Optional: the sim records it, `serve` ignores it.
+    fn committed(&mut self, _seq: u64) {}
 }
 
 pub type Reply = Box<dyn Respond>;
@@ -835,6 +839,9 @@ impl Kernel {
                         return Ok(Step::Worked);
                     }
                 };
+                // Nothing commits between here and `group.commit`, so record k
+                // of this group takes `first + k`.
+                let first = group.first_seq();
                 let mut handled = Vec::with_capacity(4);
                 let mut replies = Vec::with_capacity(4);
                 // What each request SAW and whether it wrote: `(records the
@@ -867,6 +874,11 @@ impl Kernel {
                     // whatever comes after is delivered.
                     let ends_batch = matches!(outcome, Handled::Subscribe(_));
                     handled.push(outcome);
+                    assert!(
+                        group.len() <= before + 1,
+                        "a request staged more than one record: the kernel names a request's \
+                         record by its position in the group, which needs one record per request"
+                    );
                     saw.push((before, group.len() > before));
                     replies.push(reply);
                     if !ends_batch && handled.len() < MAX_BATCH {
@@ -879,8 +891,17 @@ impl Kernel {
                 // sent, which is ack-after-durable stated structurally.
                 // `applied` inside is COUNTED by the engine, never re-derived
                 // from `last_applied()` before-vs-after.
+                let records = group.len();
                 let failure = group.commit().err();
-                for ((outcome, reply), (before, staged)) in
+                if failure.is_none() && records > 0 {
+                    assert_eq!(
+                        self.app.db().last_applied(),
+                        Some(first + records as u64 - 1),
+                        "a committed group's records are not first_seq..first_seq + len: \
+                         `Respond::committed` would name the wrong record"
+                    );
+                }
+                for ((outcome, mut reply), (before, staged)) in
                     handled.into_iter().zip(replies).zip(saw)
                 {
                     // A request keeps its response unless a record it saw —
@@ -904,6 +925,9 @@ impl Kernel {
                     {
                         reply.send(io_failure_response(&failure.error));
                         continue;
+                    }
+                    if staged {
+                        reply.committed(first + before as u64);
                     }
                     match outcome {
                         Handled::Response(response) => reply.send(response),
@@ -1777,6 +1801,12 @@ pub type RecordedResponses = Arc<Mutex<Vec<(u16, Vec<u8>)>>>;
 /// request is answered, then its own `(status, body)`.
 pub type Answers = Arc<Mutex<Vec<Option<(u16, Vec<u8>)>>>>;
 
+/// One slot per `push_at`, slot for slot with `Answers`: the sequence number
+/// the request's own record took, and whether its answer came from its intent
+/// record (the response carries `idempotent-replayed`). A replayed answer has
+/// no record of its own: `(None, true)`.
+pub type Commits = Arc<Mutex<Vec<(Option<u64>, bool)>>>;
+
 /// `SimSinkHandle`s `SimSource` hands back, one per SSE upgrade it has
 /// produced, in upgrade order — the realtime counterpart to
 /// `RecordedResponses`.
@@ -1793,6 +1823,7 @@ pub struct SimSource {
     script: VecDeque<(u64, Request)>,
     responses: RecordedResponses,
     answers: Answers,
+    commits: Commits,
     next_slot: usize,
     horizon: u64,
     stalls: StallQueue,
@@ -1806,6 +1837,7 @@ impl SimSource {
             script: VecDeque::new(),
             responses: Arc::new(Mutex::new(Vec::new())),
             answers: Arc::new(Mutex::new(Vec::new())),
+            commits: Arc::new(Mutex::new(Vec::new())),
             next_slot: 0,
             horizon: horizon_nanos,
             stalls: Arc::new(Mutex::new(VecDeque::new())),
@@ -1824,6 +1856,15 @@ impl SimSource {
             .lock()
             .expect("answers lock poisoned by an earlier panic")
             .push(None);
+        self.commits
+            .lock()
+            .expect("commits lock poisoned by an earlier panic")
+            .push((None, false));
+    }
+
+    /// Per-request commit records, slot for slot with `answers()`.
+    pub fn commits(&self) -> Commits {
+        self.commits.clone()
     }
 
     /// Per-request answers: slot `i` is the `i`th `push_at`'s own reply, or
@@ -1869,6 +1910,7 @@ impl RequestSource for SimSource {
             let reply: Reply = Box::new(SimReply {
                 slot,
                 answers: self.answers.clone(),
+                commits: self.commits.clone(),
                 sink: self.responses.clone(),
                 stalls: self.stalls.clone(),
                 sinks: self.sinks.clone(),
@@ -1909,6 +1951,7 @@ impl RequestSource for SimSource {
 struct SimReply {
     slot: usize,
     answers: Answers,
+    commits: Commits,
     sink: RecordedResponses,
     stalls: StallQueue,
     sinks: SinkHandles,
@@ -1926,10 +1969,29 @@ impl SimReply {
             self.slot
         );
         slots[self.slot] = Some((response.status, response.body.clone()));
+        if response.headers.contains_key("idempotent-replayed") {
+            self.commits
+                .lock()
+                .expect("commits lock poisoned by an earlier panic")[self.slot]
+                .1 = true;
+        }
     }
 }
 
 impl Respond for SimReply {
+    fn committed(&mut self, seq: u64) {
+        let mut slots = self
+            .commits
+            .lock()
+            .expect("commits lock poisoned by an earlier panic");
+        assert!(
+            slots[self.slot].0.is_none(),
+            "request slot {} was told its commit twice",
+            self.slot
+        );
+        slots[self.slot].0 = Some(seq);
+    }
+
     fn send(self: Box<Self>, response: Response) {
         self.answer(&response);
         self.sink

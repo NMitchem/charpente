@@ -946,7 +946,18 @@ fn a_groups_records_take_first_seq_onward() {
 fn first_seq_follows_what_the_log_holds() {
     let mut db = fresh_db(0x60C0_0F02);
     let want = db.last_applied().map_or(0, |s| s + 1);
-    assert_eq!(db.begin_group().expect("group").first_seq(), want);
+    let first = {
+        let group = db.begin_group().expect("group");
+        let first = group.first_seq();
+        assert_eq!(first, want);
+        first
+    };
+    put_one(&mut db, 1);
+    assert_eq!(
+        db.last_applied(),
+        Some(first),
+        "the first record a group commits takes first_seq()"
+    );
 }
 
 #[test]

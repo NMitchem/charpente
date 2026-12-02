@@ -4937,6 +4937,12 @@ below the helper" above):
   the same replies by slot, one per `push_at` in push order: slot `i` is the
   `i`-th push's own `(status, body)`, and `None` until that request is
   answered, so a run that stopped says which requests it never reached.
+  `commits()` is the same slot for slot: `(Option<u64>, bool)`, the
+  sequence number the request's own log record took (`None` for a read, a
+  refused write, or a request a failed commit invalidated), and whether its
+  answer came from its intent record, in which case it has no record of its
+  own. A reply learns that number through `Respond::committed`, which
+  `serve`'s reply ignores; implementing it is optional and the sim uses it.
   `SimSource` stamps nothing: a write you push carries the intent id you gave
   it (`Request::intent`), and a copy you push again is answered from the
   record only under the first copy's id. A write you push with no id runs,

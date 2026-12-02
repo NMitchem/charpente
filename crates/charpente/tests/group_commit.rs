@@ -2605,3 +2605,173 @@ fn an_unreachable_round_check_before_a_verified_coda_does_not_give_up() {
         "the coda verified, so this universe reached a verdict"
     );
 }
+
+// ------------------------------------------- Respond::committed / commits()
+
+/// A write the route refuses: stages nothing, answers 4xx.
+#[route(POST "/refuse", public)]
+fn refuse(tx: &mut Tx) -> Result<WireU64, ApiError> {
+    let _ = tx;
+    Err(ApiError::BadRequest("refused".to_string()))
+}
+
+fn commit_app(sim: &Sim) -> App {
+    App::open(
+        Box::new(sim.disk()),
+        Schema::new().table::<Hit>(),
+        Box::new(sim.entropy()),
+        AppConfig::default(),
+    )
+    .unwrap()
+    .mount(routes![hit, count, refuse])
+}
+
+fn next_seq(kernel: &Kernel) -> u64 {
+    kernel.app().db().last_applied().map_or(0, |p| p + 1)
+}
+
+/// Each write names the record it staged, a read and a refused write name
+/// none, and nothing is marked replayed.
+#[test]
+fn a_batch_names_each_writes_record_and_none_for_the_rest() {
+    let sim = Sim::with_faults(0x60C2_0001, FaultConfig::none());
+    let mut kernel = Kernel::new(commit_app(&sim), Box::new(sim.clock())).unwrap();
+    let s = next_seq(&kernel);
+    let mut source = SimSource::new(Box::new(sim.clock()), SEC);
+    source.push_at(0, Request::new(Method::Post, "/hit/1"));
+    source.push_at(0, Request::new(Method::Get, "/count/1"));
+    source.push_at(0, Request::new(Method::Post, "/hit/2"));
+    source.push_at(0, Request::new(Method::Post, "/refuse"));
+    let commits = source.commits();
+    let answers = source.answers();
+
+    // ONE step drains all four pushed-at-0 requests into one group; the
+    // request arm counts `stats.requests` by the batch's size, so 4 after a
+    // single step is the proof (an unbatched kernel would say 1).
+    kernel.step(&mut source).unwrap();
+    assert_eq!(
+        kernel.stats().requests,
+        4,
+        "the four requests must have run as one batch in one step"
+    );
+    let statuses: Vec<u16> = answers
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_ref().expect("answered").0)
+        .collect();
+    assert_eq!(statuses[..3], [200, 200, 200]);
+    assert!((400..500).contains(&statuses[3]), "{statuses:?}");
+    assert_eq!(
+        *commits.lock().unwrap(),
+        vec![
+            (Some(s), false),
+            (None, false),
+            (Some(s + 1), false),
+            (None, false)
+        ]
+    );
+    assert_eq!(kernel.app().db().last_applied(), Some(s + 1));
+}
+
+/// A re-sent write under one intent id is answered from its record: no record
+/// of its own, marked replayed.
+#[test]
+fn a_replayed_write_has_no_record_and_is_marked_replayed() {
+    let sim = Sim::with_faults(0x60C2_0002, FaultConfig::none());
+    let mut kernel = Kernel::new(commit_app(&sim), Box::new(sim.clock())).unwrap();
+    let s = next_seq(&kernel);
+    let mut source = SimSource::new(Box::new(sim.clock()), SEC);
+    source.push_at(0, Request::new(Method::Post, "/hit/1").intent("k1"));
+    source.push_at(SEC / 2, Request::new(Method::Post, "/hit/1").intent("k1"));
+    let commits = source.commits();
+    let answers = source.answers();
+
+    let _ = kernel.run(&mut source);
+    let answered = answers
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|a| a.is_some())
+        .count();
+    assert_eq!(answered, 2, "both copies must be answered");
+    assert_eq!(
+        *commits.lock().unwrap(),
+        vec![(Some(s), false), (None, true)]
+    );
+}
+
+/// A failed commit: every request it invalidates names no record, and every
+/// request it leaves standing keeps its sequence number.
+#[test]
+fn a_request_a_failed_commit_invalidates_names_no_record() {
+    // (a) checkpoint failure after every record reached the store: nobody is
+    // invalidated, so both writes keep their numbers.
+    {
+        let sim = Sim::with_faults(0x60C2_0003, FaultConfig::none());
+        let cfg = checkpoint_config();
+        let armed = Arc::new(AtomicBool::new(false));
+        let fired = Arc::new(AtomicU64::new(0));
+        let disk = FaultyTracingDisk {
+            inner: sim.disk(),
+            trace: DiskTrace::default(),
+            store_path: cfg.db.store_path.clone(),
+            armed: armed.clone(),
+            fired: fired.clone(),
+        };
+        let app = App::open(
+            Box::new(disk),
+            Schema::new().table::<Hit>(),
+            Box::new(sim.entropy()),
+            cfg,
+        )
+        .unwrap()
+        .mount(hit_routes());
+        let mut kernel = Kernel::new(app, Box::new(sim.clock())).unwrap();
+        let s = next_seq(&kernel);
+        armed.store(true, Ordering::SeqCst);
+        let mut source = SimSource::new(Box::new(sim.clock()), SEC);
+        source.push_at(0, Request::new(Method::Get, "/count/1"));
+        source.push_at(0, Request::new(Method::Post, "/hit/1"));
+        source.push_at(0, Request::new(Method::Get, "/count/1"));
+        source.push_at(0, Request::new(Method::Post, "/hit/1"));
+        let commits = source.commits();
+        let responses = source.responses();
+        assert!(kernel.step(&mut source).is_err());
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            responses.lock().unwrap().len(),
+            4,
+            "one batch, four answers"
+        );
+        assert_eq!(
+            *commits.lock().unwrap(),
+            vec![
+                (None, false),
+                (Some(s), false),
+                (None, false),
+                (Some(s + 1), false)
+            ]
+        );
+    }
+
+    // (b) nothing applied: the writes and the read behind them are
+    // invalidated (500) and name nothing; the read ahead of every write keeps
+    // its answer and, as a read, names nothing either.
+    {
+        let sim = Sim::with_faults(0x60C2_0004, FaultConfig::none());
+        let mut kernel = Kernel::new(commit_app(&sim), Box::new(sim.clock())).unwrap();
+        let mut source = SimSource::new(Box::new(sim.clock()), SEC);
+        source.push_at(0, Request::new(Method::Get, "/count/1"));
+        source.push_at(0, Request::new(Method::Post, "/hit/1"));
+        source.push_at(0, Request::new(Method::Get, "/count/1"));
+        source.push_at(0, Request::new(Method::Post, "/hit/1"));
+        let commits = source.commits();
+        let responses = source.responses();
+        sim.crash_disk_now();
+        let _ = kernel.run(&mut source);
+        let statuses: Vec<u16> = responses.lock().unwrap().iter().map(|r| r.0).collect();
+        assert_eq!(statuses, vec![200, 500, 500, 500]);
+        assert_eq!(*commits.lock().unwrap(), vec![(None, false); 4]);
+    }
+}

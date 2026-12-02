@@ -41,7 +41,8 @@ use charpente::http::{
     Subscription,
 };
 use charpente::kernel::{
-    Answers, EventFrame, Kernel, KernelStats, RecordedResponses, SimSource, SinkHandles, Step,
+    Answers, Commits, EventFrame, Kernel, KernelStats, RecordedResponses, SimSource, SinkHandles,
+    Step,
 };
 use charpente::outbound::Host;
 use charpente::repl::Repl;
@@ -771,11 +772,11 @@ fn app(sim: &Sim, oidc: OidcConfig) -> io::Result<()> {
     let _admission: TenantAdmission = group.tenant_admission();
     // The only constructor of the token `Tx`'s intent methods take.
     let _intents: IntentAccess = group.intent_access();
-    // Records awaiting `commit`: a stage that returned `Err` or wrote
-    // nothing adds none.
     // The sequence number the group's first record takes at commit (`0` on
     // an empty log); record `k` takes `first_seq() + k`.
     let _first: u64 = group.first_seq();
+    // Records awaiting `commit`: a stage that returned `Err` or wrote
+    // nothing adds none.
     let _records: usize = group.len();
     let _nothing: bool = group.is_empty();
     // On `Err`, whether a request that ran when the group held
@@ -828,6 +829,9 @@ fn kernel(
     source.push_stall(Box::new(|| false));
     // Slot `i` is the `i`th `push_at`'s reply, `None` while unanswered.
     let _answers: Answers = source.answers();
+    // Slot for slot with `answers()`: the log sequence number the request's own
+    // record took, and whether its answer was a replay from its intent record.
+    let _commits: Commits = source.commits();
     // The same `(status, body)` replies in answer order, without the slots.
     let _responses: RecordedResponses = source.responses();
     // A handle per SSE upgrade, in upgrade order.
