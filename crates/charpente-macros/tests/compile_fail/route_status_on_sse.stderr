@@ -1,0 +1,5 @@
+error: `status = 201` on an SSE route: a read creates and accepts nothing, so it answers 200 — drop `status`
+ --> tests/compile_fail/route_status_on_sse.rs:9:39
+  |
+9 | #[route(SSE "/feed", public, status = 201)]
+  |                                       ^^^

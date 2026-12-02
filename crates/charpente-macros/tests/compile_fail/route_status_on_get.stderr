@@ -1,0 +1,11 @@
+error: `status = 201` on a GET route: a read creates and accepts nothing, so it answers 200 — drop `status`
+  --> tests/compile_fail/route_status_on_get.rs:11:44
+   |
+11 | #[route(GET "/notes/:id", public, status = 201)]
+   |                                            ^^^
+
+error: `status = 202` on a GET route: a read creates and accepts nothing, so it answers 200 — drop `status`
+  --> tests/compile_fail/route_status_on_get.rs:17:49
+   |
+17 | #[route(GET "/notes/:id/text", public, status = 202)]
+   |                                                 ^^^

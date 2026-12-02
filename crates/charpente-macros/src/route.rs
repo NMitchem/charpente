@@ -1,14 +1,15 @@
 //! `#[route(METHOD "/path/:param", auth | public | public(Scope)[, cross_tenant][, emits(Ev, …)]
-//! [, intent = header("…")][, headers(arg = "Name", …)])]` (DESIGN.md §3, specs
-//! 2026-07-02-http-layer, 2026-08-20-ts-client-codegen §2,
-//! 2026-08-30-tenant-scoping §3, 2026-11-22-retry-safe-writes §4.1 and
-//! 2026-12-02-route-headers-raw-body §4):
-//! validates the handler signature against the path and emits typed
+//! [, intent = header("…")][, headers(arg = "Name", …)][, status = 200 | 201 | 202])]`
+//! (DESIGN.md §3, specs 2026-07-02-http-layer, 2026-08-20-ts-client-codegen §2,
+//! 2026-08-30-tenant-scoping §3, 2026-11-22-retry-safe-writes §4.1,
+//! 2026-12-02-route-headers-raw-body §4 and 2026-12-02-route-status-conflict
+//! §4): validates the handler signature against the path and emits typed
 //! extraction glue plus a `RouteDef` marker struct. The argument convention
 //! — `tx`, one arg per `:param` by name in path order, one arg per declared
 //! header by its binding in declaration order, at most one body arg (JSON, or
 //! `RawBody`), an optional `cap: &CrossTenant` on a `cross_tenant` route,
-//! optional trailing `ctx` — is enforced here with errors that name the
+//! optional trailing `ctx`, and a return type of `Result<T, ApiError>` or
+//! `Result<T, Conflict<C>>` — is enforced here with errors that name the
 //! contract and the fix.
 
 use proc_macro2::TokenStream;
@@ -16,8 +17,8 @@ use quote::{format_ident, quote};
 use syn::parse::{Parse, ParseStream};
 use syn::spanned::Spanned;
 use syn::{
-    Error, FnArg, GenericArgument, Ident, ItemFn, LitStr, Pat, PatType, PathArguments, ReturnType,
-    Token, Type, parenthesized,
+    Error, FnArg, GenericArgument, Ident, ItemFn, LitInt, LitStr, Pat, PatType, PathArguments,
+    ReturnType, Token, Type, parenthesized,
 };
 
 pub(crate) struct RouteArgs {
@@ -53,6 +54,11 @@ pub(crate) struct RouteArgs {
     /// when the clause is absent: `headers()` is refused, so non-empty also
     /// means the clause was given.
     pub(crate) headers: Vec<(Ident, LitStr)>,
+    /// `status = 200 | 201 | 202` — the status a success answers (route
+    /// status and conflict spec §4). `None` answers 200. `Parse` admits only
+    /// those three values; 201 and 202 are refused on a GET or SSE route in
+    /// `expand`.
+    status: Option<LitInt>,
 }
 
 impl Parse for RouteArgs {
@@ -77,6 +83,7 @@ impl Parse for RouteArgs {
         let mut emits: Vec<Ident> = Vec::new();
         let mut intent: Option<LitStr> = None;
         let mut headers: Vec<(Ident, LitStr)> = Vec::new();
+        let mut status: Option<LitInt> = None;
         while input.peek(Token![,]) {
             input.parse::<Token![,]>()?;
             let flag: Ident = input.parse().map_err(|e| Error::new(e.span(), FLAGS))?;
@@ -307,6 +314,31 @@ impl Parse for RouteArgs {
                         break;
                     }
                 }
+            } else if flag == "status" {
+                if status.is_some() {
+                    return Err(Error::new(
+                        flag.span(),
+                        "`status` given twice — write it once",
+                    ));
+                }
+                // syn's own "expected `=`" and "expected integer literal"
+                // name no fix (hard rule 5).
+                let form = |e: Error| Error::new(e.span(), STATUS_FORM);
+                input.parse::<Token![=]>().map_err(form)?;
+                let value: LitInt = input.parse().map_err(form)?;
+                // A route answers its value as JSON, so its success is a
+                // status that carries a body; 204 is the likeliest slip.
+                if !matches!(value.base10_parse::<u16>(), Ok(200..=202)) {
+                    return Err(Error::new(
+                        value.span(),
+                        format!(
+                            "`status = {}`: a #[route] answers 200, 201 or 202 on success, with \
+                             its value as JSON — write one of those, or drop `status` for 200",
+                            value.base10_digits()
+                        ),
+                    ));
+                }
+                status = Some(value);
             } else {
                 return Err(Error::new(flag.span(), FLAGS));
             }
@@ -324,6 +356,7 @@ impl Parse for RouteArgs {
             emits,
             intent,
             headers,
+            status,
         })
     }
 }
@@ -333,13 +366,24 @@ impl Parse for RouteArgs {
 /// one of the flags) so they cannot drift apart. Pinned by
 /// `docs/GUIDE.md`'s error catalog (hard rule 5).
 const FLAGS: &str = "a route flag is `auth`, `public`, `public(<Scope>)`, `cross_tenant`, \
-                     `emits(Ev, …)`, `intent = header(\"…\")` or `headers(arg = \"…\")` — write \
+                     `emits(Ev, …)`, `intent = header(\"…\")`, `headers(arg = \"…\")` or \
+                     `status = 201` — write \
                      `#[route(GET \"/path\", auth)]`, \
                      `#[route(GET \"/path\", public)]`, \
                      `#[route(GET \"/orgs/:org/status\", public(Org))]`, \
                      `#[route(SSE \"/path\", emits(NoteAdded, NoteRemoved))]`, \
                      `#[route(POST \"/hooks/deliveries\", public, intent = header(\"X-Event-Id\"))]`, \
-                     or `#[route(POST \"/hooks/deliveries\", public, headers(sig = \"X-Signature\"))]`";
+                     `#[route(POST \"/hooks/deliveries\", public, headers(sig = \"X-Signature\"))]`, \
+                     or `#[route(POST \"/notes\", auth, status = 201)]`";
+
+/// `status` written as anything but `status = <integer>`, spanned at
+/// whatever broke the form.
+const STATUS_FORM: &str =
+    "`status` takes the success status a route answers: `status = 201` (or 200, 202)";
+
+/// `Conflict` with no type argument, or more than one.
+const CONFLICT_ARITY: &str =
+    "`Conflict` takes the type of the route's conflict body: `Conflict<YourConflict>`";
 
 /// `intent` written as anything but `intent = header("<name>")`, the one
 /// source of a webhook's id in v1 (retry-safe writes spec §4.1).
@@ -482,10 +526,39 @@ pub(crate) fn expand(args: RouteArgs, func: ItemFn) -> syn::Result<TokenStream> 
              intent",
         ));
     }
+    // A read creates and accepts nothing. `status = 200` is redundant on one,
+    // not wrong, so only 201 and 202 are refused (spec §4).
+    if let Some(status) = &args.status
+        && (args.method == "GET" || args.method == "SSE")
+        && status_code(&args) != 200
+    {
+        let route = if args.method == "GET" {
+            "a GET route"
+        } else {
+            "an SSE route"
+        };
+        return Err(Error::new(
+            status.span(),
+            format!(
+                "`status = {}` on {route}: a read creates and accepts nothing, so it answers 200 \
+                 — drop `status`",
+                status.base10_digits()
+            ),
+        ));
+    }
     if args.method == "SSE" {
         return expand_sse(args, func);
     }
     expand_http(args, func)
+}
+
+/// The success status a route declared, 200 when it wrote none.
+fn status_code(args: &RouteArgs) -> u16 {
+    args.status.as_ref().map_or(200, |status| {
+        status
+            .base10_parse()
+            .expect("`Parse` admits only 200, 201 and 202")
+    })
 }
 
 fn expand_http(args: RouteArgs, func: ItemFn) -> syn::Result<TokenStream> {
@@ -746,6 +819,73 @@ fn expand_http(args: RouteArgs, func: ItemFn) -> syn::Result<TokenStream> {
 
     let ok_ty = result_ok_type(&func.sig.output)?;
     let err_ty = result_err_type(&func.sig.output)?;
+    // The error type is read as written, as `RawBody` is: a renamed import
+    // or an alias of either name is refused here, since expansion cannot see
+    // what it stands for, and an app's own type that happens to be named
+    // `ApiError` or `Conflict` meets the glue's typed `let`, which names the
+    // platform's.
+    let conflict_ty: Option<Type> = match &err_ty {
+        Type::Path(p) if p.qself.is_none() && last_segment_is(&err_ty, "ApiError") => None,
+        Type::Path(p) if p.qself.is_none() && last_segment_is(&err_ty, "Conflict") => {
+            let arguments = &p.path.segments.last().expect("a last segment").arguments;
+            match arguments {
+                PathArguments::AngleBracketed(a) if a.args.len() == 1 => match &a.args[0] {
+                    GenericArgument::Type(c_ty) => Some(c_ty.clone()),
+                    _ => return Err(Error::new_spanned(&err_ty, CONFLICT_ARITY)),
+                },
+                _ => return Err(Error::new_spanned(&err_ty, CONFLICT_ARITY)),
+            }
+        }
+        _ => {
+            return Err(Error::new_spanned(
+                &err_ty,
+                format!(
+                    "`{name_str}` returns Result<_, {}>: a #[route] handler's error type is \
+                     `ApiError`, or `Conflict<C>` when it can refuse with a typed 409 — write \
+                     `-> Result<YourResponseType, ApiError>` or \
+                     `-> Result<YourResponseType, Conflict<YourConflict>>`; an alias or a \
+                     renamed import of either is refused too, so write the name out",
+                    crate::fingerprint::path_as_written(&err_ty)
+                ),
+            ));
+        }
+    };
+    let status = status_code(&args);
+    // The handler's result is pinned to the platform's own types, then each
+    // arm answers exactly what the route declares: the kernel refuses an `Ok`
+    // whose status is not `status`, and a conflict from a route whose
+    // `conflict` is `None`.
+    let (res_err_ty, err_arms, conflict_tok, conflict_register) = match &conflict_ty {
+        None => (
+            quote! { ::charpente::http::ApiError },
+            quote! {
+                ::std::result::Result::Err(__charpente_error) => ::std::result::Result::Err(
+                    ::charpente::http::GlueError::Api(__charpente_error)
+                ),
+            },
+            quote! { ::std::option::Option::None },
+            quote! {},
+        ),
+        Some(c_ty) => (
+            quote! { ::charpente::http::Conflict<#c_ty> },
+            quote! {
+                ::std::result::Result::Err(
+                    ::charpente::http::Conflict::Refused(__charpente_conflict)
+                ) => ::std::result::Result::Err(::charpente::http::GlueError::Conflict(
+                    ::charpente::http::conflict_response(&__charpente_conflict)
+                )),
+                ::std::result::Result::Err(
+                    ::charpente::http::Conflict::Api(__charpente_error)
+                ) => ::std::result::Result::Err(
+                    ::charpente::http::GlueError::Api(__charpente_error)
+                ),
+            },
+            quote! { ::std::option::Option::Some(
+                (|| <#c_ty as ::charpente::wire::Wire>::reference()) as fn() -> _
+            ) },
+            quote! { <#c_ty as ::charpente::wire::Wire>::register(reg); },
+        ),
+    };
 
     let param_schema_entries: Vec<TokenStream> = params
         .iter()
@@ -806,10 +946,14 @@ fn expand_http(args: RouteArgs, func: ItemFn) -> syn::Result<TokenStream> {
             #(#header_lets)*
             #body_let
             #cap_let
-            let __charpente_out = #name(#(#call_args),*).map_err(|e| {
-                ::charpente::http::GlueError::Api(::std::convert::Into::into(e))
-            })?;
-            ::std::result::Result::Ok(::charpente::http::Response::json(200, &__charpente_out))
+            let __charpente_result: ::std::result::Result<#ok_ty, #res_err_ty> =
+                #name(#(#call_args),*);
+            match __charpente_result {
+                ::std::result::Result::Ok(__charpente_value) => ::std::result::Result::Ok(
+                    ::charpente::http::Response::json(#status, &__charpente_value)
+                ),
+                #err_arms
+            }
         }
 
         /// Route marker for `routes![…]` — `#[route]` emitted it.
@@ -830,14 +974,15 @@ fn expand_http(args: RouteArgs, func: ItemFn) -> syn::Result<TokenStream> {
                     params: &[#(#param_schema_entries),*],
                     request: #request_tok,
                     response: || <#ok_ty as ::charpente::wire::Wire>::reference(),
-                    error: || <#err_ty as ::charpente::wire::Wire>::reference(),
-                    status: 200,
-                    conflict: ::std::option::Option::None,
+                    error: || <::charpente::http::ApiError as ::charpente::wire::Wire>::reference(),
+                    status: #status,
+                    conflict: #conflict_tok,
                     register_types: |reg| {
                         #(#param_registers)*
                         #body_register
                         <#ok_ty as ::charpente::wire::Wire>::register(reg);
-                        <#err_ty as ::charpente::wire::Wire>::register(reg);
+                        <::charpente::http::ApiError as ::charpente::wire::Wire>::register(reg);
+                        #conflict_register
                     },
                     emits: &[],
                     intent: #intent,
@@ -1267,7 +1412,7 @@ fn last_segment_is(ty: &Type, ident: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::RouteArgs;
+    use super::{RouteArgs, status_code};
 
     /// Each credential header is refused whatever its case, and only those
     /// three: a name that merely contains one is a header of its own.
@@ -1423,5 +1568,66 @@ mod tests {
                 ("kind".to_string(), "Content-Type".to_string()),
             ]
         );
+    }
+
+    /// `status` admits exactly the three success statuses a route answers,
+    /// in any flag position, and a route that writes none answers 200.
+    /// `status = 200` parses on a GET: only `expand` refuses 201 and 202
+    /// there (ruling R3).
+    #[test]
+    fn status_parses_201_202_and_200() {
+        for (flags, want) in [
+            (r#"POST "/notes", auth, status = 201"#, 201),
+            (r#"POST "/notes", status = 202, auth"#, 202),
+            (r#"PUT "/notes/:id", auth, status = 200"#, 200),
+            (r#"GET "/notes/:id", public, status = 200"#, 200),
+            (r#"POST "/notes", auth"#, 200),
+        ] {
+            let Ok(args) = syn::parse_str::<RouteArgs>(flags) else {
+                panic!("`{flags}` must parse");
+            };
+            assert_eq!(status_code(&args), want, "{flags}");
+        }
+    }
+
+    /// Every other way of writing it is refused by its own text: twice, as
+    /// anything but an integer, or as a status a route cannot answer.
+    /// `compile_fail/route_status_twice.rs`, `route_status_not_a_number.rs`
+    /// and `route_status_204.rs` pin one of each end to end.
+    #[test]
+    fn status_refuses_twice_and_non_numbers() {
+        let refusal = |flags: &str| match syn::parse_str::<RouteArgs>(&format!(
+            r#"POST "/notes", auth, {flags}"#
+        )) {
+            Ok(_) => panic!("`{flags}` must be refused"),
+            Err(err) => err.to_string(),
+        };
+        assert_eq!(
+            refusal("status = 201, status = 201"),
+            "`status` given twice — write it once"
+        );
+        for flags in [
+            "status = created",
+            r#"status = "201""#,
+            "status 201",
+            "status = 201.0",
+            "status",
+        ] {
+            assert_eq!(
+                refusal(flags),
+                "`status` takes the success status a route answers: `status = 201` (or 200, 202)",
+                "{flags}"
+            );
+        }
+        for value in ["204", "199", "203", "409", "70000", "-201"] {
+            assert_eq!(
+                refusal(&format!("status = {value}")),
+                format!(
+                    "`status = {value}`: a #[route] answers 200, 201 or 202 on success, with its \
+                     value as JSON — write one of those, or drop `status` for 200"
+                ),
+                "{value}"
+            );
+        }
     }
 }

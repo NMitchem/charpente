@@ -1,0 +1,5 @@
+error: `archive_note` returns Result<_, LimitExceeded>: a #[route] handler's error type is `ApiError`, or `Conflict<C>` when it can refuse with a typed 409 — write `-> Result<YourResponseType, ApiError>` or `-> Result<YourResponseType, Conflict<YourConflict>>`; an alias or a renamed import of either is refused too, so write the name out
+  --> tests/compile_fail/route_error_type_custom.rs:23:71
+   |
+23 | fn archive_note(tx: &mut charpente::Tx, id: String) -> Result<String, LimitExceeded> {
+   |                                                                       ^^^^^^^^^^^^^

@@ -1,0 +1,5 @@
+error: an SSE route returns Result<Subscription, ApiError>, and `feed`'s return type is not written that way — #[route] reads it as written, before type aliases resolve, so an alias of `ApiError` or of the whole `Result` is refused too; write `-> Result<Subscription, ApiError>`
+  --> tests/compile_fail/route_conflict_on_sse.rs:14:6
+   |
+14 | ) -> Result<charpente::http::Subscription, charpente::http::Conflict<String>> {
+   |      ^^^^^^

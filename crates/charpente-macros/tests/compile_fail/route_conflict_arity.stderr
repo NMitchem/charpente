@@ -1,0 +1,11 @@
+error: `Conflict` takes the type of the route's conflict body: `Conflict<YourConflict>`
+  --> tests/compile_fail/route_conflict_arity.rs:13:21
+   |
+13 | ) -> Result<String, charpente::http::Conflict<String, String>> {
+   |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `Conflict` takes the type of the route's conflict body: `Conflict<YourConflict>`
+  --> tests/compile_fail/route_conflict_arity.rs:19:68
+   |
+19 | fn lock_note(tx: &mut charpente::Tx, id: String) -> Result<String, charpente::http::Conflict> {
+   |                                                                    ^^^^^^^^^^^^^^^^^^^^^^^^^

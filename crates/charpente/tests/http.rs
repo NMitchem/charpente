@@ -5,10 +5,10 @@
 use base64ct::{Base64UrlUnpadded, Encoding};
 use charpente::auth::{ApiKey, OidcConfig, OidcConfigError, hash_token};
 use charpente::http::{
-    ApiError, App, AppConfig, Ctx, Cursor, Handled, Method, RawBody, Request, Response, Route,
-    Session, Subscription,
+    ApiError, App, AppConfig, Conflict, Ctx, Cursor, Handled, Method, RawBody, Request, Response,
+    Route, Session, Subscription,
 };
-use charpente::wire::WireU64;
+use charpente::wire::{TypeSchema, WireU64};
 use charpente::{Schema, Tx, Wire as WireDerive, event, route, routes, table};
 use charpente_core::io::WallTime;
 use charpente_core::table::{Id, Unscoped};
@@ -1338,6 +1338,190 @@ fn routes_macro_collects_descriptors() {
     assert_eq!(all.len(), 5);
     assert!(all.iter().any(|r| r.pattern == "/me" && r.auth));
     assert!(all.iter().any(|r| r.pattern == "/notes/:id" && !r.auth));
+}
+
+// ------------------------------------- success status and typed conflict (F1)
+
+/// Why a note is refused: a unit variant and a struct variant, so the 409
+/// body pins both of serde's external enum shapes.
+#[derive(WireDerive, Serialize, Deserialize, Debug)]
+enum Locked {
+    Locked,
+    Held { by: String },
+}
+
+#[route(PUT "/notes/:id", public, status = 201)]
+fn put_note(tx: &mut Tx, id: Id<Note>, text: String) -> Result<Id<Note>, ApiError> {
+    tx.put(&Note { id, owner: 0, text });
+    Ok(id)
+}
+
+/// Copies note `id` to `to`. It puts the copy BEFORE it reads the source's
+/// lock, so a refusal that committed anything would leave the copy behind.
+/// A source reading "locked" refuses with the unit variant, and one reading
+/// "held by <who>" with the struct variant.
+#[route(POST "/notes/:id/copies/:to", public, status = 202)]
+fn copy_note(tx: &mut Tx, id: Id<Note>, to: Id<Note>) -> Result<Id<Note>, Conflict<Locked>> {
+    let note = tx.get(id)?.ok_or(Conflict::Api(ApiError::NotFound))?;
+    tx.put(&Note {
+        id: to,
+        owner: note.owner,
+        text: note.text.clone(),
+    });
+    if note.text == "locked" {
+        return Err(Conflict::Refused(Locked::Locked));
+    }
+    if let Some(by) = note.text.strip_prefix("held by ") {
+        return Err(Conflict::Refused(Locked::Held { by: by.to_string() }));
+    }
+    Ok(to)
+}
+
+/// A read that fails: `?` on an `io::Error` in a conflict route's handler.
+#[route(GET "/notes/:id/unreadable", public)]
+fn unreadable_note(tx: &mut Tx, id: Id<Note>) -> Result<Id<Note>, Conflict<Locked>> {
+    let _ = tx;
+    let read: io::Result<Note> = Err(io::Error::other("note unreadable: its page failed"));
+    read?;
+    Ok(id)
+}
+
+/// A read that can conflict (spec §4: a GET's conflict is judged like any
+/// other): a held note's text is refused with who holds it.
+#[route(GET "/notes/:id/text", public)]
+fn note_text(tx: &mut Tx, id: Id<Note>) -> Result<String, Conflict<Locked>> {
+    let note = tx.get(id)?.ok_or(Conflict::Api(ApiError::NotFound))?;
+    match note.text.strip_prefix("held by ") {
+        Some(by) => Err(Conflict::Refused(Locked::Held { by: by.to_string() })),
+        None => Ok(note.text),
+    }
+}
+
+fn conflict_routes() -> Vec<Route> {
+    routes![put_note, copy_note, unreadable_note, note_text]
+}
+
+fn conflict_app(seed: u64) -> (Sim, App) {
+    let sim = Sim::with_faults(seed, FaultConfig::none());
+    let app = App::open(
+        Box::new(sim.disk()),
+        Schema::new().table::<Note>(),
+        Box::new(sim.entropy()),
+        AppConfig::default(),
+    )
+    .unwrap()
+    .mount(conflict_routes());
+    (sim, app)
+}
+
+fn stored_note(app: &App, id: u64) -> Option<Note> {
+    app.db().snapshot().unwrap().get(Id::from_raw(id)).unwrap()
+}
+
+#[test]
+fn a_201_route_answers_201_with_its_value() {
+    let (_sim, mut app) = conflict_app(0xF1_201);
+    let put = app.handle(Request::new(Method::Put, "/notes/7").json(&"hi"));
+    assert_eq!(put.status, 201, "{}", body_text(&put));
+    assert_eq!(
+        body_text(&put),
+        r#""7""#,
+        "an Id answers as its JSON string"
+    );
+    assert_eq!(stored_note(&app, 7).map(|n| n.text).as_deref(), Some("hi"));
+}
+
+#[test]
+fn a_refusal_answers_409_with_exactly_its_conflict() {
+    let (_sim, mut app) = conflict_app(0xF1_409);
+    for (id, text) in [(1, "locked"), (2, "held by ada")] {
+        let put = app.handle(Request::new(Method::Put, format!("/notes/{id}")).json(&text));
+        assert_eq!(put.status, 201, "{}", body_text(&put));
+    }
+    let unit = app.handle(Request::new(Method::Post, "/notes/1/copies/10"));
+    assert_eq!(unit.status, 409, "{}", body_text(&unit));
+    assert_eq!(body_text(&unit), r#"{"conflict":"Locked"}"#);
+    let held = app.handle(Request::new(Method::Post, "/notes/2/copies/20"));
+    assert_eq!(held.status, 409, "{}", body_text(&held));
+    assert_eq!(body_text(&held), r#"{"conflict":{"Held":{"by":"ada"}}}"#);
+    let read = app.handle(Request::new(Method::Get, "/notes/2/text"));
+    assert_eq!(read.status, 409, "{}", body_text(&read));
+    assert_eq!(body_text(&read), r#"{"conflict":{"Held":{"by":"ada"}}}"#);
+    let free = app.handle(Request::new(Method::Get, "/notes/1/text"));
+    assert_eq!(free.status, 200, "{}", body_text(&free));
+    assert_eq!(body_text(&free), r#""locked""#);
+}
+
+#[test]
+fn a_refusal_discards_what_the_handler_staged() {
+    let (_sim, mut app) = conflict_app(0xF1_D15);
+    for (id, text) in [(1, "locked"), (3, "free")] {
+        let put = app.handle(Request::new(Method::Put, format!("/notes/{id}")).json(&text));
+        assert_eq!(put.status, 201, "{}", body_text(&put));
+    }
+    let before = app.db().last_applied();
+
+    let refused = app.handle(Request::new(Method::Post, "/notes/1/copies/10"));
+    assert_eq!(refused.status, 409, "{}", body_text(&refused));
+    assert!(
+        stored_note(&app, 10).is_none(),
+        "the copy the handler put before refusing must not commit"
+    );
+    assert_eq!(app.db().last_applied(), before, "a refusal appends nothing");
+
+    // The positive control: the same handler, on a source it may copy,
+    // commits its copy and answers its declared 202.
+    let copied = app.handle(Request::new(Method::Post, "/notes/3/copies/30"));
+    assert_eq!(copied.status, 202, "{}", body_text(&copied));
+    assert_eq!(body_text(&copied), r#""30""#);
+    assert_eq!(
+        stored_note(&app, 30).map(|n| n.text).as_deref(),
+        Some("free")
+    );
+}
+
+#[test]
+fn conflict_api_answers_as_api_error() {
+    let (_sim, mut app) = conflict_app(0xF1_A91);
+    let missing = app.handle(Request::new(Method::Post, "/notes/99/copies/100"));
+    assert_eq!(missing.status, 404, "{}", body_text(&missing));
+    assert_eq!(body_text(&missing), r#"{"error":"not found"}"#);
+    assert!(stored_note(&app, 100).is_none());
+
+    let failed = app.handle(Request::new(Method::Get, "/notes/1/unreadable"));
+    assert_eq!(failed.status, 500, "{}", body_text(&failed));
+    assert_eq!(error_text(&failed), "note unreadable: its page failed");
+}
+
+#[test]
+fn describe_lists_a_routes_status_and_its_conflict_type() {
+    let (_sim, app) = conflict_app(0xF1_DE5);
+    let c = app.describe();
+    let route = |name: &str| {
+        c.routes
+            .iter()
+            .find(|r| r.name == name)
+            .unwrap_or_else(|| panic!("no route {name}"))
+    };
+    assert_eq!(route("put_note").status, 201);
+    assert_eq!(route("put_note").conflict, None);
+    assert_eq!(route("put_note").error, TypeSchema::Ref("ApiError"));
+    assert_eq!(route("copy_note").status, 202);
+    assert_eq!(route("copy_note").conflict, Some(TypeSchema::Ref("Locked")));
+    assert_eq!(route("copy_note").error, TypeSchema::Ref("ApiError"));
+    assert_eq!(route("unreadable_note").status, 200);
+    assert!(
+        c.types.iter().any(|t| t.name == "Locked"),
+        "a route's conflict type reaches Contract.types"
+    );
+    let json = charpente::describe::to_json(&c);
+    assert!(json.contains("\"status\": 201,"), "{json}");
+    assert!(
+        json.contains(
+            "\"status\": 202,\n      \"conflict\": {\n        \"Ref\": \"Locked\"\n      },"
+        ),
+        "{json}"
+    );
 }
 
 // ---------------------------------------------------- realtime (T4)

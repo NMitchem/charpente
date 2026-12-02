@@ -70,13 +70,14 @@ fn render(tokens: TokenStream, words: &mut Vec<String>) {
     }
 }
 
-/// A path as its author wrote it — `crate::tenancy::Org`, `Wrap<Desk>` — for a
-/// compile-time refusal that quotes an attribute back (tenancy-completion
-/// plan amendment A8). These are `render`'s words, with a space only between
-/// two words that are both identifiers or literals, so the result reads as
-/// source. It is never a tenant's identity: that is `Tenant::NAME`, a
-/// constant of the compiled type, which expansion cannot read.
-pub(crate) fn path_as_written(path: &syn::Path) -> String {
+/// A path (or a type) as its author wrote it — `crate::tenancy::Org`,
+/// `Wrap<Desk>` — for a compile-time refusal that quotes an attribute or a
+/// signature back (tenancy-completion plan amendment A8). These are `render`'s
+/// words, with a space only between two words that are both identifiers or
+/// literals, so the result reads as source. It is never a tenant's identity:
+/// that is `Tenant::NAME`, a constant of the compiled type, which expansion
+/// cannot read.
+pub(crate) fn path_as_written(path: &impl ToTokens) -> String {
     let wordlike = |c: char| c.is_alphanumeric() || c == '_';
     let mut words = Vec::new();
     render(path.to_token_stream(), &mut words);

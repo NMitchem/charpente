@@ -1,4 +1,4 @@
-error: a route flag is `auth`, `public`, `public(<Scope>)`, `cross_tenant`, `emits(Ev, …)`, `intent = header("…")` or `headers(arg = "…")` — write `#[route(GET "/path", auth)]`, `#[route(GET "/path", public)]`, `#[route(GET "/orgs/:org/status", public(Org))]`, `#[route(SSE "/path", emits(NoteAdded, NoteRemoved))]`, `#[route(POST "/hooks/deliveries", public, intent = header("X-Event-Id"))]`, or `#[route(POST "/hooks/deliveries", public, headers(sig = "X-Signature"))]`
+error: a route flag is `auth`, `public`, `public(<Scope>)`, `cross_tenant`, `emits(Ev, …)`, `intent = header("…")`, `headers(arg = "…")` or `status = 201` — write `#[route(GET "/path", auth)]`, `#[route(GET "/path", public)]`, `#[route(GET "/orgs/:org/status", public(Org))]`, `#[route(SSE "/path", emits(NoteAdded, NoteRemoved))]`, `#[route(POST "/hooks/deliveries", public, intent = header("X-Event-Id"))]`, `#[route(POST "/hooks/deliveries", public, headers(sig = "X-Signature"))]`, or `#[route(POST "/notes", auth, status = 201)]`
   --> tests/compile_fail/route_unknown_flag.rs:11:27
    |
 11 | #[route(GET "/x", public, cached)]

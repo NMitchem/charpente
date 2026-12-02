@@ -617,9 +617,9 @@ export class Api extends ApiBase {
     return __r.ok ? { ok: true, data: reviveInvoiceView(__r.data) } : { ok: false, status: __r.status, error: __r.error };
   }
 
-  async withdrawInvoice(id: InvoiceId, intent?: string): Promise<Result<InvoiceView, LimitExceeded>> {
-    const __r = await this.request<InvoiceView, LimitExceeded>("POST", `/invoices/${encodeURIComponent(id)}/withdraw`, undefined, ["idempotency-key", intent ?? newIntent()]);
-    return __r.ok ? { ok: true, data: reviveInvoiceView(__r.data) } : { ok: false, status: __r.status, error: reviveLimitExceeded(__r.error) };
+  async withdrawInvoice(id: InvoiceId, intent?: string): Promise<Result<InvoiceView, ApiError | Conflict<LimitExceeded>>> {
+    const __r = await this.request<InvoiceView, ApiError | Conflict<LimitExceeded>>("POST", `/invoices/${encodeURIComponent(id)}/withdraw`, undefined, ["idempotency-key", intent ?? newIntent()]);
+    return __r.ok ? { ok: true, data: reviveInvoiceView(__r.data) } : { ok: false, status: __r.status, error: ("conflict" in __r.error ? { conflict: reviveLimitExceeded(__r.error.conflict) } : __r.error) };
   }
 
   async lastItem(id: InvoiceId): Promise<Result<FeedItem, ApiError>> {

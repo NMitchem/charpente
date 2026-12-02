@@ -281,11 +281,11 @@ fn specimens() -> Vec<Specimen> {
             },
         ),
         specimen("invoiceVoided", "InvoiceVoided", &InvoiceVoided { invoice }),
-        // Exit criterion 5 (chunk B1b): an `Int64` in an ERROR position.
-        // Every other error in this fixture is `ApiError`'s fixed
+        // Exit criterion 5 (chunk B1b): an `Int64` in a failure body,
+        // `withdraw_invoice`'s typed conflict (the `conflict` of a 409
+        // `{"conflict": …}`). Every route's error is `ApiError`'s fixed
         // `{error: string}` envelope, which carries no `Int64` anywhere --
-        // see `LimitExceeded`'s doc comment in `lib.rs` for what this
-        // specimen does and does not prove about a real running server.
+        // see `LimitExceeded`'s doc comment in `lib.rs`.
         specimen(
             "limitExceeded",
             "LimitExceeded",

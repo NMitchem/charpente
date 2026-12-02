@@ -1,0 +1,5 @@
+error: `get_note` returns Result<_, Refusal>: a #[route] handler's error type is `ApiError`, or `Conflict<C>` when it can refuse with a typed 409 — write `-> Result<YourResponseType, ApiError>` or `-> Result<YourResponseType, Conflict<YourConflict>>`; an alias or a renamed import of either is refused too, so write the name out
+  --> tests/compile_fail/route_error_type_renamed.rs:12:67
+   |
+12 | fn get_note(tx: &mut charpente::Tx, id: String) -> Result<String, Refusal> {
+   |                                                                   ^^^^^^^

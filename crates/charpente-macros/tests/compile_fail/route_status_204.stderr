@@ -1,0 +1,5 @@
+error: `status = 204`: a #[route] answers 200, 201 or 202 on success, with its value as JSON — write one of those, or drop `status` for 200
+ --> tests/compile_fail/route_status_204.rs:9:47
+  |
+9 | #[route(DELETE "/notes/:id", public, status = 204)]
+  |                                               ^^^

@@ -27,7 +27,7 @@ pub mod samples;
 use std::collections::BTreeMap;
 
 use charpente::core::io::{Disk, Entropy};
-use charpente::http::{ApiError, App, AppConfig, Ctx, Cursor, RawBody, Subscription};
+use charpente::http::{ApiError, App, AppConfig, Conflict, Ctx, Cursor, RawBody, Subscription};
 use charpente::serde::{Deserialize, Serialize};
 use charpente::wire::{WireI64, WireU64};
 use charpente::{Id, Schema, Tx, View, Wire as WireDerive, event, route, routes};
@@ -85,35 +85,24 @@ pub struct AdjustInvoiceBody {
     pub delta_cents: WireI64,
 }
 
-/// A route's ERROR type carrying an `Int64` (chunk B1b, exit criterion 5):
-/// every OTHER route's error is `ApiError`, whose hand-written `Wire` impl
-/// (`charpente/src/http/mod.rs`) is the fixed `{error: string}` envelope
-/// with no `Int64` position anywhere — nothing before this route existed
-/// exercised the generated client's ERROR-position revival at all.
+/// A typed conflict carrying an `Int64` (chunk B1b, exit criterion 5;
+/// route status and conflict spec §6): `withdraw_invoice` refuses with it as
+/// `Conflict<LimitExceeded>`, so it travels in a real 409 `{"conflict": …}`
+/// body, and `describe` lists it as that route's `conflict`. Every route's
+/// `error` is `ApiError`'s fixed `{error: string}` envelope, with no `Int64`
+/// position anywhere, so this is the generated client's one revival of an
+/// `Int64` on a failure.
 ///
-/// **A latent framework gap this route's existence surfaces, not fixes**:
-/// `#[route]`'s glue calls the handler with `?` (`route.rs:334`), which
-/// needs `From<LimitExceeded> for ApiError` below to compile — meaning a
-/// REAL running server would put `ApiError`'s fixed envelope on the wire for
-/// this route's error case, never `LimitExceeded`'s own shape, no matter
-/// what `RouteInfo.error`'s schema advertises to a generated client. That
-/// does not affect anything this fixture checks: `withdraw_invoice` is never
-/// invoked by a real request (`lib.rs`'s own doc comment — `describe()` only
-/// walks the registry), and `ts-fixture/*.test.ts` never hits a live server
-/// either (every test stubs `fetch()` with a real `serde_json` document from
-/// `samples.rs`). Recorded here rather than fixed, the same posture chunk-
-/// b1-brief.md's A8 takes for a bare `Int64` in a path param.
+/// This closes the gap the struct used to record: it was the route's error
+/// type, the glue converted it into `ApiError` with `Into`, and a running
+/// server answered the envelope while `RouteInfo.error` advertised this
+/// shape. `#[route]` now refuses any error type but `ApiError` and
+/// `Conflict<C>`.
 #[derive(WireDerive, Serialize, Deserialize, Debug)]
 #[serde(crate = "::charpente::serde")]
 #[serde(rename_all = "camelCase")]
 pub struct LimitExceeded {
     pub max_cents: WireI64,
-}
-
-impl From<LimitExceeded> for ApiError {
-    fn from(e: LimitExceeded) -> ApiError {
-        ApiError::BadRequest(format!("limit exceeded: {} cents", e.max_cents.0))
-    }
 }
 
 #[derive(WireDerive, Serialize, Deserialize)]
@@ -391,11 +380,14 @@ pub fn adjust_invoice(
     Ok(samples::invoice_view(inv.id, inv.customer))
 }
 
-/// The route whose ERROR type carries an `Int64` (chunk B1b, exit
-/// criterion 5) — see `LimitExceeded`'s doc comment for what this route
-/// does and does not prove. The handler is a stub like its neighbours.
+/// The route whose typed conflict carries an `Int64` (chunk B1b, exit
+/// criterion 5): see `LimitExceeded`'s doc comment. The handler is a stub
+/// like its neighbours.
 #[route(POST "/invoices/:id/withdraw", public)]
-pub fn withdraw_invoice(tx: &mut Tx, id: Id<Invoice>) -> Result<InvoiceView, LimitExceeded> {
+pub fn withdraw_invoice(
+    tx: &mut Tx,
+    id: Id<Invoice>,
+) -> Result<InvoiceView, Conflict<LimitExceeded>> {
     let _ = tx;
     Ok(samples::invoice_view(id, Id::<Customer>::from_raw(0)))
 }

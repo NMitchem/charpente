@@ -1,0 +1,5 @@
+error: `status` given twice — write it once
+ --> tests/compile_fail/route_status_twice.rs:9:46
+  |
+9 | #[route(POST "/notes", public, status = 201, status = 202)]
+  |                                              ^^^^^^

@@ -356,7 +356,7 @@ mod attributes {
     // bound, in declaration order; at most one body, JSON or `RawBody`;
     // optionally `cap: &CrossTenant` on a `cross_tenant` route; optionally
     // `ctx: &Ctx` last. It returns `Result<T, ApiError>`,
-    // `T: Serialize + Wire`, answered as a 200.
+    // `T: Serialize + Wire`, answered as a 200 unless it declares `status`.
     #[route(PUT "/notes/:id", public)]
     fn put_note(
         tx: &mut Tx,
@@ -489,8 +489,10 @@ mod attributes {
     }
 
     // `public(Org)`: every caller, credentialed or not, may act inside the
-    // `Org` it opens, and `authorize` does not run.
-    #[route(POST "/orgs/:org/memos/:id", public(Org))]
+    // `Org` it opens, and `authorize` does not run. `status = 201` (or 202)
+    // is what a write's success answers, with its value; a GET or SSE route
+    // answers 200.
+    #[route(POST "/orgs/:org/memos/:id", public(Org), status = 201)]
     fn add_memo(
         tx: &mut Tx,
         org: Id<Org>,
