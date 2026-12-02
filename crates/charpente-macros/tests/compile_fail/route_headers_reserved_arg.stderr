@@ -1,0 +1,5 @@
+error: `headers(ctx = …)` binds a name the argument convention already uses (`tx`, `cap`, `ctx`) — bind the header to another name
+ --> tests/compile_fail/route_headers_reserved_arg.rs:9:51
+  |
+9 | #[route(POST "/hooks/deliveries", public, headers(ctx = "X-Context"))]
+  |                                                   ^^^

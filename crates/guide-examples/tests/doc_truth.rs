@@ -79,8 +79,9 @@ use std::path::{Path, PathBuf};
 /// (2026-11-19); 62 with a write route's intent-id answers (2026-11-25); 63
 /// with `#[route]`'s `intent = header(...)` refusals (2026-11-25); 64 with
 /// `Drive::recover`'s corruption give-up (2026-11-26); 65 with the verdict's red
-/// reasons (2026-11-28).
-const PINNED_FLOOR: usize = 65;
+/// reasons (2026-11-28); 66 with `#[route]`'s `headers(…)` refusals
+/// (2026-12-02).
+const PINNED_FLOOR: usize = 66;
 
 /// Below this a fragment is not evidence — `usage:` or `id: 1.0` would match
 /// almost any corpus. Long enough that a coincidental hit is implausible,

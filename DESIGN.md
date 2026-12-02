@@ -1017,9 +1017,12 @@ platform is a single dependency (plus `serde` for your own wire types, GUIDE §1
   that references a field that no longer exists. The mechanism below is for what Rust
   cannot see: a same-length field swap or retype that recompiles clean and misdecodes on
   disk.
-- **Routes (v0 implemented).** `#[route(METHOD "/path/:param", auth | public | public(Org)[, cross_tenant])]`.
-  The handler takes `tx: &mut Tx`, one arg per `:param` (same name, path order), at most
-  one JSON body arg, an optional `cap: &CrossTenant` (see below) and an optional trailing
+- **Routes (v0 implemented).** `#[route(METHOD "/path/:param", auth | public | public(Org)[, cross_tenant][, headers(arg = "Name", …)])]`.
+  The handler takes `tx: &mut Tx`, one arg per `:param` (same name, path order), one arg
+  per declared header (named as bound, declaration order; `String`, or `Option<String>`
+  when a request may omit it; a credential header cannot be declared), at most one body
+  arg (a JSON value, or `RawBody`, the bytes as received), an optional
+  `cap: &CrossTenant` (see below) and an optional trailing
   `ctx: &Ctx` (session access), and returns `Result<T: Serialize, ApiError>`. Handlers
   run inside one transaction, and 200 is emitted only after the commit is durable. The
   OpenAPI description will be derived from the types, never hand-written (step 7).

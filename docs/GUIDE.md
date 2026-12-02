@@ -805,10 +805,23 @@ named, the root included:
   `u64` implements `FromParam` but not `Wire` — a bare `u64` path param is
   a compile error whose note names all three fixes: `Id<T>` for a row id,
   `WireU64` in a body or response field, and `String` in a path param.
-- Then at most one JSON body argument, of any type that is both an owned
-  deserializable AND `Wire` (`serde::de::DeserializeOwned + Wire` — the
-  glue's actual bound); a type borrowing from the input won't compile, and
-  neither will one missing `#[derive(Wire)]`.
+- Then one argument per request header the route declares with
+  `headers(arg = "Name", …)` among its flags, **in declaration order**, each
+  named as its binding (`headers(sig = "X-Signature")` needs an argument
+  named `sig`). It is a `String` when a request must carry the header (one
+  that arrives without it is a named 400 before the handler runs) or an
+  `Option<String>` when it may omit it; any other type is a compile error
+  saying to take a `String` and parse it in the handler. The declared name
+  matches the header in any case. A credential header (`Authorization`,
+  `Proxy-Authorization`, `Cookie`) is refused at compile time: the caller is
+  read through `ctx.principal()`.
+- Then at most one body argument: a JSON value, of any type that is both an
+  owned deserializable AND `Wire` (`serde::de::DeserializeOwned + Wire` —
+  the glue's actual bound; a type borrowing from the input won't compile,
+  and neither will one missing `#[derive(Wire)]`), or `RawBody`, the bytes
+  as received, under the same body cap. `RawBody` has `bytes()`,
+  `into_bytes()` and `json::<T>()`, which decodes them with the same named
+  400s a JSON body argument gets.
 - Then, optionally, a trailing argument named exactly `ctx`, typed `&Ctx`
   (session access — see Sessions below). `Ctx` borrows from the request's
   group (`Ctx<'g>`), and `&Ctx` elides that, so a handler never names it. A
@@ -1499,10 +1512,10 @@ fn delivery_settled(tx: &mut Tx, id: Id<Delivery>, status: String) -> Result<(),
 }
 ```
 
-This example is an unauthenticated `public` write, and a handler cannot yet read
-the sender's signature header (PLAN.md's after-launch row "A `#[route]` that
-reads a request header"), so it is not a verified payment webhook: do not copy it
-as one.
+This example is an unauthenticated `public` write that checks no signature, so
+it is not a verified payment webhook: do not copy it as one. A handler reads a
+header it declares with `headers(…)`, and the body's bytes through `RawBody`
+(the argument convention, above).
 
 `intent` does not help a sender whose event id is in the body. Stripe is one:
 its docs dedupe on the event id in the body, name no id header, and say one
@@ -1745,6 +1758,30 @@ never reaches disk), on a route that reads, and when it is given twice:
 `intent` given twice — write it once
 ```
 
+`headers(arg = "Name", …)` (the argument convention, above) is refused when
+it is written any other way, when it binds no header, when a name is not a
+header name, when it names a credential header (`Authorization`,
+`Proxy-Authorization` or `Cookie`, in any case: charpente reads a credential
+only through the auth ladder, which keeps its hash), when it names one header
+twice (names compare in any case), when it binds `tx`, `cap` or `ctx`, when
+it is given twice, and on an SSE route. A declared header whose argument, in
+its position after the :params, is named other than its binding is refused
+too. The route's own intent header and `Content-Type` may be bound like any
+other:
+
+<!-- pinned -->
+```text
+`headers` binds each header a route reads to an argument: `headers(sig = "X-Signature")`
+`headers()` names no header — bind one, such as `headers(sig = "X-Signature")`, or drop it
+`headers(<arg> = "<name>")` names no valid header: a header name is letters, digits and !#$%&'*+-.^_`|~
+`headers(<arg> = "<name>")` names a credential header: charpente reads credentials in one place, the auth ladder, and never keeps one raw (DESIGN §8) — declare the route `auth` and read the caller through `ctx.principal()`
+`headers(…)` names `<name>` twice — one header binds one argument
+`headers(<arg> = …)` binds a name the argument convention already uses (`tx`, `cap`, `ctx`) — bind the header to another name
+`headers` given twice — write it once
+`headers(…)` is for a GET, POST, PUT, PATCH or DELETE route; an SSE route reads no declared header
+`<handler>` declares the header `<name>` as `<arg>`, so this argument must be named `<arg>` — got `<got>`
+```
+
 The rest are about the handler's shape:
 
 ```rust,ignore
@@ -1764,6 +1801,17 @@ fn get_note(tx: &mut Tx) -> Result<String, ApiError> {
 // "`get_note` takes 0 argument(s) after `tx` (excluding `ctx`) but the path
 //  \"/notes/:id\" has 1 :param(s) — write one argument per :param (same
 //  name, path order) plus at most one JSON body argument"
+
+// on a route that declares headers, the count includes them
+#[route(POST "/hooks/:id", public, headers(sig = "X-Signature", trace = "X-Trace"))]
+fn delivery(tx: &mut Tx, id: String, sig: String) -> Result<(), ApiError> {
+    Ok(())
+}
+// "`delivery` takes 2 argument(s) after `tx` (excluding `ctx`) but the path
+//  \"/hooks/:id\" has 1 :param(s) and `headers(…)` binds 2 — write one
+//  argument per :param (same name, path order), then one per bound header
+//  (its name, declaration order), plus at most one body argument (JSON or
+//  `RawBody`)"
 
 // argument name doesn't match the :param name
 #[route(GET "/notes/:id", public)]
@@ -6644,7 +6692,7 @@ this argument must be named `id` to match :id in "/notes/:id" — got `key`
 route path must start with '/' — got "notes"
 unknown method PUSH — one of GET, POST, PUT, PATCH, DELETE, SSE
 the route path must be a string literal — e.g. #[route(GET "/notes/:id", auth)]
-a route flag is `auth`, `public`, `public(<Scope>)`, `cross_tenant`, `emits(Ev, …)` or `intent = header("…")` — write `#[route(GET "/path", auth)]`, `#[route(GET "/path", public)]`, `#[route(GET "/orgs/:org/status", public(Org))]`, `#[route(SSE "/path", emits(NoteAdded, NoteRemoved))]`, or `#[route(POST "/hooks/pay", public, intent = header("X-Event-Id"))]`
+a route flag is `auth`, `public`, `public(<Scope>)`, `cross_tenant`, `emits(Ev, …)`, `intent = header("…")` or `headers(arg = "…")` — write `#[route(GET "/path", auth)]`, `#[route(GET "/path", public)]`, `#[route(GET "/orgs/:org/status", public(Org))]`, `#[route(SSE "/path", emits(NoteAdded, NoteRemoved))]`, `#[route(POST "/hooks/deliveries", public, intent = header("X-Event-Id"))]`, or `#[route(POST "/hooks/deliveries", public, headers(sig = "X-Signature"))]`
 `public(...)` names exactly one tenant scope type — write `public(Org)`, or plain `public` if anonymous callers enter no tenant here
 emits(...) applies to SSE routes only — a plain route returns one response, not a stream of events; drop emits(...), or change this route's method to `SSE`, keeping its path and flags
 emits(...) must name at least one #[event] type — write `emits(NoteAdded, NoteRemoved)`, or drop it
@@ -6662,6 +6710,16 @@ write `#[route(METHOD "/path", auth | public | public(<Scope>))]` — e.g. #[rou
 `intent = header("Cookie")` names a credential header: charpente stores a write's intent id raw in its record of answered writes, and a credential must never reach disk (DESIGN §8) — a webhook names its sender's event-id header, such as `intent = header("X-Event-Id")`, never a credential header
 `intent` is for a write route (POST, PUT, PATCH or DELETE); a GET route carries no intent
 `intent` given twice — write it once
+`headers` binds each header a route reads to an argument: `headers(sig = "X-Signature")`
+`headers()` names no header — bind one, such as `headers(sig = "X-Signature")`, or drop it
+`headers(sig = "X Signature")` names no valid header: a header name is letters, digits and !#$%&'*+-.^_`|~
+`headers(token = "Authorization")` names a credential header: charpente reads credentials in one place, the auth ladder, and never keeps one raw (DESIGN §8) — declare the route `auth` and read the caller through `ctx.principal()`
+`headers(…)` names `x-sig` twice — one header binds one argument
+`headers(ctx = …)` binds a name the argument convention already uses (`tx`, `cap`, `ctx`) — bind the header to another name
+`headers` given twice — write it once
+`headers(…)` is for a GET, POST, PUT, PATCH or DELETE route; an SSE route reads no declared header
+`delivery` declares the header `X-Signature` as `sig`, so this argument must be named `sig` — got `signature`
+`delivery` takes 2 argument(s) after `tx` (excluding `ctx`) but the path "/hooks/:id" has 1 :param(s) and `headers(…)` binds 2 — write one argument per :param (same name, path order), then one per bound header (its name, declaration order), plus at most one body argument (JSON or `RawBody`)
 ```
 
 §5's "What `#[route]` rejects" pins the first three and walks through the
@@ -6669,7 +6727,8 @@ next three with full examples. The rest, in order: the path literal
 doesn't start with `/`; the method name isn't one of
 `GET`/`POST`/`PUT`/`PATCH`/`DELETE`/`SSE`; the path isn't a string literal
 at all (e.g. a `const`); a flag after the path is none of `auth`, `public`,
-`public(<Scope>)`, `cross_tenant`, `emits(...)`, `intent = header(...)`;
+`public(<Scope>)`, `cross_tenant`, `emits(...)`, `intent = header(...)`,
+`headers(...)`;
 `public(...)` names no scope
 type, or more than one; `emits(...)` is on a route that isn't a
 stream (only an SSE route has events to declare — see §11); `emits()` names
@@ -6679,12 +6738,22 @@ declares one set, so a repeat is always a typo or a bad merge); the same
 event type appears twice inside one `emits(...)` list; the handler takes
 `self` (route handlers are free
 functions); a `:` segment has nothing after it; the macro's own
-argument list didn't parse as `METHOD "/path"` to begin with; and the five
+argument list didn't parse as `METHOD "/path"` to begin with; the five
 `intent` refusals §5's "What `#[route]` rejects" pins: the word is not written
 `intent = header("…")`, its name is not a header name, it names a credential
-header, it is on a GET or SSE route, or it is given twice. Every one of
+header, it is on a GET or SSE route, or it is given twice; the nine
+`headers(…)` refusals it pins: the clause is not written
+`headers(arg = "Name", …)`, it binds nothing, a name is not a header name or
+is a credential header, one header is named twice, a binding is `tx`, `cap`
+or `ctx`, the clause is given twice, it is on an SSE route, or a declared
+header's argument is named other than its binding; and the argument count
+on a route that declares headers, which counts them. Every one of
 these is a compile error at the `#[route]` call site — fix the signature or
-the pattern and it's gone.
+the pattern and it's gone. One more is rustc's own rather than the macro's: a
+header argument typed other than `String` or `Option<String>` is
+``error[E0277]: a header argument is `String`, or `Option<String>` when a
+request may omit the header — `u64` is neither``, labelled "take a `String`
+and parse it in the handler".
 
 ### `#[job]` tenancy, Dead-stance, retry-syntax, outbound and shape violations (`charpente-macros/src/job.rs`, compile time)
 

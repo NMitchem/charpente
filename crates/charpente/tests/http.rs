@@ -5,8 +5,8 @@
 use base64ct::{Base64UrlUnpadded, Encoding};
 use charpente::auth::{ApiKey, OidcConfig, OidcConfigError, hash_token};
 use charpente::http::{
-    ApiError, App, AppConfig, Ctx, Cursor, Handled, Method, Request, Response, Route, Session,
-    Subscription,
+    ApiError, App, AppConfig, Ctx, Cursor, Handled, Method, RawBody, Request, Response, Route,
+    Session, Subscription,
 };
 use charpente::wire::WireU64;
 use charpente::{Schema, Tx, Wire as WireDerive, event, route, routes, table};
@@ -271,6 +271,238 @@ fn a_body_of_exactly_body_cap_bytes_is_handled_not_refused() {
     // then pinned): the handler ran, so the body was not refused.
     assert_eq!(resp.status, 200, "{}", body_text(&resp));
     assert_eq!(body_text(&resp), "\"1\"");
+}
+
+// ------------------------------------- declared headers and RawBody (F2)
+
+/// Answers what reached its arguments, and puts a row so a run that got as
+/// far as the handler is a committed write.
+#[route(POST "/hooks/deliveries", public, headers(sig = "X-Signature", trace = "X-Trace"))]
+fn delivery(
+    tx: &mut Tx,
+    sig: String,
+    trace: Option<String>,
+    body: RawBody,
+) -> Result<String, ApiError> {
+    tx.put(&Note {
+        id: Id::from_raw(1),
+        owner: 0,
+        text: sig.clone(),
+    });
+    Ok(format!("{sig}|{trace:?}|{}", hex(body.bytes())))
+}
+
+#[route(POST "/hooks/shouted", public, headers(sig = "X-SIGNATURE"))]
+fn shouted(tx: &mut Tx, sig: String) -> Result<String, ApiError> {
+    let _ = tx;
+    Ok(sig)
+}
+
+#[route(POST "/hooks/notes", public)]
+fn raw_note(tx: &mut Tx, body: RawBody) -> Result<String, ApiError> {
+    let _ = tx;
+    let note: CreateNote = body.json()?;
+    Ok(note.text)
+}
+
+/// Arguments named like the glue's own locals once were (`captures`,
+/// `request`, `body`, `out`): each value must still reach its own argument.
+#[route(POST "/shadow/:captures/:request", public, headers(body = "X-Body", out = "X-Out"))]
+fn shadowed(
+    tx: &mut Tx,
+    captures: String,
+    request: String,
+    body: String,
+    out: Option<String>,
+    raw: RawBody,
+) -> Result<String, ApiError> {
+    let _ = tx;
+    Ok(format!(
+        "{captures}|{request}|{body}|{out:?}|{}",
+        hex(raw.bytes())
+    ))
+}
+
+#[route(POST "/shadow-json", public, headers(body = "X-Body"))]
+fn shadowed_json(tx: &mut Tx, body: String, note: CreateNote) -> Result<String, ApiError> {
+    let _ = tx;
+    Ok(format!("{body}|{}", note.text))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hook_app(seed: u64, config: AppConfig) -> (Sim, App) {
+    let sim = Sim::with_faults(seed, FaultConfig::none());
+    let app = App::open(
+        Box::new(sim.disk()),
+        Schema::new().table::<Note>(),
+        Box::new(sim.entropy()),
+        config,
+    )
+    .unwrap()
+    .mount(routes![
+        delivery,
+        shouted,
+        raw_note,
+        shadowed,
+        shadowed_json
+    ]);
+    (sim, app)
+}
+
+/// The glue's own names are `__charpente_`-prefixed, so a :param, a header
+/// binding or a body named `captures`, `request`, `body` or `out` shadows
+/// none of them and gets its own value. Before the prefix, both routes were
+/// rustc's E0308 at the `#[route]` line.
+#[test]
+fn glue_names_never_shadow_an_argument() {
+    let (_sim, mut app) = hook_app(0xF2_0008, AppConfig::default());
+    let raw = app.handle(
+        Request::new(Method::Post, "/shadow/c-1/r-1")
+            .header("X-Body", "b-1")
+            .header("X-Out", "o-1")
+            .raw(vec![0xab]),
+    );
+    assert_eq!(answered(&raw), "c-1|r-1|b-1|Some(\"o-1\")|ab");
+    let json = app.handle(
+        Request::new(Method::Post, "/shadow-json")
+            .header("X-Body", "b-2")
+            .json(&CreateNote {
+                id: Id::from_raw(3),
+                text: "t-2".into(),
+            }),
+    );
+    assert_eq!(answered(&json), "b-2|t-2");
+}
+
+/// The string a route returned, decoded from its 200's JSON.
+fn answered(response: &Response) -> String {
+    assert_eq!(response.status, 200, "{}", body_text(response));
+    serde_json::from_slice(&response.body).unwrap()
+}
+
+#[test]
+fn declared_headers_reach_their_arguments() {
+    let (_sim, mut app) = hook_app(0xF2_0001, AppConfig::default());
+    let resp = app.handle(
+        Request::new(Method::Post, "/hooks/deliveries")
+            .header("X-Signature", "abc")
+            .header("X-Trace", "t-1")
+            .raw(b"hello".to_vec()),
+    );
+    assert_eq!(answered(&resp), "abc|Some(\"t-1\")|68656c6c6f");
+    assert_eq!(app.db().last_applied(), Some(0), "the handler ran");
+}
+
+#[test]
+fn a_missing_required_header_is_the_named_400_and_the_handler_does_not_run() {
+    let (_sim, mut app) = hook_app(0xF2_0002, AppConfig::default());
+    let resp = app.handle(
+        Request::new(Method::Post, "/hooks/deliveries")
+            .header("X-Trace", "t-1")
+            .raw(b"hello".to_vec()),
+    );
+    assert_eq!(resp.status, 400, "{}", body_text(&resp));
+    assert_eq!(
+        error_text(&resp),
+        "`POST /hooks/deliveries` needs the X-Signature header, read into its handler's `sig` \
+         argument: a value holding a byte other than a tab or visible ASCII is dropped and \
+         arrives as missing, and a route that serves requests without it declares `sig` as \
+         `Option<String>`."
+    );
+    assert_eq!(app.db().last_applied(), None, "the handler did not run");
+}
+
+#[test]
+fn a_missing_optional_header_is_none() {
+    let (_sim, mut app) = hook_app(0xF2_0003, AppConfig::default());
+    let resp = app.handle(
+        Request::new(Method::Post, "/hooks/deliveries")
+            .header("X-Signature", "abc")
+            .raw(b"hello".to_vec()),
+    );
+    assert_eq!(answered(&resp), "abc|None|68656c6c6f");
+}
+
+/// The declared spelling is not the one looked up: `X-SIGNATURE` and
+/// `X-Signature` both read the header a client sent as `x-Signature`.
+#[test]
+fn a_declared_name_matches_whatever_its_case() {
+    let (_sim, mut app) = hook_app(0xF2_0004, AppConfig::default());
+    let shouted =
+        app.handle(Request::new(Method::Post, "/hooks/shouted").header("x-Signature", "abc"));
+    assert_eq!(answered(&shouted), "abc");
+    let plain =
+        app.handle(Request::new(Method::Post, "/hooks/deliveries").header("x-Signature", "abc"));
+    assert_eq!(answered(&plain), "abc|None|");
+}
+
+#[test]
+fn raw_body_holds_the_exact_bytes() {
+    let (_sim, mut app) = hook_app(0xF2_0005, AppConfig::default());
+    let resp = app.handle(
+        Request::new(Method::Post, "/hooks/deliveries")
+            .header("X-Signature", "abc")
+            .raw(vec![0xff, 0x00, b'{']),
+    );
+    assert_eq!(answered(&resp), "abc|None|ff007b");
+    let empty = app.handle(
+        Request::new(Method::Post, "/hooks/deliveries")
+            .header("X-Signature", "abc")
+            .raw(Vec::new()),
+    );
+    assert_eq!(answered(&empty), "abc|None|", "an empty raw body is no 400");
+}
+
+#[test]
+fn raw_body_json_decodes_and_answers_the_named_400() {
+    let (_sim, mut app) = hook_app(0xF2_0006, AppConfig::default());
+    let note = app.handle(
+        Request::new(Method::Post, "/hooks/notes").json(&CreateNote {
+            id: Id::from_raw(1),
+            text: "hi".into(),
+        }),
+    );
+    assert_eq!(answered(&note), "hi");
+
+    let empty = app.handle(Request::new(Method::Post, "/hooks/notes"));
+    assert_eq!(empty.status, 400);
+    assert_eq!(
+        error_text(&empty),
+        "this route requires a JSON body of type CreateNote"
+    );
+    let broken = app.handle(Request::new(Method::Post, "/hooks/notes").raw(b"{".to_vec()));
+    assert_eq!(broken.status, 400);
+    assert!(
+        error_text(&broken).starts_with("invalid JSON body for CreateNote: "),
+        "{}",
+        error_text(&broken)
+    );
+}
+
+#[test]
+fn the_body_cap_applies_to_a_raw_body() {
+    let config = AppConfig {
+        body_cap: 64,
+        ..AppConfig::default()
+    };
+    let (_sim, mut app) = hook_app(0xF2_0007, config);
+    let send = |len: usize| {
+        Request::new(Method::Post, "/hooks/deliveries")
+            .header("X-Signature", "abc")
+            .raw(vec![b'x'; len])
+    };
+    let over = app.handle(send(65));
+    assert_eq!(over.status, 413);
+    assert_eq!(
+        error_text(&over),
+        "request body is 65 bytes but the cap is 64 — raise AppConfig.body_cap or send less"
+    );
+    assert_eq!(app.db().last_applied(), None, "the handler did not run");
+    let at_cap = app.handle(send(64));
+    assert_eq!(answered(&at_cap), format!("abc|None|{}", "78".repeat(64)));
 }
 
 /// repl T3: `TxError::NotPrimary` maps to 421, naming the primary; reads are

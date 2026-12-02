@@ -1,0 +1,5 @@
+error: `headers` binds each header a route reads to an argument: `headers(sig = "X-Signature")`
+  --> tests/compile_fail/route_headers_not_a_list.rs:13:43
+   |
+13 | #[route(POST "/hooks/deliveries", public, headers = "X-Signature")]
+   |                                           ^^^^^^^
