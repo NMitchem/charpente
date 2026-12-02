@@ -12,7 +12,29 @@ use crate::http::{ApiError, Cursor, Method, Request, Response, Subscription};
 /// The glue signature a plain `#[route(METHOD …)]` generates: parse captures
 /// and body, call the handler, encode the response. Runs inside the
 /// request's transaction.
-pub type Glue = fn(&mut Tx, &Ctx<'_>, &[String], &Request) -> Result<Response, ApiError>;
+pub type Glue = fn(&mut Tx, &Ctx<'_>, &[String], &Request) -> Result<Response, GlueError>;
+
+/// Not public API: how a glue refuses. Either way the request takes the
+/// abort path, so nothing it staged commits; a typed 409 is a built
+/// `Response` here rather than an `ApiError` variant, so an app has no way
+/// to answer one but `Conflict<C>` through its route's glue.
+#[doc(hidden)]
+pub enum GlueError {
+    Api(ApiError),
+    Conflict(Response),
+}
+
+impl From<ApiError> for GlueError {
+    fn from(e: ApiError) -> GlueError {
+        GlueError::Api(e)
+    }
+}
+
+impl From<std::io::Error> for GlueError {
+    fn from(e: std::io::Error) -> GlueError {
+        GlueError::Api(ApiError::from(e))
+    }
+}
 
 /// The glue signature `#[route(SSE …)]` generates: parse captures and the
 /// platform-extracted cursor, call the handler, return the typed
@@ -61,6 +83,13 @@ pub struct Route {
     pub request: Option<fn() -> crate::wire::TypeSchema>,
     pub response: fn() -> crate::wire::TypeSchema,
     pub error: fn() -> crate::wire::TypeSchema,
+    /// The status a success answers: 200, 201 or 202 (`Router::mount` refuses
+    /// any other). The kernel holds every fresh glue answer to it.
+    pub status: u16,
+    /// `Some` exactly when the route can refuse with a typed 409, its
+    /// `{"conflict": …}` payload's schema; deferred like `response`. A glue
+    /// that refuses with a conflict on a route that declares none is refused.
+    pub conflict: Option<fn() -> crate::wire::TypeSchema>,
     /// Registers this route's whole type closure (params, request, response,
     /// error, and everything they transitively reference) into the contract
     /// registry, plus every event payload this route declares via
@@ -190,10 +219,20 @@ impl Router {
     }
 
     /// Adds routes, panicking on a conflict (two routes whose method and
-    /// pattern shape can both match one path).
+    /// pattern shape can both match one path) or on a declared success status
+    /// other than 200, 201 or 202.
     pub fn mount(&mut self, routes: Vec<Route>) {
         for route in routes {
             let _ = segments(route.pattern); // validates the pattern shape
+            assert!(
+                matches!(route.status, 200..=202),
+                "route `{}` (`{} {}`) declares status {}: a route answers 200, 201 or 202 on \
+                 success",
+                route.name,
+                route.method.name(),
+                route.pattern,
+                route.status
+            );
             for existing in &self.routes {
                 if existing.method == route.method && same_shape(existing.pattern, route.pattern) {
                     panic!(
@@ -296,7 +335,7 @@ fn same_shape(a: &'static str, b: &'static str) -> bool {
 mod tests {
     use super::*;
 
-    fn ok(_: &mut Tx, _: &Ctx, _: &[String], _: &Request) -> Result<Response, ApiError> {
+    fn ok(_: &mut Tx, _: &Ctx, _: &[String], _: &Request) -> Result<Response, GlueError> {
         Ok(Response::error(200, "ok"))
     }
 
@@ -316,6 +355,8 @@ mod tests {
             request: None,
             response: || crate::wire::TypeSchema::Null,
             error: || <ApiError as crate::wire::Wire>::reference(),
+            status: 200,
+            conflict: None,
             register_types: |_| {},
             emits: &[],
             intent: None,
@@ -387,5 +428,27 @@ mod tests {
     #[should_panic(expected = "must start with '/'")]
     fn pattern_without_slash_is_a_contract_violation() {
         router(vec![route(Method::Get, "notes", "bad")]);
+    }
+
+    /// 200, 201 and 202 mount; 204 is refused by name. Were 201 or 202
+    /// refused, the panic would name it and miss `expected`.
+    #[test]
+    #[should_panic(
+        expected = "route `no_content` (`POST /notes/:id`) declares status 204: a route answers \
+                    200, 201 or 202 on success"
+    )]
+    fn mount_refuses_a_status_outside_200_201_202() {
+        let mut created = route(Method::Post, "/notes", "create");
+        created.status = 201;
+        let mut accepted = route(Method::Put, "/notes", "accept");
+        accepted.status = 202;
+        let mut r = router(vec![
+            route(Method::Get, "/notes", "list"),
+            created,
+            accepted,
+        ]);
+        let mut no_content = route(Method::Post, "/notes/:id", "no_content");
+        no_content.status = 204;
+        r.mount(vec![no_content]);
     }
 }

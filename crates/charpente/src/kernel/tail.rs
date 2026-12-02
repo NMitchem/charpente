@@ -303,8 +303,8 @@ mod tests {
 
     use crate::Schema;
     use crate::http::{
-        ApiError, App, AppConfig, Ctx, Cursor, Method, Request, Response, Route, RouteGlue,
-        SubEntry, Subscription,
+        ApiError, App, AppConfig, Ctx, Cursor, GlueError, Method, Request, Response, Route,
+        RouteGlue, SubEntry, Subscription,
     };
     use crate::kernel::{Kernel, SimSource};
     use crate::wire::{TypeSchema, Wire};
@@ -339,7 +339,7 @@ mod tests {
         _ctx: &Ctx,
         captures: &[String],
         _request: &Request,
-    ) -> Result<Response, ApiError> {
+    ) -> Result<Response, GlueError> {
         let n: u64 = captures[0].parse().expect("the test sends a numeric n");
         tx.emit(NoteAdded { n });
         Ok(Response::json(200, &n))
@@ -379,6 +379,8 @@ mod tests {
                 request: None,
                 response: || TypeSchema::Null,
                 error: || <ApiError as Wire>::reference(),
+                status: 200,
+                conflict: None,
                 register_types: |_| {},
                 emits: &[],
                 intent: None,
@@ -397,6 +399,8 @@ mod tests {
                 request: None,
                 response: || TypeSchema::Null,
                 error: || <ApiError as Wire>::reference(),
+                status: 200,
+                conflict: None,
                 register_types: |_| {},
                 emits: &[],
                 intent: None,

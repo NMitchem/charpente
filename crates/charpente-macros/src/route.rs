@@ -798,7 +798,7 @@ fn expand_http(args: RouteArgs, func: ItemFn) -> syn::Result<TokenStream> {
             ctx: &::charpente::http::Ctx<'_>,
             __charpente_captures: &[::std::string::String],
             __charpente_request: &::charpente::http::Request,
-        ) -> ::std::result::Result<::charpente::http::Response, ::charpente::http::ApiError> {
+        ) -> ::std::result::Result<::charpente::http::Response, ::charpente::http::GlueError> {
             let __charpente_body = &__charpente_request.body[..];
             // routes without params/body/ctx use none of them
             let _ = (ctx, __charpente_captures, __charpente_body);
@@ -806,7 +806,9 @@ fn expand_http(args: RouteArgs, func: ItemFn) -> syn::Result<TokenStream> {
             #(#header_lets)*
             #body_let
             #cap_let
-            let __charpente_out = #name(#(#call_args),*)?;
+            let __charpente_out = #name(#(#call_args),*).map_err(|e| {
+                ::charpente::http::GlueError::Api(::std::convert::Into::into(e))
+            })?;
             ::std::result::Result::Ok(::charpente::http::Response::json(200, &__charpente_out))
         }
 
@@ -829,6 +831,8 @@ fn expand_http(args: RouteArgs, func: ItemFn) -> syn::Result<TokenStream> {
                     request: #request_tok,
                     response: || <#ok_ty as ::charpente::wire::Wire>::reference(),
                     error: || <#err_ty as ::charpente::wire::Wire>::reference(),
+                    status: 200,
+                    conflict: ::std::option::Option::None,
                     register_types: |reg| {
                         #(#param_registers)*
                         #body_register
@@ -1212,6 +1216,8 @@ fn expand_sse(args: RouteArgs, func: ItemFn) -> syn::Result<TokenStream> {
                     // fact becomes true.
                     response: || ::charpente::wire::TypeSchema::Null,
                     error: || <#err_ty as ::charpente::wire::Wire>::reference(),
+                    status: 200,
+                    conflict: ::std::option::Option::None,
                     register_types: |reg| {
                         #(#param_registers)*
                         <#err_ty as ::charpente::wire::Wire>::register(reg);

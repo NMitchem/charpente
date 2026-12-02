@@ -22,7 +22,7 @@ use crate::auth::{
 };
 use crate::describe::EventDef;
 use crate::http::intent::{self, Decision};
-use crate::http::router::{PublicScope, RouteGlue, RouteMatch, Router};
+use crate::http::router::{GlueError, PublicScope, RouteGlue, RouteMatch, Router};
 use crate::http::{ApiError, Cursor, Request, Response, Route, Subscription, hex};
 use crate::kernel::JobDef;
 use crate::kernel::JobEntry;
@@ -1019,7 +1019,7 @@ impl App {
                 cap,
                 stance,
             )?;
-            glue(tx, &ctx, &captures, None)
+            glue(tx, &ctx, &captures, None).map_err(GlueError::Api)
         });
         // Read BEFORE the commit that empties it, and used below — the same
         // `Group::is_empty` reading `handle_or_subscribe` takes for `wrote`.
@@ -1293,7 +1293,7 @@ impl<'a> StagedDispatch<'a> {
                         stance,
                     )?;
                     let Some((id, route_name, fingerprint)) = &write_intent else {
-                        return glue(tx, &ctx, &captures, &request);
+                        return held_to(route, glue(tx, &ctx, &captures, &request));
                     };
                     // Looked up and recorded in this transaction (spec §4.2):
                     // the record commits with the write it records or not at
@@ -1324,7 +1324,7 @@ impl<'a> StagedDispatch<'a> {
                         );
                         return Ok(response);
                     }
-                    let response = glue(tx, &ctx, &captures, &request)?;
+                    let response = held_to(route, glue(tx, &ctx, &captures, &request))?;
                     // A write that changed nothing has nothing to repeat: it
                     // records nothing and costs no log record (spec §4.2).
                     if tx.has_effects() {
@@ -1356,7 +1356,7 @@ impl<'a> StagedDispatch<'a> {
                         cap,
                         stance,
                     )?;
-                    glue(tx, &ctx, &captures, cursor)
+                    glue(tx, &ctx, &captures, cursor).map_err(GlueError::Api)
                 });
                 match result {
                     Ok(subscription) => Handled::Subscribe(subscription),
@@ -1445,8 +1445,44 @@ pub(crate) fn io_failure_response(e: &io::Error) -> Response {
     )
 }
 
-/// `TxError<ApiError>` -> `Response`, shared by both route flavors: `App`
-/// names the handler's own rejection; `Io`/`NotPrimary`/`Verifying` name the
+/// Holds a glue's fresh answer to its route's declaration (route-status spec
+/// §5), inside the staged closure and before anything commits: an `Ok` must
+/// carry the declared `status`, and a conflict needs a declared `conflict`
+/// and must be the 409 `conflict_response` builds. Either refusal is a 500
+/// through `GlueError::Api`, so the stage is dropped like any refusal's.
+/// `#[route]`'s glue answers only its declaration, so only a hand-built
+/// `Route` reaches either. A copy answered from its intent record is never
+/// passed here: it replays the status its first copy was answered with.
+fn held_to(route: &Route, answer: Result<Response, GlueError>) -> Result<Response, GlueError> {
+    let refusal = match &answer {
+        Ok(r) if r.status != route.status => format!(
+            "route `{}` (`{} {}`) declares status {} but its glue answered {} through `Ok`: a \
+             `#[route]` glue cannot, so this is a hand-built `Route`; answer {}, or refuse \
+             through `GlueError`, which commits nothing. Nothing this request staged was \
+             written.",
+            route.name,
+            route.method.name(),
+            route.pattern,
+            route.status,
+            r.status,
+            route.status
+        ),
+        Err(GlueError::Conflict(r)) if route.conflict.is_none() || r.status != 409 => format!(
+            "route `{}` (`{} {}`) refused with a conflict but declares none: a `#[route]` glue \
+             cannot, so this is a hand-built `Route`; set `Route.conflict`, or refuse through \
+             `GlueError::Api`. Nothing this request staged was written.",
+            route.name,
+            route.method.name(),
+            route.pattern
+        ),
+        _ => return answer,
+    };
+    Err(GlueError::Api(ApiError::Internal(refusal)))
+}
+
+/// `TxError<GlueError>` -> `Response`, shared by both route flavors: `App`
+/// names the handler's own rejection (a typed conflict is the 409 its glue
+/// built); `Io`/`NotPrimary`/`Verifying` name the
 /// platform failure and the fix (hard rule 5). A `TxError::Io` this path can
 /// reach comes from `begin_group`'s own snapshot (`handle_or_subscribe`), a
 /// `group.commit()` failure, or `Group::stage` (a job handler's own
@@ -1460,9 +1496,10 @@ pub(crate) fn io_failure_response(e: &io::Error) -> Response {
 /// conflict) would name node state, not this request, and must fall through
 /// to `io_failure_response` like a genuine commit failure — which is why this
 /// matches the two wrappers' own `of`, not `Refusal::of`.
-fn tx_error_response(err: TxError<ApiError>) -> Response {
+fn tx_error_response(err: TxError<GlueError>) -> Response {
     match err {
-        TxError::App(e) => e.response(),
+        TxError::App(GlueError::Api(e)) => e.response(),
+        TxError::App(GlueError::Conflict(r)) => r,
         TxError::Io(e)
             if JobShapeRefusal::of(&e).is_some() || TableWriteRefusal::of(&e).is_some() =>
         {

@@ -14,8 +14,8 @@ mod router;
 
 pub use app::{App, AppConfig, Ctx, Handled, Session, StagedDispatch};
 pub use router::{
-    EmittedEvent, Glue, HeaderDecl, PublicScope, Route, RouteDef, RouteGlue, RouteMatch, Router,
-    SubGlue,
+    EmittedEvent, Glue, GlueError, HeaderDecl, PublicScope, Route, RouteDef, RouteGlue, RouteMatch,
+    Router, SubGlue,
 };
 
 /// Not public API: the kernel's batched commit-failure tail needs the exact
@@ -587,6 +587,44 @@ impl ApiError {
             ApiError::Internal(msg) => Response::error(500, msg),
         }
     }
+}
+
+/// What a handler that can refuse with a typed 409 rejects with: its own
+/// refusal, or any other one it has, which `?` converts in as `ApiError`
+/// converts it.
+#[derive(Debug)]
+pub enum Conflict<C> {
+    /// The route's own refusal: answered 409 with `{"conflict": <C>}`.
+    Refused(C),
+    /// Every other refusal the handler has, answered as `ApiError` answers it.
+    Api(ApiError),
+}
+
+impl<C> From<ApiError> for Conflict<C> {
+    fn from(e: ApiError) -> Conflict<C> {
+        Conflict::Api(e)
+    }
+}
+
+impl<C> From<io::Error> for Conflict<C> {
+    fn from(e: io::Error) -> Conflict<C> {
+        Conflict::Api(ApiError::from(e))
+    }
+}
+
+/// The typed 409: `{"conflict": <value>}`, the envelope beside
+/// `ErrorEnvelope`'s `{"error": …}`, whose key is what tells an app's 409
+/// apart from the platform's own.
+#[derive(serde::Serialize)]
+struct ConflictEnvelope<'a, C> {
+    conflict: &'a C,
+}
+
+/// Not public API: the glue's answer to `Conflict::Refused`, returned through
+/// `GlueError::Conflict` so the request takes the abort path.
+#[doc(hidden)]
+pub fn conflict_response<C: serde::Serialize>(value: &C) -> Response {
+    Response::json(409, &ConflictEnvelope { conflict: value })
 }
 
 // ---------------------------------------------------------------- decoding

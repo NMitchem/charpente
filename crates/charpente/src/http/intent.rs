@@ -261,10 +261,10 @@ pub(crate) fn malformed(route: &Route) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::http::{ApiError, Ctx};
+    use crate::http::{ApiError, Ctx, GlueError};
     use charpente_core::db::Tx;
 
-    fn ok(_: &mut Tx, _: &Ctx, _: &[String], _: &Request) -> Result<Response, ApiError> {
+    fn ok(_: &mut Tx, _: &Ctx, _: &[String], _: &Request) -> Result<Response, GlueError> {
         Ok(Response::error(200, "ok"))
     }
 
@@ -281,6 +281,8 @@ mod tests {
             request: None,
             response: || crate::wire::TypeSchema::Null,
             error: || <ApiError as crate::wire::Wire>::reference(),
+            status: 200,
+            conflict: None,
             register_types: |_| {},
             emits: &[],
             intent,

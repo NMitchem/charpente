@@ -1217,7 +1217,8 @@ mod tests {
 
     use super::*;
     use crate::http::{
-        ApiError, AppConfig, Ctx, Cursor, Request, Route, RouteGlue, Session, Subscription,
+        ApiError, AppConfig, Ctx, Cursor, GlueError, Request, Route, RouteGlue, Session,
+        Subscription, conflict_response,
     };
     use crate::outbound::Host;
     use crate::prod::{ProdDisk, ProdEntropy};
@@ -1563,7 +1564,7 @@ mod tests {
         _ctx: &Ctx,
         _captures: &[String],
         _request: &Request,
-    ) -> Result<Response, ApiError> {
+    ) -> Result<Response, GlueError> {
         Ok(Response::json(200, &"hello"))
     }
 
@@ -1630,6 +1631,8 @@ mod tests {
             request: None,
             response: || TypeSchema::Null,
             error: || <ApiError as Wire>::reference(),
+            status: 200,
+            conflict: None,
             register_types: |_| {},
             emits: &[],
             intent: None,
@@ -1672,7 +1675,7 @@ mod tests {
         _ctx: &Ctx,
         captures: &[String],
         _request: &Request,
-    ) -> Result<Response, ApiError> {
+    ) -> Result<Response, GlueError> {
         let id: u64 = captures[0].parse().expect("smoke test sends numeric ids");
         tx.put(&Session {
             id: Id::from_raw(id),
@@ -1688,7 +1691,7 @@ mod tests {
         _ctx: &Ctx,
         captures: &[String],
         _request: &Request,
-    ) -> Result<Response, ApiError> {
+    ) -> Result<Response, GlueError> {
         let id: u64 = captures[0].parse().expect("smoke test sends numeric ids");
         let row = tx
             .get(Id::<Session>::from_raw(id))?
@@ -1711,6 +1714,8 @@ mod tests {
                 request: None,
                 response: || TypeSchema::Null,
                 error: || <ApiError as Wire>::reference(),
+                status: 200,
+                conflict: None,
                 register_types: |_| {},
                 emits: &[],
                 intent: None,
@@ -1729,6 +1734,8 @@ mod tests {
                 request: None,
                 response: || TypeSchema::Null,
                 error: || <ApiError as Wire>::reference(),
+                status: 200,
+                conflict: None,
                 register_types: |_| {},
                 emits: &[],
                 intent: None,
@@ -1901,6 +1908,8 @@ mod tests {
             request: None,
             response: || TypeSchema::Null,
             error: || <ApiError as Wire>::reference(),
+            status: 200,
+            conflict: None,
             register_types: |_| {},
             emits: &[],
             intent: None,
@@ -2081,7 +2090,7 @@ mod tests {
         _ctx: &Ctx,
         captures: &[String],
         _request: &Request,
-    ) -> Result<Response, ApiError> {
+    ) -> Result<Response, GlueError> {
         let id: u64 = captures[0].parse().expect("hook tests send numeric ids");
         let runs = match tx.get(Id::<Session>::from_raw(id))? {
             Some(row) => row.subject.parse::<u64>().expect("a hook row counts runs") + 1,
@@ -2111,6 +2120,8 @@ mod tests {
             request: None,
             response: || TypeSchema::Null,
             error: || <ApiError as Wire>::reference(),
+            status: 200,
+            conflict: None,
             register_types: |_| {},
             emits: &[],
             intent,
@@ -2158,7 +2169,7 @@ mod tests {
         _ctx: &Ctx,
         _captures: &[String],
         request: &Request,
-    ) -> Result<Response, ApiError> {
+    ) -> Result<Response, GlueError> {
         let seen = request.headers.get("x-trace").map_or("-", String::as_str);
         Ok(Response::json(200, &seen))
     }
@@ -2168,7 +2179,7 @@ mod tests {
         ctx: &Ctx,
         _captures: &[String],
         _request: &Request,
-    ) -> Result<Response, ApiError> {
+    ) -> Result<Response, GlueError> {
         Ok(Response::json(200, &ctx.create_session(tx, "alice")))
     }
 
@@ -2177,7 +2188,7 @@ mod tests {
         ctx: &Ctx,
         _captures: &[String],
         _request: &Request,
-    ) -> Result<Response, ApiError> {
+    ) -> Result<Response, GlueError> {
         let who = ctx.session().map_or("-", |s| s.subject.as_str());
         Ok(Response::json(200, &who))
     }
@@ -2200,6 +2211,8 @@ mod tests {
             request: None,
             response: || TypeSchema::Null,
             error: || <ApiError as Wire>::reference(),
+            status: 200,
+            conflict: None,
             register_types: |_| {},
             emits: &[],
             intent: None,
@@ -2394,7 +2407,7 @@ mod tests {
         _ctx: &Ctx,
         captures: &[String],
         _request: &Request,
-    ) -> Result<Response, ApiError> {
+    ) -> Result<Response, GlueError> {
         let n: u64 = captures[0].parse().expect("smoke test sends numeric n");
         tx.emit(Ping { n });
         Ok(Response::json(200, &n))
@@ -2425,6 +2438,8 @@ mod tests {
                 request: None,
                 response: || TypeSchema::Null,
                 error: || <ApiError as Wire>::reference(),
+                status: 200,
+                conflict: None,
                 register_types: |_| {},
                 emits: &[],
                 intent: None,
@@ -2443,6 +2458,8 @@ mod tests {
                 request: None,
                 response: || TypeSchema::Null,
                 error: || <ApiError as Wire>::reference(),
+                status: 200,
+                conflict: None,
                 register_types: |_| {},
                 emits: &[],
                 intent: None,
@@ -2622,6 +2639,55 @@ mod tests {
         );
         assert!(garbage_response.contains("diverged"), "{garbage_response}");
 
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn created_glue(
+        _tx: &mut Tx,
+        _ctx: &Ctx,
+        _captures: &[String],
+        _request: &Request,
+    ) -> Result<Response, GlueError> {
+        Ok(Response::json(201, &"made"))
+    }
+
+    fn conflict_glue(
+        _tx: &mut Tx,
+        _ctx: &Ctx,
+        _captures: &[String],
+        _request: &Request,
+    ) -> Result<Response, GlueError> {
+        Err(GlueError::Conflict(conflict_response(&"taken")))
+    }
+
+    /// The edge passes a route's declared 201 and its typed 409 through
+    /// unchanged (route-status spec §6): status line and body bytes.
+    #[test]
+    fn a_201_and_a_typed_409_cross_the_wire_unchanged() {
+        let (server, root, _) = intent_server(
+            "typed-statuses",
+            vec![
+                Route {
+                    status: 201,
+                    ..glue_route(Method::Post, "/created", false, created_glue)
+                },
+                Route {
+                    conflict: Some(|| TypeSchema::String),
+                    ..glue_route(Method::Post, "/refused", false, conflict_glue)
+                },
+            ],
+        );
+        let addr = server.local_addr();
+        let created = http1_with(&addr, "POST", "/created", &[("Idempotency-Key", "c1")]);
+        assert!(created.starts_with("HTTP/1.1 201"), "{created}");
+        assert_eq!(body_of(&created), "\"made\"");
+        let refused = http1_with(&addr, "POST", "/refused", &[("Idempotency-Key", "r1")]);
+        assert!(refused.starts_with("HTTP/1.1 409"), "{refused}");
+        assert!(
+            refused.contains("content-type: application/json"),
+            "{refused}"
+        );
+        assert_eq!(body_of(&refused), "{\"conflict\":\"taken\"}");
         std::fs::remove_dir_all(root).unwrap();
     }
 

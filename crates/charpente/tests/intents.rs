@@ -14,13 +14,14 @@ use std::time::Duration;
 use charpente::auth::hash_token;
 use charpente::core::intent::{INTENT_RETENTION, IntentReply, IntentRow};
 use charpente::http::{
-    ApiError, App, AppConfig, Ctx, Handled, Method, RawBody, Request, Response, Route,
+    ApiError, App, AppConfig, Ctx, Glue, GlueError, Handled, Method, RawBody, Request, Response,
+    Route, RouteGlue, conflict_response,
 };
 use charpente::kernel::{INTENT_SWEEP_INTERVAL, Kernel, RequestSource, SimSource, Step, Wake};
 use charpente::repl::protocol::{Msg, decode, encode};
 use charpente::repl::role::Role;
 use charpente::repl::{MAX_MESSAGE_BYTES, Repl, ReplConfig};
-use charpente::wire::WireU64;
+use charpente::wire::{TypeSchema, Wire, WireU64};
 use charpente::{Schema, Tx, View, route, routes, table};
 use charpente_core::db::Refusal;
 use charpente_core::io::{Clock, Disk, Entropy, Instant, Net, WallTime};
@@ -355,6 +356,329 @@ fn a_failed_write_records_nothing_and_its_resend_runs_again() {
     }
     assert_eq!(intents(&app).len(), 0);
     assert_eq!(hits(&app).len(), 0, "the failed write's put was dropped");
+}
+
+// ------------------------------------------- a typed conflict, by hand (F1)
+
+/// `POST {pattern}`, built by hand: `#[route]` cannot emit a glue that
+/// answers anything but its declaration, so the kernel's check of a glue's
+/// answer (route-status spec §5) needs one that can.
+fn hand_built(
+    name: &'static str,
+    pattern: &'static str,
+    status: u16,
+    conflict: Option<fn() -> TypeSchema>,
+    glue: Glue,
+) -> Route {
+    Route {
+        method: Method::Post,
+        pattern,
+        auth: false,
+        public_scope: None,
+        cross_tenant: false,
+        name,
+        glue: RouteGlue::Http(glue),
+        params: &[],
+        request: None,
+        response: || TypeSchema::Null,
+        error: || <ApiError as Wire>::reference(),
+        status,
+        conflict,
+        register_types: |_| {},
+        emits: &[],
+        intent: None,
+        headers: &[],
+        raw_body: false,
+    }
+}
+
+fn hand_app(disk: Box<dyn Disk>, entropy: Box<dyn Entropy>, routes: Vec<Route>) -> App {
+    App::open(
+        disk,
+        Schema::new().table::<Hit>(),
+        entropy,
+        AppConfig::default(),
+    )
+    .unwrap()
+    .mount(routes)
+}
+
+/// The `error` of a `{"error": …}` body.
+fn error_text(response: &Response) -> String {
+    let envelope: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+    envelope["error"]
+        .as_str()
+        .unwrap_or_else(|| panic!("not an error envelope: {}", body(response)))
+        .to_string()
+}
+
+fn put_then_conflict(
+    tx: &mut Tx,
+    _: &Ctx,
+    _: &[String],
+    _: &Request,
+) -> Result<Response, GlueError> {
+    put_hit(tx, 0, "conflict".to_string())?;
+    Err(GlueError::Conflict(conflict_response(&"locked")))
+}
+
+/// The tag of the `Hit` `locked_or_put` refuses under.
+const LOCK: u64 = 0x10C4;
+
+/// Puts a `Hit`, then refuses while the lock is held: the put is staged
+/// either way, so a refusal that committed would leave a row and a record.
+fn locked_or_put(tx: &mut Tx, _: &Ctx, _: &[String], _: &Request) -> Result<Response, GlueError> {
+    let locked = tx.scan::<Hit>()?.iter().any(|h| h.tag == LOCK);
+    let n = put_hit(tx, 0, "put".to_string())?;
+    if locked {
+        return Err(GlueError::Conflict(conflict_response(&"locked")));
+    }
+    Ok(Response::json(200, &n))
+}
+
+fn put_then_201(tx: &mut Tx, _: &Ctx, _: &[String], _: &Request) -> Result<Response, GlueError> {
+    put_hit(tx, 0, "201".to_string())?;
+    Ok(Response::json(201, &1))
+}
+
+fn put_then_ok_409(tx: &mut Tx, _: &Ctx, _: &[String], _: &Request) -> Result<Response, GlueError> {
+    put_hit(tx, 0, "409".to_string())?;
+    Ok(Response::error(409, "x"))
+}
+
+fn put_then_200(tx: &mut Tx, _: &Ctx, _: &[String], _: &Request) -> Result<Response, GlueError> {
+    let n = put_hit(tx, 0, "200".to_string())?;
+    Ok(Response::json(200, &n))
+}
+
+/// A typed conflict takes the abort path (route-status spec §5): what the
+/// refused request staged is dropped, its intent record with it.
+#[test]
+fn a_conflict_commits_nothing_and_records_nothing() {
+    let sim = Sim::with_faults(0x1D7E_3401, FaultConfig::none());
+    let mut app = hand_app(
+        Box::new(sim.disk()),
+        Box::new(sim.entropy()),
+        vec![hand_built(
+            "refuse",
+            "/refuse",
+            200,
+            Some(|| TypeSchema::String),
+            put_then_conflict,
+        )],
+    );
+    let reply = app.handle_at(
+        Request::new(Method::Post, "/refuse").intent("k1"),
+        WallTime::from_nanos(5 * SEC),
+    );
+    assert_eq!(
+        (reply.status, body(&reply)),
+        (409, "{\"conflict\":\"locked\"}".to_string())
+    );
+    assert_eq!(hits(&app).len(), 0, "the refused request's put committed");
+    assert_eq!(
+        intents(&app).len(),
+        0,
+        "a refused request recorded its reply"
+    );
+}
+
+/// A refused copy recorded nothing, so a copy re-sent under its key decides
+/// again on the state it finds (route-status spec §5, "Retry-safe writes").
+#[test]
+fn a_refused_copy_resent_under_its_key_runs_again() {
+    let sim = Sim::with_faults(0x1D7E_3402, FaultConfig::none());
+    let mut app = hand_app(
+        Box::new(sim.disk()),
+        Box::new(sim.entropy()),
+        vec![hand_built(
+            "locked",
+            "/locked",
+            200,
+            Some(|| TypeSchema::String),
+            locked_or_put,
+        )],
+    );
+    let lock = Id::<Hit>::from_raw(1000);
+    app.transact_for_tests(|tx| {
+        tx.put(&Hit {
+            id: lock,
+            tag: LOCK,
+            note: "lock".to_string(),
+        });
+        Ok::<(), ApiError>(())
+    })
+    .unwrap();
+    let t = WallTime::from_nanos(5 * SEC);
+    let refused = app.handle_at(Request::new(Method::Post, "/locked").intent("k1"), t);
+    assert_eq!(
+        (refused.status, body(&refused)),
+        (409, "{\"conflict\":\"locked\"}".to_string())
+    );
+    assert_eq!(intents(&app).len(), 0, "the refusal recorded its reply");
+    assert_eq!(
+        hits(&app).len(),
+        1,
+        "the refusal's put committed beside the lock"
+    );
+
+    app.transact_for_tests(|tx| {
+        tx.delete(lock);
+        Ok::<(), ApiError>(())
+    })
+    .unwrap();
+    let again = app.handle_at(Request::new(Method::Post, "/locked").intent("k1"), t);
+    assert_eq!(
+        (again.status, body(&again)),
+        (200, "1".to_string()),
+        "the re-sent copy was not run again on the state it found"
+    );
+    assert_eq!(
+        replayed(&again),
+        None,
+        "the re-sent copy ran, so it is not marked"
+    );
+    let notes: Vec<String> = hits(&app).into_iter().map(|h| h.note).collect();
+    assert_eq!(notes, ["put"], "the lock is gone and one new hit is in");
+}
+
+/// An `Ok` answer is held to the route's declared status before anything
+/// commits: one that carries another, a 409 included, is refused 500 and its
+/// stage dropped (route-status spec §5).
+#[test]
+fn an_ok_answer_with_another_status_is_refused_and_commits_nothing() {
+    let sim = Sim::with_faults(0x1D7E_3403, FaultConfig::none());
+    let mut app = hand_app(
+        Box::new(sim.disk()),
+        Box::new(sim.entropy()),
+        vec![
+            hand_built("as_201", "/as-201", 200, None, put_then_201),
+            hand_built("as_409", "/as-409", 200, None, put_then_ok_409),
+        ],
+    );
+    let t = WallTime::from_nanos(5 * SEC);
+    for (path, site, answered) in [
+        ("/as-201", "route `as_201` (`POST /as-201`)", 201),
+        ("/as-409", "route `as_409` (`POST /as-409`)", 409),
+    ] {
+        let reply = app.handle_at(Request::new(Method::Post, path).intent("k1"), t);
+        assert_eq!(reply.status, 500, "{path}: {}", body(&reply));
+        let text = error_text(&reply);
+        assert!(
+            text.contains(&format!(
+                "declares status 200 but its glue answered {answered}"
+            )),
+            "{text}"
+        );
+        assert!(text.starts_with(site), "{text}");
+        assert!(
+            text.contains("Nothing this request staged was written."),
+            "{text}"
+        );
+        assert_eq!(
+            hits(&app).len(),
+            0,
+            "{path}: the refused answer's put committed"
+        );
+        assert_eq!(
+            intents(&app).len(),
+            0,
+            "{path}: the refused answer was recorded"
+        );
+    }
+}
+
+fn put_then_conflict_as_200(
+    tx: &mut Tx,
+    _: &Ctx,
+    _: &[String],
+    _: &Request,
+) -> Result<Response, GlueError> {
+    put_hit(tx, 0, "conflict as 200".to_string())?;
+    Err(GlueError::Conflict(Response::json(200, &"locked")))
+}
+
+/// A conflict from a route that declares none is refused the same way: the
+/// declaration is what `describe` and the client read. So is a conflict that
+/// is not the 409 `conflict_response` builds, on a route that declares one.
+#[test]
+fn a_conflict_from_a_route_that_declares_none_is_refused() {
+    let sim = Sim::with_faults(0x1D7E_3404, FaultConfig::none());
+    let mut app = hand_app(
+        Box::new(sim.disk()),
+        Box::new(sim.entropy()),
+        vec![
+            hand_built("undeclared", "/undeclared", 200, None, put_then_conflict),
+            hand_built(
+                "not_409",
+                "/not-409",
+                200,
+                Some(|| TypeSchema::String),
+                put_then_conflict_as_200,
+            ),
+        ],
+    );
+    let not_409 = app.handle_at(
+        Request::new(Method::Post, "/not-409").intent("k1"),
+        WallTime::from_nanos(5 * SEC),
+    );
+    assert_eq!(not_409.status, 500, "{}", body(&not_409));
+    assert!(
+        error_text(&not_409).starts_with("route `not_409` (`POST /not-409`)"),
+        "{}",
+        body(&not_409)
+    );
+    assert_eq!(hits(&app).len(), 0, "the non-409 conflict's put committed");
+    assert_eq!(intents(&app).len(), 0, "the non-409 conflict was recorded");
+
+    let reply = app.handle_at(
+        Request::new(Method::Post, "/undeclared").intent("k1"),
+        WallTime::from_nanos(5 * SEC),
+    );
+    assert_eq!(reply.status, 500, "{}", body(&reply));
+    let text = error_text(&reply);
+    assert!(
+        text.contains("refused with a conflict but declares none"),
+        "{text}"
+    );
+    assert!(
+        text.starts_with("route `undeclared` (`POST /undeclared`)"),
+        "{text}"
+    );
+    assert_eq!(hits(&app).len(), 0, "the refused request's put committed");
+    assert_eq!(intents(&app).len(), 0, "the refused request was recorded");
+}
+
+/// Only a fresh answer is held to the route: a copy answered from its record
+/// replays the status its first copy was answered with, even after the
+/// route's declaration changed (route-status spec §5, §2's exception).
+#[test]
+fn a_replay_keeps_its_recorded_status_after_the_route_changes() {
+    let sim = Sim::with_faults(0x1D7E_3405, FaultConfig::none());
+    let t = WallTime::from_nanos(5 * SEC);
+    let mut app = hand_app(
+        Box::new(sim.disk()),
+        Box::new(sim.entropy()),
+        vec![hand_built("make", "/make", 201, None, put_then_201)],
+    );
+    let first = app.handle_at(Request::new(Method::Post, "/make").intent("k1"), t);
+    assert_eq!((first.status, body(&first)), (201, "1".to_string()));
+    drop(app);
+
+    sim.restart();
+    let mut app = hand_app(
+        Box::new(sim.disk()),
+        Box::new(sim.entropy()),
+        vec![hand_built("make", "/make", 200, None, put_then_200)],
+    );
+    let again = app.handle_at(Request::new(Method::Post, "/make").intent("k1"), t);
+    assert_eq!(
+        (again.status, body(&again)),
+        (201, "1".to_string()),
+        "the replay was refused or ran again"
+    );
+    assert_eq!(replayed(&again), Some("true"));
+    assert_eq!(hits(&app).len(), 1, "the replay ran its handler");
 }
 
 /// A reply that carried a credential is withheld (spec §4.3): the raw token

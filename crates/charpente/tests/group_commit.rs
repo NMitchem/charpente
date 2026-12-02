@@ -25,11 +25,14 @@ use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use charpente::http::{ApiError, App, AppConfig, Handled, Method, Request};
+use charpente::http::{
+    ApiError, App, AppConfig, Ctx, GlueError, Handled, Method, Request, Response, Route, RouteGlue,
+    conflict_response,
+};
 use charpente::kernel::{
     EventSink, JobError, Kernel, Reply, RequestSource, Respond, SimSource, Step, Wake,
 };
-use charpente::wire::WireU64;
+use charpente::wire::{TypeSchema, Wire, WireU64};
 use charpente::{Schema, Tx, job, jobs, route, routes, table};
 use charpente_core::db::Db;
 use charpente_core::io::{Disk, File, Instant, WallTime};
@@ -2916,4 +2919,90 @@ fn a_request_a_failed_commit_invalidates_names_no_record() {
         assert_eq!(statuses, vec![200, 500, 500, 500]);
         assert_eq!(*commits.lock().unwrap(), vec![(None, false); 4]);
     }
+}
+
+// ------------------------------------------- a typed conflict in a group (F1)
+
+/// Puts the `Hit` its capture names, then refuses with a typed conflict:
+/// built by hand, as `#[route]` does not yet emit a conflict.
+fn put_then_conflict(
+    tx: &mut Tx,
+    _: &Ctx,
+    captures: &[String],
+    _: &Request,
+) -> Result<Response, GlueError> {
+    let id = Id::<Hit>::from_raw(captures[0].parse().expect("the test sends a numeric id"));
+    tx.put(&Hit { id, count: 1 });
+    Err(GlueError::Conflict(conflict_response(&"taken")))
+}
+
+/// A conflict discards only its own request's staged effects: the requests
+/// staged beside it in the same group commit as they would have (route-status
+/// spec §5, "Group commit").
+#[test]
+fn a_conflict_in_a_group_leaves_its_neighbours_committed() {
+    let sim = Sim::with_faults(0x60C5_0001, FaultConfig::none());
+    let refuse = Route {
+        method: Method::Post,
+        pattern: "/conflict/:id",
+        auth: false,
+        public_scope: None,
+        cross_tenant: false,
+        name: "conflict",
+        glue: RouteGlue::Http(put_then_conflict),
+        params: &[],
+        request: None,
+        response: || TypeSchema::Null,
+        error: || <ApiError as Wire>::reference(),
+        status: 200,
+        conflict: Some(|| TypeSchema::String),
+        register_types: |_| {},
+        emits: &[],
+        intent: None,
+        headers: &[],
+        raw_body: false,
+    };
+    let mut routes = hit_routes();
+    routes.push(refuse);
+    let mut app = App::open(
+        Box::new(sim.disk()),
+        Schema::new().table::<Hit>(),
+        Box::new(sim.entropy()),
+        AppConfig::default(),
+    )
+    .unwrap()
+    .mount(routes);
+    {
+        let (mut g, staged) = app.begin_group(WallTime::UNIX_EPOCH).expect("group");
+        let statuses: Vec<u16> = ["/hit/1", "/conflict/2", "/hit/3"]
+            .into_iter()
+            .map(|path| {
+                match staged.stage_or_subscribe(
+                    &mut g,
+                    Request::new(Method::Post, path),
+                    WallTime::UNIX_EPOCH,
+                ) {
+                    Handled::Response(r) => r.status,
+                    Handled::Subscribe(_) => panic!("a write route answers a Response"),
+                }
+            })
+            .collect();
+        assert_eq!(statuses, vec![200, 409, 200]);
+        assert_eq!(g.len(), 2, "the refused request staged a record");
+        g.commit().expect("commit");
+    }
+    let ids: Vec<u64> = app
+        .db()
+        .snapshot()
+        .unwrap()
+        .scan::<Hit>()
+        .unwrap()
+        .iter()
+        .map(|h| h.id.raw())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![1, 3],
+        "the neighbours committed and the refusal did not"
+    );
 }
