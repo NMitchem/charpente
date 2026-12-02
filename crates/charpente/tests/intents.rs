@@ -600,7 +600,8 @@ fn put_then_conflict_as_200(
 
 /// A conflict from a route that declares none is refused the same way: the
 /// declaration is what `describe` and the client read. So is a conflict that
-/// is not the 409 `conflict_response` builds, on a route that declares one.
+/// is not the 409 `conflict_response` builds, on a route that declares one,
+/// with its own text.
 #[test]
 fn a_conflict_from_a_route_that_declares_none_is_refused() {
     let sim = Sim::with_faults(0x1D7E_3404, FaultConfig::none());
@@ -623,10 +624,18 @@ fn a_conflict_from_a_route_that_declares_none_is_refused() {
         WallTime::from_nanos(5 * SEC),
     );
     assert_eq!(not_409.status, 500, "{}", body(&not_409));
+    let text = error_text(&not_409);
     assert!(
-        error_text(&not_409).starts_with("route `not_409` (`POST /not-409`)"),
-        "{}",
-        body(&not_409)
+        text.contains("refused with a conflict answered 200, not 409"),
+        "{text}"
+    );
+    assert!(
+        text.contains("build the answer with `conflict_response`, which answers 409"),
+        "{text}"
+    );
+    assert!(
+        text.starts_with("route `not_409` (`POST /not-409`)"),
+        "{text}"
     );
     assert_eq!(hits(&app).len(), 0, "the non-409 conflict's put committed");
     assert_eq!(intents(&app).len(), 0, "the non-409 conflict was recorded");

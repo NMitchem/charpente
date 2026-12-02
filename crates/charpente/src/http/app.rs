@@ -1448,11 +1448,12 @@ pub(crate) fn io_failure_response(e: &io::Error) -> Response {
 /// Holds a glue's fresh answer to its route's declaration (route-status spec
 /// §5), inside the staged closure and before anything commits: an `Ok` must
 /// carry the declared `status`, and a conflict needs a declared `conflict`
-/// and must be the 409 `conflict_response` builds. Either refusal is a 500
-/// through `GlueError::Api`, so the stage is dropped like any refusal's.
-/// `#[route]`'s glue answers only its declaration, so only a hand-built
-/// `Route` reaches either. A copy answered from its intent record is never
-/// passed here: it replays the status its first copy was answered with.
+/// and must be the 409 `conflict_response` builds, each with its own text.
+/// Every refusal is a 500 through `GlueError::Api`, so the stage is dropped
+/// like any refusal's. `#[route]`'s glue answers only its declaration, so
+/// only a hand-built `Route` reaches one. A copy answered from its intent
+/// record is never passed here: it replays the status its first copy was
+/// answered with.
 fn held_to(route: &Route, answer: Result<Response, GlueError>) -> Result<Response, GlueError> {
     let refusal = match &answer {
         Ok(r) if r.status != route.status => format!(
@@ -1467,13 +1468,22 @@ fn held_to(route: &Route, answer: Result<Response, GlueError>) -> Result<Respons
             r.status,
             route.status
         ),
-        Err(GlueError::Conflict(r)) if route.conflict.is_none() || r.status != 409 => format!(
+        Err(GlueError::Conflict(_)) if route.conflict.is_none() => format!(
             "route `{}` (`{} {}`) refused with a conflict but declares none: a `#[route]` glue \
              cannot, so this is a hand-built `Route`; set `Route.conflict`, or refuse through \
              `GlueError::Api`. Nothing this request staged was written.",
             route.name,
             route.method.name(),
             route.pattern
+        ),
+        Err(GlueError::Conflict(r)) if r.status != 409 => format!(
+            "route `{}` (`{} {}`) refused with a conflict answered {}, not 409: a `#[route]` glue \
+             cannot, so this is a hand-built `Route`; build the answer with `conflict_response`, \
+             which answers 409. Nothing this request staged was written.",
+            route.name,
+            route.method.name(),
+            route.pattern,
+            r.status
         ),
         _ => return answer,
     };
