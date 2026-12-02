@@ -3289,9 +3289,7 @@ mod tests {
         );
     }
 
-    /// JSON keeps the check's `untested` status and ends on the batch's result
-    /// and exit code, the human result line's word and the code `run` returns.
-    /// Excuses `n` absences of one ack, as `Losses::excuse_absence` records
+    /// Excuses two absences of one ack, as `Losses::excuse_absence` records
     /// them, when its run draws a one: the runs that excuse are a function of
     /// the seed alone.
     fn excuses_two_when_it_draws_a_one(sim: &mut Sim) -> Result<(), String> {
@@ -3374,6 +3372,25 @@ mod tests {
     }
 
     #[test]
+    fn the_human_excused_line_counts_runs_and_names_the_first() {
+        let tests = [sim_test("excuses", excuses_two_when_it_draws_a_one)];
+        let master = master_with_ones(4, 2);
+        let ones: Vec<u64> = batch_seeds(master, 4)
+            .into_iter()
+            .filter(|&s| Sim::new(s).input().between("n", 0, 1) == 1)
+            .collect();
+        let master = format!("{master:#x}");
+        let (code, human) = run_to_string(&tests, &["--runs", "4", "--master-seed", &master]);
+        assert_eq!(code, 0, "{human}");
+        let line = format!(
+            "  excused: 4 absence(s) of acked writes whose commits recovery cut, in 2 run(s) \
+             (first: --seed {:#x})\n",
+            ones[0]
+        );
+        assert!(human.contains(&line), "{line}\nnot in {human}");
+    }
+
+    #[test]
     fn excused_lists_are_identical_for_any_jobs() {
         let tests = [
             sim_test("excuses", excuses_two_when_it_draws_a_one),
@@ -3452,6 +3469,8 @@ mod tests {
         }
     }
 
+    /// JSON keeps the check's `untested` status and ends on the batch's result
+    /// and exit code, the human result line's word and the code `run` returns.
     #[test]
     fn json_carries_untested_and_the_batch_exit() {
         let tests = [
