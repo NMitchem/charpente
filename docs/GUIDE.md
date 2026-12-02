@@ -10229,6 +10229,55 @@ refused at generation, since the method's own `intent` argument would collide wi
 is one named `new_intent`, whose argument `newIntent` would shadow the function the method
 calls to mint an id.
 
+**Declared headers are arguments, and a raw body is bytes.** A route that reads headers
+(§5, "Reading a header and the raw body") gets one argument per declared header, after its
+path params and before its body, in declaration order, each named by its Rust argument in
+camelCase. A `String` header is `name: string`. An `Option<String>` one is
+`name: string | undefined`, not `name?: string`, because a required body may follow it: pass
+`undefined` to leave it out. The method sends each header under its lowercased name and
+sends nothing for one passed as `undefined`. A route that takes `RawBody` takes
+`body: string | Uint8Array<ArrayBuffer>` and hands it to `fetch` as given, with no
+`content-type` of the client's own; a declared `Content-Type` argument supplies one. Left
+to itself, `fetch` labels a `string` body `text/plain;charset=UTF-8` and a `Uint8Array`
+not at all. The type is `Uint8Array<ArrayBuffer>` and not `Uint8Array` because `fetch`
+sends a view over a `SharedArrayBuffer` as its comma-joined decimal text (Node v24.13.1),
+and tsc 5.9.3 refuses the wider type as a `fetch` body. `Uint8Array.of(…)` and
+`new TextEncoder().encode(…)` already return the narrower one.
+
+**One writer per header.** A route may declare its own intent header among its headers:
+`Idempotency-Key`, or the header its `intent = header("…")` names, matched in any case. That
+argument then carries the intent id, and the method takes no `intent?`. A `String` one is
+the caller's to pass. An `Option<String>` one left `undefined` gets `newIntent()`, as
+`intent?` does. From `ts-fixture/src/generated/client.ts`, a signed sender whose signature
+header is also its intent header (`intent = header("X-Signature")`,
+`headers(sig = "X-Signature", content_type = "Content-Type")` and a `RawBody`):
+
+```ts
+async receiveDelivery(sig: string, contentType: string | undefined, body: string | Uint8Array<ArrayBuffer>): Promise<Result<bigint, ApiError>> {
+  const r = await this.request<bigint, ApiError>("POST", "/deliveries", body, ["x-signature", sig], { "content-type": contentType }, true);
+  return r.ok ? { ok: true, data: reviveInt64(r.data) } : { ok: false, error: r.error };
+}
+```
+
+and a write that reads its own `Idempotency-Key` as an `Option<String>`:
+
+```ts
+async keyedNote(key: string | undefined, body: CreateCustomerBody): Promise<Result<bigint, ApiError>> {
+  const r = await this.request<bigint, ApiError>("POST", "/keyed-notes", body, ["idempotency-key", key ?? newIntent()]);
+  return r.ok ? { ok: true, data: reviveInt64(r.data) } : { ok: false, error: r.error };
+}
+```
+
+`ApiBase.request` takes the declared headers and the raw flag as two trailing arguments,
+after the intent, and sets headers in this order: its own (`content-type: application/json`
+for a JSON body, `authorization` for a session token), then the intent header, then the
+declared ones, so a declared `Content-Type` replaces the JSON default. A route that declares
+no header and takes no `RawBody` generates the method it did before. Generation refuses a
+header argument whose camelCase name is `body`, `intent` or `newIntent`, or is already a
+path param's or another header's, naming the route and saying to rename the argument. It
+also refuses a stream route that declares a header, since a subscribe sends none
+(`#[route]` refuses `headers(…)` on an SSE route, so only a hand-built `Route` can).
+
 **Absence is two different shapes, and the emitter answers them differently.** An
 `Option<WireI64>` field the server always writes a key for sends an explicit `null` when
 absent, and the walker guards it the same way:
@@ -10341,7 +10390,8 @@ printing the first differing line rather than dumping a generated file into the 
   version cannot parse.
 - **101** — `charpente_tsgen::emit_client` panicked on a contract it refuses to
   represent — a duplicate identifier, a wire type colliding with a runtime declaration, an
-  unsubstitutable `:param` — Rust's own default panic exit code, naming the offending Rust
+  unsubstitutable `:param`, a header argument named like another argument — Rust's own
+  default panic exit code, naming the offending Rust
   route or type and the fix (hard rules 4 and 5) rather than a `Result` this CLI would have
   to invent a code for.
 

@@ -27,7 +27,7 @@ pub mod samples;
 use std::collections::BTreeMap;
 
 use charpente::core::io::{Disk, Entropy};
-use charpente::http::{ApiError, App, AppConfig, Ctx, Cursor, Subscription};
+use charpente::http::{ApiError, App, AppConfig, Ctx, Cursor, RawBody, Subscription};
 use charpente::serde::{Deserialize, Serialize};
 use charpente::wire::{WireI64, WireU64};
 use charpente::{Id, Schema, Tx, View, Wire as WireDerive, event, route, routes};
@@ -434,6 +434,33 @@ pub fn delete_widget(tx: &mut Tx, id: Id<Widget>) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// A signed sender (F2): its signature header is also its intent header, so
+/// the generated method takes `sig` where a write takes `intent?`, and sends
+/// the body as the bytes given. Returns the body's length.
+#[route(POST "/deliveries", public, intent = header("X-Signature"),
+        headers(sig = "X-Signature", content_type = "Content-Type"))]
+pub fn receive_delivery(
+    tx: &mut Tx,
+    sig: String,
+    content_type: Option<String>,
+    body: RawBody,
+) -> Result<WireU64, ApiError> {
+    let _ = (tx, sig, content_type);
+    Ok(WireU64(body.bytes().len() as u64))
+}
+
+/// A write that reads its own `Idempotency-Key` (F2): optional, so the
+/// generated method mints one when the caller passes `undefined`.
+#[route(POST "/keyed-notes", public, headers(key = "Idempotency-Key"))]
+pub fn keyed_note(
+    tx: &mut Tx,
+    key: Option<String>,
+    body: CreateCustomerBody,
+) -> Result<WireU64, ApiError> {
+    let _ = (tx, key);
+    Ok(WireU64(body.display_name.len() as u64))
+}
+
 /// The declared stream: `emits(...)` names both payloads, so the generated
 /// client gets a `FeedEvent` union discriminated by the frame's `event:`
 /// name. `tests/drift.rs` checks the declaration against what the
@@ -474,6 +501,8 @@ pub fn build_app(disk: Box<dyn Disk>, entropy: Box<dyn Entropy>) -> std::io::Res
             last_item,
             cost_tree,
             delete_widget,
+            receive_delivery,
+            keyed_note,
             feed,
             raw_feed,
         ])
