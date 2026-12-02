@@ -1198,22 +1198,25 @@ fn checks(
     // request; and, after the tail, every outbound job due at `at` is Done
     // or Dead (one not yet due, with no attempt made, is not judged).
     calls_have_durable_jobs(sim, snap)?;
-    // The same check with the one give-up it allows: `Ok(true)` gave the run
-    // up because durable corruption fired (return `Ok(())`), `Err` when
-    // nothing excuses the orphan call. Call it once `dead_hooks_succeeded`
-    // has passed: a failure outranks a give-up.
-    let _gave_up: bool = durable_jobs_or_give_up(sim, snap)?;
     keys_are_per_effect(snap)?;
     outbound_settles_by_horizon(snap, at)?;
     // `dead:<job>` once per Dead row, for a `require:`. `Drive::recover` runs
-    // this, `calls_have_durable_jobs`, `keys_are_per_effect` and
-    // `dead_hooks_succeeded` itself, and its settle loop leaves nothing for
+    // this, `keys_are_per_effect`, `dead_hooks_succeeded` and
+    // `durable_jobs_or_give_up` itself, and its settle loop leaves nothing for
     // `outbound_settles_by_horizon` to find; a hand driver calls them all on
     // its last kernel's App.
     mark_dead_coverage(sim, app)?;
     // No `on_dead` hook failed: no Dead row's `last_error` carries the prefix
     // only a failed hook's Dead mark writes.
     dead_hooks_succeeded(snap)?;
+    // `calls_have_durable_jobs` with the one give-up it allows: `Ok(true)` gave
+    // the run up because durable corruption fired (return `Ok(())`), `Err`
+    // when nothing excuses the orphan call. Call it once `dead_hooks_succeeded`
+    // has passed: a failure outranks a give-up.
+    let gave_up: bool = durable_jobs_or_give_up(sim, snap)?;
+    if gave_up {
+        return Ok(());
+    }
     // An outbound job's key, rebuilt from its row to find among the calls a
     // remote received.
     if let Some(raw) = job.outbound_key {
@@ -1273,7 +1276,7 @@ fn checks(
     // Which acked writes recovery cut, single-node. Ack each answered write
     // with the handle it committed on and the sequence number its own record
     // took (a number past `last_applied` panics). After a power cycle, judge
-    // every open before anything is written or read through it (`Err`: a cut
+    // every open before anything is acked through it (`Err`: a cut
     // where no durable corruption fired), then ask about one missing effect at
     // a time: `true` records the excuse on the run and the check goes on to
     // its verdict.

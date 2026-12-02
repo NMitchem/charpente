@@ -252,6 +252,8 @@ impl<'s> Drive<'s> {
              the fault-free tail would — raise the horizon past the last request, or space the \
              requests closer"
         );
+        // A failed phase leaves no ledger for a later `recover` to judge.
+        *self.ledger.borrow_mut() = None;
         let sim = self.sim;
         // Stamped once, before the boot: the phase sends these copies, an
         // empty phase hands them back, and `recover` re-sends from
@@ -452,6 +454,8 @@ impl<'s> Drive<'s> {
     /// answers may be edited). Panics when a later open after the power cycle
     /// recovered less than the first, which only a platform that lost a
     /// durable record between two opens does.
+    /// The phase's ledger is consumed: a second `recover` on one drive judges
+    /// no acks, so its commit gate cannot fire.
     pub fn recover(&self, phase: &Phase, tail: Duration) -> Result<Option<Recovered>, String> {
         assert_eq!(
             phase.requests.len(),
@@ -473,7 +477,7 @@ impl<'s> Drive<'s> {
         if let Some(i) = (0..requests.len().max(phase.requests.len())).find(|&i| {
             !matches!(
                 (requests.get(i), phase.requests.get(i)),
-                (Some(a), Some(b)) if same_request(a, b)
+                (Some(a), Some(b)) if a == b
             )
         }) {
             panic!(
@@ -709,26 +713,13 @@ fn ack_phase(
             let label = format!("{} {}", request.method.name(), request.path);
             acks[i] = Some(losses.acked(db, seq, label));
         } else if replayed {
-            match (0..i)
-                .find(|&j| commits[j].0.is_some() && same_request(&requests[j], &requests[i]))
-            {
+            match (0..i).find(|&j| commits[j].0.is_some() && requests[j] == requests[i]) {
                 Some(j) => acks[i] = acks[j],
                 None => sim.cover("drive:unmapped-replay"),
             }
         }
     }
     acks
-}
-
-/// The same request, field by field (`Request` has no `PartialEq`): one
-/// whose credential, intent id or any other header differs may be another
-/// intent record, so a replay maps only to an identical first copy.
-fn same_request(a: &Request, b: &Request) -> bool {
-    a.method == b.method
-        && a.path == b.path
-        && a.query == b.query
-        && a.headers == b.headers
-        && a.body == b.body
 }
 
 /// A `recovered_through` value as text: the number, or an empty log.

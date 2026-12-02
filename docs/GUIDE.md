@@ -3700,7 +3700,7 @@ fn counter_survives(sim: &mut Sim) -> Result<(), String> {
         sim.give_up("the reopen never booted in 8 boots", "");
         return Ok(());
     };
-    // Before anything is written or read through it, judge what this open's
+    // Before anything is acked through this Db, judge what this open's
     // recovery cut. `Err` is an acked commit cut where no durable corruption
     // fired: a finding.
     losses.opened(&db)?;
@@ -4013,8 +4013,10 @@ replayed from its intent record, its first copy's in the phase: the earliest
 earlier request identical to it in method, path, query, headers and body
 that committed. A copy that differs in any header, a credential included,
 is never its first copy, even when the server answered from the same record
-(two keys of one account): another principal is another intent record, and
-the drive cannot see that two credentials name one. It is `false` for a
+(two keys of one subject, a trace id, a timestamped signature): the drive
+cannot see that two headers name one intent record, so such a replay maps to
+no first copy and its absence is never excused, a false red and never a false
+excuse. It is `false` for a
 request the phase left unanswered or answered with a fallout 5xx or the app's
 own refusal, for one that committed nothing (a GET, a write that wrote
 nothing), and for one whose record survived. A `false` records nothing, and
@@ -4232,7 +4234,7 @@ route or the workload (above). Keep each step's rule as `Drive` has it:
 - ack each request answered with a success whose own record committed in a
   `Losses` (its slot in `SimSource::commits()`, on the kernel's `Db` before
   the kernel drops), judge every open after a power cycle with
-  `losses.opened` before anything is written or read through it, and excuse
+  `losses.opened` before anything is acked through that `Db`, and excuse
   an absence only through `losses.excuse_absence`, never by reading whether a
   fault fired;
 - after the tail, run `keys_are_per_effect`, `dead_hooks_succeeded` and
@@ -4575,7 +4577,8 @@ writes recovery cut. Reach for these before hand-rolling the same logic a fourth
     number past the log's end, and an ack of one would let a check excuse the
     absence of a write that never was.
   - `losses.opened(&db)`, with every `Db` opened after an ack, in open order,
-    before anything is written or read through it. Every pending ack above
+    before anything is acked through that `Db` (writes through it before the
+    call are fine: `recovered_through` is fixed at open). Every pending ack above
     that open's `recovered_through()` was cut and leaves the pending set, so a
     number the next timeline reuses is never matched to it, and an ack at or
     below stays pending for the next open. Judge each open as it happens: judged later,

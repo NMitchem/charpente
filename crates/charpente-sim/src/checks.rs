@@ -643,8 +643,10 @@ impl Losses {
     }
 
     /// Judges one open. Call it with every `Db` opened after an ack, in open
-    /// order, before anything is written or read through it: the first open
-    /// after a power cycle is the one that says what the cut took. Every
+    /// order, the first one after a power cycle before anything is acked
+    /// through that `Db` (writes through it before the call are fine):
+    /// `recovered_through` is fixed at open, and the first open after a power
+    /// cycle is the one that says what the cut took. Every
     /// pending ack whose number is above `db.recovered_through()` was cut, and
     /// leaves the pending set.
     ///
