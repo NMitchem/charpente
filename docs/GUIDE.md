@@ -6969,10 +6969,15 @@ header's argument is named other than its binding; and the argument count
 on a route that declares headers, which counts them. Every one of
 these is a compile error at the `#[route]` call site — fix the signature or
 the pattern and it's gone. One more is rustc's own rather than the macro's: a
-header argument typed other than `String` or `Option<String>` is
-``error[E0277]: a header argument is `String`, or `Option<String>` when a
-request may omit the header — `u64` is neither``, labelled "take a `String`
-and parse it in the handler".
+header argument typed other than `String` or `Option<String>` is an
+`error[E0277]` with this message and this label, where `<type>` is the
+argument's type:
+
+<!-- pinned -->
+```text
+a header argument is `String`, or `Option<String>` when a request may omit the header — `<type>` is neither
+take a `String` and parse it in the handler
+```
 
 ### `#[job]` tenancy, Dead-stance, retry-syntax, outbound and shape violations (`charpente-macros/src/job.rs`, compile time)
 

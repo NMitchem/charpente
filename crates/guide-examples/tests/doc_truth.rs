@@ -84,8 +84,9 @@ use std::path::{Path, PathBuf};
 /// 69 with its control-character 400, in §5 and in §9's instance block
 /// (2026-12-02); 71 with the two-`Authorization` 400, in §5 and §9
 /// (2026-12-02); 72 with §13's human `describe` line for a route that reads
-/// headers and a raw body (2026-12-02).
-const PINNED_FLOOR: usize = 72;
+/// headers and a raw body (2026-12-02); 73 with §9's E0277 message and label
+/// for a header argument of another type (2026-12-02).
+const PINNED_FLOOR: usize = 73;
 
 /// Below this a fragment is not evidence — `usage:` or `id: 1.0` would match
 /// almost any corpus. Long enough that a coincidental hit is implausible,

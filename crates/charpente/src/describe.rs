@@ -343,10 +343,17 @@ fn is_builtin_table(name: &str) -> bool {
 }
 
 fn route_info(route: &Route) -> RouteInfo {
+    // `#[route]` never emits both, so only a hand-built `Route` reaches this,
+    // and the text speaks to its author.
     assert!(
         !(route.raw_body && route.request.is_some()),
-        "route {} takes a raw body and declares a JSON request type; the macro refuses both",
-        route.name
+        "a `Route` with `raw_body: true` must have `request: None` — route `{}` (`{} {}`) has \
+         both, but a handler takes its body as `RawBody` bytes or as one JSON type, never both; \
+         in the hand-built `Route`, set `request: None` when the handler takes `RawBody`, or \
+         `raw_body: false` when it takes JSON",
+        route.name,
+        route.method.name(),
+        route.pattern
     );
     RouteInfo {
         method: route.method.name(),

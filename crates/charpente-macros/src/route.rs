@@ -1371,6 +1371,29 @@ mod tests {
         );
     }
 
+    /// Each name the argument convention already gives a meaning is refused
+    /// as a binding, not only `ctx`: `headers(cap = …)` on a route that is
+    /// not `cross_tenant` would otherwise compile, and the argument named
+    /// `cap` would read as the capability. `compile_fail/` pins `ctx` end to
+    /// end.
+    #[test]
+    fn headers_refuses_each_reserved_argument_name_as_a_binding() {
+        for arg in ["tx", "cap", "ctx"] {
+            let Err(err) = syn::parse_str::<RouteArgs>(&format!(
+                r#"POST "/hooks/deliveries", public, headers(sig = "X-Signature", {arg} = "X-Other")"#
+            )) else {
+                panic!("`headers({arg} = …)` must be refused");
+            };
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "`headers({arg} = …)` binds a name the argument convention already uses \
+                     (`tx`, `cap`, `ctx`) — bind the header to another name"
+                )
+            );
+        }
+    }
+
     /// The route's own intent header may also be bound (spec §8: a sender
     /// whose only per-delivery header is both its id and what the handler
     /// verifies), and so may `Content-Type`; neither is a credential.

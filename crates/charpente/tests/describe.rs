@@ -1761,3 +1761,33 @@ fn to_human_prints_a_routes_intent_headers_and_raw_body() {
         "{out}"
     );
 }
+
+fn string_schema() -> TypeSchema {
+    TypeSchema::String
+}
+
+/// `describe` refuses a `Route` that claims a raw body and a JSON request
+/// type at once. `#[route]` never emits one, so only a hand-built `Route`
+/// can, and the panic names the contract, the route and the fix for that
+/// author (hard rule 5).
+#[test]
+#[should_panic(
+    expected = "a `Route` with `raw_body: true` must have `request: None` — route `hook_delivery` \
+                (`POST /hooks/deliveries`) has both, but a handler takes its body as `RawBody` \
+                bytes or as one JSON type, never both; in the hand-built `Route`, set `request: \
+                None` when the handler takes `RawBody`, or `raw_body: false` when it takes JSON"
+)]
+fn a_route_with_a_raw_body_and_a_request_type_is_refused_by_name() {
+    let mut route = routes![hook_delivery].remove(0);
+    route.request = Some(string_schema);
+    let sim = Sim::with_faults(0x2EC2_0008, FaultConfig::none());
+    let app = App::open(
+        Box::new(sim.disk()),
+        Schema::new().table::<Widget>(),
+        Box::new(sim.entropy()),
+        AppConfig::default(),
+    )
+    .unwrap()
+    .mount(vec![route]);
+    app.describe();
+}
