@@ -1,8 +1,8 @@
 diff --git a/crates/charpente/src/kernel/mod.rs b/crates/charpente/src/kernel/mod.rs
-index b88412b..2796334 100644
+index 3bdcc6b2..e00af344 100644
 --- a/crates/charpente/src/kernel/mod.rs
 +++ b/crates/charpente/src/kernel/mod.rs
-@@ -774,48 +774,29 @@ impl Kernel {
+@@ -886,63 +886,29 @@ impl Kernel {
                      }
                  }
                  let drained = handled.len();
@@ -11,8 +11,20 @@ index b88412b..2796334 100644
 -                // sent, which is ack-after-durable stated structurally.
 -                // `applied` inside is COUNTED by the engine, never re-derived
 -                // from `last_applied()` before-vs-after.
+-                let records = group.len();
 -                let failure = group.commit().err();
--                for ((outcome, reply), (before, staged)) in
+-                // `applied` is every record on success and after a checkpoint
+-                // failure, and the prefix a partial apply kept.
+-                let applied = failure.as_ref().map_or(records, |f| f.applied);
+-                if applied > 0 {
+-                    assert_eq!(
+-                        self.app.db().last_applied(),
+-                        Some(first + applied as u64 - 1),
+-                        "the records a commit applied are not first_seq..first_seq + applied: \
+-                         `Respond::committed` would name the wrong record"
+-                    );
+-                }
+-                for ((outcome, mut reply), (before, staged)) in
 -                    handled.into_iter().zip(replies).zip(saw)
 -                {
 -                    // A request keeps its response unless a record it saw —
@@ -36,6 +48,9 @@ index b88412b..2796334 100644
 -                    {
 -                        reply.send(io_failure_response(&failure.error));
 -                        continue;
+-                    }
+-                    if staged {
+-                        reply.committed(first + before as u64);
 -                    }
 -                    match outcome {
 -                        Handled::Response(response) => reply.send(response),
@@ -69,7 +84,7 @@ index b88412b..2796334 100644
                  }
 +                std::thread::sleep(std::time::Duration::from_millis(100));
 +                let _ = group.commit();
-+                let _ = (handled, saw);
++                let _ = (handled, saw, first);
                  self.stats.requests += drained as u64;
                  // Spec 2026-07-05 (request-arm ruling): a request-path Io
                  // is absorbed into a 500 for the client, but a poisoned
