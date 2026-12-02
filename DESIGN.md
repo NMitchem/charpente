@@ -2199,7 +2199,10 @@ Charpente treats the coding agent as the primary developer persona:
   `cross_tenant` (which is what turns "audit the cross-tenant reads" into a mechanical
   inventory), and whether it's an SSE stream. Since the TS-client-codegen work, routes
   also carry `params` (each path param's name and wire schema, `ParamInfo { name,
-  schema: TypeSchema }`), `request` (the JSON body's schema, `None` for a bodyless route),
+  schema: TypeSchema }`), `headers` (the request headers the handler reads, each a
+  `HeaderDecl { name, arg, required }` in declaration order, empty when it reads none),
+  `request` (the JSON body's schema, `None` for a bodyless route and for a `raw_body` one),
+  `raw_body` (the handler takes the body as `RawBody` bytes),
   `response` and `error` (the success and `ApiError` schemas every handler's `Result<T,
   ApiError>` carries), and `emits`: the events a stream route declares via
   `#[route(SSE …, emits(Ev, …))]`, each an `EmittedEvent { event, payload }` holding the

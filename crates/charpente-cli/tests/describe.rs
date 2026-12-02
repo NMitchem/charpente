@@ -192,7 +192,9 @@ const GOLDEN: &str = r#"{
       "stream": false,
       "intent": "Idempotency-Key",
       "params": [],
+      "headers": [],
       "request": "String",
+      "raw_body": false,
       "response": "String",
       "error": {
         "Ref": "ApiError"
@@ -216,9 +218,11 @@ const GOLDEN: &str = r#"{
           }
         }
       ],
+      "headers": [],
       "request": {
         "Ref": "CreateCustomerBody"
       },
+      "raw_body": false,
       "response": {
         "Ref": "CustomerView"
       },
@@ -244,7 +248,9 @@ const GOLDEN: &str = r#"{
           }
         }
       ],
+      "headers": [],
       "request": null,
+      "raw_body": false,
       "response": {
         "Ref": "CustomerView"
       },
@@ -263,7 +269,9 @@ const GOLDEN: &str = r#"{
       "stream": false,
       "intent": null,
       "params": [],
+      "headers": [],
       "request": null,
+      "raw_body": false,
       "response": {
         "Seq": {
           "Ref": "CustomerView"
@@ -291,9 +299,11 @@ const GOLDEN: &str = r#"{
           }
         }
       ],
+      "headers": [],
       "request": {
         "Ref": "CreateInvoiceBody"
       },
+      "raw_body": false,
       "response": {
         "Ref": "InvoiceView"
       },
@@ -319,7 +329,9 @@ const GOLDEN: &str = r#"{
           }
         }
       ],
+      "headers": [],
       "request": null,
+      "raw_body": false,
       "response": {
         "Ref": "InvoiceView"
       },
@@ -338,7 +350,9 @@ const GOLDEN: &str = r#"{
       "stream": false,
       "intent": null,
       "params": [],
+      "headers": [],
       "request": null,
+      "raw_body": false,
       "response": {
         "Seq": {
           "Ref": "InvoiceView"
@@ -366,7 +380,9 @@ const GOLDEN: &str = r#"{
           }
         }
       ],
+      "headers": [],
       "request": null,
+      "raw_body": false,
       "response": {
         "Ref": "InvoiceView"
       },
@@ -392,7 +408,9 @@ const GOLDEN: &str = r#"{
           }
         }
       ],
+      "headers": [],
       "request": null,
+      "raw_body": false,
       "response": {
         "Ref": "InvoiceView"
       },
@@ -411,7 +429,9 @@ const GOLDEN: &str = r#"{
       "stream": true,
       "intent": null,
       "params": [],
+      "headers": [],
       "request": null,
+      "raw_body": false,
       "response": "Null",
       "error": {
         "Ref": "ApiError"
@@ -428,7 +448,9 @@ const GOLDEN: &str = r#"{
       "stream": false,
       "intent": "Idempotency-Key",
       "params": [],
+      "headers": [],
       "request": null,
+      "raw_body": false,
       "response": "String",
       "error": {
         "Ref": "ApiError"
@@ -452,7 +474,9 @@ const GOLDEN: &str = r#"{
           }
         }
       ],
+      "headers": [],
       "request": null,
+      "raw_body": false,
       "response": "String",
       "error": {
         "Ref": "ApiError"

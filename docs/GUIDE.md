@@ -9357,7 +9357,9 @@ memorizing a list:
       "stream": false,
       "intent": "Idempotency-Key",
       "params": [],
+      "headers": [],
       "request": "String",
+      "raw_body": false,
       "response": "String",
       "error": {
         "Ref": "ApiError"
@@ -9381,9 +9383,11 @@ memorizing a list:
           }
         }
       ],
+      "headers": [],
       "request": {
         "Ref": "CreateCustomerBody"
       },
+      "raw_body": false,
       "response": {
         "Ref": "CustomerView"
       },
@@ -9409,7 +9413,9 @@ memorizing a list:
           }
         }
       ],
+      "headers": [],
       "request": null,
+      "raw_body": false,
       "response": {
         "Ref": "CustomerView"
       },
@@ -9428,7 +9434,9 @@ memorizing a list:
       "stream": false,
       "intent": null,
       "params": [],
+      "headers": [],
       "request": null,
+      "raw_body": false,
       "response": {
         "Seq": {
           "Ref": "CustomerView"
@@ -9456,9 +9464,11 @@ memorizing a list:
           }
         }
       ],
+      "headers": [],
       "request": {
         "Ref": "CreateInvoiceBody"
       },
+      "raw_body": false,
       "response": {
         "Ref": "InvoiceView"
       },
@@ -9484,7 +9494,9 @@ memorizing a list:
           }
         }
       ],
+      "headers": [],
       "request": null,
+      "raw_body": false,
       "response": {
         "Ref": "InvoiceView"
       },
@@ -9503,7 +9515,9 @@ memorizing a list:
       "stream": false,
       "intent": null,
       "params": [],
+      "headers": [],
       "request": null,
+      "raw_body": false,
       "response": {
         "Seq": {
           "Ref": "InvoiceView"
@@ -9531,7 +9545,9 @@ memorizing a list:
           }
         }
       ],
+      "headers": [],
       "request": null,
+      "raw_body": false,
       "response": {
         "Ref": "InvoiceView"
       },
@@ -9557,7 +9573,9 @@ memorizing a list:
           }
         }
       ],
+      "headers": [],
       "request": null,
+      "raw_body": false,
       "response": {
         "Ref": "InvoiceView"
       },
@@ -9576,7 +9594,9 @@ memorizing a list:
       "stream": true,
       "intent": null,
       "params": [],
+      "headers": [],
       "request": null,
+      "raw_body": false,
       "response": "Null",
       "error": {
         "Ref": "ApiError"
@@ -9593,7 +9613,9 @@ memorizing a list:
       "stream": false,
       "intent": "Idempotency-Key",
       "params": [],
+      "headers": [],
       "request": null,
+      "raw_body": false,
       "response": "String",
       "error": {
         "Ref": "ApiError"
@@ -9617,7 +9639,9 @@ memorizing a list:
           }
         }
       ],
+      "headers": [],
       "request": null,
+      "raw_body": false,
       "response": "String",
       "error": {
         "Ref": "ApiError"
@@ -9979,6 +10003,11 @@ Each route carries `intent`: the header a write route reads its intent id from
 (§5), `"Idempotency-Key"` unless the route declared `intent = header("…")`, and
 `null` for a GET and an SSE route, which never read one. The generated client
 (§14) reads it to know which header to send. The human format does not print it.
+
+Each route also carries `headers`: the request headers its handler reads, each
+`{"name", "arg", "required"}` in declaration order (§5), where an empty list says the
+route reads none. `raw_body` is `true` when the handler takes the body as `RawBody`
+bytes, so its `request` is `null`. The human format prints neither.
 
 ### Outbound jobs and hosts in the contract
 

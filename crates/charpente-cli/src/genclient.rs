@@ -231,7 +231,7 @@ fn first_difference(a: &str, b: &str) -> Vec<String> {
 /// see on its own.
 mod contract {
     use charpente::describe as real;
-    use charpente::http::EmittedEvent;
+    use charpente::http::{EmittedEvent, HeaderDecl};
     use charpente::wire as rw;
     use serde::Deserialize;
 
@@ -290,10 +290,19 @@ mod contract {
         stream: bool,
         intent: Option<String>,
         params: Vec<ParamInfo>,
+        headers: Vec<Header>,
         request: Option<TypeSchema>,
+        raw_body: bool,
         response: TypeSchema,
         error: TypeSchema,
         emits: Vec<Emitted>,
+    }
+
+    #[derive(Deserialize)]
+    struct Header {
+        name: String,
+        arg: String,
+        required: bool,
     }
 
     #[derive(Deserialize)]
@@ -495,7 +504,17 @@ mod contract {
                     schema: into_schema(p.schema),
                 })
                 .collect(),
+            headers: r
+                .headers
+                .into_iter()
+                .map(|h| HeaderDecl {
+                    name: leak(h.name),
+                    arg: leak(h.arg),
+                    required: h.required,
+                })
+                .collect(),
             request: r.request.map(into_schema),
+            raw_body: r.raw_body,
             response: into_schema(r.response),
             error: into_schema(r.error),
             emits: r
@@ -649,11 +668,12 @@ mod tests {
         { "method": "POST", "pattern": "/widgets/:id", "name": "create_widget",
           "auth": true, "public_scope": null, "stream": false, "intent": "Idempotency-Key", "cross_tenant": false,
           "params": [{ "name": "id", "schema": { "Id": "Widget" } }],
-          "request": { "Ref": "CreateWidget" }, "response": { "Ref": "WidgetView" },
+          "headers": [{ "name": "X-Signature", "arg": "sig", "required": true }],
+          "request": { "Ref": "CreateWidget" }, "raw_body": false, "response": { "Ref": "WidgetView" },
           "error": "String", "emits": [] },
         { "method": "GET", "pattern": "/feed", "name": "feed", "auth": false,
           "public_scope": "Org", "stream": true, "intent": null, "cross_tenant": true,
-          "params": [], "request": null, "response": "Null",
+          "params": [], "headers": [], "request": null, "raw_body": true, "response": "Null",
           "error": "String",
           "emits": [{ "event": "widget_added", "payload": "WidgetAdded" }] }
       ],
