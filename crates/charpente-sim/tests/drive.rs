@@ -29,7 +29,7 @@ use charpente_sim::checks::{
 use charpente_sim::drive::{Drive, Phase, TAIL_SETTLE_CAP};
 use charpente_sim::outbound::Remote;
 use charpente_sim::rng::Rng;
-use charpente_sim::{FaultConfig, Sim, SimDisk};
+use charpente_sim::{Excused, FaultConfig, Sim, SimDisk};
 
 #[table(global)]
 struct Note {
@@ -2777,4 +2777,919 @@ fn recover_fails_a_failed_hook_where_an_orphan_call_would_give_up() {
                 .any(|d| d.key.as_bytes() == &[9; 16]),
         "the give-up's case held: the orphan call reached the remote where corruption fired"
     );
+}
+
+// ------------------------------------------------ an acked request's absence
+//
+// `Recovered::excuse_absence` against ground truth (spec
+// docs/superpowers/specs/2026-11-28-verdict-design.md §7). Each request
+// writes a row of its own (`Entry`, id = request number + 1) and the one
+// shared row (`Slot`), so an acked request's effect is its own `Entry`,
+// present with its value, and nothing in the run writes that `Entry` but a
+// re-send of the same request.
+
+#[table(global)]
+struct Entry {
+    id: Id<Entry>,
+    value: String,
+}
+
+#[table(global)]
+struct Slot {
+    id: Id<Slot>,
+    value: String,
+}
+
+#[route(POST "/write/:id/:value", public)]
+fn write_entry(tx: &mut Tx, id: Id<Entry>, value: String) -> Result<Id<Entry>, ApiError> {
+    tx.put(&Entry {
+        id,
+        value: value.clone(),
+    });
+    tx.put(&Slot {
+        id: Id::from_raw(1),
+        value,
+    });
+    Ok(id)
+}
+
+/// `write_entry` with a planted wrong-data bug: entry 5 is stored as "wrong".
+#[route(POST "/write/:id/:value", public)]
+fn write_entry_wrong_five(
+    tx: &mut Tx,
+    id: Id<Entry>,
+    value: String,
+) -> Result<Id<Entry>, ApiError> {
+    let stored = if id.raw() == 5 {
+        "wrong".to_string()
+    } else {
+        value.clone()
+    };
+    tx.put(&Entry { id, value: stored });
+    tx.put(&Slot {
+        id: Id::from_raw(1),
+        value,
+    });
+    Ok(id)
+}
+
+fn ledger(sim: &Sim) -> io::Result<App> {
+    Ok(App::open(
+        Box::new(sim.disk()),
+        Schema::new().table::<Entry>().table::<Slot>(),
+        Box::new(sim.entropy()),
+        AppConfig::default(),
+    )?
+    .mount(routes![write_entry]))
+}
+
+fn wrong_five_ledger(sim: &Sim) -> io::Result<App> {
+    Ok(App::open(
+        Box::new(sim.disk()),
+        Schema::new().table::<Entry>().table::<Slot>(),
+        Box::new(sim.entropy()),
+        AppConfig::default(),
+    )?
+    .mount(routes![write_entry_wrong_five]))
+}
+
+fn write_req(entry: u64, value: &str) -> Request {
+    Request::new(Method::Post, format!("/write/{entry}/{value}"))
+}
+
+const VALUES: [&str; 3] = ["alpha", "bravo", "charlie"];
+
+/// The sweep's twelve writes, 1 ms apart, each beside its `(entry, value)`:
+/// values drawn per seed, and request 7 a re-send of request 3 under one
+/// intent id, `dup-3`, so a replayed answer is in play.
+type Writes = (Vec<(u64, &'static str)>, Vec<(Duration, Request)>);
+
+fn ledger_writes(seed: u64) -> Writes {
+    let mut r = Rng::new(seed ^ 0x5_B1CE_1055);
+    let mut entries: Vec<(u64, &'static str)> = Vec::new();
+    let mut requests = Vec::new();
+    for i in 0..12u64 {
+        let (entry, value, request) = if i == 7 {
+            let (e, v) = entries[3];
+            (e, v, write_req(e, v).intent("dup-3"))
+        } else {
+            let v = VALUES[r.below(3) as usize];
+            let request = write_req(i + 1, v);
+            let request = if i == 3 {
+                request.intent("dup-3")
+            } else {
+                request
+            };
+            (i + 1, v, request)
+        };
+        entries.push((entry, value));
+        requests.push((Duration::from_millis(i), request));
+    }
+    (entries, requests)
+}
+
+/// The sweep's per-seed config: the swarm's draw and the extended axes, then
+/// both corruption axes forced to a drawn level, so most universes carry
+/// corruption.
+fn sweep_config(seed: u64) -> FaultConfig {
+    let mut cfg = FaultConfig::swarm(&mut Rng::new(seed));
+    charpente_sim::sample_extended_fields(seed, &mut cfg);
+    let mut c = Rng::new(seed ^ 0xC0_77);
+    cfg.bit_flip = [0.0, 0.25, 1.0][c.below(3) as usize];
+    cfg.misdirected_write = [0.0, 0.01, 0.05, 0.2][c.below(4) as usize];
+    cfg
+}
+
+/// Whether either durable-corruption axis fired, read off the coverage keys
+/// (test code may read them; a check may not).
+fn corruption_fired(sim: &Sim) -> bool {
+    let coverage = sim.coverage();
+    ["fault:bit_flip", "fault:misdirected_write"]
+        .iter()
+        .any(|key| coverage.get(*key).copied().unwrap_or(0) > 0)
+}
+
+/// What a sweep saw, counted over its universes.
+#[derive(Default, Debug)]
+struct Sweep {
+    universes: u64,
+    corruption_fired: u64,
+    gave_up: u64,
+    failed: std::collections::BTreeMap<String, u64>,
+    recovered: u64,
+    /// Requests the phase answered 200, each judged.
+    acked: u64,
+    /// Judged and present with their value, no excuse asked for.
+    kept: u64,
+    /// Excused and absent.
+    excused_absent: u64,
+    /// Excused, and present again because the tail re-sent the same-intent
+    /// twin, which ran fresh once the cut took the intent record.
+    excused_present_by_twin: u64,
+    /// Universes in which request 7's answer, replayed from request 3's
+    /// record, was excused.
+    replay_excused_universes: u64,
+    unmapped_replays: u64,
+    /// Universes that failed on a present but wrong value, and of those, the
+    /// ones where a corruption axis fired: a run the old universe-wide excuse
+    /// (`if durable_corruption_fired(sim) { return Ok(()) }`) passed.
+    wrong_value_universes: u64,
+    wrong_value_universes_where_corruption_fired: u64,
+    mismatches: Vec<String>,
+}
+
+/// One universe of the ground-truth app: the phase, the tail, and every
+/// request the phase answered 200 judged against its own `Entry`.
+fn sweep_universe(seed: u64, build: fn(&Sim) -> io::Result<App>, t: &mut Sweep) {
+    let (entries, requests) = ledger_writes(seed);
+    let sim = Sim::with_faults(seed, sweep_config(seed));
+    let drive = Drive::new(&sim, build);
+    t.universes += 1;
+    let short = |e: &str| e.chars().take(100).collect::<String>();
+    let phase = match drive.faulted_phase(&requests, Duration::from_secs(1)) {
+        Ok(phase) => phase,
+        Err(e) => {
+            *t.failed.entry(format!("phase: {}", short(&e))).or_default() += 1;
+            return;
+        }
+    };
+    let recovered = drive.recover(&phase, Duration::from_secs(1));
+    let fired = corruption_fired(&sim);
+    t.corruption_fired += u64::from(fired);
+    let recovered = match recovered {
+        Ok(Some(recovered)) => recovered,
+        Ok(None) => {
+            t.gave_up += 1;
+            return;
+        }
+        Err(e) => {
+            if e.starts_with("Losses::opened") {
+                t.mismatches
+                    .push(format!("{seed:#x}: the run failed on the gate: {e}"));
+            }
+            *t.failed
+                .entry(format!("recover: {}", short(&e)))
+                .or_default() += 1;
+            return;
+        }
+    };
+    t.recovered += 1;
+    t.unmapped_replays += sim
+        .coverage()
+        .get("drive:unmapped-replay")
+        .copied()
+        .unwrap_or(0);
+    let snap = recovered.kernel.app().db().snapshot().unwrap();
+    let mut wrong = false;
+    let mut excused = vec![false; requests.len()];
+    for i in 0..requests.len() {
+        if phase.status(i) != Some(200) {
+            continue;
+        }
+        t.acked += 1;
+        let (entry, value) = entries[i];
+        let row = snap
+            .get::<Entry>(Id::from_raw(entry))
+            .unwrap()
+            .map(|row| row.value);
+        excused[i] = recovered.excuse_absence(i, format!("Entry {entry} ({value})"));
+        if excused[i] && !fired {
+            t.mismatches.push(format!(
+                "{seed:#x}: request {i} excused where no corruption fired"
+            ));
+        }
+        // Only a re-send of the same request writes its `Entry` again:
+        // request 3's twin (7), or the other way about.
+        let twin = match i {
+            3 => Some(7),
+            7 => Some(3),
+            _ => None,
+        };
+        let twin_resent = twin.is_some_and(|j| recovered.resent[j].is_some());
+        match row.as_deref() {
+            None if excused[i] => t.excused_absent += 1,
+            None => t.mismatches.push(format!(
+                "{seed:#x}: request {i} was acked and Entry {entry} is absent, and no excuse \
+                 covers it"
+            )),
+            Some(v) if v == value && !excused[i] => t.kept += 1,
+            Some(v) if v == value && twin_resent => t.excused_present_by_twin += 1,
+            Some(v) if v == value => t.mismatches.push(format!(
+                "{seed:#x}: request {i} was excused, but Entry {entry} holds its value and \
+                 nothing re-sent it"
+            )),
+            Some(v) => {
+                wrong = true;
+                t.mismatches.push(format!(
+                    "{seed:#x}: request {i} was acked and Entry {entry} holds {v:?}, not \
+                     {value:?} (excused: {})",
+                    excused[i]
+                ));
+            }
+        }
+    }
+    // Both answered 200, request 7's answer came from request 3's record,
+    // so it stands for request 3's commit and the two answers agree.
+    if phase.status(3) == Some(200) && phase.status(7) == Some(200) {
+        if excused[3] != excused[7] {
+            t.mismatches.push(format!(
+                "{seed:#x}: request 7 replayed request 3's record, but request 3 is excused: \
+                 {} and request 7: {}",
+                excused[3], excused[7]
+            ));
+        }
+        t.replay_excused_universes += u64::from(excused[7]);
+    }
+    if wrong {
+        t.wrong_value_universes += 1;
+        t.wrong_value_universes_where_corruption_fired += u64::from(fired);
+    }
+}
+
+fn sweep(runs: u64, base: u64, build: fn(&Sim) -> io::Result<App>) -> Sweep {
+    let mut t = Sweep::default();
+    for k in 0..runs {
+        sweep_universe(base + k, build, &mut t);
+    }
+    t
+}
+
+/// The ground-truth judgement: every request the phase answered 200 is
+/// either present with its value or excused, and an excuse is given exactly
+/// when recovery cut its commit.
+fn judge_against_ground_truth(runs: u64, base: u64) {
+    let t = sweep(runs, base, ledger);
+    let shown: Vec<&String> = t.mismatches.iter().take(5).collect();
+    println!(
+        "loss_is_judged_exactly_against_ground_truth: {runs} universes from {base:#x}: \
+         {t:#?}"
+    );
+    assert!(
+        t.mismatches.is_empty(),
+        "{} mismatches, the first: {shown:#?}",
+        t.mismatches.len()
+    );
+    assert!(
+        t.failed.is_empty(),
+        "a run failed, which a correct app's never does: {:#?}",
+        t.failed
+    );
+    assert!(t.excused_absent > 0, "no request was excused: {t:#?}");
+    assert!(
+        t.replay_excused_universes > 0,
+        "no replayed answer was excused: {t:#?}"
+    );
+}
+
+#[test]
+fn loss_is_judged_exactly_against_ground_truth() {
+    judge_against_ground_truth(1_000, 0x5B1_0000);
+}
+
+fn env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name).ok().map_or(default, |v| {
+        let v = v.trim();
+        match v.strip_prefix("0x") {
+            Some(hex) => u64::from_str_radix(hex, 16).unwrap(),
+            None => v.parse().unwrap(),
+        }
+    })
+}
+
+/// The same judgement over `SWEEP_RUNS` universes (default 20,000) from
+/// `SWEEP_BASE` (default 0x5B10000), run by hand.
+#[test]
+#[ignore]
+fn loss_is_judged_exactly_against_ground_truth_20k() {
+    judge_against_ground_truth(
+        env_u64("SWEEP_RUNS", 20_000),
+        env_u64("SWEEP_BASE", 0x5B1_0000),
+    );
+}
+
+/// A present but wrong value is never excused: the planted bug stores entry 5
+/// as "wrong", and the commit-keyed judgement fails it in runs where
+/// corruption fired, which the old universe-wide excuse passed.
+#[test]
+fn a_wrong_value_is_caught_where_the_old_excuse_passed_it() {
+    let t = sweep(1_000, 0x5B1_0000, wrong_five_ledger);
+    println!(
+        "a_wrong_value_is_caught_where_the_old_excuse_passed_it: {} universes failed on the \
+         wrong value, {} of them where a corruption axis fired",
+        t.wrong_value_universes, t.wrong_value_universes_where_corruption_fired
+    );
+    assert!(
+        t.wrong_value_universes_where_corruption_fired > 0,
+        "no universe where corruption fired failed on the wrong value: {t:#?}"
+    );
+    assert!(
+        t.mismatches
+            .iter()
+            .all(|m| m.contains("holds \"wrong\", not")),
+        "the only mismatches are the planted wrong value: {:#?}",
+        t.mismatches.iter().take(5).collect::<Vec<_>>()
+    );
+}
+
+/// The reviewer's case: bravo then two alphas, bravo acked and cut, both
+/// alphas left to the tail, so `Slot` ends alpha.
+fn baa_requests() -> Vec<(Duration, Request)> {
+    vec![
+        (Duration::from_millis(0), write_req(1, "bravo")),
+        (Duration::from_millis(1), write_req(2, "alpha")),
+        (Duration::from_millis(2), write_req(3, "alpha")),
+    ]
+}
+
+/// Write and sync errors at 0.3 on the default crash model, with the two
+/// corruption axes as given.
+fn baa_config(bit_flip: f64, misdirected_write: f64) -> FaultConfig {
+    FaultConfig {
+        write_error: 0.3,
+        sync_error: 0.3,
+        bit_flip,
+        misdirected_write,
+        ..FaultConfig::default()
+    }
+}
+
+fn slot_of(recovered: &charpente_sim::drive::Recovered) -> Option<String> {
+    recovered
+        .kernel
+        .app()
+        .db()
+        .snapshot()
+        .unwrap()
+        .get::<Slot>(Id::from_raw(1))
+        .unwrap()
+        .map(|slot| slot.value)
+}
+
+/// `Some(axis)` when `seed` under `cfg` is the reviewer's case.
+fn bravo_alpha_alpha(seed: u64, cfg: FaultConfig) -> Option<&'static str> {
+    let sim = Sim::with_faults(seed, cfg);
+    let drive = Drive::new(&sim, ledger);
+    let phase = drive
+        .faulted_phase(&baa_requests(), Duration::from_secs(1))
+        .ok()?;
+    if shape(&phase.answers) != ["200", "500f", "500f"] {
+        return None;
+    }
+    let recovered = drive.recover(&phase, Duration::from_secs(1)).ok()??;
+    if !recovered.excuse_absence(0, "Entry 1 (bravo)")
+        || slot_of(&recovered).as_deref() != Some("alpha")
+    {
+        return None;
+    }
+    Some(
+        if corruption_fired(&sim) && sim.coverage().contains_key("fault:bit_flip") {
+            "bit_flip"
+        } else {
+            "misdirected_write"
+        },
+    )
+}
+
+/// Searches `SWEEP_RUNS` seeds (default 4,000) from `SWEEP_BASE` (default
+/// 0xBAA0000) for the reviewer's case and prints each found, to re-pin
+/// `bravo_alpha_alpha_reports_only_bravo_lost` when its universes move.
+#[test]
+#[ignore]
+fn search_bravo_alpha_alpha() {
+    let runs = env_u64("SWEEP_RUNS", 4_000);
+    let base = env_u64("SWEEP_BASE", 0xBAA_0000);
+    let mut found = 0;
+    for seed in base..base + runs {
+        let mut c = Rng::new(seed);
+        let cfg = baa_config(
+            [0.0, 1.0][c.below(2) as usize],
+            [0.0, 0.3][c.below(2) as usize],
+        );
+        let (bit_flip, misdirected_write) = (cfg.bit_flip, cfg.misdirected_write);
+        if let Some(axis) = bravo_alpha_alpha(seed, cfg) {
+            found += 1;
+            println!(
+                "FOUND {seed:#x} via {axis}: bit_flip {bit_flip} misdirected_write \
+                 {misdirected_write}"
+            );
+            if found >= 6 {
+                break;
+            }
+        }
+    }
+    println!("found {found}");
+}
+
+/// The reviewer's case, on two seeds: 0xBAA07D1 cuts bravo with a
+/// restart-time bit flip (misdirected writes off), 0xBAA0679 with a
+/// misdirected write (bit flips off). Only bravo's request is excused; the
+/// alphas went unanswered, so neither is, and `Slot` ends alpha, present
+/// without any excuse: a row-keyed excuse would have failed this run.
+#[test]
+fn bravo_alpha_alpha_reports_only_bravo_lost() {
+    for (seed, cfg, axis) in [
+        (0xBAA_07D1_u64, baa_config(1.0, 0.0), "fault:bit_flip"),
+        (
+            0xBAA_0679_u64,
+            baa_config(0.0, 0.3),
+            "fault:misdirected_write",
+        ),
+    ] {
+        let sim = Sim::with_faults(seed, cfg);
+        let drive = Drive::new(&sim, ledger);
+        let phase = drive
+            .faulted_phase(&baa_requests(), Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(
+            shape(&phase.answers),
+            ["200", "500f", "500f"],
+            "{seed:#x}: the seed's case: bravo acked, both alphas left to the tail"
+        );
+        let recovered = drive
+            .recover(&phase, Duration::from_secs(1))
+            .unwrap()
+            .expect("no give-up");
+        assert!(
+            sim.coverage().contains_key(axis),
+            "{seed:#x}: cut by {axis}"
+        );
+        assert!(
+            recovered.excuse_absence(0, "Entry 1 (bravo)"),
+            "{seed:#x}: bravo's commit was cut"
+        );
+        assert!(!recovered.excuse_absence(1, "Entry 2 (alpha)"));
+        assert!(!recovered.excuse_absence(2, "Entry 3 (alpha)"));
+        let snap = recovered.kernel.app().db().snapshot().unwrap();
+        assert_eq!(
+            snap.get::<Entry>(Id::from_raw(1)).unwrap().map(|e| e.value),
+            None,
+            "{seed:#x}: bravo's own row is gone"
+        );
+        assert_eq!(slot_of(&recovered).as_deref(), Some("alpha"));
+        assert_eq!(
+            (recovered.status(1), recovered.status(2)),
+            (Some(200), Some(200)),
+            "{seed:#x}: the tail re-sent both alphas"
+        );
+        assert_eq!(sim.excused().len(), 1, "{seed:#x}: one excuse, bravo's");
+    }
+}
+
+/// An excuse names its request: the index asked about, the request's method
+/// and path as sent, the sequence number its phase record took, and the
+/// check's words. Seed 0xBAA07D1 as above. Sequence 0 is the record
+/// `App::open` commits before any request, so bravo's is 1.
+#[test]
+fn an_excused_absence_is_recorded_with_its_request() {
+    let sim = Sim::with_faults(0xBAA_07D1, baa_config(1.0, 0.0));
+    let drive = Drive::new(&sim, ledger);
+    let phase = drive
+        .faulted_phase(&baa_requests(), Duration::from_secs(1))
+        .unwrap();
+    assert_eq!(
+        shape(&phase.answers),
+        ["200", "500f", "500f"],
+        "the seed's case"
+    );
+    let recovered = drive
+        .recover(&phase, Duration::from_secs(1))
+        .unwrap()
+        .expect("no give-up");
+    assert_eq!(sim.excused(), Vec::new(), "nothing is excused unasked");
+    assert!(recovered.excuse_absence(0, "Entry 0 (bravo)"));
+    assert_eq!(
+        sim.excused(),
+        vec![Excused {
+            ack: 0,
+            label: "POST /write/1/bravo".to_string(),
+            seq: 1,
+            missing: "Entry 0 (bravo)".to_string(),
+        }]
+    );
+    assert_eq!(sim.coverage().get("excuse:absence").copied(), Some(1));
+}
+
+/// A GET for one note, read-only: it commits nothing.
+#[route(GET "/notes/:id", public)]
+fn read_note(tx: &mut Tx, id: Id<Note>) -> Result<Id<Note>, ApiError> {
+    tx.get(id)?.map(|note| note.id).ok_or(ApiError::NotFound)
+}
+
+/// What was not lost is never excused, and a `false` records nothing: an
+/// acked write that survived, the app's 400, a GET answered 200 with no
+/// record, a fallout 500 and an unanswered request. No faults are drawn; the
+/// first boot arms a crash `k` disk operations on, searched for the phase
+/// that answers each of the five kinds.
+#[test]
+fn excuse_absence_refuses_what_was_not_lost_and_records_nothing() {
+    let requests = [
+        (Duration::from_millis(0), post(400)),
+        (Duration::from_millis(1), post(1)),
+        (
+            Duration::from_millis(2),
+            Request::new(Method::Get, "/notes/1"),
+        ),
+        (Duration::from_millis(3), post(2)),
+        (Duration::from_millis(4), post(3)),
+    ];
+    for k in 0..400 {
+        let sim = Sim::with_faults(0xD7_E000, FaultConfig::none());
+        let boots = Cell::new(0u32);
+        let drive = Drive::new(&sim, |sim: &Sim| {
+            boots.set(boots.get() + 1);
+            if boots.get() == 1 {
+                sim.crash_disk_after(k);
+            }
+            Ok(App::open(
+                Box::new(sim.disk()),
+                Schema::new().table::<Note>(),
+                Box::new(sim.entropy()),
+                AppConfig::default(),
+            )?
+            .mount(routes![add_note, read_note]))
+        });
+        let phase = drive
+            .faulted_phase(&requests, Duration::from_secs(1))
+            .unwrap();
+        if shape(&phase.answers) != ["400", "200", "200", "500f", "-"] {
+            continue;
+        }
+        println!("the crash {k} disk operations on answers each of the five kinds");
+        let recovered = drive
+            .recover(&phase, Duration::from_secs(1))
+            .unwrap()
+            .expect("the fault-free tail boots");
+        let snap = recovered.kernel.app().db().snapshot().unwrap();
+        assert!(
+            snap.get::<Note>(Id::from_raw(1)).unwrap().is_some(),
+            "the acked write survived"
+        );
+        for (i, kind) in [
+            "the app's 400",
+            "an acked write that survived",
+            "a GET answered 200",
+            "a fallout 500",
+            "an unanswered request",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert!(
+                !recovered.excuse_absence(i, format!("request {i}")),
+                "{kind} is not excused"
+            );
+        }
+        assert_eq!(sim.excused(), Vec::new(), "a false records nothing");
+        assert_eq!(sim.coverage().get("excuse:absence"), None);
+        return;
+    }
+    panic!("no crash offset in 0..400 answered the five kinds");
+}
+
+#[table(global)]
+struct Booted {
+    id: Id<Booted>,
+    n: u64,
+}
+
+/// What `commits_at_open` hands back.
+type OpenRun = (Vec<String>, Vec<Option<u64>>, Excused, Sim);
+
+/// One run whose build commits a `Booted` row on every open and, on its first
+/// open after the power cycle, an API key ten minutes ahead of the clock, so
+/// that boot's kernel is refused for the clock and the tail boots again after
+/// waiting it out. `Some` when the phase acked request 0 and the tail
+/// excused its absence: the phase's answers, every post-cycle open's
+/// `recovered_through` in open order, the excuse, and the run's sim.
+fn commits_at_open(seed: u64) -> Option<OpenRun> {
+    let sim = Sim::with_faults(
+        seed,
+        FaultConfig {
+            clock_skew: 90_000_000_000,
+            ..baa_config(1.0, 0.0)
+        },
+    );
+    let cycled = Cell::new(false);
+    let refused = Cell::new(false);
+    let boots = Cell::new(0u64);
+    let opens = std::cell::RefCell::new(Vec::new());
+    let drive = Drive::new(&sim, |sim: &Sim| {
+        let mut app = App::open(
+            Box::new(sim.disk()),
+            Schema::new()
+                .table::<Entry>()
+                .table::<Slot>()
+                .table::<Booted>(),
+            Box::new(sim.entropy()),
+            AppConfig::default(),
+        )?
+        .mount(routes![write_entry]);
+        if cycled.get() {
+            opens.borrow_mut().push(app.db().recovered_through());
+        }
+        boots.set(boots.get() + 1);
+        let n = boots.get();
+        let refuse = cycled.get() && !refused.get();
+        let ahead = WallTime::from_nanos(sim.clock().wall().as_nanos() + 600_000_000_000);
+        app.transact_for_tests(|tx| {
+            tx.put(&Booted {
+                id: Id::from_raw(n),
+                n,
+            });
+            if refuse {
+                tx.put(&ApiKey {
+                    id: Id::from_raw(n),
+                    key_hash: String::new(),
+                    subject: "ahead".to_string(),
+                    created_at: ahead,
+                });
+            }
+            Ok::<(), io::Error>(())
+        })
+        .map_err(|e| io::Error::other(format!("{e:?}")))?;
+        refused.set(refused.get() || refuse);
+        Ok(app)
+    });
+    let phase = drive
+        .faulted_phase(&baa_requests(), Duration::from_secs(1))
+        .ok()?;
+    if phase.status(0) != Some(200) {
+        return None;
+    }
+    cycled.set(true);
+    let recovered = drive.recover(&phase, Duration::from_secs(1)).ok()??;
+    if !recovered.excuse_absence(0, "Entry 1 (bravo)") {
+        return None;
+    }
+    let answers = shape(&phase.answers);
+    drop((recovered, drive));
+    let excused = sim.excused().pop()?;
+    Some((answers, opens.into_inner(), excused, sim))
+}
+
+/// Review focus 1: a build that commits while it opens. The first boot after
+/// the power cycle commits its row and is then refused for the clock, so the
+/// second open recovers through that row, which took the first cut number:
+/// judged there, the cut ack would read as kept. It is judged at the first
+/// open, and stays excused.
+#[test]
+fn a_build_that_commits_at_open_is_judged_by_the_first_open() {
+    const BASE: u64 = 0xF125_0000;
+    const SEARCH: u64 = 2_048;
+    for seed in BASE..BASE + SEARCH {
+        let Some((answers, opens, excused, sim)) = commits_at_open(seed) else {
+            continue;
+        };
+        // Exactly two opens after the power cycle: the refused boot's and
+        // the one after the wait.
+        let [first, second] = opens[..] else {
+            continue;
+        };
+        // The case: the second open recovered more than the first, enough to
+        // cover the cut ack's number.
+        if !(second > first && second.is_some_and(|second| excused.seq <= second)) {
+            continue;
+        }
+        println!(
+            "{seed:#x}: answers {answers:?}, post-cycle opens recovered through {first:?} then \
+             {second:?}, and request 0's record is sequence {}",
+            excused.seq
+        );
+        assert_eq!(answers[0], "200");
+        assert!(
+            first.is_none_or(|first| excused.seq > first),
+            "the ack is above the first open's recovered_through, so the first open cut it"
+        );
+        assert!(
+            sim.coverage().contains_key("clock:skewed"),
+            "the tail's first kernel was refused for a clock a clock axis explains, so the tail \
+             waited and booted again"
+        );
+        assert_eq!(excused.ack, 0);
+        assert_eq!(excused.label, "POST /write/1/bravo");
+        return;
+    }
+    panic!(
+        "no seed in {BASE:#x}..{:#x} cut request 0's commit with a second post-cycle open \
+         recovering through its number",
+        BASE + SEARCH
+    );
+}
+
+/// Review focus 2: a replayed answer stands only for the record of a first
+/// copy identical to it in method, path, query, headers and body. Two writes
+/// under one intent id, path and body, each under its own API key of one
+/// account: both keys name subject `acct`, so the second is answered from the
+/// first's intent record. The drive cannot see that two credentials name one
+/// principal, so the second maps to no record and is never excused, though the
+/// first's commit was cut.
+#[test]
+fn a_replay_maps_only_to_an_identical_first_copy() {
+    const BASE: u64 = 0x2E91_0000;
+    const SEARCH: u64 = 4_096;
+    let with_key = |key: &str| {
+        write_req(1, "bravo")
+            .intent("one-intent")
+            .header("authorization", format!("Bearer {key}"))
+    };
+    let requests = [
+        (Duration::from_millis(0), with_key("key-one")),
+        (Duration::from_millis(1), with_key("key-two")),
+        (Duration::from_millis(2), write_req(2, "alpha")),
+    ];
+    for seed in BASE..BASE + SEARCH {
+        let sim = Sim::with_faults(seed, baa_config(1.0, 0.0));
+        let drive = Drive::new(&sim, |sim: &Sim| {
+            let mut app = ledger(sim)?;
+            app.transact_for_tests(|tx| {
+                for (n, raw) in [(1, "key-one"), (2, "key-two")] {
+                    if tx.get(Id::<ApiKey>::from_raw(n))?.is_none() {
+                        tx.put(&ApiKey {
+                            id: Id::from_raw(n),
+                            key_hash: charpente::auth::hash_token(raw),
+                            subject: "acct".to_string(),
+                            created_at: WallTime::UNIX_EPOCH,
+                        });
+                    }
+                }
+                Ok::<(), io::Error>(())
+            })
+            .map_err(|e| io::Error::other(format!("{e:?}")))?;
+            Ok(app)
+        });
+        let Ok(phase) = drive.faulted_phase(&requests, Duration::from_secs(1)) else {
+            continue;
+        };
+        if phase.status(0) != Some(200) || phase.status(1) != Some(200) {
+            continue;
+        }
+        let Ok(Some(recovered)) = drive.recover(&phase, Duration::from_secs(1)) else {
+            continue;
+        };
+        if !recovered.excuse_absence(0, "Entry 1 (bravo), under key-one") {
+            continue;
+        }
+        println!(
+            "{seed:#x}: answers {:?}; the first copy's commit was cut",
+            shape(&phase.answers)
+        );
+        assert_eq!(
+            sim.coverage().get("drive:unmapped-replay").copied(),
+            Some(1),
+            "the case: the second was answered from the first's record, and its first copy \
+             differs from it (another credential)"
+        );
+        assert!(
+            !recovered.excuse_absence(1, "Entry 1 (bravo), under key-two"),
+            "the second's answer never maps to the first's record"
+        );
+        assert_eq!(
+            sim.excused().iter().map(|e| e.ack).collect::<Vec<_>>(),
+            [0],
+            "only the first's excuse is recorded"
+        );
+        return;
+    }
+    panic!(
+        "no seed in {BASE:#x}..{:#x} cut the first copy's commit with both answered 200",
+        BASE + SEARCH
+    );
+}
+
+/// An acked commit cut where no durable corruption fired fails `recover` by
+/// name, at the first open after the power cycle: the gate's finding is
+/// `recover`'s `Err`, never fault fallout and never a failed boot, though
+/// the request's path (its label) holds the classifier's words. No faults
+/// are drawn: the first boot arms a crash `k` disk operations on, searched
+/// for a phase that acks the first write and loses the second to the crash,
+/// and the last byte of the log, the acked write's record, is flipped by
+/// hand before `recover`, as a platform that lost a durable commit would
+/// leave it.
+#[test]
+fn a_loss_where_no_corruption_fired_fails_recover_by_name() {
+    let requests = [
+        (Duration::from_millis(0), write_req(1, "injected")),
+        (Duration::from_millis(1), write_req(2, "simulated")),
+    ];
+    for k in 0..400 {
+        let sim = Sim::with_faults(0xD7_E100, FaultConfig::none());
+        let boots = Cell::new(0u32);
+        let drive = Drive::new(&sim, |sim: &Sim| {
+            boots.set(boots.get() + 1);
+            if boots.get() == 1 {
+                sim.crash_disk_after(k);
+            }
+            ledger(sim)
+        });
+        let phase = drive
+            .faulted_phase(&requests, Duration::from_secs(1))
+            .unwrap();
+        if shape(&phase.answers) != ["200", "500f"] {
+            continue;
+        }
+        println!("the crash {k} disk operations on acks the first write and not the second");
+        sim.restart();
+        let disk = sim.disk();
+        let segment = disk.list("wal/").unwrap().into_iter().max().unwrap();
+        let file = disk.open(&segment).unwrap();
+        let end = file.len().unwrap();
+        let mut last = [0u8; 1];
+        file.read_at(end - 1, &mut last).unwrap();
+        file.write_at(end - 1, &[last[0] ^ 0xFF]).unwrap();
+        file.sync().unwrap();
+        drop(file);
+        let err = match drive.recover(&phase, Duration::from_secs(1)) {
+            Err(err) => err,
+            Ok(recovered) => panic!(
+                "a loss where nothing fired fails the run, but recover returned Ok (booted: \
+                 {}, gave up: {:?})",
+                recovered.is_some(),
+                sim.gave_up()
+            ),
+        };
+        assert!(!corruption_fired(&sim), "the case: no corruption fired");
+        assert!(
+            err.starts_with(
+                "Losses::opened: an acked commit was lost where no durable corruption fired: \
+                 ack 0 (\"POST /write/1/injected\") was acknowledged at log sequence "
+            ),
+            "{err}"
+        );
+        assert_eq!(
+            charpente_sim::checks::classify(&err),
+            charpente_sim::checks::FaultReason::Unrelated,
+            "a finding, never fallout, whatever the label says"
+        );
+        assert_eq!(sim.gave_up(), None, "a finding is no give-up");
+        assert_eq!(
+            sim.coverage().get("boot:retried"),
+            None,
+            "and no failed boot: the tail booted once and stopped on the gate"
+        );
+        assert_eq!(sim.excused(), Vec::new());
+        return;
+    }
+    panic!("no crash offset in 0..400 acked the first write and lost the second");
+}
+
+/// `recover` answers excuses by the requests `faulted_phase` acked, so the
+/// phase it is handed must hold those requests; a hand-built phase is fine
+/// on a drive whose phase never ran.
+#[test]
+#[should_panic(
+    expected = "contract: Drive::recover's phase holds other requests than the Phase \
+                Drive::faulted_phase returned on this drive: request 0 differs — pass the \
+                Phase faulted_phase returned, with its requests as they came back (its \
+                answers may be edited)"
+)]
+fn recover_refuses_a_phase_whose_requests_are_not_the_faulted_phases() {
+    // No faults: the contract panics before `recover` power-cycles, so any
+    // seed shows it.
+    let sim = Sim::with_faults(0xD7_5002, FaultConfig::none());
+    let drive = Drive::new(&sim, notes);
+    let mut phase = drive
+        .faulted_phase(&posts(&[1]), Duration::from_secs(1))
+        .unwrap();
+    phase.requests[0] = post(2);
+    let _ = drive.recover(&phase, Duration::from_secs(1));
 }

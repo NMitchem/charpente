@@ -12,16 +12,20 @@
 //!     return Ok(()); // given up by name
 //! }; // steps 3 and 4
 //! let snap = recovered.kernel.app().db().snapshot().map_err(|e| e.to_string())?;
+//! // An acked request's effect is missing: excused only when recovery cut it.
+//! let excused = recovered.excuse_absence(i, "note 7");
 //! ```
 //!
 //! Fault fallout means `is_fault_fallout(t) || clock_fallout(sim, t)` in every
 //! step ([`crate::checks`]). Nothing here reads a clock or draws entropy of its
 //! own: time is `sim`'s, and every draw is the sim's or the kernel's.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::io;
 use std::time::Duration;
 
+use charpente::core::db::Db;
 use charpente::core::io::{Clock as _, WallTime};
 use charpente::core::job::{JobRow, JobStatus};
 use charpente::core::table::View as _;
@@ -30,7 +34,7 @@ use charpente::kernel::{Kernel, SimSource};
 
 use crate::Sim;
 use crate::checks::{
-    boot_through_fallout, calls_have_durable_jobs, clock_fallout, dead_hooks_succeeded,
+    Losses, boot_through_fallout, clock_fallout, dead_hooks_succeeded, durable_jobs_or_give_up,
     is_fault_fallout, keys_are_per_effect, mark_dead_coverage, wait_out_clock_refusal,
 };
 use crate::outbound::no_model;
@@ -71,6 +75,22 @@ type Build<'s> = Box<dyn Fn(&Sim) -> io::Result<App> + 's>;
 pub struct Drive<'s> {
     sim: &'s Sim,
     build: Build<'s>,
+    /// What `faulted_phase` acked, kept for `recover`, which takes it.
+    ledger: RefCell<Option<Ledger>>,
+}
+
+/// A faulted phase's acks: each request the phase answered with a success
+/// whose own record committed, acked on the phase kernel's `Db`, and for
+/// each request the ack its answer stands for.
+struct Ledger {
+    losses: Losses,
+    /// `acks[i]` is the index, in `losses`, of the ack `requests[i]`'s answer
+    /// stands for: its own record's, or for an answer replayed from its intent
+    /// record, its first copy's.
+    acks: Vec<Option<usize>>,
+    /// The requests the phase sent, which the phase `recover` is handed must
+    /// hold, since `acks` is by their index.
+    requests: Vec<Request>,
 }
 
 /// What the faulted phase sent and what came back, request by request.
@@ -113,6 +133,10 @@ pub struct Recovered {
     /// holds for an acked request need not hold for a re-sent one. A check
     /// that wants the two merged merges them itself.
     pub resent: Vec<Option<(u16, Vec<u8>)>>,
+    /// The phase's acks, judged at the tail's first open.
+    losses: Losses,
+    /// `acks[i]`: the ack `requests[i]`'s phase answer stands for.
+    acks: Vec<Option<usize>>,
 }
 
 impl Recovered {
@@ -120,6 +144,31 @@ impl Recovered {
     /// when it was not re-sent. Panics when `i` is out of range.
     pub fn status(&self, i: usize) -> Option<u16> {
         self.resent[i].as_ref().map(|(status, _)| *status)
+    }
+
+    /// Whether the absence of `requests[i]`'s effect is excused: `true`
+    /// exactly when the phase answered it with a success and recovery cut the
+    /// record that answer stands for, in a run where durable corruption
+    /// fired (`checks::Losses`, GUIDE §8). The record is the request's own,
+    /// or for an answer replayed from its intent record, its first copy's in
+    /// this phase: an earlier request identical to it in method, path,
+    /// query, headers and body.
+    ///
+    /// On `true` the run records an `Excused` (`Sim::excused`) whose `ack` is
+    /// `i`, whose `label` is the request's `"<METHOD> <path>"`, whose `seq`
+    /// is the record's and whose `missing` is `missing`, your words for what
+    /// is missing, and marks `excuse:absence`. On `false` it records nothing:
+    /// for a request the phase did not answer with a success (unanswered, a
+    /// fallout 5xx, the app's own refusal), one that committed nothing (a
+    /// GET, a write that wrote nothing), one whose record survived, and a
+    /// replay whose first copy this phase did not commit. It licenses an
+    /// absence and never requires one, and it excuses no value that is
+    /// present but wrong. Panics when `i` is out of range, as `status` does.
+    pub fn excuse_absence(&self, i: usize, missing: impl std::fmt::Display) -> bool {
+        match self.acks[i] {
+            Some(ack) => self.losses.excuse_absence_as(ack, i, missing),
+            None => false,
+        }
     }
 }
 
@@ -130,6 +179,7 @@ impl<'s> Drive<'s> {
         Drive {
             sim,
             build: Box::new(build),
+            ledger: RefCell::new(None),
         }
     }
 
@@ -162,6 +212,15 @@ impl<'s> Drive<'s> {
     ///   fallout, from building the kernel or from its run, ends the phase:
     ///   it is the crash under test, never a give-up and never a skip, and the
     ///   answers already recorded stand.
+    /// - **Acks.** Once the kernel has run, while its App lives, each request
+    ///   answered with a success (2xx) whose own record committed is acked in
+    ///   a [`Losses`] with the sequence number that record took, under
+    ///   `"<METHOD> <path>"`. A success replayed from an intent record stands
+    ///   for its first copy's record: the earliest earlier request identical
+    ///   to it (method, path, query, headers and body) that committed. One
+    ///   with no such copy stands for nothing and marks
+    ///   `drive:unmapped-replay`. The drive keeps the acks for
+    ///   [`Drive::recover`], which judges them; nothing reads them before.
     ///
     /// # Errors
     ///
@@ -205,7 +264,13 @@ impl<'s> Drive<'s> {
             requests: requests.iter().map(|(_, r)| r.clone()).collect(),
             answers: vec![None; requests.len()],
         };
+        let mut ledger = Ledger {
+            losses: Losses::new(sim),
+            acks: vec![None; requests.len()],
+            requests: phase.requests.clone(),
+        };
         let Some(app) = self.boot().map_err(|e| e.to_string())? else {
+            *self.ledger.borrow_mut() = Some(ledger);
             return Ok(phase);
         };
         let start = sim.now().as_nanos();
@@ -214,19 +279,32 @@ impl<'s> Drive<'s> {
             source.push_at(after(start, *at), request.clone());
         }
         let answers = source.answers();
+        let commits = source.commits();
         let hosts = app.outbound_hosts();
         match self.kernel(app, &hosts)? {
-            Ok(mut kernel) => match kernel.run(&mut source) {
-                Err(e) if !self.fallout(&e.to_string()) => return Err(e.to_string()),
-                _ => {}
-            },
+            Ok(mut kernel) => {
+                if let Err(e) = kernel.run(&mut source)
+                    && !self.fallout(&e.to_string())
+                {
+                    return Err(e.to_string());
+                }
+                phase.answers = answers
+                    .lock()
+                    .expect("answers lock poisoned by an earlier panic")
+                    .clone();
+                let commits = commits
+                    .lock()
+                    .expect("commits lock poisoned by an earlier panic")
+                    .clone();
+                // While the kernel's App lives: an ack names the handle its
+                // record committed on.
+                ledger.acks =
+                    ack_phase(sim, &mut ledger.losses, kernel.app().db(), &phase, &commits);
+            }
             Err(e) if !self.fallout(&e.to_string()) => return Err(e.to_string()),
             Err(_) => {}
         }
-        phase.answers = answers
-            .lock()
-            .expect("answers lock poisoned by an earlier panic")
-            .clone();
+        *self.ledger.borrow_mut() = Some(ledger);
         Ok(phase)
     }
 
@@ -281,17 +359,25 @@ impl<'s> Drive<'s> {
     ///   at. It returns only once no Pending outbound row is due there (its
     ///   `unsettled` loop), so `checks::outbound_settles_by_horizon` cannot
     ///   fail after `recover`.
+    /// - **Loss.** The phase's acks are judged at the first open after the
+    ///   power cycle, the first App a boot builds, before its kernel commits
+    ///   anything: an ack whose record is above that open's
+    ///   `Db::recovered_through` was cut ([`Losses::opened`]). A later open,
+    ///   after a boot refused for the clock, may recover more, since a build
+    ///   that commits at open fills the cut numbers, and is not judged; it
+    ///   never recovers less (asserted). A cut where no durable corruption
+    ///   fired fails the run at once, by the gate's own text.
+    ///   [`Recovered::excuse_absence`] then answers one request at a time.
     /// - **Checks.** Then, on one snapshot of the tail's store, it runs
-    ///   [`keys_are_per_effect`], [`calls_have_durable_jobs`] and
-    ///   [`dead_hooks_succeeded`], in that order, for every app, and fails
-    ///   the run on the first that fails, in its words. A call that reached
-    ///   a remote with no durable job, where
-    ///   [`durable_corruption_fired`](crate::checks::durable_corruption_fired),
-    ///   gives the run up instead: one sim box's only loss window is media
-    ///   corruption, which can cut an enqueue whose call was already made.
-    ///   A failure outranks a give-up, so it gives that run up only once
-    ///   [`dead_hooks_succeeded`] has passed, and a run whose hook failed as
-    ///   well fails.
+    ///   [`keys_are_per_effect`] and [`dead_hooks_succeeded`], in that order,
+    ///   for every app, and fails the run on the first that fails, in its
+    ///   words, then [`durable_jobs_or_give_up`]: a call that reached a
+    ///   remote with no durable job fails the run, or, where durable
+    ///   corruption fired, gives it up, since one sim box's only loss window
+    ///   is media corruption, which can cut an enqueue whose call was already
+    ///   made. A failure outranks a give-up, so the hooks are judged first,
+    ///   and a run whose hook failed fails whatever the orphan call would
+    ///   have given up.
     /// - **Coverage.** Last, [`mark_dead_coverage`] marks `dead:<job>` once
     ///   per Dead row, for every app, so its sim can `require:` that a job's
     ///   Dead path ran.
@@ -306,6 +392,11 @@ impl<'s> Drive<'s> {
     ///
     /// # Errors
     ///
+    /// - The first open after the power cycle cut an acked request's record
+    ///   where no durable corruption fired: [`Losses::opened`]'s text,
+    ///   `Losses::opened: an acked commit was lost where no durable
+    ///   corruption fired: ack <i> ("<METHOD> <path>") …`, unchanged. It is a
+    ///   finding, never fallout and never a failed boot.
     /// - Every boot met fault fallout, and nothing gave the run up: `the
     ///   fault-free tail could not boot`.
     /// - The kernel's open was refused for the clock a third time, after
@@ -341,10 +432,10 @@ impl<'s> Drive<'s> {
     ///   of which is Dead: [`keys_are_per_effect`]'s text, `keys_are_per_effect:
     ///   jobs <a> and <b> carry the same idempotency key <key> …`, unchanged.
     /// - A call that reached a remote with a key no job in the store carries,
-    ///   where no durable corruption fired: [`calls_have_durable_jobs`]'s
+    ///   where no durable corruption fired: `calls_have_durable_jobs`'s
     ///   text, `calls_have_durable_jobs: a call to <host> with key <key>
     ///   reached the remote at <at>ns, but no job in the recovered store
-    ///   carries that key …`, unchanged.
+    ///   carries that key …`, unchanged ([`durable_jobs_or_give_up`]).
     /// - A Dead job whose `on_dead` hook failed: [`dead_hooks_succeeded`]'s
     ///   text, `dead_hooks_succeeded: job <id> ("<name>") is Dead and its
     ///   on_dead hook failed: …`, unchanged. It fails the run even where a
@@ -354,7 +445,13 @@ impl<'s> Drive<'s> {
     /// - An app that declares a host the workload registered no model for:
     ///   the missing-remote text [`Drive::faulted_phase`] gives.
     ///
-    /// Panics when `phase` holds a different number of requests and answers.
+    /// Panics when `phase` holds a different number of requests and answers,
+    /// and when this drive ran [`Drive::faulted_phase`] and `phase` holds
+    /// other requests than the phase it returned, since the acks are by
+    /// request: pass that phase, with its requests as they came back (its
+    /// answers may be edited). Panics when a later open after the power cycle
+    /// recovered less than the first, which only a platform that lost a
+    /// durable record between two opens does.
     pub fn recover(&self, phase: &Phase, tail: Duration) -> Result<Option<Recovered>, String> {
         assert_eq!(
             phase.requests.len(),
@@ -363,9 +460,36 @@ impl<'s> Drive<'s> {
              Drive::faulted_phase returned, or one answer (None to send it) per request"
         );
         let sim = self.sim;
+        // A drive whose phase never ran (a hand-built phase) acked nothing.
+        let Ledger {
+            mut losses,
+            acks,
+            requests,
+        } = self.ledger.borrow_mut().take().unwrap_or_else(|| Ledger {
+            losses: Losses::new(sim),
+            acks: vec![None; phase.requests.len()],
+            requests: phase.requests.clone(),
+        });
+        if let Some(i) = (0..requests.len().max(phase.requests.len())).find(|&i| {
+            !matches!(
+                (requests.get(i), phase.requests.get(i)),
+                (Some(a), Some(b)) if same_request(a, b)
+            )
+        }) {
+            panic!(
+                "contract: Drive::recover's phase holds other requests than the Phase \
+                 Drive::faulted_phase returned on this drive: request {i} differs — pass the \
+                 Phase faulted_phase returned, with its requests as they came back (its \
+                 answers may be edited)"
+            );
+        }
         sim.restart();
         sim.quiesce_disk_faults();
         sim.quiesce_clock_faults();
+        // What the first open after the power cycle recovered through, once
+        // an App is seen, and the gate's finding if that open failed it.
+        let mut first: Option<Option<u64>> = None;
+        let mut finding = None;
         let booted = wait_out_clock_refusal(sim, || {
             let Some(app) = self.boot().map_err(|e| format!("{COULD_NOT_BOOT}: {e}"))? else {
                 return match sim.gave_up() {
@@ -373,6 +497,29 @@ impl<'s> Drive<'s> {
                     None => Err(COULD_NOT_BOOT.to_string()),
                 };
             };
+            let through = app.db().recovered_through();
+            match first {
+                // Judged here, at the first open, before the new timeline
+                // commits: its records take the cut numbers, and a later open
+                // recovers through them. The finding leaves by `finding`, so
+                // no fallout filter ever reads it.
+                None => {
+                    first = Some(through);
+                    if let Err(e) = losses.opened(app.db()) {
+                        finding = Some(e);
+                        return Ok(None);
+                    }
+                }
+                Some(first) => assert!(
+                    through >= first,
+                    "Drive::recover: an open after the power cycle recovered through {}, less \
+                     than the first open's {}, though disk faults are quiesced after the one \
+                     power cycle and every record the first open kept was durable: the \
+                     platform lost a record between two opens. Report it with this run's seed",
+                    shown(through),
+                    shown(first)
+                ),
+            }
             let hosts = app.outbound_hosts();
             if !hosts.is_empty() {
                 sim.quiesce_outbound_faults();
@@ -381,8 +528,11 @@ impl<'s> Drive<'s> {
                 Ok(kernel) => Ok(Some(kernel)),
                 Err(e) => Err(format!("{COULD_NOT_BOOT}: {e}")),
             }
-        })?;
-        let Some(mut kernel) = booted else {
+        });
+        if let Some(finding) = finding {
+            return Err(finding);
+        }
+        let Some(mut kernel) = booted? else {
             return Ok(None);
         };
         let start = sim.now().as_nanos();
@@ -447,19 +597,10 @@ impl<'s> Drive<'s> {
         };
         let snap = kernel.app().db().snapshot().map_err(|e| e.to_string())?;
         keys_are_per_effect(&snap)?;
-        let orphan = match calls_have_durable_jobs(sim, &snap) {
-            Ok(()) => None,
-            Err(e) if sim.world.durable_corruption_fired() => Some(e),
-            Err(e) => return Err(e),
-        };
         // A failure outranks a give-up, so the hooks are judged before the
-        // corruption excuses the orphan call.
+        // orphan call can give the run up.
         dead_hooks_succeeded(&snap)?;
-        if let Some(e) = orphan {
-            sim.give_up(
-                "injected corruption cut an enqueue after its call reached the remote",
-                e,
-            );
+        if durable_jobs_or_give_up(sim, &snap)? {
             return Ok(None);
         }
         mark_dead_coverage(sim, kernel.app())?;
@@ -475,6 +616,8 @@ impl<'s> Drive<'s> {
             resent,
             wall,
             extensions,
+            losses,
+            acks,
         }))
     }
 
@@ -532,6 +675,65 @@ impl<'s> Drive<'s> {
         })?;
         Ok(Kernel::with_outbound(app, clock, Box::new(outbound)))
     }
+}
+
+/// Acks each request `phase` answered with a success (2xx) whose own record
+/// committed, on `db`, the handle its record committed on, under
+/// `"<METHOD> <path>"`, and maps a success replayed from an intent record to
+/// the ack of its first copy: the earliest earlier request identical to it
+/// that committed. A replay with no such copy maps to nothing and marks
+/// `drive:unmapped-replay`. Returns the ack each request's answer stands for.
+fn ack_phase(
+    sim: &Sim,
+    losses: &mut Losses,
+    db: &Db,
+    phase: &Phase,
+    commits: &[(Option<u64>, bool)],
+) -> Vec<Option<usize>> {
+    let requests = &phase.requests;
+    let mut acks = vec![None; requests.len()];
+    for (i, &(own, replayed)) in commits.iter().enumerate() {
+        assert!(
+            !(replayed && own.is_some()),
+            "Drive: request {i}'s answer came from its intent record and its own record \
+             committed too, but a write answered from its record stages nothing"
+        );
+        if !phase.answers[i]
+            .as_ref()
+            .is_some_and(|(status, _)| (200..300).contains(status))
+        {
+            continue;
+        }
+        if let Some(seq) = own {
+            let request = &requests[i];
+            let label = format!("{} {}", request.method.name(), request.path);
+            acks[i] = Some(losses.acked(db, seq, label));
+        } else if replayed {
+            match (0..i)
+                .find(|&j| commits[j].0.is_some() && same_request(&requests[j], &requests[i]))
+            {
+                Some(j) => acks[i] = acks[j],
+                None => sim.cover("drive:unmapped-replay"),
+            }
+        }
+    }
+    acks
+}
+
+/// The same request, field by field (`Request` has no `PartialEq`): one
+/// whose credential, intent id or any other header differs may be another
+/// intent record, so a replay maps only to an identical first copy.
+fn same_request(a: &Request, b: &Request) -> bool {
+    a.method == b.method
+        && a.path == b.path
+        && a.query == b.query
+        && a.headers == b.headers
+        && a.body == b.body
+}
+
+/// A `recovered_through` value as text: the number, or an empty log.
+fn shown(through: Option<u64>) -> String {
+    through.map_or("nothing (an empty log)".to_string(), |seq| seq.to_string())
 }
 
 /// The tail kernel's stop, in the kernel's words, said once.

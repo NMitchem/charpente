@@ -3700,8 +3700,9 @@ fn counter_survives(sim: &mut Sim) -> Result<(), String> {
         sim.give_up("the reopen never booted in 8 boots", "");
         return Ok(());
     };
-    // Before reading anything, judge what this open's recovery cut. `Err` is
-    // an acked commit cut where no durable corruption fired: a finding.
+    // Before anything is written or read through it, judge what this open's
+    // recovery cut. `Err` is an acked commit cut where no durable corruption
+    // fired: a finding.
     losses.opened(&db)?;
     match db.snapshot().and_then(|snap| snap.get::<Counter>(Id::from_raw(1))) {
         Ok(Some(_)) => Ok(()),
@@ -3982,20 +3983,88 @@ so it is never extended. `recovered.extensions` counts the extensions, and
 **The platform's rules, checked after the tail.** Once the tail settles,
 `recover` reads one snapshot of the tail's store and runs three of "The
 checkers" (below) on it, in this order: `keys_are_per_effect`,
-`calls_have_durable_jobs` and `dead_hooks_succeeded`. The first that fails is
-`recover`'s `Err`, in the check's own words, which name the rule, so a `Drive`
-workload calls none of them and cannot skip one. One failure is not the app's
-to fix: a call that reached a remote with no durable job behind it, in a run
-where durable corruption fired (`durable_corruption_fired`), since a bit flip
-can cut an enqueue whose call was already made. A failure outranks a give-up,
-so `recover` runs `dead_hooks_succeeded` first and fails the run if a hook
-failed. Otherwise it gives the run up, with the check's text as the give-up's
-detail, and returns `Ok(None)`, under this reason:
+`dead_hooks_succeeded` and `durable_jobs_or_give_up`, which runs
+`calls_have_durable_jobs`. The first that fails is `recover`'s `Err`, in the
+check's own words, which name the rule, so a `Drive` workload calls none of
+them and cannot skip one. One failure is not the app's to fix: a call that
+reached a remote with no durable job behind it, in a run where durable
+corruption fired, since a bit flip can cut an enqueue whose call was already
+made. A failure outranks a give-up, so `recover` runs `dead_hooks_succeeded`
+first and fails the run if a hook failed. Otherwise `durable_jobs_or_give_up`
+gives the run up, with the check's text as the give-up's detail, and `recover`
+returns `Ok(None)`, under this reason:
 
 <!-- pinned -->
 ```text
 injected corruption cut an enqueue after its call reached the remote
 ```
+
+**An acked request's absence.** A bit flip or a misdirected write can cut a
+commit the faulted phase acked, so a check that finds an acked request's
+effect missing (a row, a job, an event) asks about that one request:
+`recovered.excuse_absence(i, missing) -> bool`, where `missing` is your words
+for what is missing. `faulted_phase` acks each request it answered with a
+success (2xx) whose own record committed, under `"<METHOD> <path>"`, and
+`recover` judges those acks at the first open after its power cycle
+(`Losses`, "The checkers" below). The answer is `true` exactly when recovery
+cut the record request `i`'s phase answer stands for, in a run where durable
+corruption fired. That record is the request's own, or, for a success
+replayed from its intent record, its first copy's in the phase: the earliest
+earlier request identical to it in method, path, query, headers and body
+that committed. A copy that differs in any header, a credential included,
+is never its first copy, even when the server answered from the same record
+(two keys of one account): another principal is another intent record, and
+the drive cannot see that two credentials name one. It is `false` for a
+request the phase left unanswered or answered with a fallout 5xx or the app's
+own refusal, for one that committed nothing (a GET, a write that wrote
+nothing), and for one whose record survived. A `false` records nothing, and
+the absence is the check's to fail:
+
+```text
+let snap = recovered.kernel.app().db().snapshot().map_err(|e| e.to_string())?;
+for i in (0..requests.len()).filter(|&i| phase.status(i) == Some(200)) {
+    match snap.get(note_id(i)).map_err(|e| e.to_string())? {
+        Some(note) if note.body == body(i) => {}
+        Some(note) => return Err(format!("note {i} holds {:?}", note.body)), // never excused
+        None if recovered.excuse_absence(i, format!("note {i}")) => {}
+        None => return Err(format!("acked note {i} is missing")),
+    }
+}
+```
+
+- **The gate.** Only durable corruption may cut an acked commit. A cut where
+  neither `bit_flip` nor `misdirected_write` fired is the workload's mistake
+  or the platform's, so `recover` fails the run with `Losses::opened`'s text
+  ("The checkers", below), at the open that saw it. It is never fault fallout,
+  never a give-up and never a failed boot.
+- **An absence, never a wrong value.** A yes excuses the effect being missing
+  and never requires it: the tail can re-send an unanswered copy under the
+  same intent id, which runs fresh once the cut took the intent record, and
+  writes the effect again. A value that is present but wrong has no cut
+  commit to cite, so nothing excuses it: judge the value whenever the row is
+  there.
+- **Every yes is on the run's record.** Each `true` records an `Excused` on
+  the run (`sim.excused()`): `ack` is `i`, `label` the request's `"<METHOD>
+  <path>"`, `seq` the record's log sequence number and `missing` your words,
+  and marks `excuse:absence`. There is no readable set of lost requests: a
+  check asks about one request at a time.
+- **Coverage.** A success replayed from an intent record whose first copy the
+  phase did not commit stands for no record and marks `drive:unmapped-replay`,
+  once per such answer. Its absence is never excused.
+- **The first open decides.** The tail's own records take the cut numbers,
+  so a judgement made later would read a cut request as kept. `recover`
+  judges at the first App a boot builds after the power cycle, before the
+  kernel commits anything; a later open (after a boot refused for the clock)
+  can recover more, when the build commits at open, and is not judged. A
+  build that commits and then returns an error never hands the drive that
+  open's App, so the first open the drive sees is the next one: seed rows in
+  the build only once nothing after them can fail.
+- **What it cannot close.** The platform cannot check that the missing effect
+  belonged to the request you cite: it knows which commits were cut, not
+  which rows each wrote, so every excuse stays on the record for a reader to
+  judge. And a re-sent request whose first copy committed in an earlier
+  process has no record in this phase to stand for, so its absence is never
+  excusable.
 
 **Coverage for a Dead path.** Last, `recover` calls `mark_dead_coverage`
 ("The checkers"), which marks `dead:<job>` once per Dead row, whatever the
@@ -4086,6 +4155,10 @@ where durable corruption fired and no `on_dead` hook failed ("The platform's
 rules, checked after the tail", above), and on nothing else. Return `Ok(())`
 then. Its errors fail the run:
 
+- `Losses::opened: an acked commit was lost where no durable corruption
+  fired: ack <i> ("<METHOD> <path>") …`: the first open after the power cycle
+  cut an acked request's record where no durable corruption fired ("An acked
+  request's absence", above).
 - `the fault-free tail could not boot`: every boot met fault fallout, and
   nothing gave the run up.
 - `the boot was refused for the clock a third time, after two waits past the
@@ -4126,9 +4199,14 @@ Drive::recover: outbound job <id> ("<name>") is still Pending at attempt <a>, du
 ```
 
 - A failing platform check, in its own words: `keys_are_per_effect: …`,
-  `calls_have_durable_jobs: …` or `dead_hooks_succeeded: …` ("The checkers",
+  `dead_hooks_succeeded: …` or `calls_have_durable_jobs: …` ("The checkers",
   below). A failed hook fails the run even where a call with no durable job
   would have given it up: a failure outranks a give-up.
+
+`recover` panics on two contracts: a phase whose requests are not the ones
+`faulted_phase` returned on the same drive (its answers may be edited), since
+the acks are by request, and an open after the power cycle that recovered
+less than the first, which only a platform that lost a durable record does.
 
 **When to drop below the helper.** `Drive` is one faulted phase and one tail.
 A workload with more than that builds it from the pieces this section and
@@ -4146,13 +4224,19 @@ route or the workload (above). Keep each step's rule as `Drive` has it:
 - use the fallout filter in every step;
 - treat a crash in the faulted phase as the crash under test, not a skip;
 - quiesce before the tail boots, and wait out a clock refusal;
-- give up only on a durable refusal, or on a `calls_have_durable_jobs`
-  failure where `durable_corruption_fired`, and on that one only once
-  `dead_hooks_succeeded` has passed, since a failure outranks a give-up;
+- give up only on a durable refusal, or through `durable_jobs_or_give_up`,
+  and call that only once `dead_hooks_succeeded` has passed, since a failure
+  outranks a give-up;
 - give each write an intent id (`Request::intent`) before the phase sends
   it, and re-send in the tail what went unanswered as that same copy;
-- after the tail, run `keys_are_per_effect`, `calls_have_durable_jobs` and
-  `dead_hooks_succeeded` on the last kernel's store, then
+- ack each request answered with a success whose own record committed in a
+  `Losses` (its slot in `SimSource::commits()`, on the kernel's `Db` before
+  the kernel drops), judge every open after a power cycle with
+  `losses.opened` before anything is written or read through it, and excuse
+  an absence only through `losses.excuse_absence`, never by reading whether a
+  fault fired;
+- after the tail, run `keys_are_per_effect`, `dead_hooks_succeeded` and
+  `durable_jobs_or_give_up` on the last kernel's store, then
   `outbound_settles_by_horizon` (which `Drive`'s settle loop makes unfailable
   and a hand loop does not), then `mark_dead_coverage`.
 
@@ -4346,8 +4430,8 @@ retry to the reading it was decided at.
 
 ### The checkers
 
-`charpente_sim::checks` ships eighteen functions and one type. The functions are
-thirteen reusable oracles, two typed event reads, and three idioms, one for a boot and
+`charpente_sim::checks` ships nineteen functions and one type. The functions are
+fourteen reusable oracles, two typed event reads, and three idioms, one for a boot and
 two for a tail that waits out a clock refusal. The type, `Losses`, says which acked
 writes recovery cut. Reach for these before hand-rolling the same logic a fourth time:
 
@@ -4475,7 +4559,11 @@ writes recovery cut. Reach for these before hand-rolling the same logic a fourth
   frame at or below the store's horizon and cuts the log at one above it,
   never leaving a hole, so a write acked with sequence number `s` was cut
   exactly when `s` is above `Db::recovered_through()` at the first open after
-  the power cycle. `counter_survives` under "Giving up" uses it. In order:
+  the power cycle. `counter_survives` under "Giving up" uses it, and
+  `Drive` runs its phase through one ("An acked request's absence", above).
+  It is single-node: the gate asks whether durable corruption fired anywhere
+  in the run, so a workload of several nodes must not use it to excuse one
+  node's loss by a fault on another. In order:
   - `Losses::new(sim)`, once per run.
   - `losses.acked(&db, seq, label) -> usize`, for each write whose success
     answer you received. `db` is the handle the write committed on, and `seq`
@@ -4487,10 +4575,10 @@ writes recovery cut. Reach for these before hand-rolling the same logic a fourth
     number past the log's end, and an ack of one would let a check excuse the
     absence of a write that never was.
   - `losses.opened(&db)`, with every `Db` opened after an ack, in open order,
-    before you read anything. Every pending ack above that open's
-    `recovered_through()` was cut and leaves the pending set, so a number the
-    next timeline reuses is never matched to it, and an ack at or below stays
-    pending for the next open. Judge each open as it happens: judged later,
+    before anything is written or read through it. Every pending ack above
+    that open's `recovered_through()` was cut and leaves the pending set, so a
+    number the next timeline reuses is never matched to it, and an ack at or
+    below stays pending for the next open. Judge each open as it happens: judged later,
     the new timeline's own records reuse the cut numbers and a cut write reads
     as kept. Its `Err` (below) is a cut where no durable corruption fired.
     Nothing else may cut an acked commit, so the error is a finding, never
@@ -4561,11 +4649,19 @@ writes recovery cut. Reach for these before hand-rolling the same logic a fourth
   window, media corruption: a bit flip can cut an acknowledged enqueue whose
   call was already made, and then this check fails. Such a failure gives the
   run up where durable corruption fired, never passes it, the same rule as
-  any acked-durability shortfall. `Drive::recover` runs it after the tail,
-  and gives that run up itself, unless an `on_dead` hook also failed in it:
-  a failure outranks a give-up, so that run fails on `dead_hooks_succeeded`.
-  A hand driver calls it, and routes a failure through
-  `durable_corruption_fired`.
+  any acked-durability shortfall. `durable_jobs_or_give_up` (next) runs it
+  and gives that run up; `Drive::recover` and a hand driver call that.
+- `durable_jobs_or_give_up(sim: &Sim, snap: &Snapshot) -> Result<bool, String>`
+  — `calls_have_durable_jobs` with the one give-up it allows. `Ok(false)`
+  when every call carries a durable job's key. `Ok(true)` when one does not
+  and durable corruption fired in the run: it gives the run up under
+  `injected corruption cut an enqueue after its call reached the remote`
+  (pinned above), with the check's text as the detail, and the caller
+  returns `Ok(())`. `Err` with the check's text when one does not and nothing
+  fired that could cut an enqueue. A failure outranks a give-up, so call it
+  only once `dead_hooks_succeeded` has passed, as `Drive::recover` does. The
+  excuse is the run's, not one request's: no request's commit names the
+  enqueue a call came from. Single-node, as `Losses` is.
 - `keys_are_per_effect(snap: &Snapshot) -> Result<(), String>` — a key carries
   exactly one request. Every row that holds one has the same name and the same
   payload bytes, and at most one of them is not Dead: only a re-issue from
@@ -4678,6 +4774,8 @@ pub fn acked_implies_durable(
 ) -> Result<(), String>
 
 pub fn calls_have_durable_jobs(sim: &Sim, snap: &Snapshot) -> Result<(), String>
+
+pub fn durable_jobs_or_give_up(sim: &Sim, snap: &Snapshot) -> Result<bool, String>
 
 pub fn keys_are_per_effect(snap: &Snapshot) -> Result<(), String>
 

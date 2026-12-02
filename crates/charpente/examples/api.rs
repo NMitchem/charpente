@@ -53,9 +53,9 @@ use charpente::{
 use charpente_sim::checks::{
     FaultReason, Losses, acked_implies_durable, boot_through_fallout, calls_have_durable_jobs,
     classify, clock_fallout, clock_refused, clock_reopens_after, dead_hooks_succeeded,
-    dir_entry_loss_fired, durable_corruption_fired, durable_refusal, events, events_scoped,
-    is_fault_fallout, keys_are_per_effect, mark_dead_coverage, outbound_settles_by_horizon,
-    replays_identically, wait_out_clock_refusal,
+    dir_entry_loss_fired, durable_corruption_fired, durable_jobs_or_give_up, durable_refusal,
+    events, events_scoped, is_fault_fallout, keys_are_per_effect, mark_dead_coverage,
+    outbound_settles_by_horizon, replays_identically, wait_out_clock_refusal,
 };
 use charpente_sim::drive::{Drive, Phase, Recovered, TAIL_SETTLE_CAP};
 use charpente_sim::object::SimObjectStore;
@@ -1194,20 +1194,15 @@ fn checks(
     // The same, for a directory entry lost or brought back
     // (`dir_entry_loss`): a missing-segment refusal is excused only there.
     let _gap_excused: bool = dir_entry_loss_fired(sim);
-    // Which acked writes recovery cut. Ack each answered write with the
-    // handle it committed on and the sequence number its own record took (a
-    // number past `last_applied` panics), judge every open after an ack
-    // before reading (`Err`: a cut where no durable corruption fired), and
-    // ask about one missing effect at a time: `true` records the excuse on
-    // the run and the check goes on to its verdict.
-    let mut losses: Losses = Losses::new(sim);
-    let ack: usize = losses.acked(app.db(), 7, "POST /orgs/1/memos/7");
-    losses.opened(app.db())?;
-    let _absence_excused: bool = losses.excuse_absence(ack, "memo 7");
     // Outbound: every call carries a durable job's key; a key carries one
     // request; and, after the tail, every outbound job due at `at` is Done
     // or Dead (one not yet due, with no attempt made, is not judged).
     calls_have_durable_jobs(sim, snap)?;
+    // The same check with the one give-up it allows: `Ok(true)` gave the run
+    // up because durable corruption fired (return `Ok(())`), `Err` when
+    // nothing excuses the orphan call. Call it once `dead_hooks_succeeded`
+    // has passed: a failure outranks a give-up.
+    let _gave_up: bool = durable_jobs_or_give_up(sim, snap)?;
     keys_are_per_effect(snap)?;
     outbound_settles_by_horizon(snap, at)?;
     // `dead:<job>` once per Dead row, for a `require:`. `Drive::recover` runs
@@ -1275,6 +1270,22 @@ fn checks(
         |_sim: &mut Sim| -> Result<Vec<String>, String> { Ok(Vec::new()) },
         |_sim: &mut Sim, _acked: &[String]| Ok(()),
     )?;
+    // Which acked writes recovery cut, single-node. Ack each answered write
+    // with the handle it committed on and the sequence number its own record
+    // took (a number past `last_applied` panics). After a power cycle, judge
+    // every open before anything is written or read through it (`Err`: a cut
+    // where no durable corruption fired), then ask about one missing effect at
+    // a time: `true` records the excuse on the run and the check goes on to
+    // its verdict.
+    let mut losses: Losses = Losses::new(sim);
+    let ack: usize = losses.acked(app.db(), 7, "POST /orgs/1/memos/7");
+    sim.restart();
+    if let Some(reopened) = boot_through_fallout(sim, 8, is_fault_fallout, || sim_app(sim))
+        .map_err(|e| e.to_string())?
+    {
+        losses.opened(reopened.db())?;
+    }
+    let _absence_excused: bool = losses.excuse_absence(ack, "memo 7");
     Ok(())
 }
 
@@ -1306,13 +1317,14 @@ fn drive(sim: &Sim, body: NoteBody) -> Result<(), String> {
     // bytes (JSON for a route that returns a value).
     let _answers: &Vec<Option<(u16, Vec<u8>)>> = &phase.answers;
     // Power-cycle, quiesce disk and clock faults (outbound too when the app
-    // declares hosts), wait out a clock refusal, boot, re-send each request
-    // with no answer or a fallout 5xx, and run `tail` past the boot so jobs,
-    // retries and cron drain. Then it runs on, at most `TAIL_SETTLE_CAP`
-    // extensions, until each outbound job is Done, Dead or not yet due, a
-    // re-issue waited for however late it is due. Last
-    // it marks `dead:<job>` per Dead row. `Ok(None)`: the
-    // run gave up by name, so the check returns `Ok(())`.
+    // declares hosts), wait out a clock refusal, boot, judge the phase's
+    // acked commits at that first open (`Err`: one cut where no durable
+    // corruption fired), re-send each request with no answer or a fallout
+    // 5xx, and run `tail` past the boot so jobs, retries and cron drain. Then
+    // it runs on, at most `TAIL_SETTLE_CAP` extensions, until each outbound
+    // job is Done, Dead or not yet due, a re-issue waited for however late it
+    // is due. Last it marks `dead:<job>` per Dead row. `Ok(None)`: the run
+    // gave up by name, so the check returns `Ok(())`.
     let Some(recovered): Option<Recovered> = drive.recover(&phase, Duration::from_secs(30))? else {
         return Ok(());
     };
@@ -1323,6 +1335,12 @@ fn drive(sim: &Sim, body: NoteBody) -> Result<(), String> {
     let _status: Option<u16> = recovered.status(0).or(phase.status(0));
     // Each re-send's `(status, body)`, by the index of the request it re-sent.
     let _resent: &Vec<Option<(u16, Vec<u8>)>> = &recovered.resent;
+    // Whether request 0's missing effect is excused: `true` only when the
+    // phase answered it with a success and recovery cut the record that
+    // answer stands for (its own, or a replay's first copy's), where durable
+    // corruption fired. `true` records the excuse on the run (`sim.excused()`,
+    // `ack` 0); a present but wrong value is never excused.
+    let _memo_excused: bool = recovered.excuse_absence(0, "memo 7");
     // The wall time `recover`'s settle loop judged due times at when it
     // stopped, the greater of the clock's reading and the kernel's held wall,
     // and how many extensions the tail ran for outbound work.

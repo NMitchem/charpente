@@ -13,7 +13,9 @@
 //! prefix in a Dead row, and `mark_dead_coverage` once a sim could reach Dead
 //! and `require:` that it did (0.5.0), and `Losses` when an excuse for a
 //! missing acked write had to name the write's own commit, not any fault in
-//! the run (0.8.0) — more earn their way in the same way.
+//! the run, and `durable_jobs_or_give_up` once `Drive` and every hand driver
+//! needed the one give-up an orphan call allows (0.8.0) — more earn their way
+//! in the same way.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -93,9 +95,11 @@ pub enum FaultReason {
 ///     judge, not this classifier's.
 ///
 /// Anything else is `Unrelated`: NOT fallout, must fail the universe for
-/// adjudication. Recognizing families 1-3 cannot mask a real bug so long as
-/// the workload's end-state oracle (e.g. exactly-once on reopen) still runs
-/// either way.
+/// adjudication. So is [`Losses::opened`]'s finding, an acked commit lost
+/// where no durable corruption fired, matched before every family: it quotes
+/// the ack's label, which may hold any of their words. Recognizing families
+/// 1-3 cannot mask a real bug so long as the workload's end-state oracle
+/// (e.g. exactly-once on reopen) still runs either way.
 ///
 /// First-match-wins, and the order is load-bearing: transactions.rs's,
 /// http.rs's and tenant.rs's narrower `matches!(classify(t), Injected)`
@@ -106,7 +110,11 @@ pub enum FaultReason {
 /// classifier exists to prevent; see the precedence pin in
 /// `classify_pins_each_family_to_its_exemplar`.
 pub fn classify(text: &str) -> FaultReason {
-    if text.contains("simulated") || text.contains("injected") {
+    if text.contains(LOSS_WITHOUT_CORRUPTION) {
+        // A finding that quotes a label the app chose (`Drive`'s are
+        // `"<METHOD> <path>"`), so the words below may be in it.
+        FaultReason::Unrelated
+    } else if text.contains("simulated") || text.contains("injected") {
         FaultReason::Injected
     } else if text.contains("poisoned") {
         FaultReason::Poisoned
@@ -539,6 +547,10 @@ pub fn durable_refusal(sim: &Sim, text: &str) -> Result<bool, String> {
     Ok(true)
 }
 
+/// How [`Losses::opened`]'s finding begins; [`classify`] reads it first.
+const LOSS_WITHOUT_CORRUPTION: &str =
+    "Losses::opened: an acked commit was lost where no durable corruption fired";
+
 /// Which acked writes recovery cut, judged one open at a time: the one rule
 /// for when an acked write's absence is excused.
 ///
@@ -560,6 +572,11 @@ pub fn durable_refusal(sim: &Sim, text: &str) -> Result<bool, String> {
 /// excused. [`excuse_absence`](Losses::excuse_absence) licenses an absence
 /// and never requires one, and it excuses no value that is present but
 /// wrong: such a value has no cut commit to cite.
+///
+/// Single-node: the gate asks whether durable corruption fired anywhere in
+/// the run, so a workload of several nodes must not use one to excuse one
+/// node's loss by a fault on another (each node's disk answers for itself
+/// through `SimHost::durable_corruption_fired`).
 pub struct Losses {
     world: Arc<World>,
     acks: Vec<Ack>,
@@ -626,10 +643,10 @@ impl Losses {
     }
 
     /// Judges one open. Call it with every `Db` opened after an ack, in open
-    /// order, before the workload reads anything: the first open after a
-    /// power cycle is the one that says what the cut took. Every pending ack
-    /// whose number is above `db.recovered_through()` was cut, and leaves the
-    /// pending set.
+    /// order, before anything is written or read through it: the first open
+    /// after a power cycle is the one that says what the cut took. Every
+    /// pending ack whose number is above `db.recovered_through()` was cut, and
+    /// leaves the pending set.
     ///
     /// `Err` when it would mark an ack cut and no durable corruption fired in
     /// this run: the workload acked a record that was not durable, or the
@@ -654,9 +671,9 @@ impl Losses {
                 None => "nothing (the log it recovered was empty)".to_string(),
             };
             let finding = format!(
-                "Losses::opened: an acked commit was lost where no durable corruption fired: ack \
-                 {first} (\"{}\") was acknowledged at log sequence {}, but this open recovered \
-                 through {through}, so recovery cut it, and neither bit_flip nor \
+                "{LOSS_WITHOUT_CORRUPTION}: ack {first} (\"{}\") was acknowledged at log \
+                 sequence {}, but this open recovered through {through}, so recovery cut \
+                 it, and neither bit_flip nor \
                  misdirected_write fired in this run, the only faults that may cut an acked \
                  commit. Either the workload acked a record that was not durable, or the \
                  platform lost one. Ack the sequence number a write's own record took, once its \
@@ -684,6 +701,19 @@ impl Losses {
     /// the check's to fail. Panics when `ack` is not an index
     /// [`acked`](Losses::acked) returned.
     pub fn excuse_absence(&self, ack: usize, missing: impl std::fmt::Display) -> bool {
+        self.excuse_absence_as(ack, ack, missing)
+    }
+
+    /// [`excuse_absence`](Losses::excuse_absence), recording the excuse under
+    /// `shown` rather than the ack's own index: `Drive` names an excuse by
+    /// the request it was asked about, whose ack may be another request's
+    /// (an answer replayed from its first copy's record).
+    pub(crate) fn excuse_absence_as(
+        &self,
+        ack: usize,
+        shown: usize,
+        missing: impl std::fmt::Display,
+    ) -> bool {
         let n = self.acks.len();
         let Some(entry) = self.acks.get(ack) else {
             panic!(
@@ -698,7 +728,7 @@ impl Losses {
         let mut state = self.world.lock();
         state.cover("excuse:absence");
         state.excused.push(Excused {
-            ack,
+            ack: shown,
             label: entry.label.clone(),
             seq: entry.seq,
             missing: missing.to_string(),
@@ -802,11 +832,10 @@ fn read_events<E: Event>(
 /// enqueue that is not durable. Single-node. One sim box's only loss window is
 /// media corruption: where [`durable_corruption_fired`], a cut enqueue whose
 /// call was already made fails this check, so such a failure gives the
-/// universe up, never passes it. `Drive::recover` runs it after the tail and
-/// gives such a universe up itself, unless an `on_dead` hook also failed in
-/// it ([`dead_hooks_succeeded`]): a failure outranks the give-up, so that run
-/// fails. A hand driver routes a failure through [`durable_corruption_fired`]
-/// and gives it up. Attributes by
+/// universe up, never passes it: [`durable_jobs_or_give_up`] runs this
+/// check and gives such a universe up, and `Drive::recover` and a hand
+/// driver call that, once [`dead_hooks_succeeded`] has passed, since a
+/// failure outranks the give-up. Attributes by
 /// `OutboundCall::key`, never by where the app put the key.
 pub fn calls_have_durable_jobs(sim: &Sim, snap: &Snapshot) -> Result<(), String> {
     let keys: BTreeSet<[u8; 16]> = snap
@@ -828,6 +857,36 @@ pub fn calls_have_durable_jobs(sim: &Sim, snap: &Snapshot) -> Result<(), String>
         }
     }
     Ok(())
+}
+
+/// The reason [`durable_jobs_or_give_up`] gives a run up under.
+const ORPHAN_CALL: &str = "injected corruption cut an enqueue after its call reached the remote";
+
+/// [`calls_have_durable_jobs`] on `snap`, with the one give-up it allows,
+/// shared by `Drive::recover` and every hand driver. Single-node: one sim
+/// box's only loss window is media corruption, which can cut an
+/// acknowledged enqueue whose call was already made, and no request's
+/// commit names the enqueue, so the excuse is the run's, not one request's.
+///
+/// - `Ok(false)`: every call carries a durable job's key.
+/// - `Ok(true)`: one did not, and durable corruption (`bit_flip`,
+///   `misdirected_write`) fired in this run. The run is given up under
+///   `injected corruption cut an enqueue after its call reached the remote`,
+///   with the check's text as the detail; the caller returns `Ok(())`.
+/// - `Err`: one did not, and nothing fired that could cut an enqueue: the
+///   check's text, a finding.
+///
+/// A failure outranks a give-up, so run [`dead_hooks_succeeded`] first: a
+/// run whose `on_dead` hook failed fails, whatever this would have given up.
+pub fn durable_jobs_or_give_up(sim: &Sim, snap: &Snapshot) -> Result<bool, String> {
+    match calls_have_durable_jobs(sim, snap) {
+        Ok(()) => Ok(false),
+        Err(e) if sim.world.durable_corruption_fired() => {
+            sim.give_up(ORPHAN_CALL, e);
+            Ok(true)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// A key carries exactly one request (0.5.0 spec §5 D, DECISIONS §14): every
@@ -2113,7 +2172,12 @@ mod tests {
     /// the log's last byte flipped by hand before the reopen: the last record
     /// fails its check and recovery cuts it, as it would after a platform lost
     /// a durable commit. No fault axis fires, so no coverage key marks it.
-    fn lost_without_a_fault(seed: u64, n: u64) -> (Sim, Losses, Vec<usize>, Vec<u64>, Db) {
+    /// Each write is acked under the label `POST <path>/<k>`.
+    fn lost_without_a_fault(
+        seed: u64,
+        n: u64,
+        path: &str,
+    ) -> (Sim, Losses, Vec<usize>, Vec<u64>, Db) {
         let sim = Sim::with_faults(seed, crate::FaultConfig::none());
         let mut db = open_held(&sim).unwrap();
         let mut losses = Losses::new(&sim);
@@ -2121,7 +2185,7 @@ mod tests {
         for k in 1..=n {
             let seq = put_held(&mut db, k);
             seqs.push(seq);
-            acks.push(losses.acked(&db, seq, format!("POST /held/{k}")));
+            acks.push(losses.acked(&db, seq, format!("POST {path}/{k}")));
         }
         sim.restart();
         drop(db);
@@ -2144,7 +2208,7 @@ mod tests {
     /// fires, and the gate reads the coverage keys every other reader does.
     #[test]
     fn a_loss_where_no_corruption_fired_fails_by_name() {
-        let (sim, mut losses, acks, seqs, db) = lost_without_a_fault(0x1055_0F00, 2);
+        let (sim, mut losses, acks, seqs, db) = lost_without_a_fault(0x1055_0F00, 2, "/held");
         assert_eq!(db.recovered_through(), Some(seqs[0]));
         assert!(held(&db, 1) && !held(&db, 2), "the cut really happened");
         let err = losses
@@ -2190,17 +2254,35 @@ mod tests {
 
         // The same universe again, with the signal forged before a fresh
         // ledger judges the open: its cut is excused.
-        let (sim, mut fresh, acks, _, db) = lost_without_a_fault(0x1055_0F00, 2);
+        let (sim, mut fresh, acks, _, db) = lost_without_a_fault(0x1055_0F00, 2, "/held");
         sim.cover("fault:bit_flip");
         assert_eq!(fresh.opened(&db), Ok(()));
         assert!(!fresh.excuse_absence(acks[0], "Held 1"));
         assert!(fresh.excuse_absence(acks[1], "Held 2"));
     }
 
+    /// `Drive` labels an ack `"<METHOD> <path>"`, and a path is the app's: a
+    /// label holding the fallout classifier's words never makes the gate's
+    /// finding read as fallout.
+    #[test]
+    fn the_gate_is_never_fallout_whatever_its_label_says() {
+        let (_sim, mut losses, _, _, db) =
+            lost_without_a_fault(0x1055_0F05, 1, "/injected/simulated/poisoned");
+        let err = losses
+            .opened(&db)
+            .expect_err("the only acked commit was cut");
+        assert!(
+            err.contains("ack 0 (\"POST /injected/simulated/poisoned/1\")"),
+            "the label is in the text: {err}"
+        );
+        assert_eq!(classify(&err), FaultReason::Unrelated, "{err}");
+        assert!(!is_fault_fallout(&err), "{err}");
+    }
+
     /// The text names an empty recovery as such, not as a number.
     #[test]
     fn a_loss_to_an_empty_log_names_it() {
-        let (_sim, mut losses, _, _, db) = lost_without_a_fault(0x1055_0F01, 1);
+        let (_sim, mut losses, _, _, db) = lost_without_a_fault(0x1055_0F01, 1, "/held");
         assert_eq!(db.recovered_through(), None);
         assert!(!held(&db, 1), "the cut really happened");
         let err = losses
@@ -2569,6 +2651,37 @@ mod tests {
                  recovered store carries that key"
             ),
             "{err}"
+        );
+    }
+
+    /// The orphan call's three answers: none held (`Ok(false)`), one where no
+    /// durable corruption fired (`Err`, the check's text), and one where it
+    /// fired (given up under the pinned reason, `Ok(true)`).
+    #[test]
+    fn durable_jobs_or_give_up_fails_an_orphan_call_unless_corruption_fired() {
+        let (sim, db) = jobs_with_keys(&[[1; 16]]);
+        let snap = db.snapshot().unwrap();
+        sim.remote("pay.test", crate::outbound::Recorder::new());
+        let ob = sim.outbound(&["pay.test"]).unwrap();
+        ob.start(0, orphan_call([1; 16])).unwrap();
+        assert_eq!(durable_jobs_or_give_up(&sim, &snap), Ok(false));
+        assert_eq!(sim.gave_up(), None);
+
+        ob.start(1, orphan_call([9; 16])).unwrap();
+        let err = durable_jobs_or_give_up(&sim, &snap).unwrap_err();
+        assert_eq!(Err(err), calls_have_durable_jobs(&sim, &snap));
+        assert_eq!(sim.gave_up(), None, "nothing fired, so nothing excuses it");
+
+        sim.cover("fault:misdirected_write");
+        assert_eq!(durable_jobs_or_give_up(&sim, &snap), Ok(true));
+        assert_eq!(
+            sim.gave_up(),
+            Some("injected corruption cut an enqueue after its call reached the remote")
+        );
+        assert_eq!(
+            sim.gave_up_detail(),
+            calls_have_durable_jobs(&sim, &snap).err(),
+            "the detail is the check's text"
         );
     }
 
