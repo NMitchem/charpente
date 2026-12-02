@@ -1195,12 +1195,13 @@ fn checks(
     // (`dir_entry_loss`): a missing-segment refusal is excused only there.
     let _gap_excused: bool = dir_entry_loss_fired(sim);
     // Which acked writes recovery cut. Ack each answered write with the
-    // sequence number its own record took, judge every open after an ack
+    // handle it committed on and the sequence number its own record took (a
+    // number past `last_applied` panics), judge every open after an ack
     // before reading (`Err`: a cut where no durable corruption fired), and
     // ask about one missing effect at a time: `true` records the excuse on
     // the run and the check goes on to its verdict.
     let mut losses: Losses = Losses::new(sim);
-    let ack: usize = losses.acked(7, "POST /orgs/1/memos/7");
+    let ack: usize = losses.acked(app.db(), 7, "POST /orgs/1/memos/7");
     losses.opened(app.db())?;
     let _absence_excused: bool = losses.excuse_absence(ack, "memo 7");
     // Outbound: every call carries a durable job's key; a key carries one

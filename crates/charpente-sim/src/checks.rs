@@ -555,10 +555,11 @@ pub fn durable_refusal(sim: &Sim, text: &str) -> Result<bool, String> {
 /// power cycle can cut it too.
 ///
 /// Only durable corruption (`bit_flip`, `misdirected_write`) may cut an
-/// acked commit, so [`opened`](Losses::opened) fails the run where none fired.
-/// [`excuse_absence`](Losses::excuse_absence) licenses an absence and never
-/// requires one, and it excuses no value that is present but wrong: such a
-/// value has no cut commit to cite.
+/// acked commit, so [`opened`](Losses::opened) fails the run where none fired,
+/// and the acks it would have cut leave the pending set refused, never to be
+/// excused. [`excuse_absence`](Losses::excuse_absence) licenses an absence
+/// and never requires one, and it excuses no value that is present but
+/// wrong: such a value has no cut commit to cite.
 pub struct Losses {
     world: Arc<World>,
     acks: Vec<Ack>,
@@ -567,8 +568,19 @@ pub struct Losses {
 struct Ack {
     seq: u64,
     label: String,
-    /// Cut at an open, so never judged again.
-    lost: bool,
+    standing: Standing,
+}
+
+/// Where an ack stands. Only a `Pending` one is judged at an open.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    /// No open has cut it yet.
+    Pending,
+    /// An open cut it where durable corruption fired: its absence is excused.
+    Cut,
+    /// An open cut it where none fired, and `opened` failed the run: never
+    /// excused, whatever fires later.
+    Refused,
 }
 
 impl Losses {
@@ -580,18 +592,35 @@ impl Losses {
         }
     }
 
-    /// Records that the write whose record took sequence number `seq` was
-    /// acknowledged, under `label` (for `Drive`, `"<METHOD> <path>"`), and
-    /// returns its index. Ack a write only once its answer is a success, with
-    /// the number its own record took: `db.last_applied()` right after a
-    /// `Db::transact` that wrote one record, or a kernel request's slot in
-    /// `SimSource::commits()`. A write that committed nothing has no number
-    /// and is never acked.
-    pub fn acked(&mut self, seq: u64, label: impl std::fmt::Display) -> usize {
+    /// Records that the write whose record took sequence number `seq` on
+    /// `db`, the handle it committed on, was acknowledged, under `label` (for
+    /// `Drive`, `"<METHOD> <path>"`), and returns its index. Ack a write only
+    /// once its answer is a success, with the number its own record took:
+    /// `db.last_applied()` right after a `Db::transact` that wrote one record,
+    /// or a kernel request's slot in `SimSource::commits()`. A write that
+    /// committed nothing has no number and is never acked.
+    ///
+    /// Panics when `seq` is past `db.last_applied()`: no write committed a
+    /// number past the log's end, so acking one is a programming error, and
+    /// a check could otherwise excuse the absence of a write that never was.
+    pub fn acked(&mut self, db: &Db, seq: u64, label: impl std::fmt::Display) -> usize {
+        let label = label.to_string();
+        let last = db.last_applied();
+        assert!(
+            last.is_some_and(|last| seq <= last),
+            "Losses::acked(&db, {seq}, \"{label}\"): sequence number {seq} is past the end of \
+             this handle's log, {}, so no write committed it and it cannot be acked. Ack the \
+             record the write committed: `db.last_applied()` read right after the commit, on \
+             the handle it committed on, or the request's `SimSource::commits()` slot",
+            match last {
+                Some(last) => format!("whose last record is {last} (`db.last_applied()`)"),
+                None => "which holds no record (`db.last_applied()` is None)".to_string(),
+            }
+        );
         self.acks.push(Ack {
             seq,
-            label: label.to_string(),
-            lost: false,
+            label,
+            standing: Standing::Pending,
         });
         self.acks.len() - 1
     }
@@ -605,13 +634,15 @@ impl Losses {
     /// `Err` when it would mark an ack cut and no durable corruption fired in
     /// this run: the workload acked a record that was not durable, or the
     /// platform lost one. That is a finding, never fallout, so return it as
-    /// the run's error. Nothing is marked cut then, so nothing is excused.
+    /// the run's error. Nothing is marked cut then: those acks leave the
+    /// pending set refused, so nothing is ever excused for them, even where
+    /// corruption fires later.
     pub fn opened(&mut self, db: &Db) -> Result<(), String> {
         let through = db.recovered_through();
         let cut: Vec<usize> = (0..self.acks.len())
             .filter(|&i| {
                 let ack = &self.acks[i];
-                !ack.lost && through.is_none_or(|through| ack.seq > through)
+                ack.standing == Standing::Pending && through.is_none_or(|through| ack.seq > through)
             })
             .collect();
         if let Some(&first) = cut.first()
@@ -622,7 +653,7 @@ impl Losses {
                 Some(through) => through.to_string(),
                 None => "nothing (the log it recovered was empty)".to_string(),
             };
-            return Err(format!(
+            let finding = format!(
                 "Losses::opened: an acked commit was lost where no durable corruption fired: ack \
                  {first} (\"{}\") was acknowledged at log sequence {}, but this open recovered \
                  through {through}, so recovery cut it, and neither bit_flip nor \
@@ -633,17 +664,22 @@ impl Losses {
                  one record, or the request's `SimSource::commits()` slot. If the acks are \
                  right, the platform lost a durable commit: report it with this run's seed.",
                 ack.label, ack.seq
-            ));
+            );
+            for i in cut {
+                self.acks[i].standing = Standing::Refused;
+            }
+            return Err(finding);
         }
         for i in cut {
-            self.acks[i].lost = true;
+            self.acks[i].standing = Standing::Cut;
         }
         Ok(())
     }
 
-    /// `true` exactly when an open marked ack `ack` cut. Then the absence of
-    /// that write's effect (a row, a job, an event) is excused: the run
-    /// records an [`Excused`] carrying `missing` (`Sim::excused`) and marks
+    /// `true` exactly when an open marked ack `ack` cut, and never for one
+    /// [`opened`](Losses::opened) refused. Then the absence of that write's
+    /// effect (a row, a job, an event) is excused: the run records an
+    /// [`Excused`] carrying `missing` (`Sim::excused`) and marks
     /// `excuse:absence`. On `false` it records nothing, and the absence is
     /// the check's to fail. Panics when `ack` is not an index
     /// [`acked`](Losses::acked) returned.
@@ -656,7 +692,7 @@ impl Losses {
                  write whose absence this is"
             );
         };
-        if !entry.lost {
+        if entry.standing != Standing::Cut {
             return false;
         }
         let mut state = self.world.lock();
@@ -1988,7 +2024,7 @@ mod tests {
             for k in 0..3 {
                 let n = k as u64 + 1;
                 seqs[k] = put_held(&mut db, n);
-                acks[k] = losses.acked(seqs[k], format!("put Held {n}"));
+                acks[k] = losses.acked(&db, seqs[k], format!("put Held {n}"));
             }
             sim.restart();
             drop(db);
@@ -2070,22 +2106,47 @@ mod tests {
         assert_eq!(sim.excused(), Vec::new());
     }
 
-    /// Review focus 3: a workload that acks a record that never became
-    /// durable (here one that was never written) is caught by name where no
-    /// durable corruption fired, and the same open is excused once the signal
-    /// is there: the gate reads the coverage keys every other reader does.
-    #[test]
-    fn a_loss_where_no_corruption_fired_fails_by_name() {
-        let sim = Sim::with_faults(0x1055_0F00, crate::FaultConfig::none());
+    /// The first log segment of a fresh `Db`, whose base sequence number is 0.
+    const SEGMENT: &str = "wal/00000000000000000000.log";
+
+    /// `n` `Held` writes, each acked, a power cycle with every fault off, and
+    /// the log's last byte flipped by hand before the reopen: the last record
+    /// fails its check and recovery cuts it, as it would after a platform lost
+    /// a durable commit. No fault axis fires, so no coverage key marks it.
+    fn lost_without_a_fault(seed: u64, n: u64) -> (Sim, Losses, Vec<usize>, Vec<u64>, Db) {
+        let sim = Sim::with_faults(seed, crate::FaultConfig::none());
         let mut db = open_held(&sim).unwrap();
         let mut losses = Losses::new(&sim);
-        let written = put_held(&mut db, 1);
-        losses.acked(written, "put Held 1");
-        let never = losses.acked(written + 1, "POST /kept/2");
+        let (mut acks, mut seqs) = (Vec::new(), Vec::new());
+        for k in 1..=n {
+            let seq = put_held(&mut db, k);
+            seqs.push(seq);
+            acks.push(losses.acked(&db, seq, format!("POST /held/{k}")));
+        }
         sim.restart();
         drop(db);
+        let file = sim.disk().open(SEGMENT).unwrap();
+        let end = file.len().unwrap();
+        let mut last = [0u8; 1];
+        file.read_at(end - 1, &mut last).unwrap();
+        file.write_at(end - 1, &[last[0] ^ 0xFF]).unwrap();
+        file.sync().unwrap();
+        drop(file);
         let db = open_held(&sim).unwrap();
-        assert_eq!(db.recovered_through(), Some(written));
+        assert!(!sim.world.durable_corruption_fired(), "no fault axis fired");
+        (sim, losses, acks, seqs, db)
+    }
+
+    /// Review focus 3: an acked commit cut where no durable corruption fired
+    /// (its record damaged on the disk by hand, as a platform that lost a
+    /// durable commit would leave it) is caught by name. The refused ack
+    /// leaves the pending set and is never excused, even once corruption
+    /// fires, and the gate reads the coverage keys every other reader does.
+    #[test]
+    fn a_loss_where_no_corruption_fired_fails_by_name() {
+        let (sim, mut losses, acks, seqs, db) = lost_without_a_fault(0x1055_0F00, 2);
+        assert_eq!(db.recovered_through(), Some(seqs[0]));
+        assert!(held(&db, 1) && !held(&db, 2), "the cut really happened");
         let err = losses
             .opened(&db)
             .expect_err("an acked commit was cut and nothing fired");
@@ -2093,15 +2154,15 @@ mod tests {
             err,
             format!(
                 "Losses::opened: an acked commit was lost where no durable corruption fired: ack \
-                 1 (\"POST /kept/2\") was acknowledged at log sequence {}, but this open \
-                 recovered through {written}, so recovery cut it, and neither bit_flip nor \
+                 1 (\"POST /held/2\") was acknowledged at log sequence {}, but this open \
+                 recovered through {}, so recovery cut it, and neither bit_flip nor \
                  misdirected_write fired in this run, the only faults that may cut an acked \
                  commit. Either the workload acked a record that was not durable, or the \
                  platform lost one. Ack the sequence number a write's own record took, once its \
                  answer is a success: `db.last_applied()` right after a `transact` that wrote \
                  one record, or the request's `SimSource::commits()` slot. If the acks are \
                  right, the platform lost a durable commit: report it with this run's seed.",
-                written + 1
+                seqs[1], seqs[0]
             )
         );
         assert_eq!(
@@ -2110,37 +2171,77 @@ mod tests {
             "a finding, never fallout"
         );
         assert!(
-            !losses.excuse_absence(never, "Held 2"),
+            !losses.excuse_absence(acks[1], "Held 2"),
             "a judgement that failed licenses nothing"
         );
         assert_eq!(sim.excused(), Vec::new());
         assert_eq!(sim.gave_up(), None);
 
-        // The same open, with the corruption signal forged: excused.
+        // Corruption that fires after the refusal never turns it into an
+        // excuse: the refused ack left the pending set, so a later judgement
+        // of the same open finds nothing to cut and nothing to excuse.
         sim.cover("fault:bit_flip");
         assert_eq!(losses.opened(&db), Ok(()));
-        assert!(losses.excuse_absence(never, "Held 2"));
+        assert!(
+            !losses.excuse_absence(acks[1], "Held 2"),
+            "a refused loss is never excused"
+        );
+        assert_eq!(sim.excused(), Vec::new());
+
+        // The same universe again, with the signal forged before a fresh
+        // ledger judges the open: its cut is excused.
+        let (sim, mut fresh, acks, _, db) = lost_without_a_fault(0x1055_0F00, 2);
+        sim.cover("fault:bit_flip");
+        assert_eq!(fresh.opened(&db), Ok(()));
+        assert!(!fresh.excuse_absence(acks[0], "Held 1"));
+        assert!(fresh.excuse_absence(acks[1], "Held 2"));
     }
 
     /// The text names an empty recovery as such, not as a number.
     #[test]
     fn a_loss_to_an_empty_log_names_it() {
-        let sim = Sim::with_faults(0x1055_0F01, crate::FaultConfig::none());
-        let db = open_held(&sim).unwrap();
-        let mut losses = Losses::new(&sim);
-        losses.acked(0, "put Held 1");
-        sim.restart();
-        drop(db);
-        let db = open_held(&sim).unwrap();
+        let (_sim, mut losses, _, _, db) = lost_without_a_fault(0x1055_0F01, 1);
         assert_eq!(db.recovered_through(), None);
-        let err = losses.opened(&db).expect_err("nothing was written");
+        assert!(!held(&db, 1), "the cut really happened");
+        let err = losses
+            .opened(&db)
+            .expect_err("the only acked commit was cut");
         assert!(
             err.contains(
-                "ack 0 (\"put Held 1\") was acknowledged at log sequence 0, but this open \
+                "ack 0 (\"POST /held/1\") was acknowledged at log sequence 0, but this open \
                  recovered through nothing (the log it recovered was empty), so recovery cut it"
             ),
             "{err}"
         );
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "Losses::acked(&db, 1, \"POST /held/2\"): sequence number 1 is past the end \
+                    of this handle's log, whose last record is 0 (`db.last_applied()`), so no \
+                    write committed it and it cannot be acked. Ack the record the write \
+                    committed: `db.last_applied()` read right after the commit, on the handle it \
+                    committed on, or the request's `SimSource::commits()` slot"
+    )]
+    fn acked_panics_on_a_number_past_the_logs_end() {
+        let sim = Sim::with_faults(0x1055_0F03, crate::FaultConfig::none());
+        let mut db = open_held(&sim).unwrap();
+        let mut losses = Losses::new(&sim);
+        let written = put_held(&mut db, 1);
+        losses.acked(&db, written + 1, "POST /held/2");
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "Losses::acked(&db, 0, \"POST /held/1\"): sequence number 0 is past the end \
+                    of this handle's log, which holds no record (`db.last_applied()` is None), \
+                    so no write committed it and it cannot be acked."
+    )]
+    fn acked_panics_on_any_number_of_an_empty_log() {
+        let sim = Sim::with_faults(0x1055_0F04, crate::FaultConfig::none());
+        let db = open_held(&sim).unwrap();
+        let mut losses = Losses::new(&sim);
+        losses.acked(&db, 0, "POST /held/1");
     }
 
     /// Review focus 4: sequence numbers are reused after a cut. An ack lost
@@ -2161,7 +2262,7 @@ mod tests {
             reused, seqs[2],
             "the new timeline's first record takes the first cut number"
         );
-        let again = losses.acked(reused, "put Held 4");
+        let again = losses.acked(&db, reused, "put Held 4");
         // A second power cycle that cuts nothing: the next open recovers
         // through the reused number, where a late judgement of the first ack
         // would read it as survived.
@@ -2189,14 +2290,15 @@ mod tests {
             mut losses,
             acks,
             seqs,
-            db,
+            mut db,
         } = the_last_of_three_cut();
         assert!(
             !losses.excuse_absence(acks[2], "Held 3"),
             "before any open judged it, nothing is lost"
         );
         assert_eq!(losses.opened(&db), Ok(()));
-        let unjudged = losses.acked(seqs[2] + 7, "put Held 9");
+        let ninth = put_held(&mut db, 9);
+        let unjudged = losses.acked(&db, ninth, "put Held 9");
         assert!(!losses.excuse_absence(acks[0], "Held 1"));
         assert!(losses.excuse_absence(acks[2], "Held 3"));
         assert!(!losses.excuse_absence(acks[1], "Held 2"));
@@ -2223,9 +2325,12 @@ mod tests {
     )]
     fn excuse_absence_panics_on_an_index_acked_never_returned() {
         let sim = Sim::with_faults(0x1055_0F02, crate::FaultConfig::none());
+        let mut db = open_held(&sim).unwrap();
         let mut losses = Losses::new(&sim);
-        losses.acked(1, "put Held 1");
-        losses.acked(2, "put Held 2");
+        for n in 1..=2 {
+            let seq = put_held(&mut db, n);
+            losses.acked(&db, seq, format!("put Held {n}"));
+        }
         losses.excuse_absence(2, "Held 3");
     }
 

@@ -3680,7 +3680,7 @@ fn counter_survives(sim: &mut Sim) -> Result<(), String> {
         // wrote one record leaves its sequence number in `last_applied`.
         Ok(()) => {
             let seq = db.last_applied().expect("a committed write has a record");
-            losses.acked(seq, "put Counter 1")
+            losses.acked(&db, seq, "put Counter 1")
         }
         // An injected fault kept the write from its ack: no claim to check.
         // Any other error is the platform's, and fails, as the opens do.
@@ -4477,12 +4477,15 @@ writes recovery cut. Reach for these before hand-rolling the same logic a fourth
   exactly when `s` is above `Db::recovered_through()` at the first open after
   the power cycle. `counter_survives` under "Giving up" uses it. In order:
   - `Losses::new(sim)`, once per run.
-  - `losses.acked(seq, label) -> usize`, for each write whose success answer
-    you received. `seq` is the number the write's own record took:
-    `db.last_applied()` right after a `transact` that wrote one record, or a
-    request's slot in `SimSource::commits()`. A write that committed nothing
-    has none and is not acked. `label` names the write in the run's record.
-    It returns the ack's index.
+  - `losses.acked(&db, seq, label) -> usize`, for each write whose success
+    answer you received. `db` is the handle the write committed on, and `seq`
+    is the number the write's own record took: `db.last_applied()` right
+    after a `transact` that wrote one record, or a request's slot in
+    `SimSource::commits()`. A write that committed nothing has none and is not
+    acked. `label` names the write in the run's record. It returns the ack's
+    index. It panics on a `seq` past `db.last_applied()`: no write committed a
+    number past the log's end, and an ack of one would let a check excuse the
+    absence of a write that never was.
   - `losses.opened(&db)`, with every `Db` opened after an ack, in open order,
     before you read anything. Every pending ack above that open's
     `recovered_through()` was cut and leaves the pending set, so a number the
@@ -4491,11 +4494,13 @@ writes recovery cut. Reach for these before hand-rolling the same logic a fourth
     the new timeline's own records reuse the cut numbers and a cut write reads
     as kept. Its `Err` (below) is a cut where no durable corruption fired.
     Nothing else may cut an acked commit, so the error is a finding, never
-    fallout: return it as the run's error. It marks nothing cut, so nothing
-    is excused.
+    fallout: return it as the run's error. It marks nothing cut: those acks
+    leave the pending set refused, so nothing is ever excused for them, even
+    where corruption fires later.
   - `losses.excuse_absence(ack, missing) -> bool`, when a check finds an acked
     write's effect (a row, a job, an event) missing. It is `true` exactly when
-    an open cut that ack, and then it records an `Excused` on the run
+    an open cut that ack, never for one `opened` refused, and then it records
+    an `Excused` on the run
     (`sim.excused()`: the ack's index, its label, its sequence number and
     `missing`, your words for what is missing) and marks `excuse:absence`.
     The absence is excused and the check goes on to its verdict. On `false`
@@ -4655,7 +4660,7 @@ pub struct Losses { /* private */ }
 
 impl Losses {
     pub fn new(sim: &Sim) -> Losses;
-    pub fn acked(&mut self, seq: u64, label: impl std::fmt::Display) -> usize;
+    pub fn acked(&mut self, db: &Db, seq: u64, label: impl std::fmt::Display) -> usize;
     pub fn opened(&mut self, db: &Db) -> Result<(), String>;
     pub fn excuse_absence(&self, ack: usize, missing: impl std::fmt::Display) -> bool;
 }
