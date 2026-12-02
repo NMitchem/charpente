@@ -7058,7 +7058,8 @@ workspace-root-relative, as cargo-mutants spells files; a file outside the root
   caught as the call is. Close it by moving the read into the check's
   `require` list, or by letting the platform answer it: `excuse_absence` for
   an acked write's absence, `durable_refusal` or `boot_through_fallout` for a
-  refused boot, `clock_fallout` for a clock refusal.
+  refused boot, `clock_fallout` for a clock refusal, `durable_jobs_or_give_up`
+  for a call that reached a remote with no durable job.
 
 **Arguments.** An app argues the holes it accepts in `verdict.toml`, beside the
 `--dir` package's `Cargo.toml`, one entry per hole, each with a `why`:
@@ -7122,7 +7123,7 @@ clippy with charpente's fence forced: <error>
 mutation did not run: the sim batch it would judge against is red
 mutation did not run: a test of <packages> outside the sim batch failed at the full count, and the mutation run judges against every test of the app
 <kind> <file>:<line> <name>: unargued: argue it in verdict.toml with <entry> and a why, or close it
-faultread <package>:0 <check>: unargued: argue it in verdict.toml with [[fault_read]] check = "<check>" and a why, or close it: the check reads fault state itself, so move that read into the check's require: list, or let the platform answer it (excuse_absence for an absence of an acked write, durable_refusal or boot_through_fallout for a refused boot, clock_fallout for a clock refusal)
+faultread <package>:0 <check>: unargued: argue it in verdict.toml with [[fault_read]] check = "<check>" and a why, or close it: the check reads fault state itself, so move that read into the check's require: list, or let the platform answer it (excuse_absence for an absence of an acked write, durable_refusal or boot_through_fallout for a refused boot, clock_fallout for a clock refusal, durable_jobs_or_give_up for a call that reached a remote with no durable job)
 verdict.toml: [[<table>]] "<key>" argues a hole this run did not find: delete the entry
 verdict.toml: [[<table>]] "<key>" has no why: say why the hole is acceptable
 ```

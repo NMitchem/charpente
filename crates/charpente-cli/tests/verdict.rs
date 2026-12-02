@@ -1408,7 +1408,7 @@ fn reading(report: &str, runs: u64) -> String {
 /// unargued (spec §7's accounting).
 fn fault_read_reason(package: &str, check: &str) -> String {
     format!(
-        "faultread {package}:0 {check}: unargued: argue it in verdict.toml with [[fault_read]] check = \"{check}\" and a why, or close it: the check reads fault state itself, so move that read into the check's require: list, or let the platform answer it (excuse_absence for an absence of an acked write, durable_refusal or boot_through_fallout for a refused boot, clock_fallout for a clock refusal)"
+        "faultread {package}:0 {check}: unargued: argue it in verdict.toml with [[fault_read]] check = \"{check}\" and a why, or close it: the check reads fault state itself, so move that read into the check's require: list, or let the platform answer it (excuse_absence for an absence of an acked write, durable_refusal or boot_through_fallout for a refused boot, clock_fallout for a clock refusal, durable_jobs_or_give_up for a call that reached a remote with no durable job)"
     )
 }
 
