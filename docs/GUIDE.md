@@ -4983,9 +4983,9 @@ use charpente::kernel::JobError;
 use charpente::wire::WireU64;
 use charpente::{Schema, Tx, View, Wire, job, jobs, route, routes, table};
 use charpente_sim::Sim;
-use charpente_sim::drive::Drive;
+use charpente_sim::drive::{Drive, Recovered};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 #[table(global)]
@@ -5022,7 +5022,7 @@ struct HitBody {
 
 // No guard: the tail re-sends a hit under the key its first copy carried, and
 // charpente answers one that landed from its record, so a hit lands once
-// (GUIDE §8, "A re-sent write is answered once"). The invariants count jobs.
+// (GUIDE §8, "A re-sent write is answered once"). The invariants are over jobs.
 #[route(POST "/hit", public)]
 fn hit(tx: &mut Tx, body: HitBody) -> Result<WireU64, ApiError> {
     tx.enqueue(CountUp { slot: body.slot.0 });
@@ -5047,16 +5047,24 @@ fn build_app(sim: &Sim) -> std::io::Result<App> {
 /// under ANY fault schedule:
 ///
 /// - Ack-after-durable, app-level: every 200 from `/hit` committed its
-///   enqueue in the same log record, so at least `acked` request-slot
-///   CountUp rows exist. `>=`, not `==`: a request that got a 500 for a
-///   platform Io failure is ambiguous (§4) — its record may have landed
-///   anyway, and the tail sends it again.
+///   enqueue in the same log record, so each acked request has its CountUp
+///   job, under its own slot (request `i` posts slot `i`). It is judged
+///   request by request, not by count: a request with no 200 may have
+///   landed anyway (§4), and the tail sends it again, so its job proves
+///   nothing about an acked one's. A missing job is excused only where
+///   recovery cut that request's commit (`excuse_absence`, "A fault-free
+///   tail for an end-of-run check").
 /// - Exactly-once (§6), checked from the outside: per slot, counter hits
 ///   ≡ Done job rows — a handler's effects and its Done-mark commit as one
 ///   record, so no fault schedule can split them.
-fn check_invariants(app: &App, acked: u64) -> Result<(), String> {
-    let snap = app.db().snapshot().map_err(|e| e.to_string())?;
-    let mut request_jobs = 0u64;
+fn check_invariants(recovered: &Recovered, acked: &[usize]) -> Result<(), String> {
+    let snap = recovered
+        .kernel
+        .app()
+        .db()
+        .snapshot()
+        .map_err(|e| e.to_string())?;
+    let mut request_slots = BTreeSet::new();
     let mut done: BTreeMap<u64, u64> = BTreeMap::new();
     for job in snap.scan::<JobRow>().map_err(|e| e.to_string())? {
         if job.name != "CountUp" {
@@ -5064,16 +5072,21 @@ fn check_invariants(app: &App, acked: u64) -> Result<(), String> {
         }
         let slot = u64::decode(&mut &job.payload[..]).map_err(|e| e.to_string())?;
         if slot < 3 {
-            request_jobs += 1; // enqueued by a request, not by cron's slot 777
+            request_slots.insert(slot); // enqueued by a request, not by cron's slot 777
         }
         if job.status == JobStatus::Done {
             *done.entry(slot).or_insert(0) += 1;
         }
     }
-    if request_jobs < acked {
-        return Err(format!(
-            "ack-durability violated: {acked} 200s acked but only {request_jobs} request jobs durable"
-        ));
+    for &i in acked {
+        if !request_slots.contains(&(i as u64))
+            && !recovered.excuse_absence(i, format!("the CountUp job for slot {i}"))
+        {
+            return Err(format!(
+                "ack-durability violated: POST /hit for slot {i} was acked with 200 but slot {i} \
+                 has no durable CountUp job — the enqueue did not commit with the request"
+            ));
+        }
     }
     for counter in snap.scan::<Counter>().map_err(|e| e.to_string())? {
         let done_count = done.get(&counter.id.raw()).copied().unwrap_or(0);
@@ -5113,12 +5126,13 @@ fn whole_app(sim: &mut Sim) -> Result<(), String> {
     let Some(recovered) = drive.recover(&phase, Duration::from_secs(2 * 3600 + 1))? else {
         return Ok(()); // given up by name, on a durable refusal
     };
-    // Only the phase's 200s are acks a client saw before the crash; the
-    // tail's answers to what it re-sent are `recovered.resent`.
-    let acked = (0..requests.len())
+    // Only the phase's 200s are acks a client saw before the crash, each
+    // asked about by its index; the tail's answers to what it re-sent are
+    // `recovered.resent`.
+    let acked: Vec<usize> = (0..requests.len())
         .filter(|&i| phase.status(i) == Some(200))
-        .count() as u64;
-    check_invariants(recovered.kernel.app(), acked)
+        .collect();
+    check_invariants(&recovered, &acked)
 }
 ```
 
