@@ -1037,6 +1037,107 @@ fn the_resend_checks_cut_orders_pass_with_the_first_posts_absence_excused() {
     }
 }
 
+/// `add_note`'s conflict refusal, whole. Deleting it plants a latest-wins
+/// route: a POST of another body overwrites note 1 instead of being refused.
+const ADD_NOTE_REFUSAL: &str = "        return Err(ApiError::BadRequest(format!(
+            \"note {} already holds another body — a note is written once; post the new body under a new id\",
+            id.raw()
+        )));
+";
+
+/// The universe for `an_overwrite_in_the_tail_fails_the_resend_check_by_the_first_post`.
+// Found with the check's own draws and drive copied into a search check under
+// the planted overwrite, at the workspace Cargo.lock's versions: `--runs 4000`
+// at master seed 0x1a7e0001. 39 runs drew [alpha, alpha, bravo] and had the
+// phase answer only the first alpha; in every one the tail answered both
+// re-sends 200, recovery cut no commit and note 1 held bravo. This seed was
+// the first listed.
+const OVERWRITE_SEED: &str = "0xb1ba277efba42313";
+
+/// Final review I2: the fourth check's stored-note branch, seen to fail. With
+/// `add_note` latest-wins, [alpha, alpha, bravo] whose phase answers only the
+/// first alpha before the crash leaves the other two to the tail, which
+/// re-sends them: the second alpha is answered 200, and bravo overwrites note
+/// 1 and is answered 200. Note 1 then holds a body a POST the tail answered
+/// 200 carried, so the branch's first text passes it, but recovery cut no
+/// commit of the first alpha, so nothing excuses the body it stored being
+/// gone. The scenario (the order, both timelines' answers, note 1, and no
+/// excuse) is asserted before the text.
+#[test]
+#[allow(clippy::disallowed_methods)] // plants the overwrite in the scaffold's src/lib.rs
+fn an_overwrite_in_the_tail_fails_the_resend_check_by_the_first_post() {
+    let check = "a_resent_note_changes_nothing_and_a_conflict_is_refused";
+    let app = patched_scaffold("overwrite");
+    let lib = read(&app.join("src/lib.rs"));
+    assert_eq!(
+        lib.matches(ADD_NOTE_REFUSAL).count(),
+        1,
+        "the scaffold's add_note holds its refusal once:\n{lib}"
+    );
+    std::fs::write(
+        app.join("src/lib.rs"),
+        lib.replacen(ADD_NOTE_REFUSAL, "", 1),
+    )
+    .unwrap();
+    print_after(
+        &app,
+        "tests/sim.rs",
+        "        .map(|note| note.body);\n",
+        RESEND_SCENARIO,
+    );
+    let out = charpente()
+        .current_dir(&app)
+        .env("CARGO_TARGET_DIR", target_dir())
+        .args([
+            "test",
+            "--sim",
+            "--format",
+            "json",
+            "--filter",
+            check,
+            "--seed",
+            OVERWRITE_SEED,
+        ])
+        .output()
+        .unwrap();
+    let report = report_of(&out.stdout);
+    assert_eq!(
+        printed(&out.stderr, "scenario: "),
+        r#"scenario: ["alpha", "alpha", "bravo"] phase [Some(200), None, None] tail [None, Some(200), Some(200)] stored Some("bravo")"#,
+        "the first alpha answered before the crash, the rest re-sent, and bravo stored last"
+    );
+    let line = check_in(&report, check);
+    assert_eq!(
+        line["excused"],
+        serde_json::json!([]),
+        "recovery cut no commit, so nothing is excused:\n{report}"
+    );
+    assert_eq!(
+        report["failures"][0]["message"],
+        "note 1 holds Some(\"bravo\"), but POST /notes/1 \"alpha\" was answered 200 before the \
+         crash and recovery cut no commit of it — the first POST to reach an empty note stores \
+         its body, through any crash (src/lib.rs, add_note)",
+        "{report}"
+    );
+    assert_eq!(
+        (
+            &line["status"],
+            &line["passed"],
+            &line["failed"],
+            &line["skipped"]
+        ),
+        (
+            &serde_json::json!("FAILED"),
+            &serde_json::json!(0),
+            &serde_json::json!(1),
+            &serde_json::json!(0)
+        ),
+        "{report}"
+    );
+    assert_eq!(line["read_fault_state"], 0, "{report}");
+    assert_eq!(out.status.code(), Some(1), "{report}");
+}
+
 /// `drawn_inputs`' diagnostic: each bid's lab, amount and statuses, one line
 /// each, and the amount each lab holds after the tail.
 const BIDS_SCENARIO: &str = r#"    for (i, b) in bids.iter().enumerate() {
