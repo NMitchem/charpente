@@ -107,12 +107,21 @@ pub(crate) fn param_args(r: &RouteInfo, trailing: &str) -> Vec<String> {
         r.pattern,
         r.headers[0].name
     );
+    // The names the generated method itself binds or calls, refused to an
+    // argument only where the method has them (R14): `body` when the route
+    // takes one, `intent` when the method takes `intent?`, and `newIntent`
+    // when it calls `newIntent()` (`intent?`, or an own intent header the
+    // caller may leave `undefined`).
+    let has_body = r.request.is_some() || r.raw_body;
+    let own = own_intent(r);
+    let takes_intent = r.intent.is_some() && own.is_none();
+    let calls_new_intent = r.intent.is_some() && !own.is_some_and(|d| d.required);
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut args = Vec::new();
     for p in &r.params {
         let n = camel(p.name);
         assert!(
-            n != "intent" || r.intent.is_none(),
+            n != "intent" || !takes_intent,
             "emit_client: route `{}` (`{} {}`) has a path param `:{}` whose client argument is \
              `intent`, which collides with the `intent` argument the generated write method \
              already takes; rename the param in the route pattern and handler",
@@ -122,7 +131,7 @@ pub(crate) fn param_args(r: &RouteInfo, trailing: &str) -> Vec<String> {
             p.name
         );
         assert!(
-            n != "newIntent" || r.intent.is_none(),
+            n != "newIntent" || !calls_new_intent,
             "emit_client: route `{}` (`{} {}`) has a path param `:{}` whose client argument is \
              `newIntent`, which shadows the runtime's `newIntent()` that the generated write \
              method calls to mint an intent when none is passed; rename the param in the route \
@@ -155,9 +164,6 @@ pub(crate) fn param_args(r: &RouteInfo, trailing: &str) -> Vec<String> {
         let ctx = format!("path param `:{}` of route `{}`", p.name, r.name);
         args.push(format!("{n}: {}", ts_type(&p.schema, &ctx)));
     }
-    // A header argument is refused these three names whatever the route is:
-    // the rule is one a reader can hold without knowing which method kinds
-    // take a body or an intent, and the fix is always a rename.
     for h in &r.headers {
         let n = camel(h.arg);
         let site = format!(
@@ -167,15 +173,15 @@ pub(crate) fn param_args(r: &RouteInfo, trailing: &str) -> Vec<String> {
         );
         let fix = "rename the argument in `headers(…)` and the handler";
         assert!(
-            n != "body",
+            n != "body" || !has_body,
             "{site} is `body`, the name a generated method gives its request body; {fix}"
         );
         assert!(
-            n != "intent",
+            n != "intent" || !takes_intent,
             "{site} is `intent`, the name a generated write method gives its intent id; {fix}"
         );
         assert!(
-            n != "newIntent",
+            n != "newIntent" || !calls_new_intent,
             "{site} is `newIntent`, which would shadow the runtime's `newIntent()` that a \
              generated write method calls to mint an intent id; {fix}"
         );
@@ -336,8 +342,10 @@ pub(crate) fn emit_methods(c: &Contract) -> String {
         // `parsed as T` / `parsed as E` verbatim, unchanged since B1a. The
         // common case (no `Int64` anywhere in either half) stays the exact
         // one-line `return this.request(...)` it always was (A5).
-        let ok_expr = crate::revive::revive_expr(&r.response, "r.data", &types, 0);
-        let err_expr = crate::revive::revive_expr(&r.error, "r.error", &types, 0);
+        // `__r`, not `r`: every argument is a camelCased Rust name, which
+        // never holds `_`, so no path param or header can shadow it (R17).
+        let ok_expr = crate::revive::revive_expr(&r.response, "__r.data", &types, 0);
+        let err_expr = crate::revive::revive_expr(&r.error, "__r.error", &types, 0);
         if ok_expr.is_none() && err_expr.is_none() {
             let _ = writeln!(
                 out,
@@ -348,15 +356,15 @@ pub(crate) fn emit_methods(c: &Contract) -> String {
         } else {
             let _ = writeln!(
                 out,
-                "    const r = await this.request<{ok}, {err}>({:?}, {}{tail});",
+                "    const __r = await this.request<{ok}, {err}>({:?}, {}{tail});",
                 r.method,
                 path_expr(r)
             );
-            let data = ok_expr.unwrap_or_else(|| "r.data".to_string());
-            let error = err_expr.unwrap_or_else(|| "r.error".to_string());
+            let data = ok_expr.unwrap_or_else(|| "__r.data".to_string());
+            let error = err_expr.unwrap_or_else(|| "__r.error".to_string());
             let _ = writeln!(
                 out,
-                "    return r.ok ? {{ ok: true, data: {data} }} : {{ ok: false, error: {error} }};"
+                "    return __r.ok ? {{ ok: true, data: {data} }} : {{ ok: false, error: {error} }};"
             );
         }
         out.push_str("  }\n\n");

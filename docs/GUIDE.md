@@ -10215,10 +10215,13 @@ those positions back to `bigint`:
 
 ```ts
 async getInvoice(id: InvoiceId): Promise<Result<InvoiceView, ApiError>> {
-  const r = await this.request<InvoiceView, ApiError>("GET", `/invoices/${encodeURIComponent(id)}`);
-  return r.ok ? { ok: true, data: reviveInvoiceView(r.data) } : { ok: false, error: r.error };
+  const __r = await this.request<InvoiceView, ApiError>("GET", `/invoices/${encodeURIComponent(id)}`);
+  return __r.ok ? { ok: true, data: reviveInvoiceView(__r.data) } : { ok: false, error: __r.error };
 }
 ```
+
+The local is `__r` because every argument is a Rust name in camelCase, which never holds
+`_`, so no path param or header argument can share its name.
 
 A route whose response and error carry no `Int64` anywhere keeps the plain one-line
 `return this.request(...)` — nothing extra is emitted for the common case:
@@ -10246,10 +10249,10 @@ let result = await api.createCustomer(id, body, intent);
 result = await api.createCustomer(id, body, intent);
 ```
 
-A GET or a stream sends no id. A write route whose path has a param named `intent` is
-refused at generation, since the method's own `intent` argument would collide with it, and so
-is one named `new_intent`, whose argument `newIntent` would shadow the function the method
-calls to mint an id.
+A GET or a stream sends no id. A path param named `intent` is refused at generation where
+the method takes `intent?`, since the two arguments would collide, and one named `new_intent`
+where the method calls `newIntent()`, since its argument `newIntent` would shadow that
+function.
 
 **Declared headers are arguments, and a raw body is bytes.** A route that reads headers
 (§5, "Reading a header and the raw body") gets one argument per declared header, after its
@@ -10264,7 +10267,9 @@ to itself, `fetch` labels a `string` body `text/plain;charset=UTF-8` and a `Uint
 not at all. The type is `Uint8Array<ArrayBuffer>` and not `Uint8Array` because `fetch`
 sends a view over a `SharedArrayBuffer` as its comma-joined decimal text (Node v24.13.1),
 and tsc 5.9.3 refuses the wider type as a `fetch` body. `Uint8Array.of(…)` and
-`new TextEncoder().encode(…)` already return the narrower one.
+`new TextEncoder().encode(…)` already return the narrower one. A client with a raw-body
+route is tested with TypeScript 5.9.3, and needs a TypeScript whose typed arrays are
+generic (`Uint8Array<…>`).
 
 **One writer per header.** A route may declare its own intent header among its headers:
 `Idempotency-Key`, or the header its `intent = header("…")` names, matched in any case. That
@@ -10276,8 +10281,8 @@ header is also its intent header (`intent = header("X-Signature")`,
 
 ```ts
 async receiveDelivery(sig: string, contentType: string | undefined, body: string | Uint8Array<ArrayBuffer>): Promise<Result<bigint, ApiError>> {
-  const r = await this.request<bigint, ApiError>("POST", "/deliveries", body, ["x-signature", sig], { "content-type": contentType }, true);
-  return r.ok ? { ok: true, data: reviveInt64(r.data) } : { ok: false, error: r.error };
+  const __r = await this.request<bigint, ApiError>("POST", "/deliveries", body, ["x-signature", sig], { "content-type": contentType }, true);
+  return __r.ok ? { ok: true, data: reviveInt64(__r.data) } : { ok: false, error: __r.error };
 }
 ```
 
@@ -10285,8 +10290,8 @@ and a write that reads its own `Idempotency-Key` as an `Option<String>`:
 
 ```ts
 async keyedNote(key: string | undefined, body: CreateCustomerBody): Promise<Result<bigint, ApiError>> {
-  const r = await this.request<bigint, ApiError>("POST", "/keyed-notes", body, ["idempotency-key", key ?? newIntent()]);
-  return r.ok ? { ok: true, data: reviveInt64(r.data) } : { ok: false, error: r.error };
+  const __r = await this.request<bigint, ApiError>("POST", "/keyed-notes", body, ["idempotency-key", key ?? newIntent()]);
+  return __r.ok ? { ok: true, data: reviveInt64(__r.data) } : { ok: false, error: __r.error };
 }
 ```
 
@@ -10295,10 +10300,14 @@ after the intent, and sets headers in this order: its own (`content-type: applic
 for a JSON body, `authorization` for a session token), then the intent header, then the
 declared ones, so a declared `Content-Type` replaces the JSON default. A route that declares
 no header and takes no `RawBody` generates the method it did before. Generation refuses a
-header argument whose camelCase name is `body`, `intent` or `newIntent`, or is already a
-path param's or another header's, naming the route and saying to rename the argument. It
-also refuses a stream route that declares a header, since a subscribe sends none
-(`#[route]` refuses `headers(…)` on an SSE route, so only a hand-built `Route` can).
+header argument whose camelCase name the method already uses: `body` on a route that takes
+a body, `intent` where the method takes `intent?`, and `newIntent` where it calls
+`newIntent()` (it takes `intent?`, or its own intent header is an `Option<String>`). It
+refuses one whose name is already a path param's or another header's as well, and each
+refusal names the route and says to rename the argument. A GET has no body, so it binds a
+header as `body` and generates. Generation also refuses a stream route that declares a
+header, since a subscribe sends none (`#[route]` refuses `headers(…)` on an SSE route, so
+only a hand-built `Route` can).
 
 **Absence is two different shapes, and the emitter answers them differently.** An
 `Option<WireI64>` field the server always writes a key for sends an explicit `null` when

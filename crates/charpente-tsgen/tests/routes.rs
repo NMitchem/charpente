@@ -1004,14 +1004,31 @@ fn header_route(arg: &'static str) -> Contract {
     c
 }
 
+/// A write with a JSON body that takes `intent?` and calls `newIntent()`:
+/// every one of the three names is the method's own here.
+fn header_write(arg: &'static str) -> Contract {
+    let mut c = fixture_contract();
+    let mut r = plain_route("write_with_header", "/things/:the_id");
+    r.method = "POST";
+    r.intent = Some("Idempotency-Key");
+    r.params = vec![ParamInfo {
+        name: "the_id",
+        schema: TypeSchema::String,
+    }];
+    r.headers = vec![header("X-Thing", arg, false)];
+    r.request = Some(TypeSchema::Ref("CustomerNew"));
+    c.routes.push(r);
+    c
+}
+
 #[test]
 #[should_panic(
-    expected = "emit_client: route `read_with_header` (`GET /things/:the_id`) has a header \
+    expected = "emit_client: route `write_with_header` (`POST /things/:the_id`) has a header \
                 argument `body` (`X-Thing`) whose client argument is `body`, the name a generated \
                 method gives its request body; rename the argument in `headers(…)` and the handler"
 )]
-fn a_header_arg_named_body_is_refused_by_name() {
-    emit_client(&header_route("body"));
+fn a_header_arg_named_body_is_refused_on_a_route_with_a_body() {
+    emit_client(&header_write("body"));
 }
 
 #[test]
@@ -1020,10 +1037,13 @@ fn a_header_arg_named_body_is_refused_by_name() {
                 name a generated write method gives its intent id; rename the argument in \
                 `headers(…)` and the handler"
 )]
-fn a_header_arg_named_intent_is_refused_by_name() {
-    emit_client(&header_route("intent"));
+fn a_header_arg_named_intent_is_refused_where_the_method_takes_intent() {
+    emit_client(&header_write("intent"));
 }
 
+/// An optional own intent header takes the place of `intent?` but falls back
+/// to `newIntent()`, so the method calls it with no `intent?` argument: a
+/// header argument `newIntent` would shadow it there too.
 #[test]
 #[should_panic(
     expected = "has a header argument `new_intent` (`X-Thing`) whose client argument is \
@@ -1031,8 +1051,77 @@ fn a_header_arg_named_intent_is_refused_by_name() {
                 method calls to mint an intent id; rename the argument in `headers(…)` and the \
                 handler"
 )]
-fn a_header_arg_named_new_intent_is_refused_by_name() {
-    emit_client(&header_route("new_intent"));
+fn a_header_arg_named_new_intent_is_refused_where_the_method_calls_new_intent() {
+    let mut c = fixture_contract();
+    let mut r = plain_route("keyed_thing", "/keyed-things");
+    r.method = "POST";
+    r.intent = Some("Idempotency-Key");
+    r.headers = vec![
+        header("Idempotency-Key", "key", false),
+        header("X-Thing", "new_intent", false),
+    ];
+    c.routes.push(r);
+    emit_client(&c);
+}
+
+/// The refusals are for real collisions only (R14): a GET has no body, no
+/// `intent?` and no `newIntent()` call, so a header bound as any of the
+/// three names generates.
+#[test]
+fn a_route_without_the_name_binds_a_header_under_it() {
+    for (arg, ts_arg) in [
+        ("body", "body"),
+        ("intent", "intent"),
+        ("new_intent", "newIntent"),
+    ] {
+        let m = method_body(&emit_client(&header_route(arg)), "readWithHeader");
+        assert!(
+            m.contains(&format!(
+                "async readWithHeader(theId: string, {ts_arg}: string | undefined): Promise<"
+            )),
+            "{m}"
+        );
+        assert!(
+            m.contains(&format!(
+                r#"`/things/${{encodeURIComponent(theId)}}`, undefined, undefined, {{ "x-thing": {ts_arg} }});"#
+            )),
+            "{m}"
+        );
+    }
+}
+
+/// A write whose own intent header is required takes no `intent?` and never
+/// calls `newIntent()`, so a path param `intent` and a header `new_intent`
+/// collide with nothing and generate.
+#[test]
+fn a_write_whose_own_intent_is_required_frees_both_intent_names() {
+    let mut c = fixture_contract();
+    let mut r = plain_route("hook", "/hooks/:intent");
+    r.method = "POST";
+    r.intent = Some("X-Event-Id");
+    r.params = vec![ParamInfo {
+        name: "intent",
+        schema: TypeSchema::String,
+    }];
+    r.headers = vec![
+        header("X-Event-Id", "event_id", true),
+        header("X-Thing", "new_intent", false),
+    ];
+    c.routes.push(r);
+    let m = method_body(&emit_client(&c), "hook");
+    assert!(
+        m.contains(
+            "async hook(intent: string, eventId: string, newIntent: string | undefined): Promise<"
+        ),
+        "{m}"
+    );
+    assert!(
+        m.contains(
+            r#"`/hooks/${encodeURIComponent(intent)}`, undefined, ["x-event-id", eventId], { "x-thing": newIntent });"#
+        ),
+        "{m}"
+    );
+    assert!(!m.contains("newIntent()"), "{m}");
 }
 
 #[test]
