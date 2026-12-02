@@ -11,7 +11,7 @@
 
 ### Changed
 - **A sim batch's JSON lists every skipped seed, and `CHARPENTE_SIM_REPORT_DIR` writes it to a file.** Each `skipped_reasons` entry gains `seeds` after `first_seed`: every skipped run's seed in run order (`first_seed` is its first), where only the first was kept. With `CHARPENTE_SIM_REPORT_DIR=<dir>` set, a batch run through `sim_tests!` also writes its `--format json` output to `<dir>/<package>.json` (`HarnessArgs::with_package` names the package; the macro passes `CARGO_PKG_NAME`); stdout is unchanged, a `--seed` replay writes nothing, and a failed write prints `error: could not write the sim report to <path>: <e> — create the directory, or point CHARPENTE_SIM_REPORT_DIR at a writable one` and exits 2. GUIDE §8.
-- **`describe` lists each route's declared headers and whether it takes a raw body**: `headers` (name, argument, required) and `raw_body`, on every route. GUIDE §13.
+- **`describe` lists each route's declared headers and whether it takes a raw body**: `headers` (name, argument, required) and `raw_body`, on every route. `describe --format human` prints both on each route's second line, with the route's `intent` header first (`intent=none` for a GET or SSE route), so that line now starts `intent=` and a raw-body route no longer reads as one with no body. GUIDE §13.
 - **The generated client sends a route's declared headers and a raw body.** Header arguments follow the path params; a raw-body route takes `string | Uint8Array<ArrayBuffer>` and sends it unchanged, with no `content-type` of its own; a header the route also reads its intent from replaces `intent?`. `ApiBase.request` gains two trailing parameters, so every generated client's runtime text changes. GUIDE §14.
 
 ### Added

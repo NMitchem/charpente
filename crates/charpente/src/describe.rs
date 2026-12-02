@@ -499,16 +499,34 @@ pub fn to_human(c: &Contract) -> String {
         // "widget_added", payload: "WidgetAdded" }, …]` buries both names in
         // boilerplate. `event->payload` shows the same two facts, in the same
         // order, in a fraction of the width.
+        //
+        // F2's fix wave (I2): `intent`, `headers` and `raw_body` join the
+        // line, in `RouteInfo`'s field order, so the line says what the route
+        // reads as the JSON does — without `raw_body` a raw-body route read
+        // as `request=None`, a route with no body. A header renders as
+        // `name->arg` like an event, with `?` when the request may omit it.
         let emits = r
             .emits
             .iter()
             .map(|e| format!("{}->{}", e.event, e.payload))
             .collect::<Vec<_>>()
             .join(", ");
+        let headers = r
+            .headers
+            .iter()
+            .map(|h| format!("{}->{}{}", h.name, h.arg, if h.required { "" } else { "?" }))
+            .collect::<Vec<_>>()
+            .join(", ");
         writeln!(
             out,
-            "    params={:?} request={:?} response={:?} error={:?} emits=[{emits}]",
-            r.params, r.request, r.response, r.error
+            "    intent={} params={:?} headers=[{headers}] request={:?} raw_body={} response={:?} \
+             error={:?} emits=[{emits}]",
+            r.intent.unwrap_or("none"),
+            r.params,
+            r.request,
+            r.raw_body,
+            r.response,
+            r.error
         )
         .unwrap();
     }

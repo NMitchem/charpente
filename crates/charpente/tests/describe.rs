@@ -545,8 +545,8 @@ fn to_human_pins_a_known_routes_type_line() {
     assert!(
         out.contains(
             "  POST /widgets name=create_widget auth=false public_scope=none cross_tenant=false stream=false\n    \
-             params=[] request=Some(Ref(\"CreateWidget\")) response=Ref(\"WidgetView\") \
-             error=Ref(\"ApiError\") emits=[]\n"
+             intent=Idempotency-Key params=[] headers=[] request=Some(Ref(\"CreateWidget\")) \
+             raw_body=false response=Ref(\"WidgetView\") error=Ref(\"ApiError\") emits=[]\n"
         ),
         "{out}"
     );
@@ -988,8 +988,8 @@ fn to_human_pins_a_stream_routes_emits() {
     assert!(
         out.contains(
             "  GET /widgets/feed name=widget_feed auth=false public_scope=none cross_tenant=false stream=true\n    \
-             params=[] request=None response=Null error=Ref(\"ApiError\") \
-             emits=[widget_added->WidgetAdded, widget_removed->WidgetRemoved]\n"
+             intent=none params=[] headers=[] request=None raw_body=false response=Null \
+             error=Ref(\"ApiError\") emits=[widget_added->WidgetAdded, widget_removed->WidgetRemoved]\n"
         ),
         "{out}"
     );
@@ -1732,5 +1732,32 @@ fn describe_lists_declared_headers_and_a_raw_body() {
             arg: "sig",
             required: true
         }
+    );
+}
+
+/// The human dump says what a route reads as the JSON does: its intent
+/// header, each declared header (`name->arg`, `?` when optional) and
+/// whether the body is bytes, so a raw-body route does not read as one that
+/// takes no body (`request=None` alone).
+#[test]
+fn to_human_prints_a_routes_intent_headers_and_raw_body() {
+    let sim = Sim::with_faults(0x2EC2_0007, FaultConfig::none());
+    let app = App::open(
+        Box::new(sim.disk()),
+        Schema::new().table::<Widget>(),
+        Box::new(sim.entropy()),
+        AppConfig::default(),
+    )
+    .unwrap()
+    .mount(routes![hook_delivery]);
+    let out = charpente::describe::to_human(&app.describe());
+    assert!(
+        out.contains(
+            "  POST /hooks/deliveries name=hook_delivery auth=false public_scope=none \
+             cross_tenant=false stream=false\n    intent=Idempotency-Key params=[] \
+             headers=[X-Signature->sig, X-Trace->trace?] request=None raw_body=true \
+             response=String error=Ref(\"ApiError\") emits=[]\n"
+        ),
+        "{out}"
     );
 }

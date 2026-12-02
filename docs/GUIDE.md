@@ -10008,17 +10008,28 @@ memorizing a list:
 including field order — and `crates/charpente-cli/tests/describe.rs` cross-checks that
 running `charpente describe --dir examples/invoicing --format json` renders the same
 bytes. `human` format renders the same information as fixed-width lines instead of JSON,
-starting with a `tables:` header.)
+starting with a `tables:` header, apart from `charpente_version`, the empty `telemetry` and
+the `types` catalog: a route's second line names each type as the JSON references it
+(`Ref("InvoiceView")`) and leaves its fields to the JSON.)
 
 Each route carries `intent`: the header a write route reads its intent id from
 (§5), `"Idempotency-Key"` unless the route declared `intent = header("…")`, and
 `null` for a GET and an SSE route, which never read one. The generated client
-(§14) reads it to know which header to send. The human format does not print it.
+(§14) reads it to know which header to send. The human format prints it first on the
+route's second line, `intent=Idempotency-Key`, or `intent=none`.
 
 Each route also carries `headers`: the request headers its handler reads, each
 `{"name", "arg", "required"}` in declaration order (§5), where an empty list says the
 route reads none. `raw_body` is `true` when the handler takes the body as `RawBody`
-bytes, so its `request` is `null`. The human format prints neither.
+bytes, so its `request` is `null`. The human format prints both on the route's second
+line, in `RouteInfo`'s field order, a header as `name->arg` with `?` when a request may
+omit it:
+
+<!-- pinned -->
+```text
+  POST /hooks/deliveries name=hook_delivery auth=false public_scope=none cross_tenant=false stream=false
+    intent=Idempotency-Key params=[] headers=[X-Signature->sig, X-Trace->trace?] request=None raw_body=true response=String error=Ref("ApiError") emits=[]
+```
 
 ### Outbound jobs and hosts in the contract
 
@@ -11361,9 +11372,9 @@ Five properties make this a capability rather than an escape hatch:
   ...
   routes:
     GET /admin/revenue name=admin_revenue auth=true public_scope=none cross_tenant=true stream=false
-      params=[] request=... response=... error=... emits=[]
+      intent=none params=[] headers=[] request=... raw_body=false response=... error=... emits=[]
     GET /memos/:org name=count_memos auth=true public_scope=none cross_tenant=false stream=false
-      params=[...] request=... response=... error=... emits=[]
+      intent=none params=[...] headers=[] request=... raw_body=false response=... error=... emits=[]
   ...
   jobs:
     Rollup max=2 backoff_nanos=5000000000 scoped_by=none cross_tenant=true builtin=false outbound=none dead=retain_dead

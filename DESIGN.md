@@ -2236,8 +2236,9 @@ Charpente treats the coding agent as the primary developer persona:
   the session-sweep job and its cron entry) apart from the app's, keyed on each row's own
   `TABLE`/`NAME` const rather than a typed-in string list. `to_json`/`to_human` render it as
   pretty JSON or fixed-width text. `to_human`'s route line renders
-  `params`/`request`/`response`/`error` too, via `Debug`, and `emits` as `event->payload`
-  pairs, and it has an `events:` section of its own.
+  `params`/`request`/`response`/`error` too, via `Debug`, `emits` as `event->payload`
+  pairs, `intent`, `headers` as `name->arg` pairs (`?` when optional) and `raw_body`, and
+  it has an `events:` section of its own.
   Two entry points ship it. `charpente::launch(addr, data_dir, build)` is the standard app
   `fn main`, with argv dispatch owned by the platform instead of hand-rolled per app, so
   `describe` is free the moment an app adopts it. With no verb it still serves, as a
