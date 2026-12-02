@@ -818,6 +818,8 @@ fn kernel(
             .intent("put-note-1")
             .json(&serde_json::json!({ "text": "hi", "label": "urgent" })),
     );
+    // A body that is not JSON, sent as given.
+    let _raw: Request = Request::new(Method::Post, "/hooks/deliveries").raw(b"not json".to_vec());
     // Upper case only, and no `SSE`: a stream route is requested with `GET`.
     let _patch: Option<Method> = Method::parse("PATCH");
     let _name: &'static str = Method::Patch.name();

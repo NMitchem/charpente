@@ -1190,7 +1190,9 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::http::{ApiError, AppConfig, Ctx, Cursor, Route, RouteGlue, Session, Subscription};
+    use crate::http::{
+        ApiError, AppConfig, Ctx, Cursor, Request, Route, RouteGlue, Session, Subscription,
+    };
     use crate::outbound::Host;
     use crate::prod::{ProdDisk, ProdEntropy};
     use crate::repl::role::Role;
@@ -1534,7 +1536,7 @@ mod tests {
         _tx: &mut Tx,
         _ctx: &Ctx,
         _captures: &[String],
-        _body: &[u8],
+        _request: &Request,
     ) -> Result<Response, ApiError> {
         Ok(Response::json(200, &"hello"))
     }
@@ -1605,6 +1607,8 @@ mod tests {
             register_types: |_| {},
             emits: &[],
             intent: None,
+            headers: &[],
+            raw_body: false,
         }]);
 
         let server = serve("127.0.0.1:0", app).unwrap();
@@ -1641,7 +1645,7 @@ mod tests {
         tx: &mut Tx,
         _ctx: &Ctx,
         captures: &[String],
-        _body: &[u8],
+        _request: &Request,
     ) -> Result<Response, ApiError> {
         let id: u64 = captures[0].parse().expect("smoke test sends numeric ids");
         tx.put(&Session {
@@ -1657,7 +1661,7 @@ mod tests {
         tx: &mut Tx,
         _ctx: &Ctx,
         captures: &[String],
-        _body: &[u8],
+        _request: &Request,
     ) -> Result<Response, ApiError> {
         let id: u64 = captures[0].parse().expect("smoke test sends numeric ids");
         let row = tx
@@ -1684,6 +1688,8 @@ mod tests {
                 register_types: |_| {},
                 emits: &[],
                 intent: None,
+                headers: &[],
+                raw_body: false,
             },
             Route {
                 method: Method::Get,
@@ -1700,6 +1706,8 @@ mod tests {
                 register_types: |_| {},
                 emits: &[],
                 intent: None,
+                headers: &[],
+                raw_body: false,
             },
         ]
     }
@@ -1870,6 +1878,8 @@ mod tests {
             register_types: |_| {},
             emits: &[],
             intent: None,
+            headers: &[],
+            raw_body: false,
         }]);
 
         let server = serve("127.0.0.1:0", app).unwrap();
@@ -2044,7 +2054,7 @@ mod tests {
         tx: &mut Tx,
         _ctx: &Ctx,
         captures: &[String],
-        _body: &[u8],
+        _request: &Request,
     ) -> Result<Response, ApiError> {
         let id: u64 = captures[0].parse().expect("hook tests send numeric ids");
         let runs = match tx.get(Id::<Session>::from_raw(id))? {
@@ -2078,6 +2088,8 @@ mod tests {
             register_types: |_| {},
             emits: &[],
             intent,
+            headers: &[],
+            raw_body: false,
         }
     }
 
@@ -2147,7 +2159,7 @@ mod tests {
         tx: &mut Tx,
         _ctx: &Ctx,
         captures: &[String],
-        _body: &[u8],
+        _request: &Request,
     ) -> Result<Response, ApiError> {
         let n: u64 = captures[0].parse().expect("smoke test sends numeric n");
         tx.emit(Ping { n });
@@ -2182,6 +2194,8 @@ mod tests {
                 register_types: |_| {},
                 emits: &[],
                 intent: None,
+                headers: &[],
+                raw_body: false,
             },
             Route {
                 method: Method::Get,
@@ -2198,6 +2212,8 @@ mod tests {
                 register_types: |_| {},
                 emits: &[],
                 intent: None,
+                headers: &[],
+                raw_body: false,
             },
         ]
     }

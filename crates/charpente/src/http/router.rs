@@ -7,12 +7,12 @@ use std::any::TypeId;
 use charpente_core::db::Tx;
 
 use crate::http::app::Ctx;
-use crate::http::{ApiError, Cursor, Method, Response, Subscription};
+use crate::http::{ApiError, Cursor, Method, Request, Response, Subscription};
 
 /// The glue signature a plain `#[route(METHOD …)]` generates: parse captures
 /// and body, call the handler, encode the response. Runs inside the
 /// request's transaction.
-pub type Glue = fn(&mut Tx, &Ctx<'_>, &[String], &[u8]) -> Result<Response, ApiError>;
+pub type Glue = fn(&mut Tx, &Ctx<'_>, &[String], &Request) -> Result<Response, ApiError>;
 
 /// The glue signature `#[route(SSE …)]` generates: parse captures and the
 /// platform-extracted cursor, call the handler, return the typed
@@ -76,6 +76,19 @@ pub struct Route {
     /// names its sender's own. Read by `stage_or_subscribe`, which answers a
     /// re-sent write from the record of its first reply.
     pub intent: Option<&'static str>,
+    /// The request headers the handler reads, in declaration order.
+    pub headers: &'static [HeaderDecl],
+    /// Whether the handler takes the body as `RawBody` instead of JSON.
+    pub raw_body: bool,
+}
+
+/// One request header a route's handler reads: the header as declared, the
+/// handler argument it arrives in, and whether the request must carry it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct HeaderDecl {
+    pub name: &'static str,
+    pub arg: &'static str,
+    pub required: bool,
 }
 
 /// One event a stream route declares with `emits(Ev, …)`, carrying BOTH names
@@ -283,7 +296,7 @@ fn same_shape(a: &'static str, b: &'static str) -> bool {
 mod tests {
     use super::*;
 
-    fn ok(_: &mut Tx, _: &Ctx, _: &[String], _: &[u8]) -> Result<Response, ApiError> {
+    fn ok(_: &mut Tx, _: &Ctx, _: &[String], _: &Request) -> Result<Response, ApiError> {
         Ok(Response::error(200, "ok"))
     }
 
@@ -306,6 +319,8 @@ mod tests {
             register_types: |_| {},
             emits: &[],
             intent: None,
+            headers: &[],
+            raw_body: false,
         }
     }
 

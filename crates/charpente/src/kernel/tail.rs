@@ -338,7 +338,7 @@ mod tests {
         tx: &mut Tx,
         _ctx: &Ctx,
         captures: &[String],
-        _body: &[u8],
+        _request: &Request,
     ) -> Result<Response, ApiError> {
         let n: u64 = captures[0].parse().expect("the test sends a numeric n");
         tx.emit(NoteAdded { n });
@@ -382,6 +382,8 @@ mod tests {
                 register_types: |_| {},
                 emits: &[],
                 intent: None,
+                headers: &[],
+                raw_body: false,
             },
             Route {
                 method: Method::Get,
@@ -398,6 +400,8 @@ mod tests {
                 register_types: |_| {},
                 emits: &[],
                 intent: None,
+                headers: &[],
+                raw_body: false,
             },
         ]
     }

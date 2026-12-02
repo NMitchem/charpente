@@ -264,7 +264,7 @@ mod tests {
     use crate::http::{ApiError, Ctx};
     use charpente_core::db::Tx;
 
-    fn ok(_: &mut Tx, _: &Ctx, _: &[String], _: &[u8]) -> Result<Response, ApiError> {
+    fn ok(_: &mut Tx, _: &Ctx, _: &[String], _: &Request) -> Result<Response, ApiError> {
         Ok(Response::error(200, "ok"))
     }
 
@@ -284,6 +284,8 @@ mod tests {
             register_types: |_| {},
             emits: &[],
             intent,
+            headers: &[],
+            raw_body: false,
         }
     }
 

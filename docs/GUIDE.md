@@ -4729,7 +4729,8 @@ stated over jobs.
 
 **Requests** are built with the public builder: `Request::new(Method::Post,
 "/hit")`, then `.header(key, value)` (keys are lowercased for you) and
-`.json(&value)` for a JSON body. An authenticated request carries its
+`.json(&value)` for a JSON body, or `.raw(bytes)` for a body sent as the bytes
+given (as a route that takes `RawBody` reads it). An authenticated request carries its
 session token (§5) the same way production traffic does:
 `.header("authorization", format!("Bearer {token}"))`. `Drive::faulted_phase`
 takes each with the offset it arrives at, counted from the instant the app

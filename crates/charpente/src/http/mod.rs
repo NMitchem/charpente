@@ -14,7 +14,8 @@ mod router;
 
 pub use app::{App, AppConfig, Ctx, Handled, Session, StagedDispatch};
 pub use router::{
-    EmittedEvent, Glue, PublicScope, Route, RouteDef, RouteGlue, RouteMatch, Router, SubGlue,
+    EmittedEvent, Glue, HeaderDecl, PublicScope, Route, RouteDef, RouteGlue, RouteMatch, Router,
+    SubGlue,
 };
 
 /// Not public API: the kernel's batched commit-failure tail needs the exact
@@ -124,6 +125,13 @@ impl Request {
 
     pub fn json(mut self, value: &impl serde::Serialize) -> Request {
         self.body = serde_json::to_vec(value).expect("request fixture serializes");
+        self
+    }
+
+    /// Sets the body to the bytes given, unchanged: what a route that takes
+    /// `RawBody` reads, and the only way to send one that is not JSON.
+    pub fn raw(mut self, bytes: impl Into<Vec<u8>>) -> Request {
+        self.body = bytes.into();
         self
     }
 }
@@ -636,6 +644,90 @@ pub fn decode_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Api
         .map_err(|e| ApiError::BadRequest(format!("invalid JSON body for {type_name}: {e}")))
 }
 
+/// A request body as the wire carried it, for a route that checks the bytes
+/// before it parses them (a signature over the raw body). Neither `Wire` nor
+/// `Deserialize`: it is never a JSON body type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawBody(Vec<u8>);
+
+impl From<Vec<u8>> for RawBody {
+    fn from(bytes: Vec<u8>) -> RawBody {
+        RawBody(bytes)
+    }
+}
+
+impl RawBody {
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.0
+    }
+
+    /// Parses the bytes as JSON, answering the platform's own 400s.
+    pub fn json<T: serde::de::DeserializeOwned>(&self) -> Result<T, ApiError> {
+        decode_body(&self.0)
+    }
+}
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for String {}
+    impl Sealed for Option<String> {}
+}
+
+/// What a route's header argument may be: `String` when the request must
+/// carry the header, `Option<String>` when it may omit it.
+#[diagnostic::on_unimplemented(
+    message = "a header argument is `String`, or `Option<String>` when a request may omit the header — `{Self}` is neither",
+    label = "take a `String` and parse it in the handler"
+)]
+pub trait HeaderArg: Sized + sealed::Sealed {
+    const REQUIRED: bool;
+    #[doc(hidden)]
+    fn from_value(value: Option<String>) -> Option<Self>;
+}
+
+impl HeaderArg for String {
+    const REQUIRED: bool = true;
+    fn from_value(value: Option<String>) -> Option<String> {
+        value
+    }
+}
+
+impl HeaderArg for Option<String> {
+    const REQUIRED: bool = false;
+    fn from_value(value: Option<String>) -> Option<Option<String>> {
+        Some(value)
+    }
+}
+
+/// Header reading for the glue `#[route]` generates. `route` is
+/// `"<METHOD> <pattern>"`, `name` the header as declared. A value holding a
+/// byte other than a tab or visible ASCII is the one the wire drops, so it
+/// reads as missing.
+#[doc(hidden)]
+pub fn header_arg<T: HeaderArg>(
+    request: &Request,
+    route: &str,
+    name: &str,
+    arg: &str,
+) -> Result<T, ApiError> {
+    let value = request
+        .headers
+        .get(&name.to_ascii_lowercase())
+        .filter(|v| v.bytes().all(|b| b == b'\t' || (0x20..=0x7e).contains(&b)))
+        .cloned();
+    T::from_value(value).ok_or_else(|| {
+        ApiError::BadRequest(format!(
+            "`{route}` needs the {name} header, read into its handler's `{arg}` argument: a value \
+             holding a byte other than a tab or visible ASCII is dropped and arrives as missing, \
+             and a route that serves requests without it declares `{arg}` as `Option<String>`."
+        ))
+    })
+}
+
 pub(crate) fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
     bytes
@@ -876,6 +968,82 @@ mod tests {
             panic!("wrong variant")
         };
         assert!(bad.contains("CreateNote") && bad.contains("text"), "{bad}");
+    }
+
+    const MISSING_SIG: &str = "`POST /hooks/deliveries` needs the X-Signature header, read into its handler's `sig` argument: a value holding a byte other than a tab or visible ASCII is dropped and arrives as missing, and a route that serves requests without it declares `sig` as `Option<String>`.";
+
+    fn bad_request(err: ApiError) -> String {
+        let ApiError::BadRequest(text) = err else {
+            panic!("expected a BadRequest, got {err:?}");
+        };
+        text
+    }
+
+    fn sig<T: HeaderArg>(r: &Request) -> Result<T, ApiError> {
+        header_arg::<T>(r, "POST /hooks/deliveries", "X-Signature", "sig")
+    }
+
+    #[test]
+    fn a_missing_required_header_is_a_400_naming_route_header_and_arg() {
+        let r = Request::new(Method::Post, "/hooks/deliveries");
+        assert_eq!(bad_request(sig::<String>(&r).unwrap_err()), MISSING_SIG);
+    }
+
+    #[test]
+    fn a_missing_optional_header_is_none() {
+        let r = Request::new(Method::Post, "/hooks/deliveries");
+        assert_eq!(sig::<Option<String>>(&r).unwrap(), None);
+    }
+
+    #[test]
+    fn a_header_is_found_whatever_case_it_was_declared_in() {
+        let r = Request::new(Method::Post, "/hooks/deliveries").header("x-SIGNATURE", "abc");
+        assert_eq!(sig::<String>(&r).unwrap(), "abc");
+        assert_eq!(sig::<Option<String>>(&r).unwrap(), Some("abc".to_string()));
+    }
+
+    #[test]
+    fn an_empty_header_value_is_present() {
+        let r = Request::new(Method::Post, "/hooks/deliveries").header("X-Signature", "");
+        assert_eq!(sig::<String>(&r).unwrap(), "");
+        assert_eq!(sig::<Option<String>>(&r).unwrap(), Some(String::new()));
+    }
+
+    #[test]
+    fn a_value_holding_a_byte_the_wire_drops_reads_as_missing() {
+        for v in ["caf\u{e9}", "a\u{7f}b", "a\u{1}b", "a\nb"] {
+            let r = Request::new(Method::Post, "/hooks/deliveries").header("X-Signature", v);
+            assert_eq!(
+                bad_request(sig::<String>(&r).unwrap_err()),
+                MISSING_SIG,
+                "{v:?}"
+            );
+            assert_eq!(sig::<Option<String>>(&r).unwrap(), None, "{v:?}");
+        }
+        for v in ["a\tb", "a b"] {
+            let r = Request::new(Method::Post, "/hooks/deliveries").header("X-Signature", v);
+            assert_eq!(sig::<String>(&r).unwrap(), v);
+        }
+    }
+
+    #[derive(Debug, serde::Deserialize)]
+    struct Note {
+        #[allow(dead_code)]
+        n: u64,
+    }
+
+    #[test]
+    fn raw_body_json_answers_the_platform_400s() {
+        let empty = bad_request(RawBody::from(vec![]).json::<Note>().unwrap_err());
+        assert_eq!(empty, "this route requires a JSON body of type Note");
+        let bad = bad_request(RawBody::from(b"{".to_vec()).json::<Note>().unwrap_err());
+        assert!(bad.starts_with("invalid JSON body for Note: "), "{bad}");
+    }
+
+    #[test]
+    fn request_raw_sets_the_body_unchanged() {
+        let r = Request::new(Method::Post, "/x").raw(vec![0xff, 0, b'{']);
+        assert_eq!(r.body, [0xff, 0, b'{']);
     }
 
     #[test]

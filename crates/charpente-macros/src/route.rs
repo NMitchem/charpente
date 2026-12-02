@@ -594,8 +594,9 @@ fn expand_http(args: RouteArgs, func: ItemFn) -> syn::Result<TokenStream> {
             tx: &mut ::charpente::Tx,
             ctx: &::charpente::http::Ctx<'_>,
             captures: &[::std::string::String],
-            body: &[u8],
+            request: &::charpente::http::Request,
         ) -> ::std::result::Result<::charpente::http::Response, ::charpente::http::ApiError> {
+            let body = &request.body[..];
             let _ = (ctx, captures, body); // routes without params/body/ctx use none of them
             #(#param_lets)*
             #body_let
@@ -630,6 +631,8 @@ fn expand_http(args: RouteArgs, func: ItemFn) -> syn::Result<TokenStream> {
                     },
                     emits: &[],
                     intent: #intent,
+                    headers: &[],
+                    raw_body: false,
                 }
             }
         }
@@ -1006,6 +1009,8 @@ fn expand_sse(args: RouteArgs, func: ItemFn) -> syn::Result<TokenStream> {
                     },
                     emits: &[#(#emit_names),*],
                     intent: ::std::option::Option::None,
+                    headers: &[],
+                    raw_body: false,
                 }
             }
         }
