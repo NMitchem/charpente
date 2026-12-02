@@ -1416,6 +1416,7 @@ fn sse_route_reaches_handler_with_extracted_cursor() {
 
 // ---------------------------------------------------- crash property
 
+use std::collections::BTreeMap;
 use std::io;
 
 use charpente::{Db, Job};
@@ -1423,6 +1424,7 @@ use charpente_core::io::Entropy;
 use charpente_core::job::JobRow;
 use charpente_core::log::WalConfig;
 use charpente_core::table::{Codec, View};
+use charpente_sim::checks::Losses;
 use charpente_sim::run_universes_swarm;
 
 #[table(global)]
@@ -1563,6 +1565,40 @@ const _: () = assert!(FINAL_ATTEMPTS == 64);
 /// 86 and 94, against 170 for the same bases before S5.
 const ROUND_BOOT_TRIES: u32 = 64;
 
+/// Judges one open against every write the workload holds durable, keyed by
+/// sequence number (request `k`'s record is sequence number `k`): each request
+/// a 200 acked, and each record an earlier open recovered, which is history
+/// from then on whatever its answer was. `losses.opened` fails the run where a
+/// held write was cut and no durable corruption fired. A held write at or past
+/// `recovered` is gone, and its absence is excused only where recovery cut its
+/// own commit (`Losses::excuse_absence`); the cut numbers leave `held`, for the
+/// next timeline to reuse. Returns how many absences it excused.
+fn judge_open(
+    losses: &mut Losses,
+    held: &mut BTreeMap<u64, usize>,
+    db: &Db,
+    acked: u64,
+) -> Result<usize, String> {
+    losses.opened(db)?;
+    let recovered = db.last_applied().map_or(0, |s| s + 1);
+    let cut = held.split_off(&recovered);
+    for (&k, &ack) in &cut {
+        if !losses.excuse_absence(ack, format!("Item {k} and its ping job")) {
+            return Err(format!(
+                "durability violated: {acked} acked over HTTP, {recovered} recovered, and \
+                 nothing excuses request {k}'s absence"
+            ));
+        }
+    }
+    for k in 0..recovered {
+        if !held.contains_key(&k) {
+            let ack = losses.acked(db, k, format!("POST /items {k} (recovered at an open)"));
+            held.insert(k, ack);
+        }
+    }
+    Ok(cut.len())
+}
+
 /// One universe: recover → verify → requests through App::handle (an acked
 /// 200 must survive anything) → crash. A 500 whose body is not an injected
 /// fault is a real bug and fails the universe. Returns every (status, body)
@@ -1572,6 +1608,8 @@ fn http_workload_traced(sim: &mut Sim) -> Result<Vec<(u16, Vec<u8>)>, String> {
     let entropy = sim.entropy();
     let mut acked = 0u64;
     let mut responses = Vec::new();
+    let mut losses = Losses::new(sim);
+    let mut held: BTreeMap<u64, usize> = BTreeMap::new();
 
     for _round in 0..3 {
         // Sized to redb 4.3.0's disk-op volume per round: DESIGN §1, "countdowns".
@@ -1589,28 +1627,14 @@ fn http_workload_traced(sim: &mut Sim) -> Result<Vec<(u16, Vec<u8>)>, String> {
             sim.restart();
             continue;
         };
-        let recovered = app.db().last_applied().map_or(0, |s| s + 1);
-        if recovered < acked {
-            // Excused ONLY when the harness actually injected durable
-            // corruption in this universe: bit_flip/misdirected_write on a
-            // WAL file above the checkpoint horizon is silently cut at
-            // recovery, by the WAL convention (see
-            // `checks::durable_corruption_fired`); the strong oracle stands
-            // in every universe where corruption did not fire. Excused is a
-            // give-up, never a pass: nothing past the loss is adjudicated.
-            if charpente_sim::checks::durable_corruption_fired(sim) {
-                sim.give_up(
-                    "durable corruption cut acknowledged requests at a round's recovery, so \
-                     durability was not adjudicated and the rounds after it never ran",
-                    format!("{acked} acked over HTTP, {recovered} recovered"),
-                );
-                return Ok(responses);
-            }
-            return Err(format!(
-                "durability violated: {acked} acked over HTTP, {recovered} recovered"
-            ));
+        // A bit_flip/misdirected_write on a WAL frame above the checkpoint
+        // horizon is silently cut at recovery, by the WAL convention, so an
+        // acked request can be gone: excused per request, and the rounds go
+        // on to judge the rest on the new timeline.
+        if judge_open(&mut losses, &mut held, app.db(), acked)? > 0 {
+            sim.cover("http:cut-excused-at-a-round");
         }
-        acked = recovered;
+        acked = app.db().last_applied().map_or(0, |s| s + 1);
         // `http_state_matches`'s scan/index calls are disk reads too — an
         // injected `read_error` can trip one even though the snapshot
         // itself opened fine, so its result needs the same
@@ -1646,7 +1670,11 @@ fn http_workload_traced(sim: &mut Sim) -> Result<Vec<(u16, Vec<u8>)>, String> {
                 .handle(Request::new(Method::Post, "/items").json(&PutItem { i: WireU64(acked) }));
             responses.push((resp.status, resp.body.clone()));
             match resp.status {
-                200 => acked += 1,
+                200 => {
+                    let ack = losses.acked(app.db(), acked, format!("POST /items {acked}"));
+                    held.insert(acked, ack);
+                    acked += 1;
+                }
                 500 => {
                     let text = String::from_utf8_lossy(&resp.body).to_string();
                     if !is_injected(&text) {
@@ -1690,22 +1718,12 @@ fn http_workload_traced(sim: &mut Sim) -> Result<Vec<(u16, Vec<u8>)>, String> {
                 continue;
             }
         };
-        let recovered = app.db().last_applied().map_or(0, |s| s + 1);
-        if recovered < acked {
-            // Same excuse-only-if-injected routing, and give-up, as the round
-            // loop above.
-            if charpente_sim::checks::durable_corruption_fired(sim) {
-                sim.give_up(
-                    "durable corruption cut acknowledged requests at the final recovery, so the \
-                     final state was never checked",
-                    format!("{acked} acked over HTTP, {recovered} recovered"),
-                );
-                return Ok(responses);
-            }
-            return Err(format!(
-                "durability violated: {acked} acked over HTTP, {recovered} recovered"
-            ));
+        // Judged as the round loop judges its opens.
+        if judge_open(&mut losses, &mut held, app.db(), acked)? > 0 {
+            sim.cover("http:cut-excused-at-the-final-recovery");
         }
+        let recovered = app.db().last_applied().map_or(0, |s| s + 1);
+        acked = recovered;
         match http_state_matches(app.db(), recovered) {
             Ok(()) => return Ok(responses),
             Err(msg) if is_injected(&msg) => {
@@ -1805,26 +1823,27 @@ fn a_final_verification_that_never_runs_gives_up_rather_than_passing() {
 }
 
 /// Acknowledged requests cut by durable corruption are the sanctioned
-/// single-node loss, so the durability oracle cannot run past them: the
-/// universe gives up rather than passing (LEDGER 2026-09-30, follow-up 9's
-/// rule for every arm that ends a universe without a verdict). Seed
-/// `0x04e7c90b39225fee` meets it at a round's recovery (base `0x5300_0009`,
-/// universe 136), seed `0x8e1c391d400cb5d4` at the final one (same base,
-/// universe 137). Re-pinned 2026-10-01 for S5 with D1, which re-key every
-/// universe: the round arm's `0x231a841f396a7d80` no longer meets durable
-/// corruption. Found by scanning the same base for the first universe that
-/// gives up for the cut at a round's recovery (two of 256 do). The final arm
-/// re-pinned the same day when the round boots were aimed (S5 review I1):
-/// `0x3f2a17e8c2fe469e` now meets corruption at or below the store's horizon
-/// at a round boot, which no restart clears, and gives up there (pinned
-/// below). Found by scanning that base for the first universe that gives up
-/// for the cut at the final recovery (11 of 2,048 over eight bases do, 2 of
-/// these 256).
+/// single-node loss: each one's absence is excused, on the run's record, by the
+/// commit recovery cut (`Losses`), and the universe goes on to judge the rest.
+/// Until the excuse was keyed by commit, both universes gave up here, having
+/// adjudicated nothing past the loss (LEDGER 2026-09-30, follow-up 9). Seed
+/// `0x04e7c90b39225fee` meets the cut at a round's recovery (base
+/// `0x5300_0009`, universe 136), seed `0x8e1c391d400cb5d4` at the final one
+/// (same base, universe 137); the universes are unchanged, since a ledger
+/// draws nothing.
 #[test]
-fn acked_requests_cut_by_durable_corruption_give_up_rather_than_pass() {
-    for (seed, arm) in [
-        (0x04e7_c90b_3922_5fee_u64, "at a round's recovery"),
-        (0x8e1c_391d_400c_b5d4, "at the final recovery"),
+fn acked_requests_cut_by_durable_corruption_are_excused_and_judged_past() {
+    for (seed, arm, cut) in [
+        (
+            0x04e7_c90b_3922_5fee_u64,
+            "http:cut-excused-at-a-round",
+            6..=8u64,
+        ),
+        (
+            0x8e1c_391d_400c_b5d4,
+            "http:cut-excused-at-the-final-recovery",
+            9..=11,
+        ),
     ] {
         let mut state = seed;
         let cfg_seed = charpente_sim::rng::splitmix64(&mut state);
@@ -1832,19 +1851,39 @@ fn acked_requests_cut_by_durable_corruption_give_up_rather_than_pass() {
         charpente_sim::sample_extended_fields(seed, &mut cfg);
         let mut sim = Sim::with_faults(seed, cfg);
 
-        assert!(http_workload_traced(&mut sim).is_ok(), "seed {seed:#x}");
-        assert!(
-            charpente_sim::checks::durable_corruption_fired(&sim),
-            "seed {seed:#x}"
+        let result = http_workload_traced(&mut sim).map(|_| ());
+
+        // The reason: a misdirected write, and the open it names cut the
+        // last three acked requests.
+        let coverage = sim.coverage();
+        assert_eq!(
+            coverage.get("fault:misdirected_write"),
+            Some(&1),
+            "seed {seed:#x}: {coverage:?}"
         );
-        let reason = sim.gave_up().unwrap_or_else(|| {
-            panic!(
-                "seed {seed:#x}: acked requests lost to durable corruption must give up, not pass"
-            )
-        });
-        assert!(
-            reason.contains("durable corruption cut acknowledged requests") && reason.contains(arm),
-            "seed {seed:#x} must give up {arm}: {reason}"
+        assert_eq!(coverage.get(arm), Some(&1), "seed {seed:#x}: {coverage:?}");
+        let excused: Vec<(usize, String, u64, String)> = sim
+            .excused()
+            .into_iter()
+            .map(|e| (e.ack, e.label, e.seq, e.missing))
+            .collect();
+        let want: Vec<(usize, String, u64, String)> = cut
+            .map(|k| {
+                (
+                    k as usize,
+                    format!("POST /items {k}"),
+                    k,
+                    format!("Item {k} and its ping job"),
+                )
+            })
+            .collect();
+        assert_eq!(excused, want, "seed {seed:#x}");
+        // The outcome: the rest was judged, and held.
+        assert_eq!(result, Ok(()), "seed {seed:#x}");
+        assert_eq!(
+            sim.gave_up(),
+            None,
+            "seed {seed:#x}: a verdict, not a give-up"
         );
     }
 }
