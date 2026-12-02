@@ -1305,13 +1305,18 @@ fn checks(
         sim.seed(),
         |fresh: &mut Sim| Ok(fresh.durable_fingerprint()),
     )?;
-    // `rounds` of drive, power cycle, verify, on this `Sim`: every id acked
-    // so far must still be there. A run that acked nothing gives up.
+    // `rounds` of drive, power cycle, verify, on this `Sim`: every write
+    // acked so far must still be there. One `Losses` serves the run: `drive`
+    // acks each write in it, both pass every `Db` they open to `opened`, and
+    // `verify` excuses an absence only through it. A run that acked nothing
+    // gives up.
     acked_implies_durable(
         sim,
         3,
-        |_sim: &mut Sim| -> Result<Vec<String>, String> { Ok(Vec::new()) },
-        |_sim: &mut Sim, _acked: &[String]| Ok(()),
+        |_sim: &mut Sim, _losses: &mut Losses| -> Result<Vec<(u64, usize)>, String> {
+            Ok(Vec::new())
+        },
+        |_sim: &mut Sim, _losses: &mut Losses, _acked: &[(u64, usize)]| Ok(()),
     )?;
     // Which acked writes recovery cut, single-node. Ack each answered write
     // with the handle it committed on and the sequence number its own record

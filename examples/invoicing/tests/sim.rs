@@ -6,7 +6,7 @@ use charpente::http::{App, Cursor, Method, Request};
 use charpente::kernel::{Kernel, SimSource};
 use charpente::wire::{WireI64, WireU64};
 use charpente_sim::checks::{
-    boot_through_fallout, clock_fallout, is_fault_fallout, replays_identically,
+    Losses, boot_through_fallout, clock_fallout, is_fault_fallout, replays_identically,
 };
 use charpente_sim::{FaultConfig, Sim};
 use invoicing::model::{Customer, Invoice, InvoiceState, Receipt, Reminder};
@@ -109,6 +109,21 @@ fn statuses_of(source: &SimSource) -> Result<Vec<u16>, String> {
 
 // ---- 1. no acknowledged write is lost under crash injection ---------------
 
+/// The three writes' labels, in push order: each ack's name on the run's
+/// record, as `Drive` names a request.
+const WRITES: [&str; 3] = [
+    "POST /customers/1",
+    "POST /invoices/1",
+    "POST /invoices/1/finalize",
+];
+
+/// Creates customer 1 and invoice 1 and finalizes it, power-cycles, and
+/// checks every write answered 200 survived. An acked write's missing effect
+/// passes only where recovery cut that write's own commit
+/// (`checks::Losses::excuse_absence`), and the excuse is on the run's record;
+/// a value that is present but wrong has no cut commit to cite. A finalize is
+/// an update, so its absent effect is the invoice as the create left it:
+/// exactly Draft, or no invoice where the create's commit was cut too.
 fn acked_writes_survive_restart(sim: &mut Sim) -> Result<(), String> {
     let Some(app) = boot_through_fallout(sim, BOOT_TRIES, |t| fallout(sim, t), || build(sim))
         .map_err(|e| e.to_string())?
@@ -159,15 +174,37 @@ fn acked_writes_survive_restart(sim: &mut Sim) -> Result<(), String> {
         2 * SEC,
         Request::new(Method::Post, "/invoices/1/finalize").header("authorization", &auth),
     );
+    let answers = source.answers();
+    let commits = source.commits();
     if let Err(e) = kernel.run(&mut source)
         && !fallout(sim, &e.to_string())
     {
         return Err(e.to_string());
     }
-    let statuses = statuses_of(&source)?;
-    let customer_acked = statuses.first().copied() == Some(200);
-    let invoice_acked = statuses.get(1).copied() == Some(200);
-    let finalize_acked = statuses.get(2).copied() == Some(200);
+    // Ack each write answered 200 whose own record committed, with the
+    // number that record took (`SimSource::commits`), on the kernel's Db
+    // while it lives. No request here carries an intent id, so none is
+    // answered from another's record.
+    let mut losses = Losses::new(sim);
+    let mut acked = [false; 3];
+    let mut acks = [None; 3];
+    {
+        let answers = answers
+            .lock()
+            .map_err(|_| "answers lock poisoned".to_string())?;
+        let commits = commits
+            .lock()
+            .map_err(|_| "commits lock poisoned".to_string())?;
+        for (i, label) in WRITES.into_iter().enumerate() {
+            acked[i] = answers[i]
+                .as_ref()
+                .is_some_and(|(status, _)| *status == 200);
+            if let (true, (Some(seq), _)) = (acked[i], commits[i]) {
+                acks[i] = Some(losses.acked(kernel.app().db(), seq, label));
+            }
+        }
+    }
+    let [customer_acked, invoice_acked, finalize_acked] = acked;
 
     sim.restart(); // power-cycles the simulated disk: unsynced writes tear or vanish
     drop(kernel); // the old handle is dead after restart — reopen, per its own contract
@@ -178,6 +215,10 @@ fn acked_writes_survive_restart(sim: &mut Sim) -> Result<(), String> {
         sim.give_up("the app never booted in 8 boots", "");
         return Ok(());
     };
+    // The first open after the power cycle says what recovery cut. `Err` is
+    // an acked commit cut where no durable corruption fired: a finding, never
+    // fallout.
+    losses.opened(app.db())?;
     let snap = match app.db().snapshot() {
         Ok(s) => s,
         Err(e) if fallout(sim, &e.to_string()) => {
@@ -199,26 +240,14 @@ fn acked_writes_survive_restart(sim: &mut Sim) -> Result<(), String> {
         );
     }
 
-    // Acked-but-lost is excused ONLY when the harness actually injected
-    // durable corruption in this universe (`bit_flip`/`misdirected_write`
-    // on a WAL file — see `checks::durable_corruption_fired`): corruption
-    // of an acked record above the checkpoint horizon is silently cut at
-    // recovery, by the WAL convention. Excused means the universe gives up:
-    // durability was not adjudicated, and a pass needs a verdict. In every
-    // universe where no corruption fired, these stay the hard checks they
-    // always were.
-    let corrupted = charpente_sim::checks::durable_corruption_fired(sim);
+    // An acked write's absence passes only where recovery cut its own commit.
+    let excused = |i: usize, missing: &str| -> bool {
+        acks[i].is_some_and(|ack| losses.excuse_absence(ack, missing))
+    };
     if customer_acked {
         match snap.get::<Customer>(Id::from_raw(1)) {
             Ok(Some(_)) => sim.cover("invoicing:acked-customer-verified"),
-            Ok(None) if corrupted => {
-                sim.cover("invoicing:acked-customer-cut");
-                sim.give_up(
-                    "durable corruption cut acked customer 1, so durability was not adjudicated",
-                    "",
-                );
-                return Ok(());
-            }
+            Ok(None) if excused(0, "customer 1") => sim.cover("invoicing:acked-customer-cut"),
             Ok(None) => return Err("acked customer 1 missing after restart".to_string()),
             Err(e) if fallout(sim, &e.to_string()) => {
                 return gave_up(
@@ -231,16 +260,13 @@ fn acked_writes_survive_restart(sim: &mut Sim) -> Result<(), String> {
             Err(e) => return Err(e.to_string()),
         }
     }
+    let mut invoice_cut = false;
     if invoice_acked {
         match snap.get::<Invoice>(Id::from_raw(1)) {
             Ok(Some(_)) => sim.cover("invoicing:acked-invoice-verified"),
-            Ok(None) if corrupted => {
+            Ok(None) if excused(1, "invoice 1") => {
                 sim.cover("invoicing:acked-invoice-cut");
-                sim.give_up(
-                    "durable corruption cut acked invoice 1, so durability was not adjudicated",
-                    "",
-                );
-                return Ok(());
+                invoice_cut = true;
             }
             Ok(None) => return Err("acked invoice 1 missing after restart".to_string()),
             Err(e) if fallout(sim, &e.to_string()) => {
@@ -261,14 +287,18 @@ fn acked_writes_survive_restart(sim: &mut Sim) -> Result<(), String> {
             {
                 sim.cover("invoicing:acked-finalize-verified");
             }
-            Ok(Some(_)) | Ok(None) if corrupted => {
+            // The finalize's commit was cut and the create's kept: the
+            // invoice is exactly as the create left it.
+            Ok(Some(inv))
+                if inv.state == InvoiceState::Draft
+                    && excused(2, "invoice 1's finalize (it reads Draft)") =>
+            {
                 sim.cover("invoicing:acked-finalize-cut");
-                sim.give_up(
-                    "durable corruption cut invoice 1's acked finalize, so durability was not \
-                     adjudicated",
-                    "",
-                );
-                return Ok(());
+            }
+            // The create's commit was cut too, and the finalize's record
+            // came after it: there is no invoice to have finalized.
+            Ok(None) if invoice_cut && excused(2, "invoice 1's finalize (its create was cut)") => {
+                sim.cover("invoicing:acked-finalize-cut");
             }
             Ok(Some(inv)) => {
                 return Err(format!(

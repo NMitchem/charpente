@@ -355,38 +355,71 @@ rerun exactly this batch: charpente test --sim --master-seed 0x5eed --runs 64 --
     );
 }
 
-/// A universe whose acknowledged write was cut by durable corruption gives up;
-/// it does not pass, because nothing about durability was adjudicated (S3's
-/// sweep, 2026-10-01). One seed per excuse arm, each found by scanning harness
-/// universes. The JSON report these pins read lists the give-up reason, but
-/// each arm also marks its own coverage key beside the give-up and the pin reads
-/// that key, along with the corruption axis that fired.
+/// A universe whose acknowledged write durable corruption cut passes, each
+/// absence excused one ack at a time where recovery cut that write's commit
+/// (`checks::Losses`). Under the universe-wide excuse each of these runs gave
+/// up (S3's sweep, 2026-10-01, which found one seed per arm by scanning harness
+/// universes). Each pin asserts the run's reason before its outcome: the
+/// corruption that fired, the key of every arm that judged a write (found
+/// present or cut), and the excused entries, which name each cut ack with its
+/// label, its record's sequence number and what its absence left missing. A
+/// re-keyed fault stream that no longer cuts the write fails here rather than
+/// passing. The fixture's seed cuts round 1's write, the log's first record.
 #[test]
-fn a_universe_whose_acked_write_durable_corruption_cut_gives_up() {
-    for (dir, test, seed, arm) in [
+fn a_universe_whose_acked_write_durable_corruption_cut_passes_with_the_absence_excused() {
+    const CUSTOMER: &str = "POST /customers/1";
+    const INVOICE: &str = "POST /invoices/1";
+    const FINALIZE: &str = "POST /invoices/1/finalize";
+    for (dir, test, seed, fault, arms, excused) in [
         (
             fixture_dir(),
             "acked_counter_survives_rounds",
             "0xd11f0d8598465913",
-            "fixture:acked-round-cut",
+            "fault:bit_flip",
+            &["fixture:acked-round-cut"][..],
+            &[(0, "put FixtureCounter 1", 0, "FixtureCounter 1")][..],
         ),
+        // Recovery cut all three: the finalize, its invoice gone with it.
         (
             invoicing_dir(),
             "acked_writes_survive_restart",
             "0xbdcf73ee53d9348f",
-            "invoicing:acked-customer-cut",
+            "fault:misdirected_write",
+            &[
+                "invoicing:acked-customer-cut",
+                "invoicing:acked-invoice-cut",
+                "invoicing:acked-finalize-cut",
+            ][..],
+            &[
+                (0, CUSTOMER, 3, "customer 1"),
+                (1, INVOICE, 4, "invoice 1"),
+                (2, FINALIZE, 5, "invoice 1's finalize (its create was cut)"),
+            ][..],
         ),
+        // The finalize went unacknowledged; the invoice's commit was cut.
         (
             invoicing_dir(),
             "acked_writes_survive_restart",
             "0xd394d77bc8102880",
-            "invoicing:acked-invoice-cut",
+            "fault:bit_flip",
+            &[
+                "invoicing:acked-customer-verified",
+                "invoicing:acked-invoice-cut",
+            ][..],
+            &[(1, INVOICE, 4, "invoice 1")][..],
         ),
+        // Only the finalize's commit was cut: the invoice reads Draft.
         (
             invoicing_dir(),
             "acked_writes_survive_restart",
             "0x2421cf2bd53cb2c1",
-            "invoicing:acked-finalize-cut",
+            "fault:misdirected_write",
+            &[
+                "invoicing:acked-customer-verified",
+                "invoicing:acked-invoice-verified",
+                "invoicing:acked-finalize-cut",
+            ][..],
+            &[(2, FINALIZE, 5, "invoice 1's finalize (it reads Draft)")][..],
         ),
     ] {
         let out = charpente()
@@ -395,19 +428,51 @@ fn a_universe_whose_acked_write_durable_corruption_cut_gives_up() {
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
+        let report: serde_json::Value = serde_json::from_str(stdout.trim())
+            .unwrap_or_else(|e| panic!("seed {seed}: not a JSON report ({e}):\n{stdout}"));
+        // The reason: the corruption fired, and each arm's write was found
+        // present or cut.
+        assert!(
+            report["coverage"][fault].as_u64() >= Some(1),
+            "seed {seed}: {fault} fired:\n{stdout}"
+        );
+        for key in arms {
+            assert_eq!(report["coverage"][key], 1, "seed {seed}: {key}:\n{stdout}");
+        }
+        let line = &report["checks"][0];
+        assert_eq!(line["check"], test, "{stdout}");
+        let want: Vec<serde_json::Value> = excused
+            .iter()
+            .map(|&(ack, label, seq, missing)| {
+                serde_json::json!({
+                    "seed": seed, "ack": ack, "label": label, "seq": seq, "missing": missing
+                })
+            })
+            .collect();
+        assert_eq!(
+            line["excused"],
+            serde_json::Value::Array(want),
+            "seed {seed} excuses exactly the acks recovery cut:\n{stdout}"
+        );
+        // The outcome: a pass, with no fault state read by the check.
+        assert_eq!(
+            (
+                &line["status"],
+                &line["passed"],
+                &line["failed"],
+                &line["skipped"]
+            ),
+            (
+                &serde_json::json!("ok"),
+                &serde_json::json!(1),
+                &serde_json::json!(0),
+                &serde_json::json!(0)
+            ),
+            "seed {seed} passes, the absence excused:\n{stdout}"
+        );
+        assert_eq!(line["read_fault_state"], 0, "seed {seed}:\n{stdout}");
+        assert_eq!(report["failures"], serde_json::json!([]), "{stdout}");
         assert_eq!(out.status.code(), Some(0), "seed {seed}:\n{stdout}");
-        assert!(
-            stdout.contains(&format!(
-                r#""checks":[{{"check":"{test}","status":"untested","passed":0,"failed":0,"skipped":1,"#
-            )),
-            "seed {seed} must give up, not pass:\n{stdout}"
-        );
-        assert!(
-            stdout.contains(&format!(r#""{arm}":1"#))
-                && (stdout.contains(r#""fault:bit_flip""#)
-                    || stdout.contains(r#""fault:misdirected_write""#)),
-            "and at {arm}, with durable corruption on record:\n{stdout}"
-        );
     }
 }
 

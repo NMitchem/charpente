@@ -368,14 +368,25 @@ pub fn replays_identically<T: PartialEq + std::fmt::Debug>(
 
 /// Ack-durability oracle: runs `rounds` rounds of drive-then-restart-then-
 /// verify on THE CALLER'S `Sim`. Each round, `drive` performs one round of
-/// app work and returns the ack ids it answered success for — `drive`
-/// classifies its own faults via `is_fault_fallout` so an id only appears
-/// here if the app actually promised durability for it. `sim.restart()` then
-/// collapses the disk as usual, and `verify` checks that every id acked so
-/// far (not just this round's) is still present. A `verify` failure fails
-/// the whole check, prefixed with the round and seed so a repro can target
-/// the exact round. A run in which no round acked anything checked nothing,
-/// and gives the universe up by name (`Sim::give_up`) instead of passing.
+/// app work and returns what it answered success for, as the caller's own
+/// `A` — `drive` classifies its own faults via `is_fault_fallout` so a write
+/// only appears here if the app actually promised durability for it.
+/// `sim.restart()` then collapses the disk as usual, and `verify` checks
+/// that every write acked so far (not just this round's) is still present.
+/// A `verify` failure fails the whole check, prefixed with the round and
+/// seed so a repro can target the exact round. A run in which no round acked
+/// anything checked nothing, and gives the universe up by name
+/// (`Sim::give_up`) instead of passing.
+///
+/// One [`Losses`] serves the whole run, handed to both closures, since an
+/// ack is judged 1 to `rounds` power cycles after it was made. `drive` acks
+/// each write in it with the handle the write committed on (keep the index
+/// in `A`), and both closures pass every `Db` they open to
+/// [`Losses::opened`] before acking through it or reading from it: any of
+/// them can be the first open after a power cycle, the checker's or a boot
+/// retry's. `verify` excuses a missing acked write only through
+/// [`Losses::excuse_absence`]. A workload with no `Db` acks nothing in it, so
+/// nothing of its is ever excused.
 ///
 /// **Takes `&mut Sim`, not a seed, and the distinction is load-bearing** —
 /// unlike [`replays_identically`] above, which takes a seed because it needs
@@ -388,9 +399,8 @@ pub fn replays_identically<T: PartialEq + std::fmt::Debug>(
 ///    called on, and the harness reports the keys of the sim it handed the
 ///    workload. A checker restarting a private world credits nothing the
 ///    harness can see, so `require: ["restart"]` over it could never fire —
-///    and `durable_corruption_fired`/`dir_entry_loss_fired`, which gate
-///    whether a data-loss shortfall may be EXCUSED, would answer from the
-///    wrong world entirely.
+///    and the `Losses` that says whether a data-loss shortfall may be
+///    EXCUSED would answer from the wrong world entirely.
 ///  - **Faults.** `Sim::new` is `FaultConfig::default()`, which zeroes eleven
 ///    axes a swarm universe may have set. Building a world here silently ran
 ///    the property outside the matrix its universe declared while reading as
@@ -399,25 +409,26 @@ pub fn replays_identically<T: PartialEq + std::fmt::Debug>(
 /// Neither is recoverable from a bare seed: `Sim::with_faults` derives its RNG
 /// streams at construction with no rewind, so a seed cannot reconstruct a
 /// caller's fault SCHEDULE even given its config.
-pub fn acked_implies_durable(
+pub fn acked_implies_durable<A>(
     sim: &mut Sim,
     rounds: u32,
-    mut drive: impl FnMut(&mut Sim) -> Result<Vec<String>, String>,
-    mut verify: impl FnMut(&mut Sim, &[String]) -> Result<(), String>,
+    mut drive: impl FnMut(&mut Sim, &mut Losses) -> Result<Vec<A>, String>,
+    mut verify: impl FnMut(&mut Sim, &mut Losses, &[A]) -> Result<(), String>,
 ) -> Result<(), String> {
     // Named for the error text below, which stays seed-prefixed so a repro line
     // is copy-pasteable — and now names the seed the caller is actually running.
     let seed = sim.seed();
-    let mut acked: Vec<String> = Vec::new();
+    let mut losses = Losses::new(sim);
+    let mut acked: Vec<A> = Vec::new();
     for round in 1..=rounds {
-        let mut new_acks = drive(sim).map_err(|e| {
+        let mut new_acks = drive(sim, &mut losses).map_err(|e| {
             format!(
                 "acked-implies-durable: drive failed in round {round} under seed {seed:#x}: {e}"
             )
         })?;
         acked.append(&mut new_acks);
         sim.restart();
-        verify(sim, &acked).map_err(|e| {
+        verify(sim, &mut losses, &acked).map_err(|e| {
             format!("acked-implies-durable violated after round {round} under seed {seed:#x}: {e}")
         })?;
     }
@@ -1609,10 +1620,13 @@ mod tests {
     /// file, optionally syncing before acking it. Faults from `open`/
     /// `write_at`/`sync` are classified via `is_fault_fallout` and turned
     /// into "no ack this round" rather than a hard failure — a real app's
-    /// `drive` is expected to do the same (per the doc comment above).
-    fn toy_drive(sync_before_ack: bool) -> impl FnMut(&mut Sim) -> Result<Vec<String>, String> {
+    /// `drive` is expected to do the same (per the doc comment above). It
+    /// holds no `Db`, so it acks nothing in the ledger.
+    fn toy_drive(
+        sync_before_ack: bool,
+    ) -> impl FnMut(&mut Sim, &mut Losses) -> Result<Vec<String>, String> {
         let mut round: u64 = 0;
-        move |sim: &mut Sim| {
+        move |sim: &mut Sim, _: &mut Losses| {
             let file = match sim.disk().open("toy") {
                 Ok(f) => f,
                 Err(e) if is_fault_fallout(&e.to_string()) => return Ok(vec![]),
@@ -1640,7 +1654,7 @@ mod tests {
         }
     }
 
-    fn toy_verify(sim: &mut Sim, acked: &[String]) -> Result<(), String> {
+    fn toy_verify(sim: &mut Sim, _: &mut Losses, acked: &[String]) -> Result<(), String> {
         let file = sim.disk().open("toy").map_err(|e| e.to_string())?;
         let len = file.len().map_err(|e| e.to_string())?;
         for id in acked {
@@ -1667,7 +1681,7 @@ mod tests {
         let err = acked_implies_durable(
             &mut sim,
             3,
-            |_sim: &mut Sim| Err::<Vec<String>, String>("boom".to_string()),
+            |_sim: &mut Sim, _: &mut Losses| Err::<Vec<String>, String>("boom".to_string()),
             toy_verify,
         )
         .unwrap_err();
@@ -1680,7 +1694,13 @@ mod tests {
     #[test]
     fn acked_implies_durable_gives_up_when_nothing_was_ever_acked() {
         let mut sim = Sim::new(0xACE0);
-        acked_implies_durable(&mut sim, 3, |_sim: &mut Sim| Ok(vec![]), toy_verify).unwrap();
+        acked_implies_durable(
+            &mut sim,
+            3,
+            |_sim: &mut Sim, _: &mut Losses| Ok(vec![]),
+            toy_verify,
+        )
+        .unwrap();
         assert_eq!(
             sim.gave_up(),
             Some("acked-implies-durable: no round acked anything, so there was no claim to check")
@@ -1699,9 +1719,13 @@ mod tests {
         let mut sim = Sim::new(0xACE1);
         let mut drive = toy_drive(true);
         let mut round = 0;
-        let once = move |sim: &mut Sim| {
+        let once = move |sim: &mut Sim, losses: &mut Losses| {
             round += 1;
-            if round == 2 { drive(sim) } else { Ok(vec![]) }
+            if round == 2 {
+                drive(sim, losses)
+            } else {
+                Ok(vec![])
+            }
         };
         acked_implies_durable(&mut sim, 3, once, toy_verify).unwrap();
         assert_eq!(sim.gave_up(), None);
@@ -2436,6 +2460,41 @@ mod tests {
             "{err}"
         );
         assert!(err.contains(&format!("{seed:#x}")), "{err}");
+    }
+
+    /// One ledger serves the run, handed to both closures: round 1's ack is
+    /// still its own when round 3's `verify` asks about it, since asking a
+    /// ledger about an index it never returned panics. Nothing fires here, so
+    /// every open keeps the ack and nothing is excused.
+    #[test]
+    fn acked_implies_durable_keeps_one_ledger_for_every_round() {
+        let mut sim = Sim::with_faults(0xACE2, crate::FaultConfig::none());
+        let mut round = 0u64;
+        let drive = |sim: &mut Sim, losses: &mut Losses| -> Result<Vec<(u64, usize)>, String> {
+            round += 1;
+            let mut db = open_held(sim).map_err(|e| e.to_string())?;
+            losses.opened(&db)?;
+            if round > 1 {
+                return Ok(vec![]);
+            }
+            let seq = put_held(&mut db, round);
+            Ok(vec![(round, losses.acked(&db, seq, "put Held 1"))])
+        };
+        let mut verified = 0;
+        let verify =
+            |sim: &mut Sim, losses: &mut Losses, acked: &[(u64, usize)]| -> Result<(), String> {
+                verified += 1;
+                let db = open_held(sim).map_err(|e| e.to_string())?;
+                losses.opened(&db)?;
+                assert_eq!(acked, [(1, 0)], "round {verified}");
+                assert!(held(&db, 1), "round {verified}");
+                assert!(!losses.excuse_absence(0, "Held 1"), "round {verified}");
+                Ok(())
+            };
+        acked_implies_durable(&mut sim, 3, drive, verify).unwrap();
+        assert_eq!(verified, 3);
+        assert_eq!(sim.gave_up(), None);
+        assert_eq!(sim.excused(), Vec::new());
     }
 
     // ------------------------------------------------- the outbound checkers

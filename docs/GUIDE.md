@@ -4822,17 +4822,25 @@ The functions and the type:
   worlds identical at time zero**, which a sim that has already run cannot give
   it — the opposite of the checker below, and the rule is: a checker that needs
   a FRESH world takes a seed, one that continues THIS world takes `&mut Sim`.
-- `acked_implies_durable(sim: &mut Sim, rounds: u32, drive: impl FnMut(&mut Sim) -> Result<Vec<String>, String>, verify: impl FnMut(&mut Sim, &[String]) -> Result<(), String>) -> Result<(), String>`
+- `acked_implies_durable<A>(sim: &mut Sim, rounds: u32, drive: impl FnMut(&mut Sim, &mut Losses) -> Result<Vec<A>, String>, verify: impl FnMut(&mut Sim, &mut Losses, &[A]) -> Result<(), String>) -> Result<(), String>`
   — the ack-durability property, generically: `rounds` times, `drive` does
-  one round of work and returns the ids it promised are durable (classifying
-  its own faults with `is_fault_fallout`, same as above), the sim restarts,
-  and `verify` checks every id acked *so far* survived. A failure names the
-  round it broke on. A run where no round acked anything gives the run
-  up by name, with the round count as its detail, since no `verify` could
-  have failed. **Pass it your own `sim`, not `sim.seed()`** — it restarts
-  the world you give it, so `require: ["restart"]` over it fires, the excuse
-  helpers below read the same world your workload ran in, and your run's
-  fault config actually applies. Until 2026-09-05 it took a seed and built its
+  one round of work and returns the writes it promised are durable, as your
+  own `A` (classifying its own faults with `is_fault_fallout`, same as above),
+  the sim restarts, and `verify` checks every write acked *so far* survived.
+  A failure names the round it broke on. A run where no round acked anything
+  gives the run up by name, with the round count as its detail, since no
+  `verify` could have failed. One `Losses` (below) serves the whole run, and
+  both closures get it, since a write is judged 1 to `rounds` power cycles
+  after its ack: `drive` acks each write in it with the handle the write
+  committed on and keeps the index in its `A`; both pass every `Db` they open
+  to `losses.opened` before acking through it or reading from it, since any
+  open can be the first after a power cycle (the checker's, or a boot
+  retry's); and `verify` excuses a missing write only through
+  `losses.excuse_absence`. A workload with no `Db` acks nothing in it, so
+  nothing of its is excused. **Pass it your own `sim`, not `sim.seed()`** —
+  it restarts the world you give it, so `require: ["restart"]` over it fires,
+  the `Losses` it hands you reads the same world your workload ran in, and
+  your run's fault config actually applies. Until 2026-09-05 it took a seed and built its
   own `Sim::new` world, which silently did none of those three things; if you
   have code calling it with `sim.seed()`, that code was running outside its
   declared fault matrix and crediting coverage nowhere.
@@ -4866,8 +4874,9 @@ The functions and the type:
   frame at or below the store's horizon and cuts the log at one above it,
   never leaving a hole, so a write acked with sequence number `s` was cut
   exactly when `s` is above `Db::recovered_through()` at the first open after
-  the power cycle. `counter_survives` under "Giving up" uses it, and
-  `Drive` runs its phase through one ("An acked request's absence", above).
+  the power cycle. `counter_survives` under "Giving up" uses it,
+  `Drive` runs its phase through one ("An acked request's absence", above),
+  and `acked_implies_durable` hands one to both of its closures (above).
   It is single-node: the gate asks whether durable corruption fired anywhere
   in the run, so a workload of several nodes must not use it to excuse one
   node's loss by a fault on another. In order:
@@ -5077,11 +5086,11 @@ pub fn replays_identically<T: PartialEq + std::fmt::Debug>(
     workload: impl Fn(&mut Sim) -> Result<T, String>,
 ) -> Result<(), String>
 
-pub fn acked_implies_durable(
+pub fn acked_implies_durable<A>(
     sim: &mut Sim,
     rounds: u32,
-    drive: impl FnMut(&mut Sim) -> Result<Vec<String>, String>,
-    verify: impl FnMut(&mut Sim, &[String]) -> Result<(), String>,
+    drive: impl FnMut(&mut Sim, &mut Losses) -> Result<Vec<A>, String>,
+    verify: impl FnMut(&mut Sim, &mut Losses, &[A]) -> Result<(), String>,
 ) -> Result<(), String>
 
 pub fn calls_have_durable_jobs(sim: &Sim, snap: &Snapshot) -> Result<(), String>
@@ -5136,61 +5145,103 @@ is a job enqueued to run at once.
 dead_hooks_succeeded: job <id> ("<name>") is Dead and its on_dead hook failed: <hook error> — the job's own last error: <job error> — the Dead mark committed alone, so what the hook was to do (tell someone, re-issue the effect) did not happen; fix the hook and replay this seed
 ```
 
-A worked `acked_implies_durable` example — a toy that writes one byte per
-round and only claims the ack once its `sync` returns `Ok`:
+A worked `acked_implies_durable` example: one row per round, acked with the
+number its record took, every open judged in the run's `Losses`, and a
+missing row excused only where recovery cut its commit.
 
 ```rust
-use charpente::core::io::Disk;
+use charpente::{Db, DbConfig, Id, Schema, TxError, View, table};
 use charpente_sim::Sim;
-use charpente_sim::checks::{acked_implies_durable, is_fault_fallout};
+use charpente_sim::checks::{Losses, acked_implies_durable, boot_through_fallout, is_fault_fallout};
 
-/// Returns a fresh `drive` closure: each call performs one round, writing
-/// the next byte and syncing before claiming its ack — never before.
-fn drive() -> impl FnMut(&mut Sim) -> Result<Vec<String>, String> {
+#[table(global)]
+struct Tally {
+    id: Id<Tally>,
+    round: u64,
+}
+
+/// What a round promised: its row's id, and the ack's index in the `Losses`.
+type Ack = (u64, usize);
+
+/// Boots as a supervised process does; `None` when every boot met fallout.
+fn open(sim: &Sim) -> Result<Option<Db>, String> {
+    let schema = || Schema::new().table::<Tally>();
+    boot_through_fallout(sim, 8, is_fault_fallout, || {
+        Db::open(Box::new(sim.disk()), DbConfig::default(), schema())
+    })
+    .map_err(|e| e.to_string())
+}
+
+/// Returns a fresh `drive` closure: each call puts that round's row and acks
+/// it once the write commits, never before.
+fn drive() -> impl FnMut(&mut Sim, &mut Losses) -> Result<Vec<Ack>, String> {
     let mut round: u64 = 0;
-    move |sim: &mut Sim| {
-        let file = match sim.disk().open("bytes") {
-            Ok(f) => f,
-            Err(e) if is_fault_fallout(&e.to_string()) => return Ok(vec![]),
-            Err(e) => return Err(e.to_string()),
-        };
-        if let Err(e) = file.write_at(round, &[0xAA]) {
-            let msg = e.to_string();
-            return if is_fault_fallout(&msg) { Ok(vec![]) } else { Err(msg) };
+    move |sim: &mut Sim, losses: &mut Losses| {
+        // The checker runs every round, a given-up run's too: stop with it.
+        if sim.gave_up().is_some() {
+            return Ok(vec![]);
         }
-        if let Err(e) = file.sync() {
-            let msg = e.to_string();
-            return if is_fault_fallout(&msg) { Ok(vec![]) } else { Err(msg) };
-        }
-        let id = format!("byte-{round}");
         round += 1;
-        Ok(vec![id])
+        let Some(mut db) = open(sim)? else {
+            return Ok(vec![]); // no boot, no promise this round
+        };
+        // A boot retry may have power-cycled: judge the open before acking.
+        losses.opened(&db)?;
+        let put = db.transact(|tx| {
+            tx.put(&Tally {
+                id: Id::from_raw(round),
+                round,
+            });
+            Ok::<_, std::io::Error>(())
+        });
+        match put {
+            Ok(()) => {
+                let seq = db.last_applied().expect("a committed write has a record");
+                Ok(vec![(round, losses.acked(&db, seq, format!("put Tally {round}")))])
+            }
+            Err(TxError::Io(e)) if is_fault_fallout(&e.to_string()) => Ok(vec![]),
+            Err(e) => Err(format!("{e:?}")),
+        }
     }
 }
 
-fn verify(sim: &mut Sim, acked: &[String]) -> Result<(), String> {
-    let file = sim.disk().open("bytes").map_err(|e| e.to_string())?;
-    let len = file.len().map_err(|e| e.to_string())?;
-    for id in acked {
-        let offset: u64 = id
-            .strip_prefix("byte-")
-            .expect("ack ids are \"byte-N\"")
-            .parse()
-            .expect("ack ids carry a numeric offset");
-        if offset >= len {
-            return Err(format!("{id} missing after restart (file len {len})"));
+fn verify(sim: &mut Sim, losses: &mut Losses, acked: &[Ack]) -> Result<(), String> {
+    if sim.gave_up().is_some() {
+        return Ok(());
+    }
+    let Some(db) = open(sim)? else {
+        sim.give_up("a check's reopen never booted in 8 boots", "");
+        return Ok(());
+    };
+    // The first open after the checker's power cycle says what recovery cut;
+    // `Err` is a cut where no durable corruption fired, a finding.
+    losses.opened(&db)?;
+    for &(round, ack) in acked {
+        match db.snapshot().and_then(|snap| snap.get::<Tally>(Id::from_raw(round))) {
+            Ok(Some(_)) => {}
+            Ok(None) if losses.excuse_absence(ack, format!("Tally {round}")) => {}
+            Ok(None) => return Err(format!("acked Tally {round} lost across a restart")),
+            Err(e) if is_fault_fallout(&e.to_string()) => {
+                sim.give_up("a check's read hit fault fallout", e);
+                return Ok(());
+            }
+            Err(e) => return Err(e.to_string()),
         }
     }
     Ok(())
 }
 
-fn bytes_survive_restarts(sim: &mut Sim) -> Result<(), String> {
+fn tallies_survive_restarts(sim: &mut Sim) -> Result<(), String> {
     // `sim`, not `sim.seed()`: the checker restarts the world you hand it, so
     // the `restart` coverage lands where the harness reads it and your
     // run's fault config is the one the property runs under.
     acked_implies_durable(sim, 5, drive(), verify)
 }
 ```
+
+A row cut in round 1 is missing at every later check too, and each check that
+excuses it records an excuse of its own. To record it once, keep the acks
+`verify` has excused and pass over them in later rounds.
 
 ### Driving the whole app in a sim
 

@@ -16,8 +16,8 @@ use charpente::http::{App, Method, Request};
 use charpente::kernel::{Kernel, SimSource};
 use charpente_sim::Sim;
 use charpente_sim::checks::{
-    boot_through_fallout, calls_have_durable_jobs, clock_fallout, clock_reopens_after,
-    durable_corruption_fired, is_fault_fallout, keys_are_per_effect, mark_dead_coverage,
+    boot_through_fallout, clock_fallout, clock_reopens_after, dead_hooks_succeeded,
+    durable_jobs_or_give_up, is_fault_fallout, keys_are_per_effect, mark_dead_coverage,
     outbound_settles_by_horizon,
 };
 use charpente_sim::outbound::{Idempotent, Recorder};
@@ -214,21 +214,15 @@ fn orders_charge_once(sim: &mut Sim) -> Result<(), String> {
     mark_dead_coverage(sim, kernel.app())?;
     keys_are_per_effect(&snap)?;
     outbound_settles_by_horizon(&snap, at)?;
-    if let Err(e) = calls_have_durable_jobs(sim, &snap) {
-        // One sim box's only loss window is media corruption: a bit flip at
-        // the restart can cut an enqueue whose call already reached the
-        // remote (`checks::durable_corruption_fired`). Excused only where
-        // that fired, and as a give-up, never a pass.
-        if durable_corruption_fired(sim) {
-            return gave_up(
-                sim,
-                "outbound-fixture:gave-up:media-cut",
-                "durable corruption cut an enqueue whose call had already reached the \
-                 remote, so exactly-once was not adjudicated",
-                e,
-            );
-        }
-        return Err(e);
+    // One sim box's only loss window is media corruption: a bit flip at the
+    // restart can cut an enqueue whose call already reached the remote, and
+    // no request's commit names that enqueue, so the platform gives such a run
+    // up (`checks::durable_jobs_or_give_up`), never passes it. A failed hook
+    // outranks that give-up, so it is judged first.
+    dead_hooks_succeeded(&snap)?;
+    if durable_jobs_or_give_up(sim, &snap)? {
+        sim.cover("outbound-fixture:gave-up:media-cut");
+        return Ok(());
     }
 
     // What the remote applied, per order's charge. `Idempotent` hands its

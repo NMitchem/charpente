@@ -75,10 +75,12 @@ summary line has since been retired: a batch now prints a line per check with
 how many runs tested it and how many, if any, were skipped, then a result line,
 `sim result: ok. N passed; 0 failed. Runs tested per check, in the order above: T1, T2, … of R.`, in place of
 "all green", because "green" was equally true of a universe that gave up and one
-that adjudicated. Its last line is the command that reruns it exactly. Since 2026-10-01
-`acked_writes_survive_restart` calls `Sim::give_up` when durable corruption cut
-an acknowledged write. Since 2026-10-02 every fault-fallout exit of the app's
-fault-injected properties gives up too, as does a universe that ended with
+that adjudicated. Its last line is the command that reruns it exactly. From 2026-10-01
+`acked_writes_survive_restart` called `Sim::give_up` when durable corruption cut
+an acknowledged write; since 0.8.0 that run passes, each missing write excused
+only where recovery cut its own commit and the excuse on the run's record
+(GUIDE §8, `Losses`). Since 2026-10-02 every fault-fallout exit of the app's
+fault-injected properties gives up, as does a universe that ended with
 nothing to check (no write acked, no finalize or receipt to count, no reminder
 fired), so a verdict is a universe that checked something. A status no fault
 produces, at the minted key's first read or at the revoked key's read, fails

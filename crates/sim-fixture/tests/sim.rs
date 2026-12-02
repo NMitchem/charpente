@@ -45,14 +45,17 @@ fn fixture_replays(sim: &mut Sim) -> Result<(), String> {
 /// `fixture_replays` additionally demands the `Option<u64>` itself replay
 /// identically across two independent worlds on the same seed.
 ///
-/// Every `Ok(None)` here is a universe that adjudicated NOTHING — the faults
-/// stopped it before the claim could be tested. Each one calls `sim.give_up`,
+/// One `Ok(None)` is a verdict: the row is absent where recovery cut its
+/// commit, the one absence the platform excuses (`checks::Losses`), and the
+/// excuse is on the run's record. Every other `Ok(None)` here is a universe
+/// that adjudicated NOTHING — the faults stopped it before the claim could be
+/// tested. Each one calls `sim.give_up`,
 /// so the batch report states how many universes actually reached a verdict
 /// instead of counting these as passes. (`fixture_replays` drives this same
 /// function on two private `Sim`s of its own, so the give-ups it records land
 /// on those worlds, not on the harness's.)
 fn counter_roundtrip_result(sim: &mut Sim) -> Result<Option<u64>, String> {
-    use charpente_sim::checks::{boot_through_fallout, is_fault_fallout};
+    use charpente_sim::checks::{Losses, boot_through_fallout, is_fault_fallout};
 
     let schema = || Schema::new().table::<FixtureCounter>();
     let open = || Db::open(Box::new(sim.disk()), DbConfig::default(), schema());
@@ -62,16 +65,21 @@ fn counter_roundtrip_result(sim: &mut Sim) -> Result<Option<u64>, String> {
         sim.give_up("Db::open before the crash never booted in 8 boots", "");
         return Ok(None);
     };
+    let mut losses = Losses::new(sim);
     // Only an injected fault excuses a write that never acked; any other
-    // error is the platform's, and fails.
-    let acked = match db.transact(|tx| {
+    // error is the platform's, and fails. The ack names the record the
+    // transaction committed, its one record's number in `last_applied`.
+    let ack = match db.transact(|tx| {
         let id = Id::<FixtureCounter>::from_raw(7);
         tx.put(&FixtureCounter { id, hits: 1 });
         tx.emit(NoteAdded { note: id });
         Ok::<_, std::io::Error>(())
     }) {
-        Ok(()) => true,
-        Err(TxError::Io(e)) if is_fault_fallout(&e.to_string()) => false,
+        Ok(()) => {
+            let seq = db.last_applied().expect("a committed write has a record");
+            Some(losses.acked(&db, seq, "put FixtureCounter 7"))
+        }
+        Err(TxError::Io(e)) if is_fault_fallout(&e.to_string()) => None,
         Err(e) => return Err(format!("{e:?}")),
     };
     sim.restart();
@@ -83,13 +91,16 @@ fn counter_roundtrip_result(sim: &mut Sim) -> Result<Option<u64>, String> {
         sim.give_up("Db::open after the crash never booted in 8 boots", "");
         return Ok(None);
     };
-    if !acked {
+    // The first open after the power cycle says what recovery cut. `Err` is
+    // an acked commit cut where no durable corruption fired: a finding.
+    losses.opened(&db)?;
+    let Some(ack) = ack else {
         sim.give_up(
             "the write was never acked, so durability has nothing to prove",
             "",
         );
         return Ok(None);
-    }
+    };
     let snap = match db.snapshot() {
         Ok(snap) => snap,
         Err(e) if is_fault_fallout(&e.to_string()) => {
@@ -108,22 +119,19 @@ fn counter_roundtrip_result(sim: &mut Sim) -> Result<Option<u64>, String> {
     };
     match row {
         Some(row) => Ok(Some(row.hits)),
-        // Acked-but-lost is excused ONLY when the harness actually injected
-        // durable corruption in this universe (bit_flip/misdirected_write on
-        // a WAL file): corruption of an acked record above the checkpoint
-        // horizon is silently cut at recovery, by the WAL convention — see
-        // `durable_corruption_fired`'s docs. In every universe where no
-        // corruption fired, this stays the hard check it always was.
-        None if charpente_sim::checks::durable_corruption_fired(sim) => {
-            sim.give_up("durable corruption fired, so the acked row is excused", "");
-            Ok(None)
-        }
+        // The one absence the platform excuses: recovery cut this write's
+        // commit, where durable corruption fired. The check reached its
+        // verdict, and the excuse is on the run's record.
+        None if losses.excuse_absence(ack, "FixtureCounter 7") => Ok(None),
         None => Err("acked FixtureCounter row lost across a crash".into()),
     }
 }
 
 /// Rounds `acked_counter_survives_rounds` runs.
 const ROUNDS: u32 = 3;
+
+/// One acked round: its row's id, and the ack's index in the run's `Losses`.
+type Ack = (u64, usize);
 
 /// `acked_implies_durable` against a real app, and the end-to-end proof that it
 /// credits coverage on the world the HARNESS is watching.
@@ -141,14 +149,14 @@ const ROUNDS: u32 = 3;
 /// the opposite requirement and took a seed anyway until 2026-09-05.
 fn acked_counter_survives_rounds(sim: &mut Sim) -> Result<(), String> {
     use charpente_sim::checks::{
-        acked_implies_durable, boot_through_fallout, durable_corruption_fired, is_fault_fallout,
+        Losses, acked_implies_durable, boot_through_fallout, is_fault_fallout,
     };
 
     let mut round: u64 = 0;
     // `acked_implies_durable` runs every round even after `verify` gives up,
     // so both closures end the universe there: a round after a give-up would
     // adjudicate nothing (`Sim::give_up`'s doc names this checker).
-    let drive = move |sim: &mut Sim| -> Result<Vec<String>, String> {
+    let drive = move |sim: &mut Sim, losses: &mut Losses| -> Result<Vec<Ack>, String> {
         if sim.gave_up().is_some() {
             return Ok(vec![]);
         }
@@ -163,22 +171,25 @@ fn acked_counter_survives_rounds(sim: &mut Sim) -> Result<(), String> {
         else {
             return Ok(vec![]);
         };
-        let acked = match db.transact(|tx| {
+        // This open is the first after a power cycle whenever the last
+        // check's boots ran out or a retry here power-cycled, so it is judged
+        // before anything is acked through it.
+        losses.opened(&db)?;
+        match db.transact(|tx| {
             tx.put(&FixtureCounter {
                 id: Id::<FixtureCounter>::from_raw(round),
                 hits: round,
             });
             Ok::<_, std::io::Error>(())
         }) {
-            Ok(()) => true,
-            Err(TxError::Io(e)) if is_fault_fallout(&e.to_string()) => false,
-            Err(e) => return Err(format!("{e:?}")),
-        };
-        Ok(if acked {
-            vec![round.to_string()]
-        } else {
-            vec![]
-        })
+            Ok(()) => {
+                let seq = db.last_applied().expect("a committed write has a record");
+                let ack = losses.acked(&db, seq, format!("put FixtureCounter {round}"));
+                Ok(vec![(round, ack)])
+            }
+            Err(TxError::Io(e)) if is_fault_fallout(&e.to_string()) => Ok(vec![]),
+            Err(e) => Err(format!("{e:?}")),
+        }
     };
 
     // A round's check that meets fault fallout is skipped. While a later round
@@ -189,7 +200,10 @@ fn acked_counter_survives_rounds(sim: &mut Sim) -> Result<(), String> {
     // to pass).
     let mut verified_rounds = 0u32;
     let mut checked_any = false;
-    let verify = move |sim: &mut Sim, acked: &[String]| -> Result<(), String> {
+    // Acks whose absence a check excused: no write puts that row again, so a
+    // later round's check leaves them be rather than excuse them twice.
+    let mut excused = std::collections::BTreeSet::new();
+    let verify = move |sim: &mut Sim, losses: &mut Losses, acked: &[Ack]| -> Result<(), String> {
         verified_rounds += 1;
         let skip = |sim: &mut Sim, what: String| {
             if verified_rounds == ROUNDS && !checked_any {
@@ -213,6 +227,10 @@ fn acked_counter_survives_rounds(sim: &mut Sim) -> Result<(), String> {
         else {
             return skip(sim, format!("never booted in {BOOT_TRIES} boots"));
         };
+        // The first open after the checker's power cycle says what recovery
+        // cut. `Err` is an acked commit cut where no durable corruption fired:
+        // a finding, never a skip.
+        losses.opened(&db)?;
         let snap = match db.snapshot() {
             Ok(snap) => snap,
             Err(e) if is_fault_fallout(&e.to_string()) => {
@@ -220,24 +238,19 @@ fn acked_counter_survives_rounds(sim: &mut Sim) -> Result<(), String> {
             }
             Err(e) => return Err(e.to_string()),
         };
-        for id in acked {
-            let raw: u64 = id.parse().expect("ack ids are decimal round numbers");
+        for &(raw, ack) in acked {
+            if excused.contains(&ack) {
+                continue;
+            }
             match snap.get::<FixtureCounter>(Id::from_raw(raw)) {
                 Ok(Some(_)) => {}
-                // Same excuse rule as `counter_roundtrip_result`: an acked row
-                // may vanish ONLY where durable corruption actually fired, and
-                // the universe then gives up, since durability was not
-                // adjudicated. That helper reads `sim.coverage()`, which is the
-                // second reason this checker must run on the caller's world —
-                // asked of a private sim it would answer about faults nobody
-                // injected.
-                Ok(None) if durable_corruption_fired(sim) => {
+                // The one absence the platform excuses: recovery cut this
+                // round's commit, where durable corruption fired. The ledger
+                // answers from the world it was built on, which is the second
+                // reason this checker must run on the caller's world.
+                Ok(None) if losses.excuse_absence(ack, format!("FixtureCounter {raw}")) => {
                     sim.cover("fixture:acked-round-cut");
-                    sim.give_up(
-                        "durable corruption cut an acked round, so durability was not adjudicated",
-                        format!("round {raw}"),
-                    );
-                    return Ok(());
+                    excused.insert(ack);
                 }
                 Ok(None) => return Err(format!("acked round {raw} lost across a restart")),
                 Err(e) if is_fault_fallout(&e.to_string()) => {
