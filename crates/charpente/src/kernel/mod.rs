@@ -893,11 +893,14 @@ impl Kernel {
                 // from `last_applied()` before-vs-after.
                 let records = group.len();
                 let failure = group.commit().err();
-                if failure.is_none() && records > 0 {
+                // `applied` is every record on success and after a checkpoint
+                // failure, and the prefix a partial apply kept.
+                let applied = failure.as_ref().map_or(records, |f| f.applied);
+                if applied > 0 {
                     assert_eq!(
                         self.app.db().last_applied(),
-                        Some(first + records as u64 - 1),
-                        "a committed group's records are not first_seq..first_seq + len: \
+                        Some(first + applied as u64 - 1),
+                        "the records a commit applied are not first_seq..first_seq + applied: \
                          `Respond::committed` would name the wrong record"
                     );
                 }

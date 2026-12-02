@@ -4940,8 +4940,9 @@ below the helper" above):
   `commits()` is the same slot for slot: `(Option<u64>, bool)`, the
   sequence number the request's own log record took (`None` for a read, a
   refused write, or a request a failed commit invalidated), and whether its
-  answer came from its intent record, in which case it has no record of its
-  own. A reply learns that number through `Respond::committed`, which
+  answer carried `idempotent-replayed` (one replayed from its intent record,
+  which has no record of its own; the record's 409s for a credential or a
+  size mismatch carry no header and read false). A reply learns that number through `Respond::committed`, which
   `serve`'s reply ignores; implementing it is optional and the sim uses it.
   `SimSource` stamps nothing: a write you push carries the intent id you gave
   it (`Request::intent`), and a copy you push again is answered from the

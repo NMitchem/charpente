@@ -587,6 +587,10 @@ struct TracingReply {
 }
 
 impl Respond for TracingReply {
+    fn committed(&mut self, seq: u64) {
+        self.inner.committed(seq);
+    }
+
     fn send(self: Box<Self>, response: charpente::http::Response) {
         self.trace.push("reply".to_string());
         self.inner.send(response);
@@ -2687,7 +2691,9 @@ fn a_replayed_write_has_no_record_and_is_marked_replayed() {
     let commits = source.commits();
     let answers = source.answers();
 
-    let _ = kernel.run(&mut source);
+    kernel
+        .run(&mut source)
+        .expect("a fault-free run reaches its horizon");
     let answered = answers
         .lock()
         .unwrap()
