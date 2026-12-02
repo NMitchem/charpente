@@ -967,3 +967,37 @@ fn a_wire_type_named_int64_that_needs_its_own_revive_function_panics_by_name() {
     };
     emit_client(&c);
 }
+
+#[test]
+fn a_conflict_with_an_int64_is_revived_only_when_present() {
+    let mut c = Contract {
+        routes: vec![RouteInfo {
+            conflict: Some(TypeSchema::Ref("Locked")),
+            ..route("lock", TypeSchema::Null, api_error())
+        }],
+        ..base()
+    };
+    c.types.push(TypeDef {
+        name: "Locked",
+        schema: TypeSchema::Struct {
+            fields: vec![Field {
+                name: "held_cents".to_string(),
+                schema: TypeSchema::Int64 { signed: true },
+                optional: false,
+            }],
+        },
+    });
+    let ts = emit_client(&c);
+    let m = method_body(&ts, "lock");
+    assert!(
+        m.contains("Promise<Result<null, ApiError | Conflict<Locked>>>"),
+        "{m}"
+    );
+    assert!(
+        m.contains(
+            "{ ok: false, status: __r.status, error: (\"conflict\" in __r.error ? { conflict: reviveLocked(__r.error.conflict) } : __r.error) }"
+        ),
+        "{m}"
+    );
+    assert!(ts.contains("function reviveLocked("), "{ts}");
+}

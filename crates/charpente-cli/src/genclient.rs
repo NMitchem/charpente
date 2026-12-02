@@ -758,6 +758,23 @@ mod tests {
         );
     }
 
+    /// `into_route` carries a route's success status and typed conflict into
+    /// the real `RouteInfo`; dropping either would emit a client with no
+    /// `Conflict<C>` for a route that declares one.
+    #[test]
+    fn a_routes_status_and_conflict_survive_the_parse() {
+        let parsed = contract::parse(EVERY_SHAPE).expect("EVERY_SHAPE must parse");
+        let r = parsed
+            .routes
+            .iter()
+            .find(|r| r.name == "create_widget")
+            .unwrap();
+        assert_eq!(r.status, 201);
+        assert_eq!(r.conflict, Some(charpente::wire::TypeSchema::Ref("Locked")));
+        let feed = parsed.routes.iter().find(|r| r.name == "feed").unwrap();
+        assert_eq!((feed.status, feed.conflict.is_none()), (200, true));
+    }
+
     /// The mirror is not a lenient reader: a contract this CLI cannot
     /// represent must be refused, not silently defaulted, or `gen-client`
     /// would emit a client for a contract the app does not have.

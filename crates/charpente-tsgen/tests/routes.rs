@@ -1201,3 +1201,52 @@ fn a_stream_route_with_a_header_is_refused_by_name() {
     feed.headers = vec![header("X-Thing", "thing", false)];
     emit_client(&c);
 }
+
+#[test]
+fn a_conflict_route_returns_its_conflict_in_the_error_union() {
+    let mut c = fixture_contract();
+    c.types.push(TypeDef {
+        name: "Locked",
+        schema: TypeSchema::Struct { fields: Vec::new() },
+    });
+    c.routes.push(RouteInfo {
+        method: "POST",
+        pattern: "/notes/lock",
+        name: "lock_note",
+        auth: false,
+        public_scope: None,
+        cross_tenant: false,
+        stream: false,
+        intent: None,
+        params: Vec::new(),
+        headers: Vec::new(),
+        request: None,
+        raw_body: false,
+        response: TypeSchema::Ref("CustomerView"),
+        error: TypeSchema::Ref("ApiError"),
+        status: 201,
+        conflict: Some(TypeSchema::Ref("Locked")),
+        emits: Vec::new(),
+    });
+    let ts = emit_client(&c);
+    let m = method_body(&ts, "lockNote");
+    assert!(
+        m.contains("Promise<Result<CustomerView, ApiError | Conflict<Locked>>>"),
+        "{m}"
+    );
+    let m = method_body(&ts, "createCustomer");
+    assert!(
+        m.contains("Promise<Result<CustomerView, ApiError>>") && !m.contains("Conflict<"),
+        "a route with no conflict keeps its plain error: {m}"
+    );
+}
+
+#[test]
+fn every_failure_carries_its_status() {
+    let ts = emit_client(&fixture_contract());
+    assert!(
+        ts.contains("{ ok: false; status: number; error: E }"),
+        "{ts}"
+    );
+    assert!(ts.contains("status: res.status"), "{ts}");
+}

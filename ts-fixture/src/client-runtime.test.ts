@@ -177,6 +177,22 @@ test("JSON round trip: a real sample document survives request()", async () => {
   }
 });
 
+test("a failure carries its status", async () => {
+  const { restore } = stubJsonResponse({ error: "not found" }, 404);
+  try {
+    const r = await new Api("http://fixture.invalid").createCustomer(
+      "c-1" as CustomerId,
+      createCustomerBody,
+    );
+    assert.equal(r.ok, false);
+    if (r.ok) throw new Error("unreachable: the stub answered 404");
+    assert.equal(r.status, 404);
+    assert.equal(r.error.error, "not found");
+  } finally {
+    restore();
+  }
+});
+
 test("SSE round trip: real sample frames dispatch through stream()", async () => {
   const { restore } = stubSseResponse([
     { event: "invoice_paid", data: invoicePaid },

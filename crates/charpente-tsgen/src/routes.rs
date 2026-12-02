@@ -272,7 +272,11 @@ pub(crate) fn emit_methods(c: &Contract) -> String {
     let mut out = String::new();
     for r in c.routes.iter().filter(|r| !r.stream) {
         let ok = ts_type(&r.response, &format!("response of route `{}`", r.name));
-        let err = ts_type(&r.error, &format!("error of route `{}`", r.name));
+        let mut err = ts_type(&r.error, &format!("error of route `{}`", r.name));
+        if let Some(c) = &r.conflict {
+            let ctx = format!("conflict of route `{}`", r.name);
+            err = format!("{err} | Conflict<{}>", ts_type(c, &ctx));
+        }
         let has_body = r.request.is_some() || r.raw_body;
         let mut args = param_args(r, if has_body { "body" } else { "" });
         if let Some(req) = &r.request {
@@ -345,7 +349,17 @@ pub(crate) fn emit_methods(c: &Contract) -> String {
         // `__r`, not `r`: every argument is a camelCased Rust name, which
         // never holds `_`, so no path param or header can shadow it (R17).
         let ok_expr = crate::revive::revive_expr(&r.response, "__r.data", &types, 0);
-        let err_expr = crate::revive::revive_expr(&r.error, "__r.error", &types, 0);
+        let mut err_expr = crate::revive::revive_expr(&r.error, "__r.error", &types, 0);
+        if let Some(c) = &r.conflict {
+            // `ApiError` never needs reviving, so a body without `conflict`
+            // passes through untouched.
+            if let Some(v) = crate::revive::revive_expr(c, "__r.error.conflict", &types, 0) {
+                let base = err_expr.unwrap_or_else(|| "__r.error".to_string());
+                err_expr = Some(format!(
+                    "(\"conflict\" in __r.error ? {{ conflict: {v} }} : {base})"
+                ));
+            }
+        }
         if ok_expr.is_none() && err_expr.is_none() {
             let _ = writeln!(
                 out,
@@ -364,7 +378,7 @@ pub(crate) fn emit_methods(c: &Contract) -> String {
             let error = err_expr.unwrap_or_else(|| "__r.error".to_string());
             let _ = writeln!(
                 out,
-                "    return __r.ok ? {{ ok: true, data: {data} }} : {{ ok: false, error: {error} }};"
+                "    return __r.ok ? {{ ok: true, data: {data} }} : {{ ok: false, status: __r.status, error: {error} }};"
             );
         }
         out.push_str("  }\n\n");

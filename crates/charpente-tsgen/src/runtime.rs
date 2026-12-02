@@ -29,6 +29,7 @@
 pub const RESERVED: &[&str] = &[
     "Api",
     "ApiBase",
+    "Conflict",
     "CursorRefused",
     "Result",
     "StreamEnd",
@@ -59,7 +60,16 @@ pub const RUNTIME: &str = r##"
  */
 export type Result<T, E> =
   | { ok: true; data: T }
-  | { ok: false; error: E };
+  | { ok: false; status: number; error: E };
+
+/**
+ * The body of a route's typed conflict: a route that declares one answers 409
+ * with exactly `{"conflict": <C>}`, and its error type is
+ * `ApiError | Conflict<C>`. Test for it with `"conflict" in r.error`.
+ */
+export interface Conflict<C> {
+  conflict: C;
+}
 
 /**
  * Why a subscribed stream stopped — the four ways the SERVER ends one.
@@ -302,7 +312,7 @@ export class ApiBase {
     const parsed = text.length ? JSON.parse(text) : null;
     return res.ok
       ? { ok: true, data: parsed as T }
-      : { ok: false, error: parsed as E };
+      : { ok: false, status: res.status, error: parsed as E };
   }
 
   // Fetch-based, NOT EventSource: EventSource cannot set an Authorization

@@ -113,7 +113,16 @@ export type Status = "active" | "on-hold";
  */
 export type Result<T, E> =
   | { ok: true; data: T }
-  | { ok: false; error: E };
+  | { ok: false; status: number; error: E };
+
+/**
+ * The body of a route's typed conflict: a route that declares one answers 409
+ * with exactly `{"conflict": <C>}`, and its error type is
+ * `ApiError | Conflict<C>`. Test for it with `"conflict" in r.error`.
+ */
+export interface Conflict<C> {
+  conflict: C;
+}
 
 /**
  * Why a subscribed stream stopped — the four ways the SERVER ends one.
@@ -356,7 +365,7 @@ export class ApiBase {
     const parsed = text.length ? JSON.parse(text) : null;
     return res.ok
       ? { ok: true, data: parsed as T }
-      : { ok: false, error: parsed as E };
+      : { ok: false, status: res.status, error: parsed as E };
   }
 
   // Fetch-based, NOT EventSource: EventSource cannot set an Authorization
@@ -595,32 +604,32 @@ export class Api extends ApiBase {
 
   async getInvoice(id: InvoiceId): Promise<Result<InvoiceView, ApiError>> {
     const __r = await this.request<InvoiceView, ApiError>("GET", `/invoices/${encodeURIComponent(id)}`);
-    return __r.ok ? { ok: true, data: reviveInvoiceView(__r.data) } : { ok: false, error: __r.error };
+    return __r.ok ? { ok: true, data: reviveInvoiceView(__r.data) } : { ok: false, status: __r.status, error: __r.error };
   }
 
   async listInvoices(): Promise<Result<(InvoiceView)[], ApiError>> {
     const __r = await this.request<(InvoiceView)[], ApiError>("GET", "/invoices");
-    return __r.ok ? { ok: true, data: (__r.data).map((x0) => reviveInvoiceView(x0)) } : { ok: false, error: __r.error };
+    return __r.ok ? { ok: true, data: (__r.data).map((x0) => reviveInvoiceView(x0)) } : { ok: false, status: __r.status, error: __r.error };
   }
 
   async adjustInvoice(id: InvoiceId, body: AdjustInvoiceBody, intent?: string): Promise<Result<InvoiceView, ApiError>> {
     const __r = await this.request<InvoiceView, ApiError>("POST", `/invoices/${encodeURIComponent(id)}/adjust`, body, ["idempotency-key", intent ?? newIntent()]);
-    return __r.ok ? { ok: true, data: reviveInvoiceView(__r.data) } : { ok: false, error: __r.error };
+    return __r.ok ? { ok: true, data: reviveInvoiceView(__r.data) } : { ok: false, status: __r.status, error: __r.error };
   }
 
   async withdrawInvoice(id: InvoiceId, intent?: string): Promise<Result<InvoiceView, LimitExceeded>> {
     const __r = await this.request<InvoiceView, LimitExceeded>("POST", `/invoices/${encodeURIComponent(id)}/withdraw`, undefined, ["idempotency-key", intent ?? newIntent()]);
-    return __r.ok ? { ok: true, data: reviveInvoiceView(__r.data) } : { ok: false, error: reviveLimitExceeded(__r.error) };
+    return __r.ok ? { ok: true, data: reviveInvoiceView(__r.data) } : { ok: false, status: __r.status, error: reviveLimitExceeded(__r.error) };
   }
 
   async lastItem(id: InvoiceId): Promise<Result<FeedItem, ApiError>> {
     const __r = await this.request<FeedItem, ApiError>("GET", `/invoices/${encodeURIComponent(id)}/last-item`);
-    return __r.ok ? { ok: true, data: reviveFeedItem(__r.data) } : { ok: false, error: __r.error };
+    return __r.ok ? { ok: true, data: reviveFeedItem(__r.data) } : { ok: false, status: __r.status, error: __r.error };
   }
 
   async costTree(): Promise<Result<CostNode, ApiError>> {
     const __r = await this.request<CostNode, ApiError>("GET", "/cost-tree");
-    return __r.ok ? { ok: true, data: reviveCostNode(__r.data) } : { ok: false, error: __r.error };
+    return __r.ok ? { ok: true, data: reviveCostNode(__r.data) } : { ok: false, status: __r.status, error: __r.error };
   }
 
   async deleteWidget(id: WidgetId, intent?: string): Promise<Result<null, ApiError>> {
@@ -629,12 +638,12 @@ export class Api extends ApiBase {
 
   async receiveDelivery(sig: string, contentType: string | undefined, body: string | Uint8Array<ArrayBuffer>): Promise<Result<bigint, ApiError>> {
     const __r = await this.request<bigint, ApiError>("POST", "/deliveries", body, ["x-signature", sig], { "content-type": contentType }, true);
-    return __r.ok ? { ok: true, data: reviveInt64(__r.data) } : { ok: false, error: __r.error };
+    return __r.ok ? { ok: true, data: reviveInt64(__r.data) } : { ok: false, status: __r.status, error: __r.error };
   }
 
   async keyedNote(key: string | undefined, body: CreateCustomerBody): Promise<Result<bigint, ApiError>> {
     const __r = await this.request<bigint, ApiError>("POST", "/keyed-notes", body, ["idempotency-key", key ?? newIntent()]);
-    return __r.ok ? { ok: true, data: reviveInt64(__r.data) } : { ok: false, error: __r.error };
+    return __r.ok ? { ok: true, data: reviveInt64(__r.data) } : { ok: false, status: __r.status, error: __r.error };
   }
 
   /** Requires a session token: call `setToken` first. */

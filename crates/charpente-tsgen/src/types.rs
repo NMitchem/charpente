@@ -35,6 +35,9 @@ pub fn emit_types(c: &Contract) -> String {
         }
         collect_id_tables(&r.response, &mut tables);
         collect_id_tables(&r.error, &mut tables);
+        if let Some(c) = &r.conflict {
+            collect_id_tables(c, &mut tables);
+        }
     }
 
     // Review round 1, Minor 10: a registered wire type can share a name with

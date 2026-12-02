@@ -611,6 +611,9 @@ pub(crate) fn emit_revivers(c: &Contract) -> String {
     for r in c.routes.iter().filter(|r| !r.stream) {
         collect_needed_types(&r.response, &types, &mut needed, &mut stack);
         collect_needed_types(&r.error, &types, &mut needed, &mut stack);
+        if let Some(c) = &r.conflict {
+            collect_needed_types(c, &types, &mut needed, &mut stack);
+        }
     }
     for payload in &emitted {
         collect_needed_types(payload, &types, &mut needed, &mut stack);
