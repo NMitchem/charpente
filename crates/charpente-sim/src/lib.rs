@@ -844,6 +844,10 @@ struct State {
     /// the returned `Result` is exactly what a `finish_universe`-style wrapper
     /// launders into `Ok(())` before the runner ever sees it.
     gave_up: Option<(&'static str, Option<String>)>,
+    /// Every absence `checks::Losses::excuse_absence` excused, in order. On
+    /// the world for the reason `gave_up` is: the run's record of what it
+    /// excused must not depend on what the workload returns.
+    excused: Vec<Excused>,
     /// The workload's drawn inputs (`Sim::input`): own stream, own record.
     inputs: InputLog,
     /// Per-host worlds, created lazily by `Sim::host`. NEW state: no existing
@@ -982,6 +986,18 @@ impl World {
         self.state
             .lock()
             .expect("sim world lock poisoned by an earlier panic")
+    }
+
+    /// Whether `bit_flip` or `misdirected_write` fired anywhere in this run,
+    /// read from the coverage keys they mark (`checks::durable_corruption_fired`
+    /// answers the same, publicly). The simulator's own code asks through this
+    /// one, never through a public reader, so the platform's own reads stay
+    /// apart from the reads a check makes.
+    pub(crate) fn durable_corruption_fired(&self) -> bool {
+        let state = self.lock();
+        ["fault:bit_flip", "fault:misdirected_write"]
+            .iter()
+            .any(|key| state.coverage.get(key).copied().unwrap_or(0) > 0)
     }
 }
 
@@ -1149,6 +1165,25 @@ impl Input<'_> {
     }
 }
 
+/// One absence of an acked write's effect that this run excused, because
+/// recovery cut the write's commit where durable corruption fired
+/// (`checks::Losses::excuse_absence`). The platform cannot check that the
+/// missing effect belonged to this write, so every excuse is kept for a
+/// reader to judge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Excused {
+    /// The ack's index, as `Losses::acked` returned it (for `Drive`, the
+    /// request's index).
+    pub ack: usize,
+    /// What the workload named the write when it acked it (for `Drive`,
+    /// `"<METHOD> <path>"`).
+    pub label: String,
+    /// The log sequence number the acked write's record took.
+    pub seq: u64,
+    /// What the check found missing, in its own words.
+    pub missing: String,
+}
+
 pub struct Sim {
     world: Arc<World>,
 }
@@ -1182,6 +1217,7 @@ impl Sim {
                     net: NetWorld::default(),
                     coverage: BTreeMap::new(),
                     gave_up: None,
+                    excused: Vec::new(),
                     inputs: InputLog {
                         rng: keyed_stream(seed, "inputs"),
                         replay: None,
@@ -1345,6 +1381,15 @@ impl Sim {
             .gave_up
             .as_ref()
             .and_then(|(_, d)| d.clone())
+    }
+
+    /// Every absence this run has excused so far, in the order excused: one
+    /// per `true` from `checks::Losses::excuse_absence`. It lists only answers
+    /// the workload already received, so it tells a check nothing new. There
+    /// is no readable set of lost writes, since a check holding one could pass
+    /// itself with `if lost { return Ok(()) }`.
+    pub fn excused(&self) -> Vec<Excused> {
+        self.world.lock().excused.clone()
     }
 
     pub fn now(&self) -> Instant {

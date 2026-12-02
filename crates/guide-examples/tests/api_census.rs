@@ -59,7 +59,7 @@
 //! - `charpente_sim::harness`: what `sim_tests!` expands to.
 //! - Data whose surface is fields or variants: `AppConfig`, `Handled`,
 //!   `Step`, `KernelStats`, `JobRow`, `Session`, `Via`, `EventFrame`,
-//!   `Delivered`, `OutboundCall`, `OutboundReply`, `FaultReason`, `TxError`,
+//!   `Delivered`, `OutboundCall`, `OutboundReply`, `FaultReason`, `TxError`, `Excused`,
 //!   `Phase`'s and `Recovered`'s fields, and the glue `routes!`, `jobs!` and
 //!   `events!` build (`Route`, `JobDef`, `EventDef`), with the `DeadRecord`
 //!   an `on_dead` job's glue opens, which the dispatcher makes (operator code

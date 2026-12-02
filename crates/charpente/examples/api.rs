@@ -51,17 +51,19 @@ use charpente::{
     TxError, View, events, jobs, routes,
 };
 use charpente_sim::checks::{
-    FaultReason, acked_implies_durable, boot_through_fallout, calls_have_durable_jobs, classify,
-    clock_fallout, clock_refused, clock_reopens_after, dead_hooks_succeeded, dir_entry_loss_fired,
-    durable_corruption_fired, durable_refusal, events, events_scoped, is_fault_fallout,
-    keys_are_per_effect, mark_dead_coverage, outbound_settles_by_horizon, replays_identically,
-    wait_out_clock_refusal,
+    FaultReason, Losses, acked_implies_durable, boot_through_fallout, calls_have_durable_jobs,
+    classify, clock_fallout, clock_refused, clock_reopens_after, dead_hooks_succeeded,
+    dir_entry_loss_fired, durable_corruption_fired, durable_refusal, events, events_scoped,
+    is_fault_fallout, keys_are_per_effect, mark_dead_coverage, outbound_settles_by_horizon,
+    replays_identically, wait_out_clock_refusal,
 };
 use charpente_sim::drive::{Drive, Phase, Recovered, TAIL_SETTLE_CAP};
 use charpente_sim::object::SimObjectStore;
 use charpente_sim::outbound::{Delivered, Idempotent, Recorder, Remote, SimOutbound, from_fn};
 use charpente_sim::rng::Rng;
-use charpente_sim::{FaultConfig, Input, Sim, SimClock, SimDisk, SimEntropy, SimHost, SimNet};
+use charpente_sim::{
+    Excused, FaultConfig, Input, Sim, SimClock, SimDisk, SimEntropy, SimHost, SimNet,
+};
 
 use attributes::{
     Charge, Memo, MemoAdded, MemoDeleted, Note, NoteAdded, NoteBody, NoteDeleted, Notify, Org,
@@ -1017,6 +1019,8 @@ fn sim(seed: u64) -> io::Result<()> {
     sim.give_up("no memo landed, so there was nothing to judge", "");
     let _reason: Option<&'static str> = sim.gave_up();
     let _detail: Option<String> = sim.gave_up_detail();
+    // Every absence `Losses::excuse_absence` excused so far, in order.
+    let _excused: Vec<Excused> = sim.excused();
     // A crash on the `ops`-th next disk operation, or now; the disk stays
     // gone until `restart`.
     sim.crash_disk_after(3);
@@ -1190,6 +1194,15 @@ fn checks(
     // The same, for a directory entry lost or brought back
     // (`dir_entry_loss`): a missing-segment refusal is excused only there.
     let _gap_excused: bool = dir_entry_loss_fired(sim);
+    // Which acked writes recovery cut. Ack each answered write with the
+    // sequence number its own record took, judge every open after an ack
+    // before reading (`Err`: a cut where no durable corruption fired), and
+    // ask about one missing effect at a time: `true` records the excuse on
+    // the run and the check goes on to its verdict.
+    let mut losses: Losses = Losses::new(sim);
+    let ack: usize = losses.acked(7, "POST /orgs/1/memos/7");
+    losses.opened(app.db())?;
+    let _absence_excused: bool = losses.excuse_absence(ack, "memo 7");
     // Outbound: every call carries a durable job's key; a key carries one
     // request; and, after the tail, every outbound job due at `at` is Done
     // or Dead (one not yet due, with no attempt made, is not judged).

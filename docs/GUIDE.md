@@ -3638,8 +3638,7 @@ case, whatever the faults did ("Reading a batch" below).
 
 Sooner or later a workload hits a run where the faults are severe enough
 that it cannot test its claim at all: the database never opened, the write was
-never acknowledged, every recovery attempt was exhausted, or durable corruption
-cut the very record the claim was about. That is not a pass —
+never acknowledged, or every recovery attempt was exhausted. That is not a pass —
 nothing was proven — and it is not a failure either; the harness did exactly
 what it was told.
 
@@ -3648,7 +3647,7 @@ Say so:
 ```rust
 use charpente::{Db, DbConfig, Id, Schema, TxError, View, table};
 use charpente_sim::Sim;
-use charpente_sim::checks::{boot_through_fallout, durable_corruption_fired, is_fault_fallout};
+use charpente_sim::checks::{Losses, boot_through_fallout, is_fault_fallout};
 
 #[table(global)]
 struct Counter {
@@ -3668,6 +3667,7 @@ fn counter_survives(sim: &mut Sim) -> Result<(), String> {
         sim.give_up("Db::open never booted in 8 boots", "");
         return Ok(());
     };
+    let mut losses = Losses::new(sim);
     let put = db.transact(|tx| {
         tx.put(&Counter {
             id: Id::from_raw(1),
@@ -3675,8 +3675,13 @@ fn counter_survives(sim: &mut Sim) -> Result<(), String> {
         });
         Ok::<_, std::io::Error>(())
     });
-    match put {
-        Ok(()) => {}
+    let ack = match put {
+        // The ack names the record the write committed: a transaction that
+        // wrote one record leaves its sequence number in `last_applied`.
+        Ok(()) => {
+            let seq = db.last_applied().expect("a committed write has a record");
+            losses.acked(seq, "put Counter 1")
+        }
         // An injected fault kept the write from its ack: no claim to check.
         // Any other error is the platform's, and fails, as the opens do.
         Err(TxError::Io(e)) if is_fault_fallout(&e.to_string()) => {
@@ -3684,7 +3689,7 @@ fn counter_survives(sim: &mut Sim) -> Result<(), String> {
             return Ok(());
         }
         Err(e) => return Err(format!("{e:?}")),
-    }
+    };
 
     sim.restart(); // a crash: unsynced writes tear or vanish
     drop(db); // the old handle is dead after restart
@@ -3695,15 +3700,15 @@ fn counter_survives(sim: &mut Sim) -> Result<(), String> {
         sim.give_up("the reopen never booted in 8 boots", "");
         return Ok(());
     };
+    // Before reading anything, judge what this open's recovery cut. `Err` is
+    // an acked commit cut where no durable corruption fired: a finding.
+    losses.opened(&db)?;
     match db.snapshot().and_then(|snap| snap.get::<Counter>(Id::from_raw(1))) {
         Ok(Some(_)) => Ok(()),
-        // The one loss the platform excuses on a single node, and an excused
-        // run GIVES UP: the row's durability was not adjudicated, and a pass
-        // needs a verdict.
-        Ok(None) if durable_corruption_fired(sim) => {
-            sim.give_up("durable corruption cut the acked row, so durability was not adjudicated", "");
-            Ok(())
-        }
+        // The one absence the platform excuses: recovery cut this write's
+        // commit, in a run where durable corruption fired. The run passes,
+        // and `sim.excused()` lists the excuse.
+        Ok(None) if losses.excuse_absence(ack, "Counter 1") => Ok(()),
         Ok(None) => Err("acked Counter row lost across a crash".to_string()),
         Err(e) if is_fault_fallout(&e.to_string()) => {
             sim.give_up("the read-back hit fault fallout", e);
@@ -3713,6 +3718,13 @@ fn counter_survives(sim: &mut Sim) -> Result<(), String> {
     }
 }
 ```
+
+A row that durable corruption cut is not a give-up: the check reached its
+verdict. Recovery cuts an acked commit only where corruption fired, and the
+platform knows which commits it cut, so the check asks `losses.excuse_absence`
+about that one write (`Losses`, under "The checkers" below). A yes passes the
+run with the excuse on its record (`sim.excused()`). A row that is present
+with the wrong value has no cut commit to cite, so nothing excuses it.
 
 - `sim.give_up(reason, detail)` records the give-up **on the run**, not in
   the value you return. That is deliberate: a `Result` can be mapped back to
@@ -4334,9 +4346,10 @@ retry to the reading it was decided at.
 
 ### The checkers
 
-`charpente_sim::checks` ships eighteen functions: thirteen reusable oracles, two
-typed event reads, and three idioms, one for a boot and two for a tail that waits out a clock
-refusal. Reach for these before hand-rolling the same logic a fourth time:
+`charpente_sim::checks` ships eighteen functions and one type. The functions are
+thirteen reusable oracles, two typed event reads, and three idioms, one for a boot and
+two for a tail that waits out a clock refusal. The type, `Losses`, says which acked
+writes recovery cut. Reach for these before hand-rolling the same logic a fourth time:
 
 - `is_fault_fallout(text: &str) -> bool` — classifies an error's *text*:
   is this the harness's own injected fault (or its consequences) rather
@@ -4439,8 +4452,11 @@ refusal. Reach for these before hand-rolling the same logic a fourth time:
   standard WAL convention; the un-checkpointed data had one local copy).
   Route an acked-durability check's *shortfall* through this so the loss is
   excused only in runs where corruption was actually injected — the
-  strong oracle stands everywhere else. **An excused run gives up**
-  (`sim.give_up(..)` and stop, as `counter_survives` under "Giving up" does):
+  strong oracle stands everywhere else. For the absence of an acked write's
+  effect, use `Losses` (next) instead: it excuses only a write whose own
+  commit recovery cut, and that run passes. This function excuses any
+  shortfall in the run, so **a run it excuses gives up**
+  (`sim.give_up(..)` and stop):
   the record's durability was not adjudicated, and a pass needs a verdict, so
   an excuse that returns `Ok` without giving up is a vacuous pass. Never use it
   to excuse wrong data or a consistency violation (a cut reverts state to a prefix, which stays
@@ -4454,6 +4470,40 @@ refusal. Reach for these before hand-rolling the same logic a fourth time:
   `SimHost::durable_corruption_count()` and `dir_entry_loss_count()` at the
   wipe, and excuses a later refusal only when the count has grown since: the
   wipe deleted every byte an earlier fault touched.
+- `Losses` — which acked writes recovery cut: the one rule for excusing an
+  acked write's absence. Recovery refuses a bad
+  frame at or below the store's horizon and cuts the log at one above it,
+  never leaving a hole, so a write acked with sequence number `s` was cut
+  exactly when `s` is above `Db::recovered_through()` at the first open after
+  the power cycle. `counter_survives` under "Giving up" uses it. In order:
+  - `Losses::new(sim)`, once per run.
+  - `losses.acked(seq, label) -> usize`, for each write whose success answer
+    you received. `seq` is the number the write's own record took:
+    `db.last_applied()` right after a `transact` that wrote one record, or a
+    request's slot in `SimSource::commits()`. A write that committed nothing
+    has none and is not acked. `label` names the write in the run's record.
+    It returns the ack's index.
+  - `losses.opened(&db)`, with every `Db` opened after an ack, in open order,
+    before you read anything. Every pending ack above that open's
+    `recovered_through()` was cut and leaves the pending set, so a number the
+    next timeline reuses is never matched to it, and an ack at or below stays
+    pending for the next open. Judge each open as it happens: judged later,
+    the new timeline's own records reuse the cut numbers and a cut write reads
+    as kept. Its `Err` (below) is a cut where no durable corruption fired.
+    Nothing else may cut an acked commit, so the error is a finding, never
+    fallout: return it as the run's error. It marks nothing cut, so nothing
+    is excused.
+  - `losses.excuse_absence(ack, missing) -> bool`, when a check finds an acked
+    write's effect (a row, a job, an event) missing. It is `true` exactly when
+    an open cut that ack, and then it records an `Excused` on the run
+    (`sim.excused()`: the ack's index, its label, its sequence number and
+    `missing`, your words for what is missing) and marks `excuse:absence`.
+    The absence is excused and the check goes on to its verdict. On `false`
+    it records nothing, and the absence is the check's to fail. It licenses an
+    absence and never requires one, since a re-sent copy can bring the effect
+    back, and it excuses no value that is present but wrong, which has no cut
+    commit to cite. There is no readable set of cut writes: a check asks
+    about one ack at a time. It panics on an index `acked` never returned.
 - `boot_through_fallout(sim: &Sim, tries: u32, is_fallout: impl Fn(&str) -> bool, boot: impl FnMut() -> Result<T, E>) -> Result<Option<T>, E>`
   — boots the way a supervised process does: `boot`, and on an error your
   `is_fallout` accepts, boot again, `tries` boots in all. Each retry marks
@@ -4601,6 +4651,15 @@ pub fn boot_through_fallout<T, E: std::fmt::Display>(
 
 pub fn durable_refusal(sim: &Sim, text: &str) -> Result<bool, String>
 
+pub struct Losses { /* private */ }
+
+impl Losses {
+    pub fn new(sim: &Sim) -> Losses;
+    pub fn acked(&mut self, seq: u64, label: impl std::fmt::Display) -> usize;
+    pub fn opened(&mut self, db: &Db) -> Result<(), String>;
+    pub fn excuse_absence(&self, ack: usize, missing: impl std::fmt::Display) -> bool;
+}
+
 pub fn replays_identically<T: PartialEq + std::fmt::Debug>(
     seed: u64,
     workload: impl Fn(&mut Sim) -> Result<T, String>,
@@ -4628,6 +4687,14 @@ pub fn events<E: Event>(snap: &Snapshot) -> Result<Vec<E>, String>
 pub fn events_scoped<E: Event>(snap: &Snapshot, tenant: u64) -> Result<Vec<E>, String>
 where
     E::Scope: Tenant;
+```
+
+`Losses::opened` fails with this, where `<through>` is the open's
+`recovered_through()`, or `nothing (the log it recovered was empty)`:
+
+<!-- pinned -->
+```text
+Losses::opened: an acked commit was lost where no durable corruption fired: ack <i> ("<label>") was acknowledged at log sequence <seq>, but this open recovered through <through>, so recovery cut it, and neither bit_flip nor misdirected_write fired in this run, the only faults that may cut an acked commit. Either the workload acked a record that was not durable, or the platform lost one. Ack the sequence number a write's own record took, once its answer is a success: `db.last_applied()` right after a `transact` that wrote one record, or the request's `SimSource::commits()` slot. If the acks are right, the platform lost a durable commit: report it with this run's seed.
 ```
 
 `keys_are_per_effect` fails with one of:

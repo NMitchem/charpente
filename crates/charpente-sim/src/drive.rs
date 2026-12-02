@@ -31,8 +31,7 @@ use charpente::kernel::{Kernel, SimSource};
 use crate::Sim;
 use crate::checks::{
     boot_through_fallout, calls_have_durable_jobs, clock_fallout, dead_hooks_succeeded,
-    durable_corruption_fired, is_fault_fallout, keys_are_per_effect, mark_dead_coverage,
-    wait_out_clock_refusal,
+    is_fault_fallout, keys_are_per_effect, mark_dead_coverage, wait_out_clock_refusal,
 };
 use crate::outbound::no_model;
 
@@ -286,7 +285,8 @@ impl<'s> Drive<'s> {
     ///   [`keys_are_per_effect`], [`calls_have_durable_jobs`] and
     ///   [`dead_hooks_succeeded`], in that order, for every app, and fails
     ///   the run on the first that fails, in its words. A call that reached
-    ///   a remote with no durable job, where [`durable_corruption_fired`],
+    ///   a remote with no durable job, where
+    ///   [`durable_corruption_fired`](crate::checks::durable_corruption_fired),
     ///   gives the run up instead: one sim box's only loss window is media
     ///   corruption, which can cut an enqueue whose call was already made.
     ///   A failure outranks a give-up, so it gives that run up only once
@@ -449,7 +449,7 @@ impl<'s> Drive<'s> {
         keys_are_per_effect(&snap)?;
         let orphan = match calls_have_durable_jobs(sim, &snap) {
             Ok(()) => None,
-            Err(e) if durable_corruption_fired(sim) => Some(e),
+            Err(e) if sim.world.durable_corruption_fired() => Some(e),
             Err(e) => return Err(e),
         };
         // A failure outranks a give-up, so the hooks are judged before the
