@@ -38,7 +38,8 @@ fn fixture_replays(sim: &mut Sim) -> Result<(), String> {
 }
 
 /// Puts a row, crashes, reopens: an acked commit must survive. Returns the
-/// row's `hits` value read back after restart, or `None` when there's
+/// row's `hits` value read back after restart, or `None` when the row is
+/// absent because recovery cut its commit (excused, below) or there's
 /// nothing to assert (write not acked, or an open/read hit fault fallout —
 /// the harness's own fault paths, not the app's contract, are under test
 /// here). `counter_roundtrip` collapses this to pass/fail;

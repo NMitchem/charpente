@@ -2487,40 +2487,6 @@ const BURST_ROUND_UNREACHABLE_CEILING: u64 = 6;
 /// 810.6 at S5's parent.
 const BURST_VERIFIED_FLOOR: u64 = 1089;
 
-/// The flagship request-arm batching property under the full fault matrix.
-/// `0x60C1_0009` (`docs/superpowers/plans/2026-08-10-group-commit.md`'s
-/// seed table): the next free `0x60C1_*` slot after 8a's seven and the
-/// fairness test's reserved `0x60C1_0008`. Uses `run_universes_swarm_with!`
-/// with a no-op `adjust` rather than the ambient `run_universes_swarm!` (the
-/// shape `kernel_jobs_are_exactly_once_under_the_fault_matrix` uses) so this
-/// permanent, always-in-the-suite property gets a pinned, reproducible base
-/// seed like the newer flagship properties elsewhere in this sub-project
-/// (`auth.rs`'s `raw_credentials_never_touch_the_durable_store`,
-/// `replication.rs`'s several) — a judgment call, not a repeat of an
-/// established pattern in THIS file, since nothing here used
-/// `run_universes_swarm_with!` before; see the report. The census settles
-/// it: 18 pinned sites against 5 ambient ones, all five M0/early-M1.
-///
-/// The cost of a pinned base, stated so nobody mistakes it for a wider
-/// claim: this property runs the SAME 256 universes forever, so its fault
-/// coverage is frozen at what was measured, against a repo whose evidence
-/// bar is otherwise "green over N fresh seeds". The T8b review checked that
-/// the pin is not hiding anything by running the property from three
-/// unrelated bases — `0x1111222233334444`, `0xdeadbeef00000001` and
-/// `0x0badc0de5eed0007` — all green.
-///
-/// The `require:` set is the anti-vacuity contract, and two of the four
-/// keys exist because the first version could have been green while
-/// asserting nothing. `request:contended` proves batching actually
-/// happened; `request:acked` proves some universe got a 200 at all; and
-/// `oracle:verified` proves the durability comparison ran somewhere with a
-/// non-zero watermark. Without the last two, a change that 500'd every
-/// request — or that made every verification reopen fail — would satisfy
-/// every remaining key and pass 256 universes without comparing anything
-/// (T8b review I-3). `oracle:cut-excused` proves the per-request excuse ran:
-/// at this base 11 universes excuse an acked request recovery cut, so a
-/// change that stopped acking through `SimSource::commits()`, or stopped
-/// asking, would no longer pass.
 /// A durable refusal at a round boundary's check ends it at once, by name (S5
 /// re-review R-M2). Seed `0xf9fda70a755de95b`, at the batch's base, meets one
 /// there. No restart clears it, and the check used to spend all 64 reopens on
@@ -2562,6 +2528,40 @@ fn a_durable_refusal_at_a_round_boundary_check_ends_it_at_once_by_name() {
     );
 }
 
+/// The flagship request-arm batching property under the full fault matrix.
+/// `0x60C1_0009` (`docs/superpowers/plans/2026-08-10-group-commit.md`'s
+/// seed table): the next free `0x60C1_*` slot after 8a's seven and the
+/// fairness test's reserved `0x60C1_0008`. Uses `run_universes_swarm_with!`
+/// with a no-op `adjust` rather than the ambient `run_universes_swarm!` (the
+/// shape `kernel_jobs_are_exactly_once_under_the_fault_matrix` uses) so this
+/// permanent, always-in-the-suite property gets a pinned, reproducible base
+/// seed like the newer flagship properties elsewhere in this sub-project
+/// (`auth.rs`'s `raw_credentials_never_touch_the_durable_store`,
+/// `replication.rs`'s several) — a judgment call, not a repeat of an
+/// established pattern in THIS file, since nothing here used
+/// `run_universes_swarm_with!` before; see the report. The census settles
+/// it: 18 pinned sites against 5 ambient ones, all five M0/early-M1.
+///
+/// The cost of a pinned base, stated so nobody mistakes it for a wider
+/// claim: this property runs the SAME 256 universes forever, so its fault
+/// coverage is frozen at what was measured, against a repo whose evidence
+/// bar is otherwise "green over N fresh seeds". The T8b review checked that
+/// the pin is not hiding anything by running the property from three
+/// unrelated bases — `0x1111222233334444`, `0xdeadbeef00000001` and
+/// `0x0badc0de5eed0007` — all green.
+///
+/// The `require:` set is the anti-vacuity contract, and two of the four
+/// keys exist because the first version could have been green while
+/// asserting nothing. `request:contended` proves batching actually
+/// happened; `request:acked` proves some universe got a 200 at all; and
+/// `oracle:verified` proves the durability comparison ran somewhere with a
+/// non-zero watermark. Without the last two, a change that 500'd every
+/// request — or that made every verification reopen fail — would satisfy
+/// every remaining key and pass 256 universes without comparing anything
+/// (T8b review I-3). `oracle:cut-excused` proves the per-request excuse ran:
+/// at this base 11 universes excuse an acked request recovery cut, so a
+/// change that stopped acking through `SimSource::commits()`, or stopped
+/// asking, would no longer pass.
 #[test]
 fn contended_request_bursts_survive_the_fault_matrix() {
     run_universes_swarm_with!(

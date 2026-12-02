@@ -4531,6 +4531,10 @@ route or the workload (above). Keep each step's rule as `Drive` has it:
   `losses.opened` before anything is acked through that `Db`, and excuse
   an absence only through `losses.excuse_absence`, never by reading whether a
   fault fired;
+- read a slot `(None, true)` in `SimSource::commits()` as a success answered
+  from its intent record, which committed nothing of its own: its effect is
+  its first copy's, so map it to that copy's ack, as `Drive` does, or treat it
+  as unacked (a false red at worst), and never ack it anew;
 - after the tail, run `keys_are_per_effect`, `dead_hooks_succeeded` and
   `durable_jobs_or_give_up` on the last kernel's store, then
   `outbound_settles_by_horizon` (which `Drive`'s settle loop makes unfailable
@@ -4758,7 +4762,14 @@ Marking cannot close every channel, so these are listed rather than hidden: a cl
 which reflects only crashes the workload injected; `sim.subscriber_stall()`, the
 configured rate; a `FaultConfig` rebuilt from `sim.seed()`, which says what could fire,
 not what fired; and any read on a `Sim` the check builds itself, which never reaches the
-run.
+run. Three more ask the platform instead of the world. A platform answer asked about text
+the check made up is an unmarked, unrecorded yes or no on the run's faults:
+`clock_fallout(sim, "clock went backwards: x")` says whether a clock fault acted.
+`Db::recovered_through()` at the first open, set against a write's own sequence number
+(its `SimSource::commits()` slot, or a tally a build closure keeps), computes which acked
+writes recovery cut, and records no excuse. And `excuse_absence` asked about an effect
+that is present, or about every request, records each yes as an excuse, and the yeses
+together say that durable corruption fired.
 
 The functions and the type:
 
