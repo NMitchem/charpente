@@ -423,6 +423,19 @@ fn store_matches_model(
     Ok(())
 }
 
+/// Whether durable corruption (`bit_flip` or `misdirected_write`) fired
+/// anywhere in this universe, read off its coverage keys: the universe-wide
+/// question `checks` no longer answers. This suite judges the engine with no
+/// `Db`, so it keeps the question while its records' sequence numbers are in
+/// hand; PLAN.md's trigger-gated row "Commit-keyed excuses for the platform's
+/// own event, engine-level and anti-vacuity suites" records that upgrade.
+fn corruption_fired(sim: &Sim) -> bool {
+    let coverage = sim.coverage();
+    ["fault:bit_flip", "fault:misdirected_write"]
+        .iter()
+        .any(|key| coverage.get(*key).copied().unwrap_or(0) > 0)
+}
+
 /// What one recovery of the store and the log came to.
 enum Recovered {
     /// Recovered and checked against the model: the round may write.
@@ -524,11 +537,11 @@ fn recover_and_check(
         // Excused ONLY when the harness actually injected durable
         // corruption in this universe: bit_flip/misdirected_write on a
         // WAL file above the checkpoint horizon is silently cut at
-        // recovery, by the WAL convention (see
-        // `checks::durable_corruption_fired`); the strong oracle stands
-        // in every universe where corruption did not fire. Excused is a
-        // give-up, never a pass: nothing past the loss is adjudicated.
-        if charpente_sim::checks::durable_corruption_fired(sim) {
+        // recovery, by the WAL convention (`corruption_fired`); the strong
+        // oracle stands in every universe where corruption did not fire.
+        // Excused is a give-up, never a pass: nothing past the loss is
+        // adjudicated.
+        if corruption_fired(sim) {
             sim.give_up(
                 "durable corruption cut acknowledged records at a round's recovery, so \
                  durability was not adjudicated and the rounds after it never ran",
@@ -1042,7 +1055,7 @@ fn acked_records_cut_by_durable_corruption_give_up_rather_than_pass() {
     let mut sim = Sim::with_faults(SEED, cfg);
 
     assert_eq!(tables_workload(&mut sim), Ok(()));
-    assert!(charpente_sim::checks::durable_corruption_fired(&sim));
+    assert!(corruption_fired(&sim));
     let reason = sim
         .gave_up()
         .expect("acked records lost to durable corruption must give up, not pass");
