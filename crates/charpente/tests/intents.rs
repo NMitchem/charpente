@@ -7,6 +7,7 @@
 //! a row lives `INTENT_RETENTION` past the later of its commit and the
 //! node's latest open, a process open or a promotion.
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
@@ -27,8 +28,10 @@ use charpente_core::table::Id;
 use charpente_sim::checks::{
     boot_through_fallout, clock_fallout, clock_reopens_after, is_fault_fallout,
 };
+use charpente_sim::drive::Drive;
 use charpente_sim::rng::{Rng, splitmix64};
 use charpente_sim::{FaultConfig, Sim, run_universes_swarm_with};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const SEC: u64 = 1_000_000_000;
@@ -2344,5 +2347,269 @@ fn a_backlog_drains_in_batches_through_crashes_without_dropping_a_live_record() 
         backlog_axes,
         backlog_universe,
         require: [STOPPED_BETWEEN_BATCHES, RESUMED_THE_BATCHES, "fault:crash"]
+    );
+}
+
+// ----------------------------- signed deliveries under injected faults (F2)
+
+/// The signed-delivery property's base, pinned like `SWEEP_BASE`;
+/// `CHARPENTE_BASE_SEED` re-bases it.
+const DELIVERY_BASE: u64 = 0x1D7E_F200;
+const DELIVERY_UNIVERSES: u64 = 512;
+
+// The coverage the checks mark, each at most once per universe.
+/// A forged delivery was refused 400, `bad signature`, and applied nothing.
+const FORGERY_REFUSED: &str = "intent:forgery-refused";
+/// A valid delivery committed in the faulted phase with no 200 reaching its
+/// sender, and the tail's re-send of it was answered from its record: a lost
+/// reply.
+const LOST_REPLY_ANSWERED: &str = "intent:lost-reply-answered-from-record";
+/// Both copies of a valid delivery the sender sent twice were acked in the
+/// faulted phase, and it applied once.
+const REDELIVERY_ANSWERED: &str = "intent:redelivery-answered-from-record";
+
+/// A delivery's body: the event it reports.
+#[derive(Serialize, Deserialize)]
+struct Event {
+    event: u64,
+    amount: u64,
+}
+
+/// How many times each event's delivery applied, keyed by its event number.
+#[table(global)]
+struct Applied {
+    id: Id<Applied>,
+    count: u64,
+}
+
+/// `signed`'s shape, counting: a delivery that applies adds one to its
+/// event's `Applied` row, so one applied twice reads 2 where a put would
+/// overwrite. Answers the event's count after its own.
+#[route(POST "/hooks/counted", public, intent = header("X-Event-Id"), headers(sig = "X-Signature"))]
+fn counted(tx: &mut Tx, sig: String, body: RawBody) -> Result<WireU64, ApiError> {
+    if sig != sign(body.bytes()) {
+        return Err(ApiError::BadRequest("bad signature".into()));
+    }
+    let id = Id::from_raw(body.json::<Event>()?.event);
+    let count = tx.get(id)?.map_or(0, |row: Applied| row.count) + 1;
+    tx.put(&Applied { id, count });
+    Ok(WireU64(count))
+}
+
+/// The delivery universe's app: `counted` alone, on the run's disk.
+fn hooks_app(sim: &Sim) -> std::io::Result<App> {
+    Ok(App::open(
+        Box::new(sim.disk()),
+        Schema::new().table::<Applied>(),
+        Box::new(sim.entropy()),
+        AppConfig::default(),
+    )?
+    .mount(routes![counted]))
+}
+
+/// Each event's applied count, by event number.
+fn applied(app: &App) -> std::io::Result<BTreeMap<u64, u64>> {
+    Ok(app
+        .db()
+        .snapshot()?
+        .scan::<Applied>()?
+        .into_iter()
+        .map(|row| (row.id.raw(), row.count))
+        .collect())
+}
+
+/// The swarm's sampled axes less its two durable-corruption axes, dropped as
+/// `sweep_axes` drops them. A bit flip or a misdirected write cuts the log
+/// back at recovery, which can drop an acked delivery and its record
+/// together, so the ack check here would have to excuse it; the axes are off
+/// for `sweep_axes`' house reason instead: a property that judges something
+/// else leaves them to their own suites. The swarm leaves the clock axes
+/// off, and so does this: the property is the intent record's, not time's.
+fn delivery_axes(_seed: u64, cfg: &mut FaultConfig) {
+    cfg.bit_flip = 0.0;
+    cfg.misdirected_write = 0.0;
+}
+
+/// Two to six deliveries, each valid or forged and sent once or twice, a
+/// millisecond apart in a drawn order, through `Drive`'s faulted phase and
+/// fault-free tail, then judged over the answers and the store.
+fn delivery_universe(sim: &mut Sim) -> Result<(), String> {
+    let input = sim.input();
+    let count = input.between("deliveries", 2, 6);
+    let mut forged = BTreeMap::new();
+    let mut bodies = BTreeMap::new();
+    let mut sends: Vec<(u64, u64)> = Vec::new();
+    for event in 1..=count {
+        forged.insert(event, *input.pick("forged", &[false, true]));
+        let amount = input.between("amount", 1, 1000);
+        let body = serde_json::to_vec(&Event { event, amount }).expect("an Event serializes");
+        bodies.insert(event, body);
+        // A sender redelivers, re-signed: each copy has its own X-Timestamp.
+        for copy in 0..input.between("copies", 1, 2) {
+            sends.push((event, copy));
+        }
+    }
+    input.shuffle("order", &mut sends);
+    let requests: Vec<(Duration, Request)> = sends
+        .iter()
+        .enumerate()
+        .map(|(at, &(event, copy))| {
+            let sig = if forged[&event] {
+                "forged".to_string()
+            } else {
+                sign(&bodies[&event])
+            };
+            let request = Request::new(Method::Post, "/hooks/counted")
+                .header("X-Event-Id", format!("evt-{event}"))
+                .header("X-Signature", sig)
+                .header("X-Timestamp", copy.to_string())
+                .raw(bodies[&event].clone());
+            (Duration::from_millis(at as u64), request)
+        })
+        .collect();
+
+    // The store the faulted phase left, read as the tail boots and before it
+    // re-sends anything. Not read at the phase's boots, so the read draws no
+    // fault the run would otherwise not.
+    let in_tail = Cell::new(false);
+    let landed = RefCell::new(BTreeMap::new());
+    let drive = Drive::new(sim, |sim: &Sim| {
+        let app = hooks_app(sim)?;
+        if in_tail.get() {
+            *landed.borrow_mut() = applied(&app)?;
+        }
+        Ok(app)
+    });
+    // Half the universes also crash the disk a drawn number of operations in,
+    // from a stream keyed by the seed alone. The span covers the phase's
+    // boot, 26 operations for this app's open when nothing fails, and two
+    // per delivery's commit, so the crash lands in a boot, the kernel's
+    // open, or among the deliveries.
+    let mut rng = Rng::new(sim.seed() ^ 0x1D7E_F2C4);
+    if rng.chance(0.5) {
+        sim.crash_disk_after(rng.between(20, 30 + 2 * sends.len() as u64));
+    }
+    let phase = drive.faulted_phase(&requests, Duration::from_secs(1))?;
+    in_tail.set(true);
+    let Some(recovered) = drive.recover(&phase, Duration::from_secs(1))? else {
+        return Ok(()); // given up by name: skipped, never a pass
+    };
+    let landed = landed.take();
+    let end =
+        applied(recovered.kernel.app()).map_err(|e| format!("reading the tail's store: {e}"))?;
+
+    // The store: no forged delivery applied, and none applied twice.
+    for (&event, &n) in &end {
+        match forged.get(&event) {
+            Some(false) => {}
+            Some(true) => {
+                return Err(format!(
+                    "the forged delivery evt-{event} applied: the store holds its Applied row at \
+                     {n}, and a delivery whose X-Signature does not verify must apply nothing"
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "the store holds an Applied row for event {event}, which no delivery named"
+                ));
+            }
+        }
+        if n != 1 {
+            return Err(format!(
+                "evt-{event} applied {n} times: a signed delivery applies once, however often \
+                 its sender sends it and the tail re-sends it"
+            ));
+        }
+    }
+
+    // Each send's answer: the tail's to a send it re-sent, else the phase's.
+    let mut marks = BTreeSet::new();
+    for (i, &(event, copy)) in sends.iter().enumerate() {
+        let got = recovered.resent[i]
+            .as_ref()
+            .or(phase.answers[i].as_ref())
+            .map(|(status, body)| answered(*status, &String::from_utf8_lossy(body)));
+        let sent = format!("evt-{event} (X-Timestamp {copy})");
+        if forged[&event] {
+            if got != Some(answered(400, "{\"error\":\"bad signature\"}")) {
+                return Err(format!(
+                    "the forged delivery {sent} was answered {got:?}: a delivery whose \
+                     X-Signature does not verify is refused 400, bad signature"
+                ));
+            }
+            marks.insert(FORGERY_REFUSED);
+            continue;
+        }
+        if got != Some(answered(200, "\"1\"")) {
+            return Err(format!(
+                "the valid delivery {sent} was answered {got:?}: every copy of a valid delivery \
+                 is answered 200 with its count, 1, in the faulted phase or, re-sent, in the \
+                 fault-free tail"
+            ));
+        }
+        if !end.contains_key(&event) {
+            return Err(format!(
+                "the valid delivery {sent} was answered 200, and the store holds no Applied row \
+                 for it"
+            ));
+        }
+        if phase.status(i) == Some(200) && !landed.contains_key(&event) {
+            return Err(format!(
+                "the valid delivery {sent} was acked 200 in the faulted phase, and the store the \
+                 tail booted from holds no Applied row for it: an ack reached the sender before \
+                 its delivery was durable"
+            ));
+        }
+    }
+    for (&event, _) in forged.iter().filter(|(_, forged)| !**forged) {
+        let acks = sends
+            .iter()
+            .enumerate()
+            .filter(|&(i, &(e, _))| e == event && phase.status(i) == Some(200))
+            .count();
+        if landed.contains_key(&event) && acks == 0 {
+            marks.insert(LOST_REPLY_ANSWERED);
+        }
+        if acks == 2 {
+            marks.insert(REDELIVERY_ANSWERED);
+        }
+    }
+    for mark in marks {
+        sim.cover(mark);
+    }
+    Ok(())
+}
+
+/// Signed deliveries under injected faults (F2; CLAUDE.md hard rule 3). Each
+/// universe draws two to six deliveries (`sim.input()`), each valid or forged
+/// (`X-Signature: forged`) and sent once or twice under one event id, and
+/// posts them through `Drive`'s faulted phase, under the swarm's disk faults
+/// and, in half the universes, a crash, then a power cycle and the fault-free
+/// tail, which re-sends what went unanswered. Its checks, over the phase's
+/// answers and the tail's together:
+///
+/// - **Forgeries never apply**: every copy of a forged delivery is refused
+///   400, `bad signature`, and the store holds no row for it.
+/// - **Valid deliveries apply once**: every copy of a valid delivery is
+///   answered 200 with its count, 1, and its row holds exactly 1, whether a
+///   copy was redelivered, lost its reply, or was re-sent. No row is above 1.
+/// - **An ack is durable**: a delivery acked in the faulted phase is in the
+///   store the tail booted from.
+///
+/// A universe `recover` gives up is skipped, never a pass.
+#[test]
+fn signed_deliveries_apply_once_and_forgeries_never_under_faults() {
+    run_universes_swarm_with!(
+        DELIVERY_BASE,
+        DELIVERY_UNIVERSES,
+        delivery_axes,
+        delivery_universe,
+        require: [
+            "restart",
+            "fault:crash",
+            FORGERY_REFUSED,
+            LOST_REPLY_ANSWERED,
+            REDELIVERY_ANSWERED,
+        ]
     );
 }
