@@ -1591,10 +1591,9 @@ fn judge_open(
         }
     }
     for k in 0..recovered {
-        if !held.contains_key(&k) {
-            let ack = losses.acked(db, k, format!("POST /items {k} (recovered at an open)"));
-            held.insert(k, ack);
-        }
+        held.entry(k).or_insert_with(|| {
+            losses.acked(db, k, format!("POST /items {k} (recovered at an open)"))
+        });
     }
     Ok(cut.len())
 }
