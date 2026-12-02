@@ -23,8 +23,7 @@ use charpente::kernel::JobError;
 use charpente::outbound::{Call, Host, IdempotencyKey, Reply};
 use charpente::{Id, Schema, Snapshot, Tx, View, job, jobs, route, routes, table};
 use charpente_sim::checks::{
-    clock_reopens_after, durable_corruption_fired, is_fault_fallout, keys_are_per_effect,
-    outbound_settles_by_horizon,
+    clock_reopens_after, is_fault_fallout, keys_are_per_effect, outbound_settles_by_horizon,
 };
 use charpente_sim::drive::{Drive, Phase, TAIL_SETTLE_CAP};
 use charpente_sim::outbound::Remote;
@@ -435,7 +434,7 @@ fn a_durable_refusal_in_the_tail_gives_the_run_up() {
     );
     let recovered = drive.recover(&phase, Duration::from_secs(1)).unwrap();
     assert!(recovered.is_none(), "a durable refusal gives the run up");
-    assert!(durable_corruption_fired(&sim));
+    assert!(corruption_fired(&sim));
     assert_eq!(sim.coverage().get("boot:durable-refusal").copied(), Some(1));
     assert_eq!(
         sim.gave_up(),
@@ -2359,12 +2358,25 @@ fn tally_universe(sim: &mut Sim) -> Result<(), String> {
             recovered.status(i)
         ));
     }
-    // A shortfall is an acked write lost, excused only where durable
-    // corruption fired: the cut reverts the store to a prefix
-    // (`checks::durable_corruption_fired`).
-    if got < want && durable_corruption_fired(sim) {
+    // A shortfall is an acked write lost. Each write is its own Seen row, so
+    // a missing one is excused only where recovery cut that request's own
+    // commit (`Recovered::excuse_absence`), and the tally then counts the
+    // writes still there.
+    let mut want = want;
+    for i in 0..requests.len() {
+        let n = i as u64 + 1;
+        if seen.iter().any(|s| s.id.raw() == n) {
+            continue;
+        }
+        if !recovered.excuse_absence(i, format!("Seen {n} and its tally increment")) {
+            return Err(format!(
+                "POST /tally/{n} was answered 200, but its write is not in the store and \
+                 nothing excuses its absence: the Seen rows are {:?}",
+                seen.iter().map(|s| s.id.raw()).collect::<Vec<_>>()
+            ));
+        }
         sim.cover("tally:loss-excused");
-        return Ok(());
+        want -= 1;
     }
     if got != want {
         return Err(format!(
@@ -2770,7 +2782,7 @@ fn recover_fails_a_failed_hook_where_an_orphan_call_would_give_up() {
     );
     assert_eq!(sim.gave_up(), None, "a failure outranks a give-up");
     assert!(
-        durable_corruption_fired(&sim)
+        corruption_fired(&sim)
             && sim
                 .outbound_deliveries()
                 .iter()
@@ -2932,7 +2944,7 @@ struct Sweep {
     unmapped_replays: u64,
     /// Universes that failed on a present but wrong value, and of those, the
     /// ones where a corruption axis fired: a run the old universe-wide excuse
-    /// (`if durable_corruption_fired(sim) { return Ok(()) }`) passed.
+    /// (a check returning `Ok` wherever durable corruption fired) passed.
     wrong_value_universes: u64,
     wrong_value_universes_where_corruption_fired: u64,
     mismatches: Vec<String>,
