@@ -544,7 +544,9 @@ fn a_refused_copy_resent_under_its_key_runs_again() {
 
 /// An `Ok` answer is held to the route's declared status before anything
 /// commits: one that carries another, a 409 included, is refused 500 and its
-/// stage dropped (route-status spec §5).
+/// stage dropped (route-status spec §5). On both glue calls: a write under an
+/// intent id, and a request with none, the path of every GET and of every
+/// keyless in-process write (`App::handle`, a `SimSource`).
 #[test]
 fn an_ok_answer_with_another_status_is_refused_and_commits_nothing() {
     let sim = Sim::with_faults(0x1D7E_3403, FaultConfig::none());
@@ -554,36 +556,62 @@ fn an_ok_answer_with_another_status_is_refused_and_commits_nothing() {
         vec![
             hand_built("as_201", "/as-201", 200, None, put_then_201),
             hand_built("as_409", "/as-409", 200, None, put_then_ok_409),
+            Route {
+                method: Method::Get,
+                ..hand_built("get_201", "/get-201", 200, None, put_then_201)
+            },
         ],
     );
     let t = WallTime::from_nanos(5 * SEC);
-    for (path, site, answered) in [
-        ("/as-201", "route `as_201` (`POST /as-201`)", 201),
-        ("/as-409", "route `as_409` (`POST /as-409`)", 409),
+    let post = |path| Request::new(Method::Post, path);
+    for (request, site, answered) in [
+        (
+            post("/as-201").intent("k1"),
+            "route `as_201` (`POST /as-201`)",
+            201,
+        ),
+        (post("/as-201"), "route `as_201` (`POST /as-201`)", 201),
+        (
+            post("/as-409").intent("k1"),
+            "route `as_409` (`POST /as-409`)",
+            409,
+        ),
+        (post("/as-409"), "route `as_409` (`POST /as-409`)", 409),
+        (
+            Request::new(Method::Get, "/get-201"),
+            "route `get_201` (`GET /get-201`)",
+            201,
+        ),
     ] {
-        let reply = app.handle_at(Request::new(Method::Post, path).intent("k1"), t);
-        assert_eq!(reply.status, 500, "{path}: {}", body(&reply));
+        let sent = format!(
+            "{} {}, intent id {:?}",
+            request.method.name(),
+            request.path,
+            request.headers.get("idempotency-key")
+        );
+        let reply = app.handle_at(request, t);
+        assert_eq!(reply.status, 500, "{sent}: {}", body(&reply));
         let text = error_text(&reply);
         assert!(
             text.contains(&format!(
                 "declares status 200 but its glue answered {answered}"
             )),
-            "{text}"
+            "{sent}: {text}"
         );
-        assert!(text.starts_with(site), "{text}");
+        assert!(text.starts_with(site), "{sent}: {text}");
         assert!(
             text.contains("Nothing this request staged was written."),
-            "{text}"
+            "{sent}: {text}"
         );
         assert_eq!(
             hits(&app).len(),
             0,
-            "{path}: the refused answer's put committed"
+            "{sent}: the refused answer's put committed"
         );
         assert_eq!(
             intents(&app).len(),
             0,
-            "{path}: the refused answer was recorded"
+            "{sent}: the refused answer was recorded"
         );
     }
 }
