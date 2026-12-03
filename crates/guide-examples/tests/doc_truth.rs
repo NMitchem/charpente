@@ -86,8 +86,10 @@ use std::path::{Path, PathBuf};
 /// (2026-12-02); 72 with §13's human `describe` line for a route that reads
 /// headers and a raw body (2026-12-02); 73 with §9's E0277 message and label
 /// for a header argument of another type (2026-12-02); 74 with `Losses::opened`'s
-/// gate and the commit-keyed excuse (2026-12-02).
-const PINNED_FLOOR: usize = 74;
+/// gate and the commit-keyed excuse (2026-12-02); 78 with `#[route]`'s `status` and
+/// `Conflict` refusals, the `FLAGS` text, the mount refusal of a status outside
+/// 200 to 202 and the kernel's three held-to-declaration refusals (2026-12-02).
+const PINNED_FLOOR: usize = 78;
 
 /// Below this a fragment is not evidence — `usage:` or `id: 1.0` would match
 /// almost any corpus. Long enough that a coincidental hit is implausible,

@@ -86,6 +86,7 @@ fn open_app(disk: Box<dyn Disk>, entropy: Box<dyn Entropy>) -> io::Result<App> {
             attributes::put_note,
             attributes::relabel_note,
             attributes::delete_note,
+            attributes::pin_note,
             attributes::note_hook,
             attributes::delivery,
             attributes::login,
@@ -113,7 +114,9 @@ fn sim_app(sim: &Sim) -> io::Result<App> {
 mod attributes {
     use charpente::auth::{Principal, Via};
     use charpente::core::migration::{MigrationError, TableMigration};
-    use charpente::http::{ApiError, Ctx, Cursor, RawBody, Response, Session, Subscription};
+    use charpente::http::{
+        ApiError, Conflict, Ctx, Cursor, RawBody, Response, Session, Subscription,
+    };
     use charpente::kernel::JobError;
     use charpente::outbound::{Call, IdempotencyKey, Reply};
     use charpente::wire::WireU64;
@@ -391,6 +394,22 @@ mod attributes {
     fn delete_note(tx: &mut Tx, id: Id<Note>) -> Result<(), ApiError> {
         tx.delete(id);
         tx.emit(NoteDeleted { id });
+        Ok(())
+    }
+
+    // `Result<T, Conflict<C>>` instead of `Result<T, ApiError>` when a route
+    // can refuse with a typed 409: `Err(Conflict::Refused(c))` is answered
+    // `{"conflict": c}` and commits nothing; `?` still works, and
+    // `Conflict::Api(e)` answers as `e` does.
+    #[route(PUT "/notes/:id/pin", auth)]
+    fn pin_note(tx: &mut Tx, id: Id<Note>) -> Result<(), Conflict<String>> {
+        let note: Note = tx.get(id)?.ok_or(ApiError::NotFound)?;
+        if note.label == "pinned" {
+            return Err(Conflict::Refused(format!(
+                "note {} is already pinned",
+                id.raw()
+            )));
+        }
         Ok(())
     }
 

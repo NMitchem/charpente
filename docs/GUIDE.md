@@ -829,10 +829,13 @@ named, the root included:
   borrow: `fn subject_of<'c>(ctx: &'c Ctx) -> Option<&'c str>`. Left elided,
   it is `error[E0106]: missing lifetime specifier`.
 
-The handler returns `Result<T, ApiError>` where `T: serde::Serialize + Wire`
-— the `Result<_, _>` shape itself is enforced too, and named (a bare return
-value is a compile error naming the fix, `-> Result<YourResponseType,
-ApiError>`); on `Ok`, the glue emits `Response::json(200, &value)`.
+The handler returns `Result<T, ApiError>` where `T: serde::Serialize + Wire`,
+or `Result<T, Conflict<C>>` when it can refuse with a typed 409 (below),
+where `C` has `T`'s bounds. Both type arguments are written out. The
+`Result<_, _>` shape itself is enforced too, and named (a bare return value is
+a compile error naming the fix, `-> Result<YourResponseType, ApiError>`); on
+`Ok`, the glue emits `Response::json(<status>, &value)`, where `<status>` is
+200 unless the route declares `status = 201` or `status = 202` (below).
 
 ```rust
 use charpente::core::table::Id;
@@ -892,6 +895,94 @@ identifiers in scope — `routes![handlers::create_note]` works exactly like
 is `Clone`. `query` is parsed from the URL's `?...` suffix at construction; a
 plain `#[route]` handler still has no argument-convention access to it (only
 `#[route(SSE ...)]`'s platform-extracted resume cursor reads it today).
+
+### Answering 201 or 202, and refusing with a typed conflict
+
+A route answers 200 when its handler returns `Ok`. A POST, PUT, PATCH or
+DELETE route that creates something or accepts work for later says so with the
+`status` flag, `status = 201` or `status = 202`, and its `Ok` value is then
+answered with that status and the same JSON body. `status = 200` is accepted
+and means what writing nothing means. A GET or SSE route answers 200 only: a
+read creates and accepts nothing, so `status = 201` on one is refused. Any
+other value is refused too, 204 included, because a route's answer carries its
+value as JSON.
+
+A handler that can refuse with a typed 409 returns `Result<T, Conflict<C>>`.
+`Conflict::Refused(c)` is the route's own refusal, answered 409 with the body
+`{"conflict": <c as JSON>}`. `Conflict::Api(e)` is every other refusal the
+handler has, answered as `e` is answered anywhere else. `From<ApiError>` and
+`From<io::Error>` are implemented, so `?` on a read or on a helper that
+returns `ApiError` works exactly as it does under `Result<T, ApiError>`.
+`C` is `Serialize + Wire`, like `T`. A `String` is allowed, for a route that
+wants a 409 carrying a sentence. `describe` lists `C` as the route's
+`conflict` (§13) and the generated client types it (§14).
+
+A refusal is an abort. The transaction the request staged is discarded exactly
+as an `ApiError` discards it, so a handler that wrote a row and then refused
+leaves no row, and no intent record is written for it either. A copy re-sent
+under the same `Idempotency-Key` therefore runs the handler again, against
+whatever state it finds, and may be answered differently from the first copy
+whose reply was lost. A 201 or 202 is recorded with its status. A copy
+answered from the record gets that status back with `Idempotent-Replayed:
+true`, including after a deploy that changed the route's declared status.
+The platform's own refusals keep their status and their `{"error": ...}` body:
+409 for a slot another request's id holds, 409 for a reply that carried a
+credential or was over the cap, and 422 for a key reused with another body.
+A client tells the app's 409 from those by the `conflict` key.
+
+A hand-built `Route` states its `status` and `conflict` itself, and the kernel
+holds each fresh answer to them before anything commits: an `Ok` with another
+status, or a conflict from a route that declares none, is answered 500 naming
+the route, and nothing the request staged is written. Mounting a `Route` whose
+`status` is outside 200 to 202 panics. A `#[route]` glue cannot trip either.
+
+A note edit that is refused while the note is locked, with the conflict naming
+who holds the lock:
+
+```rust
+use charpente::core::table::Id;
+use charpente::http::{ApiError, Conflict};
+use charpente::{Tx, View, Wire, route, table};
+use serde::{Deserialize, Serialize};
+
+#[table(global)]
+struct Note {
+    id: Id<Note>,
+    text: String,
+    locked_by: String, // empty when nobody holds the lock
+}
+
+#[derive(Wire, Deserialize)]
+struct EditBody {
+    text: String,
+}
+
+#[derive(Wire, Serialize)]
+struct Locked {
+    by: String,
+}
+
+#[route(PATCH "/notes/:id", public)]
+fn edit_note(tx: &mut Tx, id: Id<Note>, body: EditBody) -> Result<String, Conflict<Locked>> {
+    let mut note = tx.get(id)?.ok_or(ApiError::NotFound)?;
+    if !note.locked_by.is_empty() {
+        return Err(Conflict::Refused(Locked { by: note.locked_by }));
+    }
+    note.text = body.text;
+    tx.put(&note);
+    Ok(note.text)
+}
+
+#[route(POST "/notes/:id", public, status = 201)]
+fn create_note(tx: &mut Tx, id: Id<Note>, body: EditBody) -> Result<String, ApiError> {
+    tx.put(&Note { id, text: body.text.clone(), locked_by: String::new() });
+    Ok(body.text)
+}
+```
+
+A locked note answers `409` with `{"conflict":{"by":"ada"}}` and keeps its text.
+A missing note answers `404` with `{"error":"not found"}`, through `?` and
+`Conflict::Api`. A create answers `201` with the text as JSON.
 
 ### Returning rows from a route: storage shape vs. wire shape
 
@@ -1291,8 +1382,10 @@ attribute. On a route declared `public(BillingOrg)` that opened `CrmOrg`, it nam
 A handler rejects with `ApiError`; `From<io::Error> for ApiError` converts
 to `Internal`, so `?` works on `tx` reads exactly like it does inside a
 plain transaction (§4). Every response body is a JSON envelope
-`{"error": "<message>"}` except a 200, which is the handler's own returned
-value:
+`{"error": "<message>"}` except a success (200, 201 or 202), which is the
+handler's own returned value, and a typed conflict, which is
+`{"conflict": <value>}` (see "Answering 201 or 202, and refusing with a typed
+conflict" above):
 
 - `BadRequest(String)` → 400. What `FromParam`/JSON-body decoding produce
   (below), or your own rejection.
@@ -1304,6 +1397,11 @@ value:
   tenant public (above). Their exact, named texts are in the auth and stance
   sections above — you rarely construct these yourself; the `auth` gate, the
   ladder and `tx.scope` emit them.
+- 409 is not an `ApiError`. A route that returns `Conflict<C>` answers it with
+  `Conflict::Refused(c)` as `{"conflict": <c>}`, and the platform answers 409
+  with `{"error": ...}` for a request-id slot shared with another request and
+  for a reply that carried a credential or was too large (§5, "Retry-safe
+  writes"). The `conflict` key tells them apart.
 - `NotFound` → 404. Fixed message `"not found"` — the same text an
   unmatched path gets from the router directly.
 - `Internal(String)` → 500. Carries `e.to_string()` when it arrived via
@@ -2005,6 +2103,31 @@ other:
 `headers(…)` is for a GET, POST, PUT, PATCH or DELETE route; an SSE route reads no declared header
 `<handler>` declares the header `<name>` as `<arg>`, so this argument must be named `<arg>` — got `<got>`
 ```
+
+`status = …` ("Answering 201 or 202, and refusing with a typed conflict",
+above) is refused when it is given twice, when its value is not an integer
+literal, when the integer is not 200, 201 or 202 (204 included), and when it
+sits on a GET or SSE route. A `Conflict` written with no type or with two is
+refused, an SSE route may not declare one (its return type is fixed), and an
+error type that is neither `ApiError` nor `Conflict<C>` is refused, which
+includes an alias or a renamed import of either and an app's own error type.
+The glue also pins the type it found to the platform's own, so an app type
+that happens to be named `ApiError` fails to compile with rustc's own E0308,
+`expected charpente::http::ApiError, found ApiError`, rather than passing:
+
+<!-- pinned -->
+```text
+`status` given twice — write it once
+`status` takes the success status a route answers: `status = 201` (or 200, 202)
+`status = <value>`: a #[route] answers 200, 201 or 202 on success, with its value as JSON — write one of those, or drop `status` for 200
+`status = <value>` on <route>: a read creates and accepts nothing, so it answers 200 — drop `status`
+`Conflict` takes the type of the route's conflict body: `Conflict<YourConflict>`
+`<handler>` returns Result<_, <type>>: a #[route] handler's error type is `ApiError`, or `Conflict<C>` when it can refuse with a typed 409 — write `-> Result<YourResponseType, ApiError>` or `-> Result<YourResponseType, Conflict<YourConflict>>`; an alias or a renamed import of either is refused too, so write the name out
+an SSE route returns Result<Subscription, ApiError>, and `<handler>`'s return type is not written that way — #[route] reads it as written, before type aliases resolve, so an alias of `ApiError` or of the whole `Result` is refused too; write `-> Result<Subscription, ApiError>`
+```
+
+In the status refusal that names a read, `<route>` is `a GET route` or `an SSE
+route`.
 
 The rest are about the handler's shape:
 
@@ -4226,8 +4349,8 @@ let snap = recovered.kernel.app().db().snapshot().map_err(|e| e.to_string())?;
    own 5xx whose message reads as fallout ("injected", say) is re-sent too.
    The re-sent answers come back in `recovered.resent`, apart from the
    phase's, because a request that went unanswered may or may not have
-   landed. So a claim about acked requests reads `phase.status(i) ==
-   Some(200)`, and a check that wants the two merged merges them itself
+   landed. So a claim about acked requests reads `phase.succeeded(i)`
+   (answered 2xx, so a route that declares `status = 201` is acked too), and a check that wants the two merged merges them itself
    (`examples/drawn_inputs.rs`). A re-sent request lands after everything the
    faulted phase ran, not at its offset, so work its offset came before may
    already have run by then: a cancel drawn ahead of a reminder's due time
@@ -4312,7 +4435,7 @@ the absence is the check's to fail:
 
 ```text
 let snap = recovered.kernel.app().db().snapshot().map_err(|e| e.to_string())?;
-for i in (0..requests.len()).filter(|&i| phase.status(i) == Some(200)) {
+for i in (0..requests.len()).filter(|&i| phase.succeeded(i)) {
     match snap.get(note_id(i)).map_err(|e| e.to_string())? {
         Some(note) if note.body == body(i) => {}
         Some(note) => return Err(format!("note {i} holds {:?}", note.body)), // never excused
@@ -5501,11 +5624,11 @@ fn whole_app(sim: &mut Sim) -> Result<(), String> {
     let Some(recovered) = drive.recover(&phase, Duration::from_secs(2 * 3600 + 1))? else {
         return Ok(()); // given up by name, on a durable refusal
     };
-    // Only the phase's 200s are acks a client saw before the crash, each
+    // Only the phase's 2xx answers are acks a client saw before the crash, each
     // asked about by its index; the tail's answers to what it re-sent are
     // `recovered.resent`.
     let acked: Vec<usize> = (0..requests.len())
-        .filter(|&i| phase.status(i) == Some(200))
+        .filter(|&i| phase.succeeded(i))
         .collect();
     check_invariants(&recovered, &acked)
 }
@@ -7286,7 +7409,6 @@ this argument must be named `id` to match :id in "/notes/:id" — got `key`
 route path must start with '/' — got "notes"
 unknown method PUSH — one of GET, POST, PUT, PATCH, DELETE, SSE
 the route path must be a string literal — e.g. #[route(GET "/notes/:id", auth)]
-a route flag is `auth`, `public`, `public(<Scope>)`, `cross_tenant`, `emits(Ev, …)`, `intent = header("…")`, `headers(arg = "…")` or `status = 201` — write `#[route(GET "/path", auth)]`, `#[route(GET "/path", public)]`, `#[route(GET "/orgs/:org/status", public(Org))]`, `#[route(SSE "/path", emits(NoteAdded, NoteRemoved))]`, `#[route(POST "/hooks/deliveries", public, intent = header("X-Event-Id"))]`, `#[route(POST "/hooks/deliveries", public, headers(sig = "X-Signature"))]`, or `#[route(POST "/notes", auth, status = 201)]`
 `public(...)` names exactly one tenant scope type — write `public(Org)`, or plain `public` if anonymous callers enter no tenant here
 emits(...) applies to SSE routes only — a plain route returns one response, not a stream of events; drop emits(...), or change this route's method to `SSE`, keeping its path and flags
 emits(...) must name at least one #[event] type — write `emits(NoteAdded, NoteRemoved)`, or drop it
@@ -7316,13 +7438,21 @@ write `#[route(METHOD "/path", auth | public | public(<Scope>))]` — e.g. #[rou
 `delivery` takes 2 argument(s) after `tx` (excluding `ctx`) but the path "/hooks/:id" has 1 :param(s) and `headers(…)` binds 2 — write one argument per :param (same name, path order), then one per bound header (its name, declaration order), plus at most one body argument (JSON or `RawBody`)
 ```
 
+The flag refusal, pinned on its own because every token after the path that is
+not a flag meets it:
+
+<!-- pinned -->
+```text
+a route flag is `auth`, `public`, `public(<Scope>)`, `cross_tenant`, `emits(Ev, …)`, `intent = header("…")`, `headers(arg = "…")` or `status = 201` — write `#[route(GET "/path", auth)]`, `#[route(GET "/path", public)]`, `#[route(GET "/orgs/:org/status", public(Org))]`, `#[route(SSE "/path", emits(NoteAdded, NoteRemoved))]`, `#[route(POST "/hooks/deliveries", public, intent = header("X-Event-Id"))]`, `#[route(POST "/hooks/deliveries", public, headers(sig = "X-Signature"))]`, or `#[route(POST "/notes", auth, status = 201)]`
+```
+
 §5's "What `#[route]` rejects" pins the first three and walks through the
 next three with full examples. The rest, in order: the path literal
 doesn't start with `/`; the method name isn't one of
 `GET`/`POST`/`PUT`/`PATCH`/`DELETE`/`SSE`; the path isn't a string literal
 at all (e.g. a `const`); a flag after the path is none of `auth`, `public`,
 `public(<Scope>)`, `cross_tenant`, `emits(...)`, `intent = header(...)`,
-`headers(...)`;
+`headers(...)`, `status = 201`;
 `public(...)` names no scope
 type, or more than one; `emits(...)` is on a route that isn't a
 stream (only an SSE route has events to declare — see §11); `emits()` names
@@ -7341,7 +7471,11 @@ header, it is on a GET or SSE route, or it is given twice; the nine
 is a credential header, one header is named twice, a binding is `tx`, `cap`
 or `ctx`, the clause is given twice, it is on an SSE route, or a declared
 header's argument is named other than its binding; and the argument count
-on a route that declares headers, which counts them. Every one of
+on a route that declares headers, which counts them; and the `status` and
+`Conflict` refusals §5's "What `#[route]` rejects" pins (a repeated or
+non-integer `status`, a value other than 200, 201 or 202, `status` on a read, a
+`Conflict` without exactly one type, an error type that is neither `ApiError`
+nor `Conflict<C>`). Every one of
 these is a compile error at the `#[route]` call site — fix the signature or
 the pattern and it's gone. One more is rustc's own rather than the macro's: a
 header argument typed other than `String` or `Option<String>` is an
@@ -7528,6 +7662,36 @@ conflicting, so `/notes/all` and `/notes/:id` are fine together; two
 different `:param` names at the same position are not). This panics at
 `.mount(...)` time, before the app ever serves a request — fix by changing
 one of the two patterns so their shapes differ.
+
+### A route's declared status (`charpente/src/http/router.rs`, `App::mount` time)
+
+<!-- pinned -->
+```text
+route `<name>` (`<method> <path>`) declares status <status>: a route answers 200, 201 or 202 on success
+```
+
+A hand-built `Route` whose `status` is outside 200 to 202 panics at
+`.mount(...)`, before the app serves a request. A `#[route]` cannot reach it:
+the macro refuses any other `status` at compile time (§5).
+
+### A route's answer held to its declaration (`charpente/src/http/app.rs`, request time)
+
+<!-- pinned -->
+```text
+route `<name>` (`<method> <path>`) declares status <declared> but its glue answered <answered> through `Ok`: a `#[route]` glue cannot, so this is a hand-built `Route`; answer <declared>, or refuse through `GlueError`, which commits nothing. Nothing this request staged was written.
+route `<name>` (`<method> <path>`) refused with a conflict but declares none: a `#[route]` glue cannot, so this is a hand-built `Route`; set `Route.conflict`, or refuse through `GlueError::Api`. Nothing this request staged was written.
+route `<name>` (`<method> <path>`) refused with a conflict answered <answered>, not 409: a `#[route]` glue cannot, so this is a hand-built `Route`; build the answer with `conflict_response`, which answers 409. Nothing this request staged was written.
+```
+
+The kernel checks each answer a glue has just produced, before anything
+commits, and answers these three as a 500 when the glue is a hand-built
+`Route` that breaks its declaration: an `Ok` carrying another status (a 409
+included), a conflict from a route whose `conflict` is `None`, and a conflict
+answered with a status other than 409. Nothing the request staged is written.
+A `#[route]` glue answers only what its route declares, so it never meets
+them. A copy answered from its intent record is not checked: it replays the
+status its first copy was answered with (§5, "Answering 201 or 202, and
+refusing with a typed conflict").
 
 ### Duplicate registration (`charpente/src/http/app.rs`, `charpente-core/src/db.rs`, mount time)
 
@@ -10447,6 +10611,14 @@ omit it:
     intent=Idempotency-Key params=[] headers=[X-Signature->sig, X-Trace->trace?] request=None raw_body=true response=String error=Ref("ApiError") status=200 conflict=None emits=[]
 ```
 
+Every route also carries `status` and `conflict`, placed after `error`. `status` is
+the success status the route declares (§5): 200, 201 or 202, and 200 for a stream
+route. `conflict` is the schema reference of `C` for a route that returns
+`Result<T, Conflict<C>>`, written as every `error` is (`{"Ref": "Locked"}`, or a bare
+`"String"` for `Conflict<String>`), and `null` for a route that cannot refuse with a
+typed 409. `C` joins `types` as `T` does. `error` stays on every route and is
+always `ApiError`, the envelope the wire sends for every other refusal.
+
 ### Outbound jobs and hosts in the contract
 
 An outbound job (§6) carries `"outbound": {"host", "timeout_ms"}` on its `jobs[]`
@@ -10632,7 +10804,7 @@ those positions back to `bigint`:
 ```ts
 async getInvoice(id: InvoiceId): Promise<Result<InvoiceView, ApiError>> {
   const __r = await this.request<InvoiceView, ApiError>("GET", `/invoices/${encodeURIComponent(id)}`);
-  return __r.ok ? { ok: true, data: reviveInvoiceView(__r.data) } : { ok: false, error: __r.error };
+  return __r.ok ? { ok: true, data: reviveInvoiceView(__r.data) } : { ok: false, status: __r.status, error: __r.error };
 }
 ```
 
@@ -10645,6 +10817,50 @@ A route whose response and error carry no `Int64` anywhere keeps the plain one-l
 ```ts
 async createCustomer(id: CustomerId, body: CreateCustomerBody, intent?: string): Promise<Result<CustomerView, ApiError>> {
   return this.request<CustomerView, ApiError>("POST", `/customers/${encodeURIComponent(id)}`, body, ["idempotency-key", intent ?? newIntent()]);
+}
+```
+
+**Every failure carries its status.** The runtime's `Result` is a union whose failure
+arm holds the HTTP status beside the error body, and `ApiBase.request` fills it from the
+response:
+
+```ts
+export type Result<T, E> =
+  | { ok: true; data: T }
+  | { ok: false; status: number; error: E };
+```
+
+A route that returns `Result<T, Conflict<C>>` (§5) has a failure type that is a union of
+the envelope and its typed conflict. The runtime declares the wrapper, and the method's
+`Result` names both:
+
+```ts
+export interface Conflict<C> {
+  conflict: C;
+}
+```
+
+```ts
+async withdrawInvoice(id: InvoiceId, intent?: string): Promise<Result<InvoiceView, ApiError | Conflict<LimitExceeded>>> {
+  const __r = await this.request<InvoiceView, ApiError | Conflict<LimitExceeded>>("POST", `/invoices/${encodeURIComponent(id)}/withdraw`, undefined, ["idempotency-key", intent ?? newIntent()]);
+  return __r.ok ? { ok: true, data: reviveInvoiceView(__r.data) } : { ok: false, status: __r.status, error: ("conflict" in __r.error ? { conflict: reviveLimitExceeded(__r.error.conflict) } : __r.error) };
+}
+```
+
+A caller narrows on the `conflict` key, then switches on `C`. The status does not
+narrow it, because the platform's own 409s (a request-id slot shared with another
+request, a reply that carried a credential) carry `ApiError`. `C` is revived by the
+same schema walk as every other position, and only when the body carries `conflict`, so
+`LimitExceeded`'s `Int64` arrives as a `bigint`:
+
+```ts
+const r = await api.withdrawInvoice(id);
+if (!r.ok) {
+  if ("conflict" in r.error) {
+    r.error.conflict.maxCents; // a bigint
+  } else {
+    r.error.error; // the envelope's message, whatever the status
+  }
 }
 ```
 
@@ -10698,7 +10914,7 @@ also its intent header (`intent = header("X-Signature")`,
 ```ts
 async receiveDelivery(sig: string, contentType: string | undefined, body: string | Uint8Array<ArrayBuffer>): Promise<Result<bigint, ApiError>> {
   const __r = await this.request<bigint, ApiError>("POST", "/deliveries", body, ["x-signature", sig], { "content-type": contentType }, true);
-  return __r.ok ? { ok: true, data: reviveInt64(__r.data) } : { ok: false, error: __r.error };
+  return __r.ok ? { ok: true, data: reviveInt64(__r.data) } : { ok: false, status: __r.status, error: __r.error };
 }
 ```
 
@@ -10707,7 +10923,7 @@ and a write that reads its own `Idempotency-Key` as an `Option<String>`:
 ```ts
 async keyedNote(key: string | undefined, body: CreateCustomerBody): Promise<Result<bigint, ApiError>> {
   const __r = await this.request<bigint, ApiError>("POST", "/keyed-notes", body, ["idempotency-key", key ?? newIntent()]);
-  return __r.ok ? { ok: true, data: reviveInt64(__r.data) } : { ok: false, error: __r.error };
+  return __r.ok ? { ok: true, data: reviveInt64(__r.data) } : { ok: false, status: __r.status, error: __r.error };
 }
 ```
 

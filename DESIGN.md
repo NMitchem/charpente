@@ -1018,14 +1018,17 @@ platform is a single dependency (plus `serde` for your own wire types, GUIDE §1
   that references a field that no longer exists. The mechanism below is for what Rust
   cannot see: a same-length field swap or retype that recompiles clean and misdecodes on
   disk.
-- **Routes (v0 implemented).** `#[route(METHOD "/path/:param", auth | public | public(Org)[, cross_tenant][, headers(arg = "Name", …)])]`.
+- **Routes (v0 implemented).** `#[route(METHOD "/path/:param", auth | public | public(Org)[, cross_tenant][, headers(arg = "Name", …)][, status = 201])]`.
   The handler takes `tx: &mut Tx`, one arg per `:param` (same name, path order), one arg
   per declared header (named as bound, declaration order; `String`, or `Option<String>`
   when a request may omit it; a credential header cannot be declared), at most one body
   arg (a JSON value, or `RawBody`, the bytes as received), an optional
   `cap: &CrossTenant` (see below) and an optional trailing
-  `ctx: &Ctx` (session access), and returns `Result<T: Serialize, ApiError>`. Handlers
-  run inside one transaction, and 200 is emitted only after the commit is durable. The
+  `ctx: &Ctx` (session access), and returns `Result<T: Serialize, ApiError>`, or
+  `Result<T, Conflict<C>>` when it can refuse with a typed 409 (`{"conflict": <C>}`; a
+  refusal aborts the transaction like any `ApiError`, so it commits and records nothing).
+  Handlers run inside one transaction, and the route's declared success status (200, or
+  201 or 202 with `status = 201`) is emitted only after the commit is durable. The
   OpenAPI description will be derived from the types, never hand-written (step 7).
   `cross_tenant` is the declared capability to enumerate a scoped table across every tenant
   (tenant-scoping spec §3). The kernel mints a `CrossTenant` token for a route that declared
@@ -2205,7 +2208,9 @@ Charpente treats the coding agent as the primary developer persona:
   `request` (the JSON body's schema, `None` for a bodyless route and for a `raw_body` one),
   `raw_body` (the handler takes the body as `RawBody` bytes),
   `response` and `error` (the success and `ApiError` schemas every handler's `Result<T,
-  ApiError>` carries), and `emits`: the events a stream route declares via
+  ApiError>` carries), `status` (the declared success status: 200, 201 or 202) and
+  `conflict` (the `C` schema of a `Result<T, Conflict<C>>` route, `null` on one that
+  cannot conflict), placed after `error`, and `emits`: the events a stream route declares via
   `#[route(SSE …, emits(Ev, …))]`, each an `EmittedEvent { event, payload }` holding the
   SSE frame's name and the payload type's name, empty on every non-stream route and on a
   stream route that has not adopted the declaration. `events` lists every `#[event]` type
@@ -2272,7 +2277,9 @@ Charpente treats the coding agent as the primary developer persona:
   `charpente_tsgen::emit_client` is a pure `Contract -> client.ts` function. It writes
   branded id types and a declaration per named `Wire` schema in `types` (an `interface`
   for a struct, a `type` union for an enum), a discriminated `Result<T, E>` per route
-  keyed off `response`/`error`, and, for a stream route's `emits(...)`, per-event
+  keyed off `response`/`error` whose failure arm carries the HTTP `status`, with a
+  conflict route's `E` the union `ApiError | Conflict<C>` (a caller narrows with
+  `"conflict" in r.error`), and, for a stream route's `emits(...)`, per-event
   dispatch: a `Map` from an SSE frame's `event:` name to that payload's revive function, or
   `null`. `charpente gen-client` writes the file. `charpente check-client` is the drift
   oracle CI runs: it regenerates the client and compares it against the committed file
