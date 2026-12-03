@@ -25,14 +25,11 @@ use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use charpente::http::{
-    ApiError, App, AppConfig, Ctx, GlueError, Handled, Method, Request, Response, Route, RouteGlue,
-    conflict_response,
-};
+use charpente::http::{ApiError, App, AppConfig, Conflict, Handled, Method, Request};
 use charpente::kernel::{
     EventSink, JobError, Kernel, Reply, RequestSource, Respond, SimSource, Step, Wake,
 };
-use charpente::wire::{TypeSchema, Wire, WireU64};
+use charpente::wire::WireU64;
 use charpente::{Schema, Tx, job, jobs, route, routes, table};
 use charpente_core::db::Db;
 use charpente_core::io::{Disk, File, Instant, WallTime};
@@ -2923,17 +2920,11 @@ fn a_request_a_failed_commit_invalidates_names_no_record() {
 
 // ------------------------------------------- a typed conflict in a group (F1)
 
-/// Puts the `Hit` its capture names, then refuses with a typed conflict:
-/// built by hand, as `#[route]` does not yet emit a conflict.
-fn put_then_conflict(
-    tx: &mut Tx,
-    _: &Ctx,
-    captures: &[String],
-    _: &Request,
-) -> Result<Response, GlueError> {
-    let id = Id::<Hit>::from_raw(captures[0].parse().expect("the test sends a numeric id"));
+/// Puts the `Hit` its id names, then refuses with a typed conflict.
+#[route(POST "/conflict/:id", public)]
+fn put_then_conflict(tx: &mut Tx, id: Id<Hit>) -> Result<WireU64, Conflict<String>> {
     tx.put(&Hit { id, count: 1 });
-    Err(GlueError::Conflict(conflict_response(&"taken")))
+    Err(Conflict::Refused("taken".to_string()))
 }
 
 /// A conflict discards only its own request's staged effects: the requests
@@ -2942,28 +2933,6 @@ fn put_then_conflict(
 #[test]
 fn a_conflict_in_a_group_leaves_its_neighbours_committed() {
     let sim = Sim::with_faults(0x60C5_0001, FaultConfig::none());
-    let refuse = Route {
-        method: Method::Post,
-        pattern: "/conflict/:id",
-        auth: false,
-        public_scope: None,
-        cross_tenant: false,
-        name: "conflict",
-        glue: RouteGlue::Http(put_then_conflict),
-        params: &[],
-        request: None,
-        response: || TypeSchema::Null,
-        error: || <ApiError as Wire>::reference(),
-        status: 200,
-        conflict: Some(|| TypeSchema::String),
-        register_types: |_| {},
-        emits: &[],
-        intent: None,
-        headers: &[],
-        raw_body: false,
-    };
-    let mut routes = hit_routes();
-    routes.push(refuse);
     let mut app = App::open(
         Box::new(sim.disk()),
         Schema::new().table::<Hit>(),
@@ -2971,7 +2940,7 @@ fn a_conflict_in_a_group_leaves_its_neighbours_committed() {
         AppConfig::default(),
     )
     .unwrap()
-    .mount(routes);
+    .mount(routes![hit, count, put_then_conflict]);
     {
         let (mut g, staged) = app.begin_group(WallTime::UNIX_EPOCH).expect("group");
         let statuses: Vec<u16> = ["/hit/1", "/conflict/2", "/hit/3"]
