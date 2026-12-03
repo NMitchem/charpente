@@ -3394,6 +3394,22 @@ fn lock_universe(sim: &mut Sim) -> Result<(), String> {
                     ));
                 }
             }
+            // A 409 is not re-sent, and a re-sent copy whose first copy left
+            // a record is answered from it, never 409: so the key of an edit
+            // answered 409 names no record, exactly.
+            let Some(key) = phase.requests[i].headers.get("idempotency-key") else {
+                return Err(format!(
+                    "edit {i} of note {n} was sent with no Idempotency-Key: Drive stamps one on \
+                     every write"
+                ));
+            };
+            if let Some(recorded) = end.records.get(key) {
+                return Err(format!(
+                    "edit {i} of note {n} was answered 409, and the store holds an intent record \
+                     for its key {key}, answered {recorded}: a refused request records nothing, \
+                     so a copy re-sent under its key runs again"
+                ));
+            }
         }
         if *status != 200 && end.edits.contains_key(&(i as u64 + 1)) {
             return Err(format!(
@@ -3458,12 +3474,13 @@ fn lock_universe(sim: &mut Sim) -> Result<(), String> {
 /// - **Every request is answered** with a status its route answers: a create
 ///   201, a lock 201 or 404, an edit 200, 404 or 409.
 /// - **A 201 create applies once**: every create is answered 201 with its
-///   count, 1, and its note holds 1, unless `Recovered::excuse_absence`
-///   excuses a missing one.
+///   count, 1, and its note holds 1. `Recovered::excuse_absence` is asked
+///   about a missing one, and excuses nothing here: `lock_axes` turns off
+///   the durable corruption it excuses for, so the absence fails the run.
 /// - **A conflict leaves nothing**: every 409 body is exactly `{"conflict":
-///   …}`, naming a lock of the edit's note answered 201, and no edit-log row
-///   exists for an edit not answered 200, in the phase or, re-sent, in the
-///   tail.
+///   …}`, naming a lock of the edit's note answered 201, no intent record
+///   exists for an edit answered 409, and no edit-log row exists for an edit
+///   not answered 200, in the phase or, re-sent, in the tail.
 /// - **A note holds its edits**: an edit answered 200 holds its line in its
 ///   note once, and no note holds the line of an edit that was refused.
 ///
