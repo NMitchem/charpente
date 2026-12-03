@@ -165,12 +165,8 @@ fn the_highest_acked_bid_stands(sim: &mut Sim) -> Result<(), String> {
     // A lab whose row was judged, and whether any claim was excused.
     let (mut judged, mut excused) = (false, false);
     for lab in [1u64, 2] {
-        let sent = || {
-            bids.iter()
-                .zip(&acked)
-                .filter(|(b, _)| b.lab.raw() == lab)
-        };
-        let Some(sent_max) = sent().map(|(b, _)| b.amount).max() else {
+        let sent = || bids.iter().filter(|b| b.lab.raw() == lab);
+        let Some(sent_max) = sent().map(|b| b.amount).max() else {
             continue; // no bid was sent to this lab
         };
         let held = snap
@@ -220,7 +216,7 @@ fn the_highest_acked_bid_stands(sim: &mut Sim) -> Result<(), String> {
                 held.amount
             ));
         }
-        if !sent().any(|(b, _)| b.memo == held.memo) {
+        if !sent().any(|b| b.memo == held.memo) {
             return Err(format!(
                 "lab {lab} holds the memo {:?}, which no bid for it carried",
                 held.memo
