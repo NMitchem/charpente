@@ -934,7 +934,9 @@ A hand-built `Route` states its `status` and `conflict` itself, and the kernel
 holds each fresh answer to them before anything commits: an `Ok` with another
 status, or a conflict from a route that declares none, is answered 500 naming
 the route, and nothing the request staged is written. Mounting a `Route` whose
-`status` is outside 200 to 202 panics. A `#[route]` glue cannot trip either.
+`status` is outside 200 to 202 panics, and so does mounting a stream route
+whose `status` is not 200 or that declares a `conflict`, since a stream answers
+neither. A `#[route]` cannot trip any of these.
 
 A note edit that is refused while the note is locked, with the conflict naming
 who holds the lock:
@@ -7669,16 +7671,23 @@ different `:param` names at the same position are not). This panics at
 `.mount(...)` time, before the app ever serves a request — fix by changing
 one of the two patterns so their shapes differ.
 
-### A route's declared status (`charpente/src/http/router.rs`, `App::mount` time)
+### A route's declared status and conflict (`charpente/src/http/router.rs`, `App::mount` time)
 
 <!-- pinned -->
 ```text
-route `<name>` (`<method> <path>`) declares status <status>: a route answers 200, 201 or 202 on success
+route `<name>` (`<method> <path>`) declares status <status>: a route answers 200, 201 or 202 on success — set `Route.status` to one of those
+route `<name>` (`SSE <path>`) declares status <status>: a stream route answers 200 when its stream opens, and no other success — set `Route.status` to 200
+route `<name>` (`SSE <path>`) declares a conflict: a stream route refuses only with `ApiError`, so it never answers a typed 409 — set `Route.conflict` to `None`
 ```
 
 A hand-built `Route` whose `status` is outside 200 to 202 panics at
-`.mount(...)`, before the app serves a request. A `#[route]` cannot reach it:
-the macro refuses any other `status` at compile time (§5).
+`.mount(...)`, before the app serves a request, and so does a hand-built
+stream route (`RouteGlue::Sse`) whose `status` is not 200 or that declares a
+`conflict`: its glue opens a stream or refuses with an `ApiError`, so it
+answers neither, and `describe` would list what the route never sends. A
+`#[route]` cannot reach any of the three: the macro refuses any other
+`status`, and `status = 201`, `status = 202` or a `Conflict` on an SSE route,
+at compile time (§5).
 
 ### A route's answer held to its declaration (`charpente/src/http/app.rs`, request time)
 

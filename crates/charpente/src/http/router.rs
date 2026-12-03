@@ -15,9 +15,12 @@ use crate::http::{ApiError, Cursor, Method, Request, Response, Subscription};
 pub type Glue = fn(&mut Tx, &Ctx<'_>, &[String], &Request) -> Result<Response, GlueError>;
 
 /// Not public API: how a glue refuses. Either way the request takes the
-/// abort path, so nothing it staged commits; a typed 409 is a built
-/// `Response` here rather than an `ApiError` variant, so an app has no way
-/// to answer one but `Conflict<C>` through its route's glue.
+/// abort path, so nothing it staged commits. A typed 409 is a built
+/// `Response` here rather than an `ApiError` variant, so a `#[route]`
+/// handler answers one only through `Conflict<C>`. A hand-built glue can put
+/// any `Response` in `Conflict`: the kernel holds it to its route's declared
+/// `conflict` and to 409, never to the `{"conflict": …}` envelope or to the
+/// declared type's shape, which no check at this layer can see.
 #[doc(hidden)]
 pub enum GlueError {
     Api(ApiError),
@@ -83,12 +86,15 @@ pub struct Route {
     pub request: Option<fn() -> crate::wire::TypeSchema>,
     pub response: fn() -> crate::wire::TypeSchema,
     pub error: fn() -> crate::wire::TypeSchema,
-    /// The status a success answers: 200, 201 or 202 (`Router::mount` refuses
-    /// any other). The kernel holds every fresh glue answer to it.
+    /// The status a success answers: 200, 201 or 202, and 200 on a stream
+    /// route (`Router::mount` refuses any other). The kernel holds every
+    /// fresh HTTP glue answer to it.
     pub status: u16,
     /// `Some` exactly when the route can refuse with a typed 409, its
     /// `{"conflict": …}` payload's schema; deferred like `response`. A glue
-    /// that refuses with a conflict on a route that declares none is refused.
+    /// that refuses with a conflict on a route that declares none is refused,
+    /// and `Router::mount` refuses one on a stream route, whose glue cannot
+    /// answer it.
     pub conflict: Option<fn() -> crate::wire::TypeSchema>,
     /// Registers this route's whole type closure (params, request, response,
     /// error, and everything they transitively reference) into the contract
@@ -219,15 +225,34 @@ impl Router {
     }
 
     /// Adds routes, panicking on a conflict (two routes whose method and
-    /// pattern shape can both match one path) or on a declared success status
-    /// other than 200, 201 or 202.
+    /// pattern shape can both match one path), on a declared success status
+    /// other than 200, 201 or 202, and on a stream route that declares a
+    /// status other than 200 or a conflict, neither of which its glue can
+    /// answer, so `describe` would list what the route never sends.
     pub fn mount(&mut self, routes: Vec<Route>) {
         for route in routes {
             let _ = segments(route.pattern); // validates the pattern shape
+            if let RouteGlue::Sse(_) = route.glue {
+                assert!(
+                    route.status == 200,
+                    "route `{}` (`SSE {}`) declares status {}: a stream route answers 200 when \
+                     its stream opens, and no other success — set `Route.status` to 200",
+                    route.name,
+                    route.pattern,
+                    route.status
+                );
+                assert!(
+                    route.conflict.is_none(),
+                    "route `{}` (`SSE {}`) declares a conflict: a stream route refuses only with \
+                     `ApiError`, so it never answers a typed 409 — set `Route.conflict` to `None`",
+                    route.name,
+                    route.pattern
+                );
+            }
             assert!(
                 matches!(route.status, 200..=202),
                 "route `{}` (`{} {}`) declares status {}: a route answers 200, 201 or 202 on \
-                 success",
+                 success — set `Route.status` to one of those",
                 route.name,
                 route.method.name(),
                 route.pattern,
@@ -430,12 +455,29 @@ mod tests {
         router(vec![route(Method::Get, "notes", "bad")]);
     }
 
+    fn feed(
+        _: &mut Tx,
+        _: &Ctx,
+        _: &[String],
+        _: Option<Cursor>,
+    ) -> Result<Subscription, ApiError> {
+        Err(ApiError::NotFound)
+    }
+
+    /// A stream route, hand-built as `route` builds an HTTP one.
+    fn stream(pattern: &'static str, name: &'static str) -> Route {
+        Route {
+            glue: RouteGlue::Sse(feed),
+            ..route(Method::Get, pattern, name)
+        }
+    }
+
     /// 200, 201 and 202 mount; 204 is refused by name. Were 201 or 202
     /// refused, the panic would name it and miss `expected`.
     #[test]
     #[should_panic(
         expected = "route `no_content` (`POST /notes/:id`) declares status 204: a route answers \
-                    200, 201 or 202 on success"
+                    200, 201 or 202 on success — set `Route.status` to one of those"
     )]
     fn mount_refuses_a_status_outside_200_201_202() {
         let mut created = route(Method::Post, "/notes", "create");
@@ -450,5 +492,39 @@ mod tests {
         let mut no_content = route(Method::Post, "/notes/:id", "no_content");
         no_content.status = 204;
         r.mount(vec![no_content]);
+    }
+
+    /// A stream answers 200 and nothing else, so a stream route that declares
+    /// 201, which a POST may, is refused, naming the route as SSE. A stream
+    /// route at 200 mounts first: were it refused, the panic would name it.
+    #[test]
+    #[should_panic(
+        expected = "route `created_feed` (`SSE /feed/:id`) declares status 201: a stream route \
+                    answers 200 when its stream opens, and no other success — set `Route.status` \
+                    to 200"
+    )]
+    fn mount_refuses_a_stream_route_whose_status_is_not_200() {
+        let mut r = router(vec![stream("/feed", "feed")]);
+        let mut created = stream("/feed/:id", "created_feed");
+        created.status = 201;
+        r.mount(vec![created]);
+    }
+
+    /// A stream's glue refuses only with `ApiError`, so a stream route that
+    /// declares a conflict is refused, naming the route as SSE. A stream route
+    /// with none mounts first, beside an HTTP route with one.
+    #[test]
+    #[should_panic(
+        expected = "route `locked_feed` (`SSE /feed/:id`) declares a conflict: a stream route \
+                    refuses only with `ApiError`, so it never answers a typed 409 — set \
+                    `Route.conflict` to `None`"
+    )]
+    fn mount_refuses_a_stream_route_that_declares_a_conflict() {
+        let mut edit = route(Method::Post, "/notes/:id", "edit");
+        edit.conflict = Some(|| crate::wire::TypeSchema::Null);
+        let mut r = router(vec![stream("/feed", "feed"), edit]);
+        let mut locked = stream("/feed/:id", "locked_feed");
+        locked.conflict = Some(|| crate::wire::TypeSchema::Null);
+        r.mount(vec![locked]);
     }
 }
