@@ -10791,4 +10791,4 @@ plan `565aacab`. No product code changed.
   - The look-alike `ApiError` or `Conflict` refusal is rustc's E0308, which points at the `#[route]` attribute and not the return type.
   - Style nits only: test naming in `intents.rs` and `http.rs`, a cannot-fail `stored_note(&app, 100).is_none()` in `http.rs`, `path_as_written`'s parameter name, a shadowed `c`, GUIDE line reflows.
   - Process: spec §9's list of sites that teach "acked" missed `crates/charpente/examples/`. A sweep for every site that teaches a pattern should include `examples/`.
-- **CI**: after the push.
+- **CI**: ci 47019393460 on `38313800`, success (ts-client and check; 120 `test result: ok` lines, 0 FAILED, 2668 passed, counted from the log).
