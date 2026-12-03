@@ -170,9 +170,16 @@ domain, which an agent has already built on charpente once:
 - Every amount is an integer number of cents. Every rounding rule is stated in the brief
   (round half up to the cent, unless an increment says otherwise). Every time is Unix
   milliseconds from the system clock.
-- Write routes require `Idempotency-Key`, as in task 0, scoped per workspace.
+- Write routes require `Idempotency-Key`, as in task 0, scoped per workspace. The brief
+  states the key's promise, not its mechanism (amended 2026-12-02 with the maintainer): a
+  POST applies at most once per key, a repeat of an applied POST answers the same as the
+  first, and the same key with another body is refused with a `4xx` and applies nothing.
+  Task 0's brief fixed a `409` for that refusal and an equal answer to a refused repeat.
+  Neither is a billing rule: the status belongs to the idempotency mechanism, and a refusal
+  applies nothing, so there is nothing for its repeat to replay (MANIFESTO §5). Fixing
+  either would make the brief lean on a stack (§3).
 - The API is fixed exactly (routes, bodies, statuses), as task 0's is, so the judge can
-  drive either arm.
+  drive either arm. The key-reuse refusal above is the one status left open.
 - Notices go through the judge's existing email provider (`mail.judge.test`), so the
   email classes and their proof carry over.
 
