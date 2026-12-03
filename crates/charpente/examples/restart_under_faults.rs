@@ -98,12 +98,12 @@ fn an_acked_entry_survives_a_restart(sim: &mut Sim) -> Result<(), String> {
     let Some(recovered) = drive.recover(&phase, Duration::from_secs(1))? else {
         return Ok(()); // given up by name, on a durable refusal
     };
-    // An entry with no 200 in the faulted phase may or may not have landed,
-    // so there is no claim about it; its re-send is the tail's.
+    // An entry with no success (2xx) in the faulted phase may or may not have
+    // landed, so there is no claim about it; its re-send is the tail's.
     let acked: Vec<(usize, &(u64, String))> = entries
         .iter()
         .enumerate()
-        .filter(|(i, _)| phase.status(*i) == Some(200))
+        .filter(|(i, _)| phase.succeeded(*i))
         .collect();
     if acked.is_empty() {
         sim.give_up("no POST was acked, so durability has nothing to prove", "");

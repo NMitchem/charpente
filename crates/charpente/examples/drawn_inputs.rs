@@ -147,10 +147,14 @@ fn the_highest_acked_bid_stands(sim: &mut Sim) -> Result<(), String> {
         return Ok(()); // given up by name, on a durable refusal
     };
     // The tail acks what it re-sent, so every run judges a merge that saw its
-    // bids, in a drawn order, across a power cycle. A re-sent bid's answer is
-    // the tail's; any other bid's is the phase's, `None` for none.
-    let statuses: Vec<Option<u16>> = (0..bids.len())
-        .map(|i| recovered.status(i).or(phase.status(i)))
+    // bids, in a drawn order, across a power cycle. A re-sent bid is acked by
+    // the tail's answer; any other bid by the phase's. `succeeded` is any 2xx,
+    // so the check still judges if `/bids` declares `status = 201`.
+    let acked: Vec<bool> = (0..bids.len())
+        .map(|i| match recovered.status(i) {
+            Some(_) => recovered.succeeded(i),
+            None => phase.succeeded(i),
+        })
         .collect();
     let snap = recovered
         .kernel
@@ -163,7 +167,7 @@ fn the_highest_acked_bid_stands(sim: &mut Sim) -> Result<(), String> {
     for lab in [1u64, 2] {
         let sent = || {
             bids.iter()
-                .zip(&statuses)
+                .zip(&acked)
                 .filter(|(b, _)| b.lab.raw() == lab)
         };
         let Some(sent_max) = sent().map(|(b, _)| b.amount).max() else {
@@ -175,7 +179,7 @@ fn the_highest_acked_bid_stands(sim: &mut Sim) -> Result<(), String> {
         // Each acked bid claims the lab holds at least its amount.
         for (j, bid) in bids.iter().enumerate() {
             if bid.lab.raw() != lab
-                || statuses[j] != Some(200)
+                || !acked[j]
                 || held
                     .as_ref()
                     .is_some_and(|held| held.amount >= u64::from(bid.amount))
@@ -188,7 +192,7 @@ fn the_highest_acked_bid_stands(sim: &mut Sim) -> Result<(), String> {
             if recovered.status(j).is_none()
                 && (0..=j).any(|k| {
                     bids[k].lab.raw() == lab
-                        && statuses[k] == Some(200)
+                        && acked[k]
                         && bids[k].amount >= bid.amount
                         && recovered.excuse_absence(k, &claim)
                 })
