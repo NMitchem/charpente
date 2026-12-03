@@ -98,7 +98,7 @@ fn post_then_crash(sim: &mut Sim) -> Result<Option<Acked>, String> {
     let acked = posts
         .into_iter()
         .enumerate()
-        .filter(|(i, _)| phase.status(*i) == Some(200))
+        .filter(|(i, _)| phase.succeeded(*i))
         .map(|(i, (id, body))| (i, id, body))
         .collect();
     Ok(Some((recovered, acked)))
@@ -354,9 +354,8 @@ fn a_resent_note_changes_nothing_and_a_conflict_is_refused(sim: &mut Sim) -> Res
             }
         }
         if stored.as_deref() != Some(bodies[first]) {
-            let landed = |body: &str| {
-                (0..bodies.len()).any(|i| bodies[i] == body && recovered.status(i) == Some(200))
-            };
+            let landed =
+                |body: &str| (0..bodies.len()).any(|i| bodies[i] == body && recovered.succeeded(i));
             if let Some(body) = stored.as_deref()
                 && !landed(body)
             {

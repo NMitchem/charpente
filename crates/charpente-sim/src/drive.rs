@@ -111,6 +111,13 @@ impl Phase {
     pub fn status(&self, i: usize) -> Option<u16> {
         self.answers[i].as_ref().map(|(status, _)| *status)
     }
+
+    /// Whether `requests[i]` was answered with a success, any 2xx: the one
+    /// definition of acked, so a check holds on a route answering 201 or 202
+    /// as on one answering 200. Panics when `i` is out of range.
+    pub fn succeeded(&self, i: usize) -> bool {
+        self.status(i).is_some_and(|s| (200..300).contains(&s))
+    }
 }
 
 /// The tail's kernel, after its run, and the answers to what it re-sent.
@@ -144,6 +151,12 @@ impl Recovered {
     /// when it was not re-sent. Panics when `i` is out of range.
     pub fn status(&self, i: usize) -> Option<u16> {
         self.resent[i].as_ref().map(|(status, _)| *status)
+    }
+
+    /// Whether the tail answered the re-sent `requests[i]` with a success,
+    /// any 2xx. Panics when `i` is out of range.
+    pub fn succeeded(&self, i: usize) -> bool {
+        self.status(i).is_some_and(|s| (200..300).contains(&s))
     }
 
     /// Whether the absence of `requests[i]`'s effect is excused: `true`
@@ -702,10 +715,7 @@ fn ack_phase(
             "Drive: request {i}'s answer came from its intent record and its own record \
              committed too, but a write answered from its record stages nothing"
         );
-        if !phase.answers[i]
-            .as_ref()
-            .is_some_and(|(status, _)| (200..300).contains(status))
-        {
+        if !phase.succeeded(i) {
             continue;
         }
         if let Some(seq) = own {

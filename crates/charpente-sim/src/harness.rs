@@ -3758,7 +3758,7 @@ mod tests {
                     .get::<Mark>(Id::from_raw(n))
                     .map_err(|e| e.to_string())?
                     .is_some();
-                let acked = phase.status(i).is_some_and(|s| (200..300).contains(&s));
+                let acked = phase.succeeded(i);
                 if acked && !present && !recovered.excuse_absence(i, format!("mark {n}")) {
                     return Err(format!("acked mark {n} is missing"));
                 }

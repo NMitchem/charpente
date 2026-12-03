@@ -3705,3 +3705,36 @@ fn recover_refuses_a_phase_whose_requests_are_not_the_faulted_phases() {
     phase.requests[0] = post(2);
     let _ = drive.recover(&phase, Duration::from_secs(1));
 }
+
+#[test]
+fn succeeded_is_any_2xx_and_nothing_else() {
+    let slots = [
+        Some(200),
+        Some(201),
+        Some(202),
+        Some(299),
+        Some(300),
+        Some(409),
+        None,
+    ];
+    let phase = Phase {
+        requests: Vec::new(),
+        answers: slots.map(|s| s.map(|status| (status, Vec::new()))).to_vec(),
+    };
+    let got: Vec<bool> = (0..slots.len()).map(|i| phase.succeeded(i)).collect();
+    assert_eq!(got, [true, true, true, true, false, false, false]);
+
+    // 0xD7_0000 at rate 0.3 is the first-boot-lost seed above: the tail
+    // re-sends every request, answering 400, 500, then 200s.
+    let sim = Sim::with_faults(0xD7_0000, disk_faults(0.3));
+    let drive = Drive::new(&sim, notes);
+    let phase = drive
+        .faulted_phase(&posts(&NOTES), Duration::from_secs(1))
+        .unwrap();
+    let recovered = drive
+        .recover(&phase, Duration::from_secs(1))
+        .unwrap()
+        .expect("the fault-free tail boots");
+    let got: Vec<bool> = (0..NOTES.len()).map(|i| recovered.succeeded(i)).collect();
+    assert_eq!(got, [false, false, true, true, true, true, true, true]);
+}
