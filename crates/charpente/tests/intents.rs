@@ -14,15 +14,15 @@ use std::time::Duration;
 use charpente::auth::hash_token;
 use charpente::core::intent::{INTENT_RETENTION, IntentReply, IntentRow};
 use charpente::http::{
-    ApiError, App, AppConfig, Ctx, Glue, GlueError, Handled, Method, RawBody, Request, Response,
-    Route, RouteGlue, conflict_response,
+    ApiError, App, AppConfig, Conflict, Ctx, Glue, GlueError, Handled, Method, RawBody, Request,
+    Response, Route, RouteGlue, conflict_response,
 };
 use charpente::kernel::{INTENT_SWEEP_INTERVAL, Kernel, RequestSource, SimSource, Step, Wake};
 use charpente::repl::protocol::{Msg, decode, encode};
 use charpente::repl::role::Role;
 use charpente::repl::{MAX_MESSAGE_BYTES, Repl, ReplConfig};
 use charpente::wire::{TypeSchema, Wire, WireU64};
-use charpente::{Schema, Tx, View, route, routes, table};
+use charpente::{Schema, Tx, View, Wire as WireDerive, route, routes, table};
 use charpente_core::db::Refusal;
 use charpente_core::io::{Clock, Disk, Entropy, Instant, Net, WallTime};
 use charpente_core::table::Id;
@@ -2806,9 +2806,9 @@ const DELIVERY_UNIVERSES: u64 = 512;
 // The coverage the checks mark, each at most once per universe.
 /// A forged delivery was refused 400, `bad signature`, and applied nothing.
 const FORGERY_REFUSED: &str = "intent:forgery-refused";
-/// A valid delivery committed in the faulted phase with no 200 reaching its
-/// sender, and the tail's re-send of it was answered from its record: a lost
-/// reply.
+/// A write (a valid delivery, or a note's create) committed in the faulted
+/// phase with no success reaching its sender, and the tail's re-send of it was
+/// answered from its record: a lost reply.
 const LOST_REPLY_ANSWERED: &str = "intent:lost-reply-answered-from-record";
 /// Both copies of a valid delivery the sender sent twice were acked in the
 /// faulted phase, and it applied once.
@@ -3056,6 +3056,431 @@ fn signed_deliveries_apply_once_and_forgeries_never_under_faults() {
             FORGERY_REFUSED,
             LOST_REPLY_ANSWERED,
             REDELIVERY_ANSWERED,
+        ]
+    );
+}
+
+// ------------- a 201 create and a typed conflict under injected faults (F1)
+
+/// The lock property's base, pinned like `DELIVERY_BASE`;
+/// `CHARPENTE_BASE_SEED` re-bases it. Its 512 universes cover every
+/// `require` mark: a crash, a restart, a typed conflict, a create acked 201
+/// in the phase, and the rarest, a create's lost reply answered from its
+/// record (10 of 512 when pinned).
+const LOCK_BASE: u64 = 0x1D7E_F100;
+const LOCK_UNIVERSES: u64 = 512;
+
+// The coverage the checks mark beside `LOST_REPLY_ANSWERED`, each at most
+// once per universe.
+/// An edit of a locked note was refused 409 `{"conflict": …}` and left no
+/// edit-log row.
+const CONFLICT_REFUSED: &str = "intent:conflict-refused";
+/// A create was acked 201 in the faulted phase, and its note was in the store
+/// after the power cycle, once.
+const CREATE_ACKED: &str = "intent:create-acked";
+
+/// A note, under the id its create named. `created` counts the creates that
+/// applied, so one applied twice reads 2 where a put would overwrite; each
+/// edit that applied added a line to `text`.
+#[table(global)]
+struct Note {
+    id: Id<Note>,
+    text: String,
+    created: u64,
+}
+
+/// A note's lock, under the note's own id.
+#[table(global)]
+struct Lock {
+    id: Id<Lock>,
+    by: String,
+}
+
+/// One row per edit that committed, under the edit's own id.
+#[table(global)]
+struct EditLog {
+    id: Id<EditLog>,
+    note: Id<Note>,
+}
+
+/// A create's body: the id its sender chose for the note, and its first line.
+#[derive(WireDerive, Serialize, Deserialize)]
+struct NoteBody {
+    id: Id<Note>,
+    text: String,
+}
+
+/// An edit's body: its own id, which keys its edit-log row, and its line.
+#[derive(WireDerive, Serialize, Deserialize)]
+struct EditBody {
+    id: Id<EditLog>,
+    line: String,
+}
+
+#[derive(WireDerive, Serialize, Deserialize)]
+struct LockBody {
+    by: String,
+}
+
+/// Why an edit is refused: its note is locked, and by whom.
+#[derive(WireDerive, Serialize, Deserialize, Debug)]
+enum Locked {
+    Held { by: String },
+}
+
+/// A 409's body, exactly: `{"conflict": …}` and no other key.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConflictBody {
+    conflict: Locked,
+}
+
+/// `counted`'s shape for a create: answers how many creates of its note have
+/// applied, its own included, so one applied twice answers and stores 2.
+#[route(POST "/notes", public, status = 201)]
+fn create_note(tx: &mut Tx, body: NoteBody) -> Result<WireU64, ApiError> {
+    let created = tx.get(body.id)?.map_or(0, |note| note.created) + 1;
+    tx.put(&Note {
+        id: body.id,
+        text: body.text,
+        created,
+    });
+    Ok(WireU64(created))
+}
+
+/// Puts the edit's log row BEFORE it reads the lock, so a refusal that
+/// committed anything would leave the row behind; unlocked, adds the edit's
+/// line to the note.
+#[route(POST "/notes/:id/edit", public)]
+fn edit_note(tx: &mut Tx, id: Id<Note>, body: EditBody) -> Result<WireU64, Conflict<Locked>> {
+    tx.put(&EditLog {
+        id: body.id,
+        note: id,
+    });
+    if let Some(lock) = tx.get(Id::<Lock>::from_raw(id.raw()))? {
+        return Err(Conflict::Refused(Locked::Held { by: lock.by }));
+    }
+    let mut note = tx.get(id)?.ok_or(Conflict::Api(ApiError::NotFound))?;
+    note.text = format!("{}\n{}", note.text, body.line);
+    tx.put(&note);
+    Ok(WireU64(body.id.raw()))
+}
+
+#[route(POST "/notes/:id/lock", public, status = 201)]
+fn lock_note(tx: &mut Tx, id: Id<Note>, body: LockBody) -> Result<WireU64, ApiError> {
+    if tx.get(id)?.is_none() {
+        return Err(ApiError::NotFound);
+    }
+    tx.put(&Lock {
+        id: Id::from_raw(id.raw()),
+        by: body.by,
+    });
+    Ok(WireU64(id.raw()))
+}
+
+/// The lock universe's app, on the run's disk.
+fn notes_app(sim: &Sim) -> std::io::Result<App> {
+    Ok(App::open(
+        Box::new(sim.disk()),
+        Schema::new()
+            .table::<Note>()
+            .table::<Lock>()
+            .table::<EditLog>(),
+        Box::new(sim.entropy()),
+        AppConfig::default(),
+    )?
+    .mount(routes![create_note, edit_note, lock_note]))
+}
+
+/// What the lock checks read of a store: each note by id, each edit-log row's
+/// note by the edit's id, and each intent record's status by its intent id.
+struct NoteStore {
+    notes: BTreeMap<u64, Note>,
+    edits: BTreeMap<u64, u64>,
+    records: BTreeMap<String, u16>,
+}
+
+fn note_store(app: &App) -> std::io::Result<NoteStore> {
+    let snap = app.db().snapshot()?;
+    Ok(NoteStore {
+        notes: snap
+            .scan::<Note>()?
+            .into_iter()
+            .map(|note| (note.id.raw(), note))
+            .collect(),
+        edits: snap
+            .scan::<EditLog>()?
+            .into_iter()
+            .map(|row| (row.id.raw(), row.note.raw()))
+            .collect(),
+        records: snap
+            .scan::<IntentRow>()?
+            .into_iter()
+            .map(|row| (row.intent, row.status))
+            .collect(),
+    })
+}
+
+/// A lock universe's request, by the note it names.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum NoteWrite {
+    Create(u64),
+    Edit(u64),
+    Lock(u64),
+}
+
+/// The swarm's sampled axes less its two durable-corruption axes, for
+/// `sweep_axes`' house reason, as `delivery_axes` drops them. With them off
+/// no durable corruption fires, so `Recovered::excuse_absence` excuses
+/// nothing here: a create acked 201 and missing after the power cycle fails
+/// the run.
+fn lock_axes(_seed: u64, cfg: &mut FaultConfig) {
+    cfg.bit_flip = 0.0;
+    cfg.misdirected_write = 0.0;
+}
+
+/// Three to eight requests over one or two notes, a create of each and the
+/// rest edits and locks of a drawn note, a millisecond apart in a drawn
+/// order, through `Drive`'s faulted phase and fault-free tail, then judged
+/// over the answers and the store. Request `i`'s edit has id `i + 1` and line
+/// `edit <i>`, and its lock is held by `writer <i>`.
+fn lock_universe(sim: &mut Sim) -> Result<(), String> {
+    let input = sim.input();
+    let count = input.between("requests", 3, 8);
+    let notes = input.between("notes", 1, 2);
+    let mut writes: Vec<NoteWrite> = (1..=notes).map(NoteWrite::Create).collect();
+    for _ in notes..count {
+        let note = input.between("note", 1, notes);
+        writes.push(*input.pick("write", &[NoteWrite::Edit(note), NoteWrite::Lock(note)]));
+    }
+    input.shuffle("order", &mut writes);
+    let requests: Vec<(Duration, Request)> = writes
+        .iter()
+        .enumerate()
+        .map(|(i, &write)| {
+            let request =
+                match write {
+                    NoteWrite::Create(n) => Request::new(Method::Post, "/notes").json(&NoteBody {
+                        id: Id::from_raw(n),
+                        text: format!("note {n}"),
+                    }),
+                    NoteWrite::Edit(n) => Request::new(Method::Post, format!("/notes/{n}/edit"))
+                        .json(&EditBody {
+                            id: Id::from_raw(i as u64 + 1),
+                            line: format!("edit {i}"),
+                        }),
+                    NoteWrite::Lock(n) => Request::new(Method::Post, format!("/notes/{n}/lock"))
+                        .json(&LockBody {
+                            by: format!("writer {i}"),
+                        }),
+                };
+            (Duration::from_millis(i as u64), request)
+        })
+        .collect();
+
+    // The intent records the faulted phase left, read as the tail boots and
+    // before it re-sends anything, as `delivery_universe` reads its store.
+    let in_tail = Cell::new(false);
+    let landed = RefCell::new(BTreeMap::new());
+    let drive = Drive::new(sim, |sim: &Sim| {
+        let app = notes_app(sim)?;
+        if in_tail.get() {
+            *landed.borrow_mut() = note_store(&app)?.records;
+        }
+        Ok(app)
+    });
+    // Half the universes also crash the disk a drawn number of operations
+    // in, from a stream keyed by the seed alone. The span covers the phase's
+    // boot, 26 operations for this app's open when nothing fails, as for
+    // `hooks_app`, two for the kernel's, and two per committed write, so the
+    // crash lands in a boot, the kernel's open, or among the requests.
+    let mut rng = Rng::new(sim.seed() ^ 0x1D7E_F1C4);
+    if rng.chance(0.5) {
+        sim.crash_disk_after(rng.between(20, 30 + 2 * writes.len() as u64));
+    }
+    let phase = drive.faulted_phase(&requests, Duration::from_secs(1))?;
+    in_tail.set(true);
+    let Some(recovered) = drive.recover(&phase, Duration::from_secs(1))? else {
+        return Ok(()); // given up by name: skipped, never a pass
+    };
+    let landed = landed.take();
+    let end =
+        note_store(recovered.kernel.app()).map_err(|e| format!("reading the tail's store: {e}"))?;
+
+    // Each request's answer: the tail's to one it re-sent, else the phase's.
+    let mut got = Vec::new();
+    for (i, &write) in writes.iter().enumerate() {
+        let answer = recovered.resent[i]
+            .as_ref()
+            .or(phase.answers[i].as_ref())
+            .map(|(status, body)| answered(*status, &String::from_utf8_lossy(body)));
+        let can: &[u16] = match write {
+            NoteWrite::Create(_) => &[201],
+            NoteWrite::Lock(_) => &[201, 404],
+            NoteWrite::Edit(_) => &[200, 404, 409],
+        };
+        match answer {
+            Some((status, body)) if can.contains(&status) => got.push((status, body)),
+            other => {
+                return Err(format!(
+                    "request {i}, {write:?}, was answered {other:?}: its route answers one of \
+                     {can:?}, in the faulted phase or, re-sent, in the fault-free tail"
+                ));
+            }
+        }
+    }
+
+    // The creates: each answered 201 applied once.
+    let mut marks = BTreeSet::new();
+    for (i, &write) in writes.iter().enumerate() {
+        let NoteWrite::Create(n) = write else {
+            continue;
+        };
+        if got[i].1 != "\"1\"" {
+            return Err(format!(
+                "the create of note {n} was answered 201 with {}: a create answered 201 applied \
+                 once, so it answers its count, 1, however often the tail re-sends it",
+                got[i].1
+            ));
+        }
+        match end.notes.get(&n) {
+            Some(note) if note.created == 1 => {}
+            Some(note) => {
+                return Err(format!(
+                    "note {n} was created {} times: a create answered 201 applies once, however \
+                     often the tail re-sends it",
+                    note.created
+                ));
+            }
+            None if recovered.excuse_absence(i, format!("note {n}")) => {}
+            None => {
+                return Err(format!(
+                    "the create of note {n} was answered 201, and the store holds no note {n}: \
+                     an acked create is durable"
+                ));
+            }
+        }
+        if phase.status(i) == Some(201) {
+            marks.insert(CREATE_ACKED);
+        }
+        // Re-sent with its record already in the store: answered from it.
+        let key = phase.requests[i].headers.get("idempotency-key");
+        if recovered.status(i).is_some() && key.and_then(|key| landed.get(key)) == Some(&201) {
+            marks.insert(LOST_REPLY_ANSWERED);
+        }
+    }
+
+    // The edits: a 409 is a typed conflict, and a refused edit left no
+    // edit-log row and no line in any note.
+    for (i, &write) in writes.iter().enumerate() {
+        let NoteWrite::Edit(n) = write else {
+            continue;
+        };
+        let (status, body) = &got[i];
+        if *status == 409 {
+            let holders: Vec<String> = (0..writes.len())
+                .filter(|&j| writes[j] == NoteWrite::Lock(n) && got[j].0 == 201)
+                .map(|j| format!("writer {j}"))
+                .collect();
+            match serde_json::from_str::<ConflictBody>(body) {
+                Ok(ConflictBody {
+                    conflict: Locked::Held { by },
+                }) if holders.contains(&by) => {}
+                _ => {
+                    return Err(format!(
+                        "edit {i} of note {n} was answered 409 with {body}: a typed conflict's \
+                         body is exactly {{\"conflict\": …}}, here Locked::Held by one of the \
+                         note's locks answered 201, {holders:?}"
+                    ));
+                }
+            }
+        }
+        if *status != 200 && end.edits.contains_key(&(i as u64 + 1)) {
+            return Err(format!(
+                "the edit log holds a row for edit {i} of note {n}, which was answered {status} \
+                 {body}: a refused request commits nothing it staged, so the only edit-log rows \
+                 are those of edits answered 200, in the faulted phase or, re-sent, in the \
+                 fault-free tail"
+            ));
+        }
+        let line = format!("edit {i}");
+        let held: Vec<u64> = end
+            .notes
+            .values()
+            .flat_map(|note| {
+                note.text
+                    .lines()
+                    .filter(|l| *l == line)
+                    .map(|_| note.id.raw())
+            })
+            .collect();
+        if *status != 200 && !held.is_empty() {
+            return Err(format!(
+                "note {} holds `{line}`, the line of edit {i}, which was answered {status} \
+                 {body}: no note holds an edit that was refused",
+                held[0]
+            ));
+        }
+        let excused = || held.is_empty() && recovered.excuse_absence(i, format!("edit {i}'s line"));
+        if *status == 200 && held != [n] && !excused() {
+            return Err(format!(
+                "edit {i} of note {n} was answered 200, and its line `{line}` is held by notes \
+                 {held:?}: an edit answered 200 applies once, to its own note"
+            ));
+        }
+        if *status == 409 {
+            marks.insert(CONFLICT_REFUSED);
+        }
+    }
+    for (&edit, &note) in &end.edits {
+        let sent = (edit as usize).checked_sub(1).and_then(|i| writes.get(i));
+        if sent != Some(&NoteWrite::Edit(note)) {
+            return Err(format!(
+                "the edit log holds a row for edit id {edit} of note {note}, which no edit sent"
+            ));
+        }
+    }
+    for mark in marks {
+        sim.cover(mark);
+    }
+    Ok(())
+}
+
+/// A route that answers 201 and one that refuses with a typed conflict, under
+/// injected faults (F1; CLAUDE.md hard rule 3). Each universe draws three to
+/// eight requests (`sim.input()`) over one or two notes: a create of each
+/// (`status = 201`), and edits (`Conflict<Locked>`) and locks (`status =
+/// 201`) of a drawn note, and posts them through `Drive`'s faulted phase,
+/// under the swarm's disk faults and, in half the universes, a crash, then a
+/// power cycle and the fault-free tail, which re-sends what went unanswered.
+/// Its checks, over the phase's answers and the tail's together:
+///
+/// - **Every request is answered** with a status its route answers: a create
+///   201, a lock 201 or 404, an edit 200, 404 or 409.
+/// - **A 201 create applies once**: every create is answered 201 with its
+///   count, 1, and its note holds 1, unless `Recovered::excuse_absence`
+///   excuses a missing one.
+/// - **A conflict leaves nothing**: every 409 body is exactly `{"conflict":
+///   …}`, naming a lock of the edit's note answered 201, and no edit-log row
+///   exists for an edit not answered 200, in the phase or, re-sent, in the
+///   tail.
+/// - **A note holds its edits**: an edit answered 200 holds its line in its
+///   note once, and no note holds the line of an edit that was refused.
+///
+/// A universe `recover` gives up is skipped, never a pass.
+#[test]
+fn a_201_create_applies_once_and_a_conflict_leaves_nothing_under_faults() {
+    run_universes_swarm_with!(
+        LOCK_BASE,
+        LOCK_UNIVERSES,
+        lock_axes,
+        lock_universe,
+        require: [
+            "restart",
+            "fault:crash",
+            CONFLICT_REFUSED,
+            CREATE_ACKED,
+            LOST_REPLY_ANSWERED,
         ]
     );
 }
