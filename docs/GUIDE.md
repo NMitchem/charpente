@@ -1461,18 +1461,20 @@ fn small_cap_config() -> AppConfig {
 
 ### Ack-after-durable
 
-A 200 is emitted only once the handler's transaction has returned `Ok` —
-which, per §4, only happens after that transaction's one log record has
-synced to disk. There is no path that returns a 200 before durability.
+A success (200, 201 or 202) is emitted only once the handler's transaction
+has returned `Ok` — which, per §4, only happens after that transaction's one
+log record has synced to disk. There is no path that returns a success before
+durability.
 
 The other statuses fall out of §4's `TxError` split precisely:
 `ApiError`-mapped statuses (400/401/404, and a handler-level 500 from
-`Internal`/`?`) are `TxError::App(e)` — the transaction aborted, **nothing
-was written**, so there is nothing ambiguous about them. The remaining
-case, `TxError::Io` — a platform failure appending or syncing the record
-itself, outside the handler's own logic — is genuinely unknown: the record
-may already be durable. It surfaces as its own 500, with a message that
-says so instead of guessing: `"internal storage failure — the request may
+`Internal`/`?`) and a typed conflict's 409 (`Conflict::Refused`, "Answering
+201 or 202, and refusing with a typed conflict") are `TxError::App(e)` — the
+transaction aborted, **nothing was written**, so there is nothing ambiguous
+about them. The remaining case, `TxError::Io` — a platform failure appending
+or syncing the record itself, outside the handler's own logic — is genuinely
+unknown: the record may already be durable. It surfaces as its own 500, with
+a message that says so instead of guessing: `"internal storage failure — the request may
 or may not have committed; retry after the server recovers: {e}"`.
 
 **Since group commit, one request's failure can be another request's 500 —
@@ -1575,10 +1577,11 @@ nothing either, because its whole transaction is dropped, so its copy runs
 again too.
 
 A follower answers a copy whose record it holds from that record, as the
-primary would: the replayed 200, or the 409 or 422 the record decides, rather
-than its 421 (§10). Answering from the record writes nothing, so it needs no
-primary. A write whose record the follower does not hold, because it is new or
-the follower has not yet applied it, reaches the handler and gets the 421.
+primary would: the replayed success, or the 409 or 422 the record decides,
+rather than its 421 (§10). Answering from the record writes nothing, so it
+needs no primary. A write whose record the follower does not hold, because it
+is new or the follower has not yet applied it, reaches the handler and gets
+the 421.
 
 A write that reaches the server without the header is refused with the 400
 below, and nothing runs. The refusal comes before the auth ladder and before
@@ -2107,10 +2110,11 @@ other:
 `status = …` ("Answering 201 or 202, and refusing with a typed conflict",
 above) is refused when it is given twice, when its value is not an integer
 literal, when the integer is not 200, 201 or 202 (204 included), and when it
-sits on a GET or SSE route. A `Conflict` written with no type or with two is
-refused, an SSE route may not declare one (its return type is fixed), and an
-error type that is neither `ApiError` nor `Conflict<C>` is refused, which
-includes an alias or a renamed import of either and an app's own error type.
+is 201 or 202 on a GET or SSE route (`status = 200` is accepted on any route).
+A `Conflict` written with no type or with two is refused, an SSE route may
+not declare one (its return type is fixed), and an error type that is
+neither `ApiError` nor `Conflict<C>` is refused, which includes an alias or a
+renamed import of either and an app's own error type.
 The glue also pins the type it found to the platform's own, so an app type
 that happens to be named `ApiError` fails to compile with rustc's own E0308,
 `expected charpente::http::ApiError, found ApiError`, rather than passing:
@@ -7473,9 +7477,9 @@ or `ctx`, the clause is given twice, it is on an SSE route, or a declared
 header's argument is named other than its binding; and the argument count
 on a route that declares headers, which counts them; and the `status` and
 `Conflict` refusals §5's "What `#[route]` rejects" pins (a repeated or
-non-integer `status`, a value other than 200, 201 or 202, `status` on a read, a
-`Conflict` without exactly one type, an error type that is neither `ApiError`
-nor `Conflict<C>`). Every one of
+non-integer `status`, a value other than 200, 201 or 202, `status = 201` or
+`status = 202` on a GET or SSE route, a `Conflict` without exactly one type,
+an error type that is neither `ApiError` nor `Conflict<C>`). Every one of
 these is a compile error at the `#[route]` call site — fix the signature or
 the pattern and it's gone. One more is rustc's own rather than the macro's: a
 header argument typed other than `String` or `Option<String>` is an
