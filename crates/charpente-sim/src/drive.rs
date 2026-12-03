@@ -116,8 +116,14 @@ impl Phase {
     /// definition of acked, so a check holds on a route answering 201 or 202
     /// as on one answering 200. Panics when `i` is out of range.
     pub fn succeeded(&self, i: usize) -> bool {
-        self.status(i).is_some_and(|s| (200..300).contains(&s))
+        is_success(self.status(i))
     }
+}
+
+/// The one definition of acked, which `Phase::succeeded` and
+/// `Recovered::succeeded` share: answered, with any 2xx.
+fn is_success(status: Option<u16>) -> bool {
+    status.is_some_and(|s| (200..300).contains(&s))
 }
 
 /// The tail's kernel, after its run, and the answers to what it re-sent.
@@ -156,7 +162,7 @@ impl Recovered {
     /// Whether the tail answered the re-sent `requests[i]` with a success,
     /// any 2xx. Panics when `i` is out of range.
     pub fn succeeded(&self, i: usize) -> bool {
-        self.status(i).is_some_and(|s| (200..300).contains(&s))
+        is_success(self.status(i))
     }
 
     /// Whether the absence of `requests[i]`'s effect is excused: `true`

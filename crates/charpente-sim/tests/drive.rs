@@ -3725,7 +3725,9 @@ fn succeeded_is_any_2xx_and_nothing_else() {
     assert_eq!(got, [true, true, true, true, false, false, false]);
 
     // 0xD7_0000 at rate 0.3 is the first-boot-lost seed above: the tail
-    // re-sends every request, answering 400, 500, then 200s.
+    // re-sends every request, answering 400, 500, then 200s, asserted first
+    // as the seed's reason. The table above pins the predicate the two
+    // methods share; this half pins that `Recovered::succeeded` reads it.
     let sim = Sim::with_faults(0xD7_0000, disk_faults(0.3));
     let drive = Drive::new(&sim, notes);
     let phase = drive
@@ -3735,6 +3737,21 @@ fn succeeded_is_any_2xx_and_nothing_else() {
         .recover(&phase, Duration::from_secs(1))
         .unwrap()
         .expect("the fault-free tail boots");
+    let statuses: Vec<Option<u16>> = (0..NOTES.len()).map(|i| recovered.status(i)).collect();
+    assert_eq!(
+        statuses,
+        [
+            Some(400),
+            Some(500),
+            Some(200),
+            Some(200),
+            Some(200),
+            Some(200),
+            Some(200),
+            Some(200)
+        ],
+        "the tail re-sent every request"
+    );
     let got: Vec<bool> = (0..NOTES.len()).map(|i| recovered.succeeded(i)).collect();
     assert_eq!(got, [false, false, true, true, true, true, true, true]);
 }
