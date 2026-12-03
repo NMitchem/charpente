@@ -2119,7 +2119,9 @@ neither `ApiError` nor `Conflict<C>` is refused, which includes an alias or a
 renamed import of either and an app's own error type.
 The glue also pins the type it found to the platform's own, so an app type
 that happens to be named `ApiError` fails to compile with rustc's own E0308,
-`expected charpente::http::ApiError, found ApiError`, rather than passing:
+`expected charpente::http::ApiError, found ApiError`, rather than passing. One
+named `Conflict` fails the same way, and rustc's notes name the crate each
+`Conflict` is defined in:
 
 <!-- pinned -->
 ```text
