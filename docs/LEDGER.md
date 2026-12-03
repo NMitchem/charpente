@@ -10723,3 +10723,72 @@ plan `565aacab`. No product code changed.
 - **Landing.** Plan 2 fast-forwarded onto main as built (`29b3135a..e30bfc97`), with `ddf16259` and `068a0e70` left as they are: each fails clippy on its own, and tests build at both, so a test bisect still works. Folding them would have invalidated the shas this ledger cites.
 - **CI.** F2, pushed `44a49575..29b3135a`: ci `46977736982` success, 120 `test result: ok` lines, 0 `FAILED`, 2599 passed. Plan 2, pushed `29b3135a..e30bfc97`: ci `46981141616` success, 120 ok lines, 0 `FAILED`, 2644 passed. Both counted from the run logs.
 - **F1's spec.** `docs/superpowers/specs/2026-12-02-route-status-conflict-design.md`: a route declares `status = 201 | 202`, and a route that can refuse returns `Result<T, Conflict<C>>`, answered 409 with `{"conflict": <C>}`. The approach (a typed conflict declared by the return type, over a string-only `ApiError::Conflict`) was chosen against MANIFESTO §3 and §6. A builder check ran on the draft and found three false claims about today's code, each fixed in place. The north-star check then made the kernel hold every glue's answer to its route's declaration, and dropped two refusals of correct code (`status = 200`, a conflict on a GET).
+
+## 2026-12-02 — F1: a `#[route]` that answers 201 or 202 and refuses with a typed conflict (1.0 stage 1), built
+
+**Why.** 1.0's stage 1 (PLAN.md): the rehearsal's charpente arm hand-built all seven routes because a `#[route]` could answer only 200 and refuse only with a string. Spec: `docs/superpowers/specs/2026-12-02-route-status-conflict-design.md`. Plan: `docs/superpowers/plans/2026-12-02-route-status-conflict.md`, eight tasks run subagent-driven in the worktree `charpente-f1`, branch `f1`, from main `f49a1ae7`. Nineteen commits, `bb415561` through `68d126cf`, plus this entry. Landing on main is the maintainer's.
+
+- **What was built**, by task.
+  - **Task 1** (`bb415561`, `7ec79133`, `df9793b5`). `Conflict<C> { Refused(C), Api(ApiError) }`, with `From<ApiError>` and `From<io::Error>`. A doc-hidden `GlueError { Api, Conflict(Response) }` and `conflict_response` (409, `{"conflict": …}`). `Route.status` and `Route.conflict`. The kernel's `held_to` holds every fresh glue answer, at both glue call sites and never a replay, to its route's declaration, with three texts: (A) the status differs, (B) a conflict from a route that declares none, (C) a declared conflict answered other than 409. `mount` refuses a status outside 200..=202.
+  - **Task 2** (`9d4febb1`). `describe` lists `status` then `conflict` after `error`; goldens; GUIDE §13.
+  - **Task 3** (`074d5606`). The TypeScript runtime's failure arm carries `status`. A conflict route's error is `ApiError | Conflict<C>`, revived under `"conflict" in r.error`. `Conflict` is a reserved name.
+  - **Task 4** (`ab965f2b`). `#[route]` takes `status = 201 | 202` and `Result<T, Conflict<C>>`, and refuses every other error type at compile time. The glue pins the handler's result to the platform's types. ts-fixture-app's `withdraw_invoice` returns `Conflict<LimitExceeded>`.
+  - **Task 5** (`92ff97ad`). `Phase::succeeded` and `Recovered::succeeded` (any 2xx), the one definition of acked, used by `Drive`, the harness and the scaffold.
+  - **Task 6** (`d2cd3917`). The seeded proof `a_201_create_applies_once_and_a_conflict_leaves_nothing_under_faults` in `crates/charpente/tests/intents.rs`.
+  - **Task 7** (`bce7ff47`). GUIDE, DESIGN, CHANGELOG, PLAN and `api.rs`; `doc_truth`'s pinned-block floor 74 to 78.
+  - **Fix wave** (`680629ce` through `68d126cf`, ten commits), from the final whole-branch review:
+    - The docs said any `status` on a GET or SSE route is refused; 200 is accepted, and only 201 and 202 are refused.
+    - Ack-after-durable named 200 alone, and its abort list lacked the typed 409.
+    - Two shipped examples, `drawn_inputs` and `restart_under_faults`, still read acks with `== Some(200)`; they use `succeeded` now.
+    - The two `succeeded`s share one private `is_success`, which the 2xx table pins.
+    - The sim proof checks that every edit answered 409 left no intent record.
+    - `mount` refuses a hand-built SSE route whose status is not 200 or that declares a conflict, and names it SSE.
+    - A trybuild pin for an app type named `Conflict`.
+    - A stale `group_commit` test comment, and a CHANGELOG note that `gen-client` and `check-client` refuse a wire type named `Conflict`.
+- **Gates** (`cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --no-fail-fast`; `test result: ok` lines counted).
+
+  | at | ok lines | FAILED | passed | ignored |
+  |---|---|---|---|---|
+  | `7ec79133` (task 1) | 113 | 0 | 2637 | 78 |
+  | `9d4febb1` (task 2) | 113 | 0 | 2638 | 78 |
+  | `074d5606` (task 3) | 113 | 0 | 2642 | 78 |
+  | `ab965f2b` (task 4) | 113 | 0 | 2649 | 78 |
+  | `92ff97ad` (task 5) | 113 | 0 | 2650 | 78 |
+  | `d2cd3917` (task 6) | 113 | 0 | 2651 | 78 |
+  | `bce7ff47` (task 7; fmt 0, clippy 0) | 113 | 0 | 2651 | 78 |
+  | `68d126cf` (fix wave; fmt 0, clippy 0) | 113 | 0 | 2653 | 78 |
+
+  At `bce7ff47` also: `charpente check-client --dir crates/ts-fixture-app --out ts-fixture/src/generated/client.ts` exit 0, ts-fixture `npm run check` exit 0, and `npm run test` 35 tests, 35 pass, 0 fail.
+- **The sim proof**, 512 universes per base, every require mark covered at the pinned base.
+  - Pinned base `0x1D7E_F100`, the first base tried: all five require marks covered, 512 of 512 universes reached a verdict, at `d2cd3917` and again at `68d126cf`.
+  - Fresh bases at `d2cd3917`: `0x6e44d2a5bebd53eb` and `0x3aeae85c7c2c577f`, 512 of 512 each, green.
+  - Fresh bases at `68d126cf`: `0x3a482e191ccf3e76` and `0xee69c3c56e67517e`, 512 of 512 each, green.
+  - The rarest require mark, a create's lost reply answered from its record, was covered 10, 20 and 11 times of 512 across the three bases at `d2cd3917`.
+  - Mutation proof at `d2cd3917`: `app.rs`'s conflict path answering `Ok(r)` failed the edit-log check by name. Repro `CHARPENTE_SEED=0xdc86dacc8d6999cc`.
+- **Batches that must not move** (`bce7ff47`, `charpente test --sim --runs 2000`, fresh master seeds).
+  - `crates/sim-fixture`, master seed `0x5eae6b42fe200973`: 6 of 6 checks ok, tested 1634, 2000, 1946, 1686, 1680, 2000; exit 0.
+  - `examples/invoicing`, master seed `0xd472ea2c26eaa2fb`: 7 of 7 checks ok, tested 987, 2000, 927, 713, 2000, 2000, 951; exit 0.
+- **Mutation** (`scripts/mutants.sh`, cargo-mutants 27.1.0, one scoped run per file, at `bce7ff47`). The scope is the plan's regex sets unioned with every mutant on a line F1 changed, by line-anchored `--re`; the plan's own `route.rs` regex matched 4 mutants where F1's changed lines carry 21. Every run's "Found N" equalled its `cargo mutants --list` count, with 0 missed and 0 timed out.
+
+  | file(s) | test packages | mutants | caught | unviable | missed |
+  |---|---|---|---|---|---|
+  | `charpente/src/http/app.rs` (`held_to`) | charpente | 9 | 8 | 1 | 0 |
+  | `charpente-macros/src/route.rs` | charpente-macros, charpente | 21 | 8 | 13 | 0 |
+  | `charpente/src/http/mod.rs` and `router.rs` | charpente | 14 | 3 | 11 | 0 |
+  | `charpente-sim/src/drive.rs` | charpente-sim | 5 | 5 | 0 | 0 |
+  | `charpente/src/describe.rs` (`route_info`, `to_human`) | charpente | 3 | 2 | 1 | 0 |
+  | `charpente-tsgen/src/routes.rs` and `runtime.rs` | charpente-tsgen | 32 | 31 | 1 | 0 |
+
+  Totals: 84 mutants, 57 caught, 27 unviable, 0 missed.
+  - The 11 unviable in `mod.rs` and `router.rs`, and those in `describe.rs` and tsgen, are genuinely uncompilable: a `Default`, `new` or `from_iter` the type does not have.
+  - `route.rs`'s 13 unviable are a proc-macro blind spot. A mutated macro that refuses or mis-expands a valid route breaks charpente's own build, which cargo-mutants counts as unviable, not caught. One was verified by hand: `route.rs:317`, `flag == "status"` to `!=`, fails the build with `error: a route flag is …` at `crates/charpente/examples/api.rs:514:55` (`status = 201`), and the `http` test target fails to compile. The other 12 are the same class (a guard or comparison in `parse`, `expand` or `expand_http`) and were not each verified by hand.
+  - The fix wave: `router.rs`'s new SSE refusals are `assert!` bodies, where cargo-mutants generates no mutants, so each operand was mutated by hand and went red. `drive.rs`'s fix-wave lines carry 6 mutants (`Phase::succeeded`, `is_success` and `Recovered::succeeded`, each to `true` and `false`): 6 caught, 0 missed, master seed `0xdac381ca5b8b7bc2`.
+- **Open**, deferred from the task and final reviews as able to wait.
+  - A hand edit making `Recovered::succeeded` bypass the shared `is_success` (for example `== Some(200)`) would pass charpente-sim's tests, because no tail test answers a non-200 2xx. cargo-mutants never generates that mutant.
+  - A conflict route whose error schema needs reviving but whose `C` does not would emit a revive call tsc refuses (TS2345). It is unreachable through `#[route]`, whose error is always `ApiError`, and reachable by a hand-built `Route`.
+  - tsgen's `types.rs` branch for an inline `Conflict<Id<T>>` is unpinned: a rare shape with no cargo-mutants mutant.
+  - An empty failure body makes a reviving conflict route throw on `"conflict" in null`. This predates F1: every reviving error position already does.
+  - The look-alike `ApiError` or `Conflict` refusal is rustc's E0308, which points at the `#[route]` attribute and not the return type.
+  - Style nits only: test naming in `intents.rs` and `http.rs`, a cannot-fail `stored_note(&app, 100).is_none()` in `http.rs`, `path_as_written`'s parameter name, a shadowed `c`, GUIDE line reflows.
+  - Process: spec §9's list of sites that teach "acked" missed `crates/charpente/examples/`. A sweep for every site that teaches a pattern should include `examples/`.
+- **CI**: after the push.
