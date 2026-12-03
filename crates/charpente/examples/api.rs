@@ -1380,9 +1380,10 @@ fn drive(sim: &Sim, body: NoteBody) -> Result<(), String> {
     // with no `sim.remote`.
     let phase: Phase = drive.faulted_phase(&requests, Duration::from_secs(2))?;
     // `requests[i]`'s status (`phase.answers[i]` holds the body too), `None`
-    // when the phase left it unanswered.
-    let _acked: Option<u16> = phase.status(0);
-    let _acked_ok: bool = phase.succeeded(0);
+    // when the phase left it unanswered, and whether it was acked: answered
+    // with any 2xx.
+    let _status: Option<u16> = phase.status(0);
+    let _acked: bool = phase.succeeded(0);
     // Each request's answer as `(status, body)`, the body the response's raw
     // bytes (JSON for a route that returns a value).
     let _answers: &Vec<Option<(u16, Vec<u8>)>> = &phase.answers;
