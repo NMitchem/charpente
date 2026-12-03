@@ -4354,11 +4354,13 @@ let snap = recovered.kernel.app().db().snapshot().map_err(|e| e.to_string())?;
    The re-sent answers come back in `recovered.resent`, apart from the
    phase's, because a request that went unanswered may or may not have
    landed. So a claim about acked requests reads `phase.succeeded(i)`
-   (answered 2xx, so a route that declares `status = 201` is acked too), and a check that wants the two merged merges them itself
-   (`examples/drawn_inputs.rs`). A re-sent request lands after everything the
-   faulted phase ran, not at its offset, so work its offset came before may
-   already have run by then: a cancel drawn ahead of a reminder's due time
-   that went unanswered can land after the reminder was sent. A check that
+   (answered 2xx, so a route that declares `status = 201` is acked too), and
+   a check that wants the two merged merges them itself, reading the tail's
+   answer with `recovered.succeeded(i)` (`examples/drawn_inputs.rs`). A
+   re-sent request lands after everything the faulted phase ran, not at its
+   offset, so work its offset came before may already have run by then: a
+   cancel drawn ahead of a reminder's due time that went unanswered can land
+   after the reminder was sent. A check that
    judges when a request took effect treats a re-sent one (a `Some` in
    `recovered.resent`) as landing after the phase, since `Recovered` gives no
    instant for the tail's start.
