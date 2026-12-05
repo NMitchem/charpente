@@ -10792,3 +10792,28 @@ plan `565aacab`. No product code changed.
   - Style nits only: test naming in `intents.rs` and `http.rs`, a cannot-fail `stored_note(&app, 100).is_none()` in `http.rs`, `path_as_written`'s parameter name, a shadowed `c`, GUIDE line reflows.
   - Process: spec §9's list of sites that teach "acked" missed `crates/charpente/examples/`. A sweep for every site that teaches a pattern should include `examples/`.
 - **CI**: ci 47019393460 on `38313800`, success (ts-client and check; 120 `test result: ok` lines, 0 FAILED, 2668 passed, counted from the log).
+
+## 2026-12-04 — stage 2's billing task at increments 1 to 5: built, and its proof green
+
+- **Why.** The stage-2 spec (`docs/superpowers/specs/2026-11-29-stage-2-baseline-design.md`, §6–§7, §16) builds its billing task by increments, each with a reference app, a judge that scores it, and victims that prove each check fires. Increment 0 was proven on 2026-11-30. This plan, `docs/superpowers/plans/2026-12-02-stage-2-increments-1-5.md`, built increments 1 to 5 in the judge repo, on branch `increments-1-5`.
+- **The proof.** It ran at judge commit `f265361` on master seed `0x62696c6c696e67`, from 11:13:54 to 18:19:33: **18 of 18 passed** in 25,534 s.
+  - The reference scored 0 violations in every class, and its gate was empty in all three runs.
+  - Each of the 16 victims scored its own class in every run.
+  - The do-nothing app failed its gate in every run.
+  - The record is `proof/billing-increment-5-2026-12-04.md` in the judge repo (`18ef781`, corrected and re-scored through `fc99418`).
+- **The exercise floors**, each from the fewest the reference showed over its evidence runs at `88a9c9d`. Each passes a fitted check: P(X < floor) at most 1e-4 per run.
+  - `MIN_TRIALS` 18
+  - `MIN_PRICE_CHANGES` 38
+  - `MIN_SEAT_CHARGES` 175
+  - `MIN_PRORATIONS` 5
+  - `MIN_CREDITS` 1
+  - `MIN_UPGRADES` 5
+  - `MIN_DOWNGRADES` 1
+
+  Six follow the rule set before the evidence: half the fewest, kept where a Poisson tail allows. The price floor does not. Half its fewest, 41 of 83, fails the fitted check, because faults leave some price changes unseen until the run's tail, and 38 is the largest value below it that passes.
+- **After the proof.** The record's review found the scorer departing from the task's written rules for prorations in two places. A proration charged on an extra copy, or retried after a forged failure, was left under its plain class. A proration placed past a missing renewal hid that skip. `b5d074c` and its review's fix round `aeb4693` bring the scorer to the text, with six tests, each shown to fail when the code it pins is broken, and add four lines to the rules' list of known spills. With them every one of the 327 violations outside a victim's own class is placed by a written rule. Re-scoring the 54 saved run logs moved exactly the 15 violations those departures had mislabelled, and the verdict stayed 18 of 18. Increment 0's logs and the floors' reference evidence re-score unchanged.
+- **Open, carried to increments 6 to 9** (`docs/superpowers/plans/2026-12-04-stage-2-increments-6-9.md`):
+  - an unanswered write is re-sent only in the tail, which leaves prices unseen and changes unplaced;
+  - a switch's direction is the workload's guess, and the app took 22.2 % of them the other way;
+  - attribution reads a shape, not a cause.
+- **Commits.** In the judge repo: 45 commits, `eb4d693..fc99418` on `increments-1-5`, which has no remote yet. In charpente: this entry. Nothing is pushed.
