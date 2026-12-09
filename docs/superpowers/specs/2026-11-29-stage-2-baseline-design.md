@@ -324,13 +324,22 @@ The judge's discipline carries over (`fixtures/task0-app`, `crates/judge/tests/p
 - The proof runs before the tag, and its record goes into the tag.
 
 The reference, the victims and the checks are written by agents outside every builder's
-session, and an agent reviews their code. The maintainer reviews three things:
-- each class's decision rule, written out in prose;
-- each increment's brief and change note;
-- the proof's record.
+session, and an agent reviews their code. The maintainer reviews three things (amended
+2026-12-08 with the maintainer; the class rules in prose had grown to about 25,000 words by
+increment 11, too long for a person to judge as a statement):
+- the promises file (`tasks/billing/PROMISES.md`): each class as one promise, and each
+  increment's business promises in a sentence or two, each naming the classes that judge it.
+  A new increment's promise lines are approved before its brief and checks are built. A
+  brief rule no promise covers comes to the maintainer as a question;
+- the proof's record, read through its numbers: the reference's violations, each victim's
+  catches per run, the cases set aside per class, and the floors;
+- any change to a promise, a floor or the proof's pass line, before it is committed.
 
-That keeps the maintainer's part to reading rules a person can judge, which is what §13's
-budget for their time assumes.
+How the judge decides from an imperfect record (its windows, set-asides and attribution) is
+mechanism. RULES.md states it for the agents that build and review the judge, and where it
+disagrees with the promises file, the promises file wins. An independent reviewer agent
+checks a change to it, and the record lists the change. That keeps the maintainer's part to
+reading promises a person can judge, which is what §13's budget for their time assumes.
 
 ## 8. The harness
 
@@ -582,8 +591,8 @@ and the published scorecard depends on it.
   arm's prompt (§8).
 - Budgets of 8 hours, then 3 hours, with resumes after a red acceptance, and the clock
   stopped while a rate limit holds (§8).
-- Agents write the reference, the victims and the checks. The maintainer reviews the class
-  rules, the briefs and the proof record (§7).
+- Agents write the reference, the victims and the checks. The maintainer reviews the
+  promises file and the proof record's numbers (§7, amended 2026-12-08).
 - The wall between brief writing and stage 1's docs (§3).
 - The stated cost and the stop rule: 10 hours of the maintainer's time to the tag, $2,500,
   and 5 weeks (§13).
