@@ -118,9 +118,9 @@
   - `build.sh` prints each image's digest, which the orchestrator records (Task 8).
 
 - [ ] **Step 1: Write the failing test.** Add a selftest-box case: in `h2h-box:charpente`, `cargo mutants --version` prints `cargo-mutants 27.1.0`.
-- [ ] **Step 2: Build the images and see the case fail.** `h2h/box/build.sh 0.7.0 && bash h2h/selftest-box.sh h2h-box:charpente`. Expected: the new case FAILs. (0.7.0 is on crates.io today. The release at the tag replaces it, and Task 9 says so.)
+- [ ] **Step 2: Build the images and see the case fail.** `h2h/box/build.sh 0.8.0 && bash h2h/selftest-box.sh h2h-box:charpente`. Expected: the new case FAILs. 0.8.0 is the first release with `charpente verdict`, which acceptance runs, so it must be on crates.io before this step. If it is not, stop and report rather than build an earlier version: an older binary builds and passes this task, and then Task 9's verdict run only records an unknown verb. The release current at the tag replaces 0.8.0 there.
 - [ ] **Step 3: Implement** the Dockerfile line and `build.sh`'s new argument and binary.
-- [ ] **Step 4: Run the checks.** `h2h/box/build.sh 0.7.0 && bash h2h/selftest-box.sh` (both images). Expected: every case ok, plus `file h2h/box/charpente-accept` reads ELF 64-bit ARM aarch64.
+- [ ] **Step 4: Run the checks.** `h2h/box/build.sh 0.8.0 && bash h2h/selftest-box.sh` (both images). Expected: every case ok, `file h2h/box/charpente-accept` reads ELF 64-bit ARM aarch64, and `docker run --rm -v "$PWD/h2h/box:/b:ro" h2h-box:charpente /b/charpente-accept verdict --help` exits 0 (the verb exists).
 - [ ] **Step 5: Gitignore the binary.** Add `h2h/box/charpente-accept` to `.gitignore`, beside `judge-check` if that is ignored (check how `judge-check` is handled and follow it).
 - [ ] **Step 6: Commit** `h2h: the charpente box carries cargo-mutants 27.1.0, and build.sh builds the charpente binary acceptance uses`.
 
