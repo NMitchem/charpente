@@ -5,7 +5,7 @@
 //! `Idempotency-Key` it first carried and the kernel answers it from its
 //! record, so these tests pin the batch green under fixed master seeds, and
 //! the seed README quotes from 0.6.0 passing. The demo is outside the
-//! workspace and `=0.7.0` resolves nowhere before the publish, so it is built
+//! workspace and `=0.8.0` resolves nowhere before the publish, so it is built
 //! only as a patched copy, as `new.rs` builds the scaffold.
 //!
 //! The same copy also runs `charpente`'s shipped `examples/modelled_remote.rs`

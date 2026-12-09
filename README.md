@@ -133,9 +133,9 @@ charpente test --sim --master-seed 0x434841524745
 ```
 
 The first run builds the demo and its dependencies before it prints anything. The demo pins
-charpente 0.7.0, which printed the green run above, and the master seed fixes every run in the
-batch, so you get the same output. Leave out `--master-seed` and the batch draws a master seed of
-its own, and `demo.rs` checks that other master seeds pass too.
+charpente 0.8.0, which prints the green run above as 0.7.0 did, and the master seed fixes every
+run in the batch, so you get the same output. Leave out `--master-seed` and the batch draws a
+master seed of its own, and `demo.rs` checks that other master seeds pass too.
 
 ## Install
 

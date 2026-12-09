@@ -107,9 +107,15 @@ const EXEMPT: &[(&str, &str)] = &[
          not a measurement",
     ),
     (
+        "0.8.0",
+        "the release README's example names: the one examples/double-charge pins, which prints \
+         the green run README quotes (demo.rs's readme tests pin both); a version, not a \
+         measurement",
+    ),
+    (
         "0.7.0",
-        "the release README's example names: the one examples/double-charge pins and whose \
-         green run README quotes (demo.rs's readme tests pin both); a version, not a measurement",
+        "the release that first printed the green run README quotes, and whose retry-safe writes \
+         README's example credits for it; a version, not a measurement",
     ),
     (
         "0.6.0",
@@ -123,7 +129,7 @@ const EXEMPT: &[(&str, &str)] = &[
          §16); a version, not a measurement",
     ),
 ];
-const EXEMPT_COUNT: usize = 15;
+const EXEMPT_COUNT: usize = 16;
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
