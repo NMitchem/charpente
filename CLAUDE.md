@@ -224,7 +224,7 @@ rows marked "In 1.0" are 1.0 work.
   reply charged twice, and from 0.7.0 `Drive`'s re-send carries its first copy's
   `Idempotency-Key` and is answered from the record. It is OUTSIDE the workspace
   (its own empty `[workspace]`) because it is what a stranger copies: it depends on
-  `charpente = "=0.7.0"` from crates.io, which resolves nowhere before the publish. Build and
+  `charpente = "=0.8.0"` from crates.io, which resolves nowhere before the publish. Build and
   test it only through `crates/charpente-cli/tests/demo.rs`'s patched copy, which pins it
   green under master seed 0x434841524745 and README's 0.6.0 repro seed (0x82eac71fbdeda9de)
   passing.
