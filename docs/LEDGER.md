@@ -10877,3 +10877,29 @@ plan `565aacab`. No product code changed.
   - The judge's rules file has grown from 2,904 words to 24,735, too long to review as a statement. A short promises file becomes the maintainer's review surface, and new features start from their promise lines.
   - The audit's reports are in the controller's local workspace (`.superpowers/sdd/2026-12-08-alignment-audit/`).
 - **Commits.** In charpente: this entry, spec §9's amendment, and plan 4's amended constraints and step mix. Nothing is pushed.
+
+## 2026-12-09 — 0.8.0 published to crates.io
+
+- **The prep.** An agent bumped the version in `99329eb5` (14 files), following 0.7.0's `f4f0d2ef`. The claims census gained a `"0.8.0"` entry, so `EXEMPT_COUNT` went from 15 to 16. The publish dry run warned that `pin-project-lite 0.2.17` in `Cargo.lock` is yanked: its changelog says 0.2.17 and 0.2.18 were yanked for parsing bugs that 0.2.19 fixes. charpente-cli ships that lock, so `68ad3c14` moved that one crate to 0.2.19. `55d8839f` made CLAUDE.md's demo pin `=0.8.0`.
+- **The bar at `55d8839f`.**
+  - fmt and clippy `-D warnings` were clean.
+  - Each of the 15 packages ran `--no-fail-fast`, one after another: 110 of 110 binaries passed (107 test and 3 sim), with 2653 passed, 0 failed and 78 ignored.
+  - `scripts/edge-harness.sh` passed 11 of 11 binaries (47 tests).
+  - The full dry run packaged and verify-built all six crates, with no yank warning.
+  - `charpente verdict --dir crates/sim-fixture` was GREEN under master `0x57cba9d004c89119`: 256 runs and 6 checks, 3 of 3 mutants caught, 4 holes, all 4 argued.
+  - Two commits that change only a plan file followed (`cff72175`, `579b7ee1`).
+- **The push.** `915053d3..579b7ee1`, 6 commits, at the maintainer's go. CI run 48398456865 passed (`check`, `ts-client`): 123 ok lines, 0 FAILED and 2668 passed, counted from its log.
+- **The publish.** `scripts/publish.sh --for-real` ran at `579b7ee1`. `charpente-core`, `charpente-macros`, `charpente`, `charpente-sim`, `charpente-tsgen` and `charpente-cli` 0.8.0 are on crates.io. Each crate's `.cargo_vcs_info.json`, read from the downloaded `.crate`, names `579b7ee1`, and none is marked dirty.
+- **The registry smoke.** It ran in an empty directory outside any repo, with no cargo config, `CARGO_TARGET_DIR` unset and a scratch install root. These steps exit 0 on rustc 1.99.0 and on rustup's `stable`, rustc 1.100.0:
+  - `cargo install charpente-cli --version 0.8.0 --locked`, with no yank warning.
+  - `charpente --version`, which prints `charpente 0.8.0`.
+  - `charpente new smokeapp`, which writes `charpente = "0.8"` and `charpente-sim = "0.8"`.
+  - `cargo clippy --all-targets -- -D warnings`.
+  - `charpente test --sim`: 4 passed under master `0xf62933c42d21325f` on 1.99, and 4 passed under master `0x61e7de1656fd7f0d` on 1.100.
+
+  The scaffold's `Cargo.lock` has 101 `source` lines, all `registry+https://github.com/rust-lang/crates.io-index`.
+- **The demo's `Cargo.lock`** (`bd83c45a`). It was seeded from the workspace lock, as 0.7.0's `2f78a896` was. The resolve moved charpente's four crates from 0.7.0 to 0.8.0 and pin-project-lite from 0.2.17 to 0.2.19 (their version and checksum lines), and kept every other version: 101 packages, 100 registry sources, redb 4.3.0. The four charpente checksums match the published `.crate` files.
+- **The demo from a fresh clone.** A clone of `bd83c45a` was run with the CLI installed from crates.io, on the repo's pinned rustc 1.99.0. In `examples/double-charge`, `charpente test --sim --master-seed 0x434841524745` exits 0, and its stderr plus stdout, 761 bytes, is byte-identical to README's block. The run left the clone's tree clean.
+- **The brief-name sweep** (stage 2 spec §3). README, GUIDE, CHANGELOG, DESIGN, the scaffold, the examples and the published crates' doc comments were read against the judge's billing briefs 00 to 11 and change notes 01 to 11 (judge `75135ee`). None names a brief's route, header or event. GUIDE §5's signed webhook shares HMAC-SHA256 and a 300 s window with the brief's webhooks; spec §3 cuts names only and calls for a generic signed webhook, so it stays. Briefs 12 to 19 are not written yet, while spec §12 ships stage 1 after all twenty. So the sweep runs again against the briefs as frozen at `prereg-stage2`, and a hit there means a 0.8.x docs release before the tag.
+- **Records.** CHANGELOG's heading is dated `0.8.0 (2026-12-09)` (`bd83c45a`).
+- **Still owed:** the tag `v0.8.0` at `579b7ee1` and its GitHub release, carrying CHANGELOG's 0.8.0 section.
