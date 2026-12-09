@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.8.0 (unreleased)
+## 0.8.0 (2026-12-09)
 
 ### Breaking changes
 - **`checks::durable_corruption_fired` leaves the public API.** It said whether `bit_flip` or `misdirected_write` fired anywhere in the run, so a check that excused a shortfall with it excused any shortfall, wrong data included, and its runs gave up where a write went missing. An acked write's missing effect is now excused one write at a time where recovery cut that write's own commit: `Recovered::excuse_absence` under `Drive`, or a `checks::Losses` in a hand driver (`acked`, `opened` at every open, `excuse_absence`); an orphan outbound call's give-up is `checks::durable_jobs_or_give_up`; a refused boot is `durable_refusal`'s and `boot_through_fallout`'s, as before. An excused absence is recorded on the run and the run goes on to its verdict, so a run that gave up for a cut acked write now passes, with the excuse in the batch's `excused` list. A check that still needs to know whether corruption fired reads `sim.coverage()` (`fault:bit_flip`, `fault:misdirected_write`), which marks it a `faultread` hole; `SimHost::durable_corruption_fired()` stays, to route a durable refusal on one node of several. GUIDE §8, "The checkers".
