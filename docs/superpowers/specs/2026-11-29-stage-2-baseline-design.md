@@ -416,12 +416,15 @@ are reachable early above the rest.
   it, never added to it.
 - **Two defects of one class at one increment count as one.** That undercount is stated in the
   record.
-- **One defect seen under several classes counts once, under the class that names its cause.**
-  The scorer already relabels the spills it can trace from its own evidence (RULES.md's
-  attribution). It leaves some plain and names them: a dropped failed outcome also misses its
-  notice, a lost subscription misses its renewals, a missing key check also lets a foreign key
-  in, and a duplicate charge that fails misses its notice. The triage below locates each
-  escape. Escapes it traces to one defect merge into one, and the record lists every merge.
+- **Every escape counts under the class the scorer gives it** (amended 2026-12-08 with the
+  maintainer, withdrawing 2026-11-30's merge by the triage). The scorer relabels the spills it
+  can trace from its own evidence (RULES.md's attribution). The rest stay under their plain
+  classes, and RULES.md lists them: a dropped failed outcome also misses its notice, a lost
+  subscription misses its renewals, a missing key check also lets a foreign key in, and a
+  duplicate charge that fails misses its notice. No reviewer merges escapes, because the count
+  is a number the scorer gives and anyone can re-run. Where the triage below locates two
+  escapes at one place in the code, the record names the pair beside the count and leaves the
+  count as it is.
 - **The ranked list shows each class's exposure** beside its count: the increments where it was
   reachable, times the builds.
 

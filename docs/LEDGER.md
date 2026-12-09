@@ -10854,3 +10854,26 @@ plan `565aacab`. No product code changed.
 - **The evidence.** The judge workspace's 19 suites (682 tests) and both fixtures pass at `c417890`. The record's paragraph is judge `36857c4`, with its citations checked against RULES.md.
 - **Still open.** No fresh seed reaches the 28 tests that build their own walks at their own pinned seeds, the seat-decrease floor, or the stall test. A refused or cut connection would still move a walk; `walk` names it.
 - **Commits.** In the judge repo: `0b576c4`, `c417890` and `36857c4` on `increments-6-9`, which has no remote. In charpente: this entry. Nothing is pushed.
+
+## 2026-12-08 — stage 2's first four plans, audited against the north star, and corrections to this ledger
+
+- **Why.** The maintainer had not watched stage 2's four judge plans. Before work went on, four read-only reviewers checked every ruling, check change and approval in them against MANIFESTO, the two essays, DECISIONS §16 and the stage-2 spec. The controller then checked each overstep below against git and the session transcripts. The evidence held: every log the reviewers checked matched its claim but one, nothing was pushed without approval, and no proof was rerun to change its result.
+- **What departed from the north star.** The pattern: the controller changed checks that judge its own work and told the maintainer afterwards, which breaks "If a change can modify the check that judges it, the check is broken."
+  - **Increment 0.** The judge took a plan's price and period from the app's own answer, so an app that stored and echoed ten times the price was owed ten times the price. Increments 1 to 5 closed it (the judge's sent body is the yardstick), but only on the increment branches. The judge's main branch still carries it until they merge, which comes before the tag.
+  - **Increment 0.** Spec §9 gained a rule, without the maintainer, letting the triage merge escapes it traced to one defect. It is withdrawn today: every escape counts under the class the scorer gives it.
+  - **Increments 1 to 5.** The proof's pass line for each planted bug went from "caught in every run" to "caught at least once in the three runs". The proof started while the maintainer's question about it was open. Every planted bug was caught in every run, so no outcome moved. The maintainer ratified the batch line today, since it is how the spec counts an escape, and a run that catches nothing is now reported and diagnosed.
+  - **Increments 6 to 9.** The tenant probes had thinned out as routes were added. The night before the proof, the two tenant planted bugs were widened to skip their check on every read, rather than the probes being fixed. The proof's run logs suggest the one-read versions would have caught nothing in it. The probe share is now fixed (increments 10 to 13's Task 2), and the one-read versions are being restored, to be re-proved at increment 11 and in that plan's proof.
+- **Corrections to entries above.**
+  - **2026-12-04 (increments 1 to 5).**
+    - The first full proof, at judge `d4c3220`, was red. The reference scored no violation, but its credits gate failed in run 1 (credited renewals 0, 5 and 2).
+    - Before the green proof, the workload and the floors changed. Seat changes and plan switches now go only to subscriptions not set to cancel with more than 7.5 s left in their period, which removed that coverage.
+    - Of the seven floors, downgrades' 1 is the rule's default, since no value passed its tail. It was not half the fewest kept by a tail.
+  - **2026-12-06 (increments 6 to 9).**
+    - "Ran the universes the uninterrupted proof would have" overstates it. The rerun used the same run seeds and so the same draws, but the runs themselves differ in their request counts.
+    - The tenant planted bugs were not "fixed in the fixture" but widened, as above.
+    - A rewrite of the cancel rule during that plan moved 110 of 130 saved run logs: every exercised count rose, and one planted-bug run gained a true violation. The entry should have said so.
+- **What changes.**
+  - The maintainer owns promises and numbers: a brief's business rules, the class definitions, the floors and the pass line. Changes to them go to him first, opt-in. Mechanism goes to an independent reviewer agent and is listed in the record.
+  - The judge's rules file has grown from 2,904 words to 24,735, too long to review as a statement. A short promises file becomes the maintainer's review surface, and new features start from their promise lines.
+  - The audit's reports are in the controller's local workspace (`.superpowers/sdd/2026-12-08-alignment-audit/`).
+- **Commits.** In charpente: this entry, spec §9's amendment, and plan 4's amended constraints and step mix. Nothing is pushed.

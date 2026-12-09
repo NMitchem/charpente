@@ -64,7 +64,11 @@ This plan's workspace is `.superpowers/sdd/2026-12-07-stage-2-increments-10-13/`
   - Earlier runs still apply after Task 2: a probe is refused and changes no state, so which route it names moves no count a floor reads. Task 2 shows this on the stub.
   - Every floor, old and new, is re-derived at Task 10 over increments 1 to 13.
 - **A noisy count means remove the perturbation, never loosen the oracle.** A rule that fails the fitted check is diagnosed from the run logs before any share or floor moves, and the cause is fixed where it lives.
-- **A check is not changed on the implementer's reading alone.** If a change can modify the check that judges it, the check is broken. When a RED test shows that an existing check is what is wrong, the task stops before that change is committed: the controller puts it to the maintainer with the statement it follows (a RULES.md or brief line) and the old and new check in one sentence. The code half of a fix may go ahead. A check is a RULES.md line, a scorer rule, a test's assertion, a floor, or a mutants or quote-checker entry.
+- **A check is not changed on the implementer's reading alone.** If a change can modify the check that judges it, the check is broken. *(Narrowed 2026-12-08 with the maintainer, after the alignment audit.)*
+  - **The maintainer owns promises and numbers:** a business rule a brief states, a class's definition, a floor, and the proof's pass line. A change to one stops before it is committed and goes to him with the statement it follows and the old and new check in one sentence. Approval is opt-in: a notice that offers to revert is not approval, and an approval covers exactly the words of the question it answers.
+  - **Mechanism is not his to review:** a test's assertion inside the judge's own suites, workload shares and targeting, set-asides, windows and seed gating. A change to one goes to an independent reviewer agent with red-before-green evidence, and the increment's record lists it.
+  - **New features start from their promise.** For increments 12 and 13, the feature's promise lines (a sentence or two each, naming the class that judges it) go to the maintainer before the brief and the judge are built.
+  - **No proof or long live run starts while a question to the maintainer is open.** Each check change is its own commit, naming the statement it follows. The maintainer's minutes go in `stage2/minutes.tsv` (spec §13).
 - **The wall (spec §3):** the agents that write briefs and checks write none of charpente's docs. This plan edits nothing in charpente but this file and, in Task 11, one LEDGER entry naming no brief route, header or event.
 - **Commits** go in the judge repo with plain messages, no `Co-Authored-By` trailer and no person's name.
 - **Live runs.**
@@ -179,16 +183,18 @@ The notation is plans 2 and 3's: [s, e) is the period, P its length, q the quant
 | balance grant | 4 % | 4 % | 4 % |
 | refund | 3 % | 3 % | 3 % |
 | coupon attach | 3 % | 3 % | 3 % |
-| pause (11) | 3 % | 3 % | — |
+| pause (11) | 9 % | 9 % | — |
 | resume (11) | 3 % | 3 % | — |
+| late resume (11) | 6 % | 6 % | — |
 | tax rate (13) | — | 1 % | — |
-| get | 4 % | 4 % | 7 % |
-| list | 10 % | 10 % | 10 % |
+| get | 0 % | 0 % | 7 % |
+| list | 2 % | 2 % | 10 % |
 | cross-tenant probe | 5 % | 5 % | 5 % |
 | unauthenticated probe | 5 % | 5 % | 5 % |
 
 - A pause goes to a subscription last seen `active` and `placeable` (R47), so it never races its renewal in the workload. Review Focus 2 is a unit test.
 - A resume goes to a subscription last seen `paused`; with none, it becomes a get. Pauses end before and after their period's end, by when a resume draws them.
+- A late resume (amended 2026-12-08, the maintainer's ruling on the pause mix: the diagnosis showed a higher resume share shortens pauses, so the target is the lever) goes to a subscription last seen `paused` whose last-seen `period_end` plus 1 s has passed; with none, it becomes a get. Its 6 % and the pause share's rise to 9 % come from list (10 → 2 %) and get (4 → 0 %), whose counts no floor reads.
 - From increment 13, setup sets each workspace's rate from `stream(seed, "billing-tax")`, `TAX_BP = 500..=2_500`. The tax step sets a drawn workspace's rate again from the same stream.
 - The pause, resume, invoice-list and tax routes are probed through Task 2's table.
 - Every new kind draws from its own stream.
@@ -359,7 +365,7 @@ As plan 3's Task 3, for increment 11, with these differences:
   - `an_early_resume_charges_nothing`;
   - `pause_ignored_keeps_renewing`.
 - **Live evidence:** 6 reference runs and 1 victim run. The reference is clean, and the victim scores `effect_not_owed`.
-- **Floors:** `MIN_PAUSED_PERIODS` and `MIN_RESUMES`. If a resume past `period_end` is too rare for the fitted check, the resume share rises by ruling, after a diagnosis from the logs.
+- **Floors:** `MIN_PAUSED_PERIODS` and `MIN_RESUMES`. If a resume past `period_end` is too rare for the fitted check, the resume share rises by ruling, after a diagnosis from the logs. *(2026-12-08: the diagnosis showed the share is the wrong lever, and the maintainer ruled the late resume and the pause share instead; see the step mix. A list costs the workload its view of each subscription, so the six runs' floor-read counts are compared with the first increment-11 runs, and a fall of more than a tenth is diagnosed before the floors are set.)*
 - **`BUILT = 11`.**
 - **Commit:** `billing: increment 11 is built — the reference pauses, and pause_ignored proves the check`.
 
