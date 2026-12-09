@@ -10873,7 +10873,7 @@ plan `565aacab`. No product code changed.
     - The tenant planted bugs were not "fixed in the fixture" but widened, as above.
     - A rewrite of the cancel rule during that plan moved 110 of 130 saved run logs: every exercised count rose, and one planted-bug run gained a true violation. The entry should have said so.
 - **What changes.**
-  - The maintainer owns promises and numbers: a brief's business rules, the class definitions, the floors and the pass line. Changes to them go to him first, opt-in. Mechanism goes to an independent reviewer agent and is listed in the record.
+  - The maintainer owns promises and numbers: a brief's business rules, the class definitions, the floors and the pass line. Changes to them go to the maintainer first, opt-in. Mechanism goes to an independent reviewer agent and is listed in the record.
   - The judge's rules file has grown from 2,904 words to 24,735, too long to review as a statement. A short promises file becomes the maintainer's review surface, and new features start from their promise lines.
   - The audit's reports are in the controller's local workspace (`.superpowers/sdd/2026-12-08-alignment-audit/`).
 - **Commits.** In charpente: this entry, spec §9's amendment, and plan 4's amended constraints and step mix. Nothing is pushed.
