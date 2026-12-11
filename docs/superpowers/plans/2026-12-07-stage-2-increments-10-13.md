@@ -371,6 +371,16 @@ As plan 3's Task 3, for increment 11, with these differences:
 - **`BUILT = 11`.**
 - **Commit:** `billing: increment 11 is built — the reference pauses, and pause_ignored proves the check`.
 
+### Task 6d: Disputes follow spec §6 row 8 at increments 8 to 11 (added 2026-12-11)
+
+Spec §6 row 8: "The subscription stops renewing while it is open; a lost dispute cancels it." §6's test is that every rule stays one a real billing system has. The brief's dispute section keeps two exceptions no real system has: a dispute that opens on a subscription that is not `active` changes nothing, its close included; and a close that arrives before its opening changes nothing. A dispute is the provider's fact about a charge. Neither the subscription's status when its events arrive nor the order they arrive in decides whether it renews while the dispute is open, or whether a lost dispute cancels it. Under the Global Constraints the brief is corrected to the spec. The detail lives in the judge repo's ledger.
+
+- [ ] **Step 1: Design (read-only).** Rewrite the brief's dispute section at increments 8 to 11 to the spec, exact enough that two correct implementations agree on every amount the judge checks, and change no other rule. Give rule 17's delta, the reference's and the victims' changes, and the tests and saved logs it moves. For each new sentence, give the correct-app probe: the log a correct app could produce that the new rule would score as a violation, and why none exists.
+- [ ] **Step 2: Review the design before any code.** An independent reviewer checks it against the spec, §6's test and the probes.
+- [ ] **Step 3: Implement red-first.** The judge first (briefs 08 to 11 and change note 08, rule 17, the scorer, the stub), then the reference and the victims.
+- [ ] **Step 4: Evidence.** The 394 saved logs re-score, and every moved log is traced to the changed rule. Live reference runs at increments 8 and 11 score no violation, and each planted bug is still caught under its own class.
+- [ ] **Step 5: Gates and review.** Task 5's gates, and an independent review of the commits. The increment-13 record lists the change and the logs it moved.
+
 ### Task 7: Increment 12, invoices (the judge)
 
 **Files:**
