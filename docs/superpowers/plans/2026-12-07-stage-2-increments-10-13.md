@@ -64,10 +64,12 @@ This plan's workspace is `.superpowers/sdd/2026-12-07-stage-2-increments-10-13/`
   - Earlier runs still apply after Task 2: a probe is refused and changes no state, so which route it names moves no count a floor reads. Task 2 shows this on the stub.
   - Every floor, old and new, is re-derived at Task 10 over increments 1 to 13.
 - **A noisy count means remove the perturbation, never loosen the oracle.** A rule that fails the fitted check is diagnosed from the run logs before any share or floor moves, and the cause is fixed where it lives.
-- **A check is not changed on the implementer's reading alone.** If a change can modify the check that judges it, the check is broken. *(Narrowed 2026-12-08 with the maintainer, after the alignment audit.)*
-  - **The maintainer owns promises and numbers:** a business rule a brief states, a class's definition, a floor, and the proof's pass line. A change to one stops before it is committed and goes to him with the statement it follows and the old and new check in one sentence. Approval is opt-in: a notice that offers to revert is not approval, and an approval covers exactly the words of the question it answers.
-  - **Mechanism is not his to review:** a test's assertion inside the judge's own suites, workload shares and targeting, set-asides, windows and seed gating. A change to one goes to an independent reviewer agent with red-before-green evidence, and the increment's record lists it.
-  - **New features start from their promise.** For increments 12 and 13, the feature's promise lines (a sentence or two each, naming the class that judges it) go to the maintainer before the brief and the judge are built.
+- **A check is not changed on the implementer's reading alone.** If a change can modify the check that judges it, the check is broken. *(Replaced 2026-12-11 with the maintainer: the maintainer's statement is the stage-2 spec. This supersedes the 2026-12-08 narrowing.)*
+  - **What goes to the maintainer, before it happens:** a change to the stage-2 spec's own text (§6's increments, §7's classes, §11's predictions, §13's cost lines, the pass line as the spec states it), anything that contradicts DECISIONS.md, a §13 cost line passed, the predictions, the tag, and anything pushed or published.
+  - **Everything under the spec is derived, and waits on no one:** a brief's rules and formulas, RULES.md, how a class is read, floors, and mechanism (a test's assertion in the judge's own suites, workload shares and targeting, set-asides, windows, seed gating). A change to one is decided from the spec and the north star, goes to an independent reviewer agent with red-before-green evidence, and the increment's record lists it. Spec §6 is the test: "every rule stays one a real billing system has, stated exactly enough that two correct implementations agree on every amount the judge checks". §16 leaves formulas and rounding to the task's builder.
+  - **Where a brief disagrees with the spec, the brief is wrong.** Where the spec is silent, the call is the domain's, and the record lists it among the calls made.
+  - **Every promise traces.** Each promise line names the spec row or class behind it. One with neither is listed among the calls made. The promises file is that trace, not a review surface.
+  - **New features start from their promise lines**, written by the controller from the spec's row and checked by the reviewer agent before the brief and the judge are built.
   - **No proof or long live run starts while a question to the maintainer is open.** Each check change is its own commit, naming the statement it follows. The maintainer's minutes go in `stage2/minutes.tsv` (spec §13).
 - **The wall (spec §3):** the agents that write briefs and checks write none of charpente's docs. This plan edits nothing in charpente but this file and, in Task 11, one LEDGER entry naming no brief route, header or event.
 - **Commits** go in the judge repo with plain messages, no `Co-Authored-By` trailer and no person's name.
@@ -224,7 +226,7 @@ The notation is plans 2 and 3's: [s, e) is the period, P its length, q the quant
 - [ ] **Step 3: Sweep.** Run the file 50 times with `JUDGE_WALK_SEED` set to 50 seeds drawn by `perl -e 'srand(7); …'`. Save each seed's result to `t1-sweep/`. Expected: 50 of 50 green.
   - A red seed is a finding. Replay it, find whether the check or the workload is wrong, and stop.
   - A wrong workload is fixed red-first in this task.
-  - A wrong check goes to the maintainer (Global Constraints) before it changes.
+  - A wrong check is fixed under Global Constraints: from the spec, with an independent review.
 - [ ] **Step 4: Prove the fresh path catches a planted bug.** Pick one converted test with an exact check. Plant a bug that only some seeds reach, by bounding the check by one seed's observed value. Show it RED under a drawn `JUDGE_WALK_SEED` that exceeds that value, and GREEN with the fresh seed dropped from `seeds`. Restore byte-identical (`cmp`).
 - [ ] **Step 5: Run the gates:**
   - `cargo fmt --all --check`;
@@ -477,7 +479,7 @@ As plan 3's Task 9, for increment 13, with these differences:
 - Create: `proof/billing-increment-13-<date>.md`, and one entry at the end of charpente's `docs/LEDGER.md`.
 
 - [ ] **Step 1:** Pre-run every non-reference target once at increment 13 (victims are reference coverage).
-- [ ] **Step 2:** Run the final review and its single fix wave. Any change to an existing check found there goes to the maintainer first (Global Constraints).
+- [ ] **Step 2:** Run the final review and its single fix wave. Any change to an existing check found there is made under Global Constraints.
 - [ ] **Step 3: Run the proof** with `caffeinate -dims zsh scripts/billing-proof.sh`: 26 targets × 3 runs, about 10.4 h. Expected: 26 passed. The reference is clean and passes every gate, every victim fires its class, and the do-nothing app fails the gate.
 - [ ] **Step 4: Write the record** as plan 3's is written:
   - the history of every evidence round;
