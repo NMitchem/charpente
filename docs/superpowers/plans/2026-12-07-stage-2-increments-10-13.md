@@ -179,7 +179,7 @@ The notation is plans 2 and 3's: [s, e) is the period, P its length, q the quant
 | subscribe | 19 % | 19 % | 22 % |
 | cancel | 6 % | 6 % | 6 % |
 | retry | 7 % | 7 % | 7 % |
-| price | 8 % | 7 % | 8 % |
+| price | 8 % | 8 % | 8 % |
 | seat | 10 % | 10 % | 10 % |
 | switch | 10 % | 10 % | 10 % |
 | balance grant | 4 % | 4 % | 4 % |
@@ -190,10 +190,11 @@ The notation is plans 2 and 3's: [s, e) is the period, P its length, q the quant
 | late resume (11) | 6 % | 6 % | — |
 | tax rate (13) | — | 1 % | — |
 | get | 0 % | 0 % | 7 % |
-| list | 2 % | 2 % | 10 % |
+| list | 2 % | 1 % | 10 % |
 | cross-tenant probe | 5 % | 5 % | 5 % |
 | unauthenticated probe | 5 % | 5 % | 5 % |
 
+- From 13, the tax rate's 1 % comes from the list (2 % to 1 %), which no floor reads, so the price step keeps its 8 % (Task 9's design review, I1; ruling R4-57).
 - A pause goes to a subscription last seen `active` and `placeable` (R47), so it never races its renewal in the workload. Review Focus 2 is a unit test.
 - A resume goes to a subscription last seen `paused`; with none, it becomes a get. Pauses end before and after their period's end, by when a resume draws them.
 - A late resume (amended 2026-12-08, the maintainer's ruling on the pause mix: the diagnosis showed a higher resume share shortens pauses, so the target is the lever) goes to a subscription last seen `paused` whose last-seen `period_end` plus 1 s has passed; with none, it becomes a get. Its 6 % and the pause share's rise to 9 % come from list (10 → 2 %) and get (4 → 0 %), whose counts no floor reads.
