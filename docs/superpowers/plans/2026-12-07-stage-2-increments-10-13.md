@@ -492,7 +492,7 @@ As plan 3's Task 9, for increment 13, with these differences:
   - `tax_ignored_charges_without_tax`.
 - **Live evidence:**
   - the reference at increments 10, 11 and 12 × 6 runs each and 13 × 9 runs, at this task's head;
-  - one run of each of the four new victims at increment 13.
+  - one run of each of the five new victims at increment 13: the four this plan adds and Task 6e's `disputed_refunded`, which the workload reaches only from increment 10 and so is registered here (ruling R4-53).
 - **Floors:** every floor, old and new, re-derived over increments 1 to 13 by the Global Constraints' rule. Each must pass before the proof. The coupons floor's thin margin (the increment-9 record) is re-measured here.
 - **`BUILT = 13`.**
 - **Commit:** `billing: increment 13 is built — the reference taxes, tax_ignored proves the check, and the floors from the evidence`.
@@ -500,12 +500,12 @@ As plan 3's Task 9, for increment 13, with these differences:
 ### Task 11: The proof at increment 13, and the record
 
 **Files:**
-- Modify: `crates/judge/tests/billing_proof.rs` (`INCREMENT = 13`, and `RULE_VICTIMS` plus the four new ones), `scripts/billing-proof.sh` (26 names, its estimate), `README.md`.
+- Modify: `crates/judge/tests/billing_proof.rs` (`INCREMENT = 13`, and `RULE_VICTIMS` plus the five new ones, each registered no lower than the increment its reached-from field names), `scripts/billing-proof.sh` (27 names, its estimate), `README.md`.
 - Create: `proof/billing-increment-13-<date>.md`, and one entry at the end of charpente's `docs/LEDGER.md`.
 
 - [ ] **Step 1:** Pre-run every non-reference target once at increment 13 (victims are reference coverage).
 - [ ] **Step 2:** Run the final review and its single fix wave. Any change to an existing check found there is made under Global Constraints.
-- [ ] **Step 3: Run the proof** with `caffeinate -dims zsh scripts/billing-proof.sh`: 26 targets × 3 runs, about 10.4 h. Expected: 26 passed. The reference is clean and passes every gate, every victim fires its class, and the do-nothing app fails the gate.
+- [ ] **Step 3: Run the proof** with `caffeinate -dims zsh scripts/billing-proof.sh`: 27 targets × 3 runs, about 10.8 h. Expected: 27 passed. The reference is clean and passes every gate, every victim fires its class, and the do-nothing app fails the gate.
 - [ ] **Step 4: Write the record** as plan 3's is written:
   - the history of every evidence round;
   - each floor and its fitted tail;
