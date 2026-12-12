@@ -381,6 +381,21 @@ Spec §6 row 8: "The subscription stops renewing while it is open; a lost disput
 - [ ] **Step 4: Evidence.** The 394 saved logs re-score, and every moved log is traced to the changed rule. Live reference runs at increments 8 and 11 score no violation, and each planted bug is still caught under its own class.
 - [ ] **Step 5: Gates and review.** Task 5's gates, and an independent review of the commits. The increment-13 record lists the change and the logs it moved.
 
+### Task 6e: The brief corrections the promise trace found (added 2026-12-12)
+
+The trace of increments 0 to 11's promises to the spec found four brief rules to correct. It also settled the draft's open questions; its file is in the judge repo's ledger.
+
+1. **A disputed charge is refunded as any charge is.** A lost dispute already returned the charge to the customer, so a refund on top of it pays them twice. Spec §6 row 7 ("the refunds of a charge never total more than it") and row 8 together rule that out, and no real billing system allows it. The brief refuses a refund of a charge with an open or lost dispute. The judge's refund rule weighs a refund that races a dispute's opening or close the way rule 17 weighs any other race.
+2. **A plan's price and period have no lower bound.** Each must be at least 1. That is text only: the judge sends no price or period below 1, so no judged amount moves.
+3. **"An event answered with any status but 2xx changed nothing"** is stated from increment 0, where the acknowledgement rule begins, and not only from increment 8.
+4. **A dunning retry by an app that learned of the failure by asking the provider** is not called early in the brief's wording. The judge already admits it.
+
+- [ ] **Step 1: Design item 1 (read-only).** Write the brief text, the rule 16 and rule 17 delta, and the correct-app probes, as Task 6d did.
+- [ ] **Step 2: An independent reviewer checks the design** before any code.
+- [ ] **Step 3: Implement red-first.** Items 2 to 4 are brief text and truth pins only. Item 1 touches the briefs, the rules, the scorer, the reference and its tests.
+- [ ] **Step 4: Evidence.** The 394 saved logs re-score. Logs with no refund on a disputed charge stay byte-identical, and every moved log is traced. Live reference runs at increments 8 and 11 score no violation. They may share Task 6d's live runs if both land first.
+- [ ] **Step 5: Gates and review,** as in Task 6d.
+
 ### Task 7: Increment 12, invoices (the judge)
 
 **Files:**
