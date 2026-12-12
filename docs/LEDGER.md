@@ -10915,3 +10915,9 @@ plan `565aacab`. No product code changed.
   - **Floors follow the stated rule in the judge's rules file, whether that raises or lowers them.** Plan 4 already re-derives every floor at increment 13.
 - **First application.** The brief's dispute rule, from increment 8 on, has a dispute that opens on a subscription that is not active change nothing when it closes. A chargeback lost on a paused subscription therefore leaves it running, and it bills again once resumed. Spec §6 row 8 says a lost dispute cancels the subscription, and no real billing system keeps that customer. So the brief is corrected to the spec at increments 8 to 11, together with the judge's dispute rule, the reference app and their proofs, in plan 4. The other items the maintainer was asked about on 2026-12-09 are settled the same way and go in plan 4's record.
 - **Commits.** This entry and plan 4's amended Global Constraints. Nothing is pushed.
+
+## 2026-12-12 — stage 2: the spec states the 2026-12-11 rule
+
+- **What.** The stage-2 spec's §7, §12 item 3 and §15 now say what the 2026-12-11 entry decided; they had still described the 2026-12-08 review of a promises file and the proof's numbers. The maintainer owns the spec: §6's increments, §7's classes, §11's predictions and §13's cost lines. Everything under it is derived, reviewed by an independent agent with red-before-green evidence, and listed in the increment's record. Each increment's promise lines name the §6 row or class behind them and are kept in the judge repo as a trace, not a review surface.
+- **Why now.** Plan 4 starts no proof or long live run while a question to the maintainer is open, and the spec text was that question (the maintainer's yes, 2026-12-12). Its §13 line on the maintainer's time is unchanged.
+- **Commits.** The spec and this entry. Nothing is pushed.

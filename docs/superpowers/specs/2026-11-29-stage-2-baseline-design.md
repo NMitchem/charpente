@@ -324,22 +324,26 @@ The judge's discipline carries over (`fixtures/task0-app`, `crates/judge/tests/p
 - The proof runs before the tag, and its record goes into the tag.
 
 The reference, the victims and the checks are written by agents outside every builder's
-session, and an agent reviews their code. The maintainer reviews three things (amended
-2026-12-08 with the maintainer; the class rules in prose had grown to about 25,000 words by
-increment 11, too long for a person to judge as a statement):
-- the promises file (`tasks/billing/PROMISES.md`): each class as one promise, and each
-  increment's business promises in a sentence or two, each naming the classes that judge it.
-  A new increment's promise lines are approved before its brief and checks are built. A
-  brief rule no promise covers comes to the maintainer as a question;
-- the proof's record, read through its numbers: the reference's violations, each victim's
-  catches per run, the cases set aside per class, and the floors;
-- any change to a promise, a floor or the proof's pass line, before it is committed.
+session, and an agent reviews their code. What the maintainer owns is this spec: §6's
+increments, §7's classes, §11's predictions and §13's cost lines (amended 2026-12-11 with the
+maintainer, replacing 2026-12-08's review of a promises file and the proof's numbers). These go
+to the maintainer before they happen: a change to this spec's text, anything that contradicts
+DECISIONS.md, a §13 line passed, the predictions, the tag, and anything pushed or published.
 
-How the judge decides from an imperfect record (its windows, set-asides and attribution) is
-mechanism. RULES.md states it for the agents that build and review the judge, and where it
-disagrees with the promises file, the promises file wins. An independent reviewer agent
-checks a change to it, and the record lists the change. That keeps the maintainer's part to
-reading promises a person can judge, which is what §13's budget for their time assumes.
+Everything under this spec is derived: the briefs' rules and formulas, the judge's rules file
+(RULES.md), how a class is read, the floors, and the judge's mechanism (its windows, set-asides
+and attribution). A change to one is decided from this spec and the north star, reviewed by an
+independent agent with red-before-green evidence, and listed in the increment's record, which
+the maintainer sees at the tag. §6's test decides it: every rule stays one a real billing system
+has, stated exactly enough that two correct implementations agree on every amount the judge
+checks. Where a brief disagrees with this spec, the brief is wrong. Where this spec is silent,
+the call comes from the domain, and the record lists it among the calls made. Floors follow the
+rule the rules file states, whether that raises or lowers them.
+
+Each increment's promise lines name the §6 row or the class behind them, and a line with
+neither is listed as a call made. The lines are that trace, kept in the judge repo, not a
+review surface. That keeps the maintainer's part to a statement a person can judge, which is
+what §13's budget for their time assumes.
 
 ## 8. The harness
 
@@ -515,7 +519,8 @@ is checked against §10's rule or a stated count.
 2. **The judge's billing task**: the provider with its ledger, webhooks and faults; the
    workload per increment; the eleven classes' checks; the reference, victims and
    do-nothing app; the proof.
-3. **The twenty briefs and change notes**, reviewed by the maintainer with the checks.
+3. **The twenty briefs and change notes**, derived from §6 and reviewed by an independent
+   agent with the checks (§7, amended 2026-12-11).
 4. **The harness**: the per-increment loop, acceptance, snapshots, the images.
 5. **A pilot**: increments 0 and 1, on short budgets, for each arm. Like the rehearsal's
    pilots, it checks the rig, never a score. Its records stay out of the result.
@@ -591,8 +596,10 @@ and the published scorecard depends on it.
   arm's prompt (§8).
 - Budgets of 8 hours, then 3 hours, with resumes after a red acceptance, and the clock
   stopped while a rate limit holds (§8).
-- Agents write the reference, the victims and the checks. The maintainer reviews the
-  promises file and the proof record's numbers (§7, amended 2026-12-08).
+- Agents write the briefs, the reference, the victims and the checks, each derived from this
+  spec and reviewed by an independent agent. The maintainer owns this spec, the predictions,
+  a passed §13 line, a DECISIONS.md contradiction, the tag and anything published (§7,
+  amended 2026-12-11).
 - The wall between brief writing and stage 1's docs (§3).
 - The stated cost and the stop rule: 10 hours of the maintainer's time to the tag, $2,500,
   and 5 weeks (§13).
