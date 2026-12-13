@@ -533,9 +533,10 @@
 
 **Interfaces:**
 - Consumes: `<run>.git` and `h2h/lib/hgit.sh` (Task 6), and the commit of the increment's last try.
-- Produces: `snapshot.sh <run> <commit> <increment>`. Exit 0, or 2 for infrastructure. It runs on the host only, needs no box, and runs every git command through `hgit`.
+- Produces: `snapshot.sh <run> <commit> <increment>`. Exit 0, or 2 for infrastructure. It runs on the host only, needs no box, and runs every git command through `hgit` or `hgit_env`.
   - `<run>.snap/inc-NN.bundle`: `hgit <run> bundle create … --all`, every try's commit and tag. A bare clone of it and `git fsck --connectivity-only` on the clone must pass (ruling H-17): `bundle verify` alone passes a corrupted pack, and a full fsck would stop the build on files an agent may commit.
-  - `<run>.snap/inc-NN/app/`: `hgit <run> archive <commit>` extracted. This is the tree the judge builds. Because of `hgit_init`'s `info/attributes`, it holds every committed file unsubstituted, as acceptance's checkout does.
+  - `<run>.snap/inc-NN/app/`: written by git itself, `read-tree` of the commit into a temp index, then `checkout-index` into the temp directory (ruling H-20). This is the tree the judge builds, and it is acceptance's checkout. No tar touches it: macOS bsdtar strips a leading drive letter (`x:check` would land on `check`) and rewrites long UTF-8 names to NFD (rulings H-18, H-20).
+    - The snapshot then checks that the tree is exactly the commit's files, links and gitlinks, walking with short relative names, and exits 2 otherwise. A bare clone of the bundle must hold the harness's refs.
   - `<run>.snap/inc-NN/app.sha256`: one line per regular file, in C order (`LC_ALL=C`), so it is a plain shasum file.
   - `<run>.snap/inc-NN/app.links`: one line per committed symlink or gitlink, `kind`, path and target separated by tabs, the path and target quoted as git quotes unusual paths, read from git and never followed (ruling H-17). A tree copy may drop a link; the record still names it. `collect.sh` ships both files.
   - `<run>.snap/inc-NN.agent-git.tar`: `tar -C <run>/work/app -cf … .git` when `<run>/work/app/.git` exists, whether a directory or a file. When it does not exist, no tar is written, and a stale one is removed.
