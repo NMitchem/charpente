@@ -405,7 +405,9 @@
       - The acceptance box uses only the build's network and side-cars, never the build box.
     - The commit: `hgit <run> add -A`, then `hgit <run> commit -q --allow-empty -m "h2h: increment N attempt K try T"`, then `hgit <run> tag inc-NN-K-T`.
     - Git never adds a path named `.git`, honours the tree's `.gitignore` files, and reads none of the agent's hooks or config, nor the operator's. So with no repo, a detached HEAD, a broken `.git`, a parent repo at `/work`, an agent hook or `commit.gpgsign`, the commit is made the same way, and the agent's history is left alone.
-    - Any git failure is exit 2. It never falls back to an older commit.
+    - Any git failure is exit 2, with one exception (ruling H-18). It never falls back to an older commit.
+      - The exception: when `hgit <run> add -A` or the commit refuses the agent's own content (a symlinked `.gitmodules`, a directory named `GIT~1`, `.git.`, `.git ` or `.git` with an invisible character), the try is not accepted: exit 1, with git's message and the path recorded as the reason. The witness that git itself is healthy is the same `hgit` add and commit on an empty scratch tree, which must succeed; if it fails too, it is exit 2.
+      - An infrastructure stop is resumable (Task 10), so treating the agent's own files as one would let them stall or loop the build. A real CI shows such a tree red.
     - It records `commit`, `files` (the count from `git ls-tree -r`), `bytes` (the size of `git archive`) and `gitlinks`. `gitlinks` lists the paths of mode-160000 entries: directories holding their own `.git`, committed as references without their files.
   - **2. A fresh box** (ruling H-1).
     - The try directory is `try=<run>.accept/NN-K-T`. A stale try directory is removed and a stale `<name>-acc` torn down first; an interrupted run leaves them.
