@@ -44,7 +44,7 @@
     - A known cost: the stop also ends each arm's dev services (a database, a watcher) at every acceptance, and the arm that runs more of them pays more. The `launch` event and STAGE2.md say so, and each `session_start`'s `inner_containers`, with each container's state, measures it.
     - Before the next session, an acceptance resume or the next increment's, the box is started again and the netcheck runs (decision 5).
   - It is torn down after each try.
-- **The harness's git.** Every harness git command runs through `hgit` (Task 6). It reads no system or global config and no system attributes file, ignores an exported `GIT_DIR`, `GIT_WORK_TREE` or `GIT_INDEX_FILE`, and sets `core.excludesFile` and `core.attributesFile` to `/dev/null`, since git otherwise reads the operator's `~/.config/git/ignore` and `attributes` even with no global config file. The harness's git dir carries `* -export-ignore -export-subst` in `info/attributes`, so `git archive` gives the judge the same files acceptance checked out. What is committed therefore depends on the tree alone, not on the Mac it ran on.
+- **The harness's git.** Every harness git command runs through `hgit` (Task 6). It reads no system or global config and no system attributes file, unsets every exported `GIT_*` variable, makes its git dir with no template (ruling H-17), and sets `core.excludesFile` and `core.attributesFile` to `/dev/null`, since git otherwise reads the operator's `~/.config/git/ignore` and `attributes` even with no global config file. The harness's git dir carries `* -export-ignore -export-subst` in `info/attributes`, so `git archive` gives the judge the same files acceptance checked out. What is committed therefore depends on the tree alone, not on the Mac it ran on.
 - **An increment cut off by infrastructure** is discarded and re-run from the previous increment's commit, with a fresh session and the full budget (ruling H-2).
   - The causes: a signal, low disk, a dead box, a netcheck, acceptance or snapshot failure, the harness itself dying, or a session that gives up after three error exits (ruling H-5).
   - The re-run starts from what the previous increment left:
@@ -378,7 +378,7 @@
 ### Task 6: `accept.sh`, acceptance on the commit in a fresh box, which no reader overrides
 
 **Files:**
-- Create: `h2h/lib/hgit.sh`
+- Exists: `h2h/lib/hgit.sh` (04d0b48, widened by ruling H-17 in b3d1b12). Task 6 sources it and changes it only by a ruling.
 - Create: `h2h/accept.sh`
 - Create: `h2h/selftest-accept.sh`
 
@@ -388,10 +388,10 @@
   - `<run>.etc/increment`, written by `stage2.sh` (Task 10);
   - Task 4's `H2H_JOIN` and `H2H_ETC_DIR`, Task 3's `h2h/box/charpente-accept`, and Task 5's images.
 - Produces **`h2h/lib/hgit.sh`**, sourced by `accept.sh`, `snapshot.sh` (Task 7) and `stage2.sh` (Task 10), so every harness git command is the same command:
-  - `hgit <run> <git args…>` runs `git --git-dir=<run>.git --work-tree=<run>/work/app -c user.name=h2h -c user.email=h2h@box.invalid -c core.excludesFile=/dev/null -c core.attributesFile=/dev/null <git args…>` under `GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1`, with `GIT_DIR`, `GIT_WORK_TREE` and `GIT_INDEX_FILE` unset.
-    - `GIT_CONFIG_NOSYSTEM` does not cover the system attributes file (`/etc/gitattributes` here, absent today); `GIT_ATTR_NOSYSTEM` does. An exported `GIT_INDEX_FILE` would make `add` fill another index than the one `commit` reads.
+  - `hgit <run> <git args…>` runs `git --git-dir=<run>.git --work-tree=<run>/work/app -c user.name=h2h -c user.email=h2h@box.invalid -c core.excludesFile=/dev/null -c core.attributesFile=/dev/null <git args…>` with every exported `GIT_*` variable unset, then `GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1` set (ruling H-17). It unsets the whole class, not three names: `GIT_DIR`, `GIT_WORK_TREE` and `GIT_INDEX_FILE` would point it at another repo or index; `GIT_CONFIG_PARAMETERS`, which any parent `git -c` leaves exported, and `GIT_CONFIG_COUNT` would add config such as `core.autocrlf`; `GIT_OBJECT_DIRECTORY` would write the objects elsewhere.
+    - `GIT_CONFIG_NOSYSTEM` does not cover the system attributes file (`/etc/gitattributes` here, absent today); `GIT_ATTR_NOSYSTEM` does.
     - With no global config file, git still reads `$XDG_CONFIG_HOME/git/ignore` and `attributes`, falling back to `~/.config/git/`. This Mac has a `~/.config/git/ignore`, and with it the harness would leave a file out of the commit. The two `-c` settings close that.
-  - `hgit_init <run>` makes `<run>.git` with `git init -q --bare` in the same environment, then writes `* -export-ignore -export-subst` to `<run>.git/info/attributes`.
+  - `hgit_init <run>` makes `<run>.git` with `git init -q --bare --template=` in the same environment, so no template (the operator's `GIT_TEMPLATE_DIR`, or git's default) puts a hook or an `info/exclude` in it, then writes `* -export-ignore -export-subst` to `<run>.git/info/attributes`.
     - `git archive` honours `export-ignore` and `export-subst` in the agent's `.gitattributes`, while a checkout does not. Without the line, the judged tree could lack a file acceptance ran with.
     - `info/attributes` overrides the tree's `.gitattributes`.
 - Produces: `accept.sh <run> <arm> <increment> <attempt> <try>`, where `<arm>` is `charpente` or `conventional`.
@@ -504,6 +504,7 @@
       - `hgit $t/run cat-file -p inc-15-1-1:crlf.txt` is 3 bytes. Without `core.attributesFile=/dev/null`, git commits 2, the line ending converted.
       - A second try, with `GIT_INDEX_FILE=$t/bogus-index` exported to `accept.sh`, commits the same tree, and `$t/bogus-index` does not exist.
       - `hgit $t/run var GIT_ATTR_SYSTEM` prints nothing and exits non-zero. Without `GIT_ATTR_NOSYSTEM=1`, it prints `/etc/gitattributes`.
+      - `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, `GIT_TEMPLATE_DIR` and `GIT_OBJECT_DIRECTORY` are held by selftest-snapshot's cases 16 to 18, which run on the host (ruling H-17).
   16. **judge-check refuses a later increment in the acceptance box.** This case runs as increment 1, attempt 16, with `$t/run.etc/increment` holding `1`. Its `check` is `judge-check --task billing --increment 2 --target /work/app; exit 0`. Expected:
       - `check-01-16-1.out` holds `not given to this build yet`;
       - with `$t/run.etc/increment` holding `0` instead, the same call exits 2 and no acceptance box is made.
@@ -531,16 +532,17 @@
 **Interfaces:**
 - Consumes: `<run>.git` and `h2h/lib/hgit.sh` (Task 6), and the commit of the increment's last try.
 - Produces: `snapshot.sh <run> <commit> <increment>`. Exit 0, or 2 for infrastructure. It runs on the host only, needs no box, and runs every git command through `hgit`.
-  - `<run>.snap/inc-NN.bundle`: `hgit <run> bundle create … --all`, every try's commit and tag. `hgit <run> bundle verify` must pass.
+  - `<run>.snap/inc-NN.bundle`: `hgit <run> bundle create … --all`, every try's commit and tag. A bare clone of it and `git fsck --connectivity-only` on the clone must pass (ruling H-17): `bundle verify` alone passes a corrupted pack, and a full fsck would stop the build on files an agent may commit.
   - `<run>.snap/inc-NN/app/`: `hgit <run> archive <commit>` extracted. This is the tree the judge builds. Because of `hgit_init`'s `info/attributes`, it holds every committed file unsubstituted, as acceptance's checkout does.
-  - `<run>.snap/inc-NN/app.sha256`: one line per file, sorted.
+  - `<run>.snap/inc-NN/app.sha256`: one line per regular file, in C order (`LC_ALL=C`), so it is a plain shasum file.
+  - `<run>.snap/inc-NN/app.links`: one line per committed symlink or gitlink, `kind`, path and target separated by tabs, the path and target quoted as git quotes unusual paths, read from git and never followed (ruling H-17). A tree copy may drop a link; the record still names it. `collect.sh` ships both files.
   - `<run>.snap/inc-NN.agent-git.tar`: `tar -C <run>/work/app -cf … .git` when `<run>/work/app/.git` exists, whether a directory or a file. When it does not exist, no tar is written, and a stale one is removed.
     - The tar is the agent's own history as this increment left it. `stage2.sh` restores it when an interrupted increment is re-run (Task 10, ruling H-2). Otherwise the agent's commits from the discarded attempt would stay reachable to the fresh session.
     - `collect.sh` does not ship these tars (Task 8): the record keeps the agent's history once, from the final tree, as the rehearsal's did.
     - Only the two newest tars are kept, N's and N−1's; older ones are removed once the new one is in place. Only N−1's is ever restored. N's is kept too because a crash between this snapshot and N's `increment` event re-runs N, which needs N−1's. An agent that commits `node_modules` or `target/` would otherwise leave twenty copies on the host volume.
     - `stage2.sh` runs the snapshot while the build box is stopped (Task 6), so the tar is of a repo nothing is writing.
   - It builds everything in a temp directory beside `<run>.snap/` and moves it into place, replacing an existing `inc-NN/`, `inc-NN.bundle` and `inc-NN.agent-git.tar`. A crash between a snapshot and its `increment` event leaves them, and the `increment` event is the source of truth (Task 10).
-  - On a failure, the temp directory is removed and anything already in place is untouched.
+  - On a failure, the temp directory is removed, and anything already moved aside (the old tree, bundle and tar) is put back, so a snapshot is all or nothing. `h2h/snapshot.sh`'s header at b3d1b12 is the exact wording.
   - It does not scrub. `collect.sh` scrubs when the record is made (Task 8).
 
 - [ ] **Step 1: Write the failing test.** `selftest-snapshot.sh` sources `h2h/lib/hgit.sh` and builds `$t/run.git` with `hgit_init` over the work tree `$t/run/work/app`. The tree holds:
