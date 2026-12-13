@@ -419,6 +419,7 @@
       - the build box's own caps, read with `docker inspect -f '{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}}' <name>` and passed as `H2H_BOX_CPUS` (NanoCpus / 10⁹ with all nine decimals, so 1.5 CPUs stays 1.5, never 1) and `H2H_BOX_MEMORY` (bytes), replacing any the caller exported. A zero, meaning no cap, passes none. The caps are then equal by construction, as the image is.
     - In that box: `git clone -q /work/h2h.bundle /work/app && git -C /work/app checkout -q --detach <commit>`. Then the bundle is removed.
     - `/work/app` is now the commit, on a machine the agent never ran on, with the image's toolchain and nothing the agent left behind.
+    - Before `check` runs, the acceptance box writes the sha256 of every regular file in the checkout, in the same format and C order as a snapshot's `app.sha256` (Task 7), to `<run>.accept/checkout-NN-K-T.sha256` (ruling H-21). It is the parity half of an oracle: `stage2.sh` compares it with the snapshot's `app.sha256` for the same commit (Task 10).
     - A mkbox or clone failure is exit 2.
   - **3. Run `check`.**
     - `utc_start` is recorded. `load_docker_start` is `docker run --rm alpine:3 cat /proc/loadavg`, the Docker VM's load as acceptance starts. A failed sample is null and stops nothing. `stage2.sh` samples `load_docker` the same way (Task 10).
@@ -746,6 +747,7 @@
        - Otherwise `accept.sh` runs with try T+1.
        - Acceptance time is never charged to the budget.
     9. `snapshot.sh` on the last try's commit, whether accepted or not, with the box still stopped. It also saves the agent's own `.git` as `inc-NN.agent-git.tar` (Task 7).
+       - Then the parity check (ruling H-21): the last try's `checkout-NN-K-T.sha256` must equal the snapshot's `app.sha256`. A difference is not a stop. It is a finding, written as an event `{event:"parity", n, commit, differs:[paths]}`, and `collect.sh` names it in the record, since the judged tree then differs from the tree acceptance ran. `stage2.sh` also removes any stale `<run>.snap.tmp.*` a KILL left.
     10. Write `{event:"increment", n, k, accepted, tries, commit, agent_secs, accept_secs, stopped_secs, cost_usd}`.
   - **`cost_usd`.** Over the attempt's stream files, in the order they ran (the main session's segments, then each acceptance resume's, by try and segment):
     - for each session id, take the largest `total_cost_usd` among its result lines, and sum over the session ids;
