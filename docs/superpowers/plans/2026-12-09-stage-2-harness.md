@@ -334,7 +334,7 @@
 - Modify: `crates/judge/src/cli.rs` (one function and one constant)
 - Modify: `crates/judge/src/bin/judge-check.rs`
 - Test: `crates/judge/tests/cli.rs`
-- Modify: `h2h/selftest-box.sh` (case 22; the box is made with `H2H_ETC_DIR`; count 22 per image)
+- Modify: `h2h/selftest-box.sh` (case 22; the box is made with `H2H_ETC_DIR`; count 22 per image). *As built, this is case 25 at c2410d0, to the Task 5/7 review's six-step T5-2 spec, because cases 22 to 24 were taken by then (rulings H-16, H-17).*
 
 **Interfaces:**
 - **Why** (ruling H-3):
@@ -690,7 +690,7 @@
     - The scrub patterns are usable (`h2h/scrub.patterns`, or `SCRUB_PATTERNS`, checked as `collect.sh` checks them), since the record is made at the build's end.
     - A non-pilot build needs `H2H_BOX_CPUS` and `H2H_BOX_MEMORY`. `H2H_BOX_MEMORY`, when given, is `<n>g` with `n` at least 6, the floor, and at most (`MemTotal` − 4 GiB) / 2, with `MemTotal` from `docker info` (ruling H-6). Each refusal names the number it broke.
     - Under `--continue`, "ours" is the build box's own `HostConfig`, never the exported variables, which the operator may give differently. The other arm's caps and the memory rules are checked against those.
-    - For a new build, `<run>` does not exist, and the full `selftest-net.sh h2h-box:<arm>` passes before the box is made. That is ten cases, on this arm's image only.
+    - For a new build, `<run>` does not exist, and the full `selftest-net.sh h2h-box:<arm>` passes before the box is made: every case at the pinned commit (eleven at c2410d0, after Alpine's CDN case, ruling H-16), on this arm's image only.
     - `--continue` does not run the full self-test again. The policy is fixed by the image, `mkbox.sh` and the proxy files, which the tag freezes, and the per-session `--box` test still runs.
   - **The agent's environment** is `launch.sh`'s plus `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`:
     - `env -i`, the same PATH rule, `SHELL`, `LANG`, `DISABLE_AUTOUPDATER`, `CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING`, and the API key when one is given;
