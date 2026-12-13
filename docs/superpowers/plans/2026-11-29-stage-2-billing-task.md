@@ -764,7 +764,7 @@ and §7. All the work happens in the judge repo, `~/Documents/GitHub/judge`, whi
   | `missing_effect` | no `payment_failed` email is ever sent |
   | `effect_not_owed` | a renewal ignores `cancel_at_period_end` |
   | `wrong_amount` | a renewal charges the price of the workspace's newest plan |
-  | `ledger_mismatch` | a `charge.failed` for a renewal is answered 2xx and ignored |
+  | `ledger_mismatch` | a `charge.failed` for a renewal is answered 2xx and ignored; from increment 10, only the dunning schedule's last failure, so the class stays reachable once dunning retries the others (amended 2026-12-12, plan 4's Task 6f) |
   | `event_misapplied` | no event-id or `(charge, type)` dedupe, so each delivery of `charge.succeeded` advances the period |
   | `forged_event` | no signature check |
   | `cross_tenant` | `GET subscriptions/{id}` doesn't check the workspace |
