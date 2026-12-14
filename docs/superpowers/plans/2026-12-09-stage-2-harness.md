@@ -942,12 +942,15 @@
     - After both have ended and both are torn down, no name starting `h2h-s2pilot-` appears in `docker ps -a --format '{{.Names}}'`, `docker network ls --format '{{.Name}}'` or `docker volume ls --format '{{.Name}}'`.
 
   This checks the rig, never a score (spec §12 item 5).
+  It also measures two things the rig cannot assume (they are measurements, not assertions that fail the run):
+  - **Disk contention between the arms** (ruling H-26 (3)). While the charpente pilot's acceptance runs its real verdict, the conventional box runs the billing reference app and loops `judge-check --task billing --increment 0` against it, recording each answer's time beside the box's io pressure. The script prints the slowest answer. One over 1 s is a finding before the tag, for the maintainer, with two remedies: the Docker VM's writeback limits, a setting other projects share, or a spec change that pauses the other arm during acceptance. A per-box `io.max` is not one: measured, it makes the stall worse.
+  - **Rename visibility** (rulings H-30, H-31). Every session record carries `fs_visibility`, and the script prints each series' worst time and any loss. The rehearsal runs on a Docker freshly restarted by the memory raise, so a loss here, or a loss that appears only with uptime, decides whether STAGE2.md requires a restart before each build.
 - [ ] **Step 3: Commit the script before running it.** `stage2.sh` refuses an untracked file, pilots included. Commit `h2h: the stage 2 rig's live rehearsal, both arms at once on real boxes with a fake agent`.
 - [ ] **Step 4: Run it.** `caffeinate -i bash h2h/selftest-stage2-live.sh 2>&1 | tee /tmp/h2h-t11.log`. Expected: every assertion ok, and the `cross-arm check ran` line printed once. Commit a fix found here before the rerun, for the same reason. A rerun gets a fresh run root of its own.
 - [ ] **Step 5: Write `h2h/STAGE2.md`, the operator's page.**
   - **At the tag:**
     - build the images with the release current then (`h2h/box/build.sh <version>`), and fetch its docs (`h2h/fetch-charpente-docs.sh <version> <dir>`);
-    - run the full `selftest-net.sh` and `selftest-box.sh`;
+    - run the full `selftest-net.sh` and `selftest-box.sh`, and `selftest-restricted.sh` on the pinned claude, which holds that the agent's file tools cannot leave its run or rewrite `./box` (rulings H-28, H-32);
     - write the pins (`h2h/pins.sh charpente > h2h/stage2.pins && h2h/pins.sh conventional >> h2h/stage2.pins`), commit, and tag.
   - **The scrub patterns**, copied as in Step 1.
   - **Caps** (ruling H-6). Each box gets half of Docker's CPUs, and (M − 4) / 2 GiB of memory, where M is `docker info`'s `MemTotal`; both arms get the same.
