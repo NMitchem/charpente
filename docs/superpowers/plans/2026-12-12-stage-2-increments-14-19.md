@@ -44,6 +44,7 @@ The order is fixed: Task 0, increment 14's judge task, its reference task, the f
 
 - **Goal:** start from a closed plan 4: Tasks 6d and 6e landed, and the proof at 13 and its record committed. This plan and the promise lines for 14 to 19 have had their independent review, its fixes are applied, and a re-review of the fixes approves them.
 - **First step (2026-12-20):** bring the judge repo's rule-level plan to the amended spec. Its Tasks 12 and 13 move to increment 14, and its rules, tasks and step mix for 15 to 19 are marked as stage 4's. It is independently reviewed like any derived change.
+- **The judge's last increment:** its code still names 19 as the billing task's last, in its rules and its command-line tests. That constant and those tests move to 14, red first, before the tag.
 - **Touches:** the judge repo's branch, and its working notes.
 - **Evidence:** the re-score of plan 4's saved logs and the workload digests at 0 to 13, each taken twice and byte-identical.
 
