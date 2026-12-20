@@ -10942,3 +10942,14 @@ plan `565aacab`. No product code changed.
 
   Two of the four items carried from increments 6 to 9 are closed: tenant probes keep a fixed share, and the workload test that failed once was found and removed before this plan began.
 - **Commits.** In the judge repo: 86 commits, `36857c4..4e938f8` on `increments-10-13`, plus the record. The remote holds the branch to `75135ee`; the 47 commits after it and the record are unpushed. In charpente: this entry.
+
+## 2026-12-20 — stage 2 ends at increment 14, and its last five increments move to stage 4
+
+- **What.** The maintainer approved cutting the baseline from twenty increments to fifteen, 0 to 14. The stage-2 spec's §6 keeps rows 15 to 19 under "Moved to stage 4", and PLAN's exit criterion 5 takes them into the full experiment.
+- **Why.** A status review against MANIFESTO and the two essays found the thesis still unmeasured three weeks into stage 2: increments 0 to 13 proven, no pilot, no build. The judge costs more with each increment. Its rules file went from 2,904 words at increment 0 to 31,091 at 13. Stage 2 exists to show a losing thesis early and to order stage 3, and increment 14 gives it the one kind of change it still lacked, a provider discrepancy. Stage 4 needs about 50 increments, so the five are built once, there.
+- **What it gives up.** The second provider change, the last step of arithmetic on arithmetic, and five increments in which an early mistake could surface. A build has fewer chances to escape, so a gap between the arms is harder to show.
+- **Nothing had run.** No builder session has started and no prediction is signed, so no result shaped the cut. Two draft predictions lost what they no longer reach: the provider-change one names increment 14 alone, and the timed-obligations one drops anchors.
+- **The numbers.** 90 snapshots to judge instead of 120, about 54 hours instead of 72. The expected model cost is $750 to $1,500 instead of $1,000 to $2,000. §13's cost lines are unchanged: 10 hours, $2,500 and 5 weeks.
+- **The maintainer's time.** `stage2/minutes.tsv` sums to 674 minutes (11.2 hours) through 2026-12-12, over §13's 10-hour line before the tag. The maintainer chose that day to continue and publish the overrun. Nothing after 2026-12-12 is logged yet, and it is owed before the tag.
+- **Still to change, in the judge repo.** `stage2.sh` walks increments 0 to 19, and the rule-level plan for 14 to 19 proves its set at 19. Both follow the spec, and each is named in its plan here (the harness plan's amendment, and Task 0 of the increment-14 plan).
+- **Commits.** The spec, the road-to-1.0 spec, PLAN, the two plans and this entry. Nothing is pushed.

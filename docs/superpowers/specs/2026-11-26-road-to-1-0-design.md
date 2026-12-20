@@ -160,7 +160,8 @@ the rehearsal did (`prereg-rehearsal`). It is fixed to this shape:
   (TypeScript, Node, Postgres, graphile-worker). Same model, same brief.
 - **One domain:** subscription billing, against a payment provider that keeps its own record.
 - **About 20 increments** applied one after another to one growing app: new features,
-  policy changes, a provider discrepancy.
+  policy changes, a provider discrepancy. (Amended 2026-12-20 with the maintainer: fifteen,
+  0 to 14. The other five move to stage 4's full experiment; the stage 2 spec's §6 says why.)
 - **Hidden checks** in the judge repo (`~/Documents/GitHub/judge`), written outside the
   builders' sessions and reviewed by the maintainer. The builders never see them. The judge drives
   real binaries over the wire with real faults, as in the rehearsal.

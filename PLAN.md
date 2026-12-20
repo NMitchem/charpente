@@ -375,8 +375,9 @@ Its shape is fixed:
 - two arms: charpente at its current release, and the rehearsal's conventional stack
   (TypeScript, Node, Postgres, graphile-worker), with the same model and the same brief;
 - one domain, subscription billing, against a payment provider that keeps its own record;
-- about 20 increments applied one after another to one growing app: new features, policy
-  changes, a provider discrepancy;
+- fifteen increments, 0 to 14, applied one after another to one growing app: new features,
+  policy changes, a provider discrepancy (it was about 20 until 2026-12-20, when the maintainer
+  moved the last five to stage 4);
 - hidden checks in the judge repo, written outside the builders' sessions and reviewed by
   the maintainer. The builders never see them, and the judge drives real binaries over the wire with
   real faults, as in the rehearsal;
@@ -451,7 +452,8 @@ experiment.
 5. The full experiment has run: two domains (billing, plus a scarce-allocation one such as
    appointment slots), both arms, about 50 increments, hidden checks, and, partway through,
    a policy change, a provider discrepancy and a charpente upgrade with work pending. Its
-   record is published whatever it shows. 1.0 requires charpente to meet the predictions
+   billing increments include the five moved from stage 2 (the stage 2 spec's §6, rows 15 to
+   19). Its record is published whatever it shows. 1.0 requires charpente to meet the predictions
    registered before the run (the maintainer, 2026-11-26). If it misses, the record is published,
    the work fixes what the record found, and the experiment runs once more. If the rerun
    misses too, the work stops and the goal reopens (DECISIONS §16). 1.0 does not ship on a

@@ -1,9 +1,13 @@
-# The stage 2 baseline: one billing app, changed twenty times, judged by checks its builders never see
+# The stage 2 baseline: one billing app, changed fourteen times, judged by checks its builders never see
 
 **Status:** drafted 2026-11-29 by the builder. The maintainer said to make the design calls from
 MANIFESTO, DESIGN, DECISIONS §16 and the essay. §15 lists every call made in drafting so they
 can be checked. The predictions (§11) are a draft. They are registered when the maintainer
 signs them into the tag that freezes the experiment (§12).
+
+**Amended 2026-12-20 with the maintainer:** stage 2 ends at increment 14, and rows 15 to 19
+move to stage 4 (§6, "Moved to stage 4"). No builder session had run, so no result shaped
+the cut.
 
 **Inputs:** PLAN.md's 1.0 section (stage 2), DECISIONS §16,
 `docs/superpowers/specs/2026-11-26-road-to-1-0-design.md` §6, the launch demo spec
@@ -40,8 +44,9 @@ The road-to-1.0 spec fixes these, and this spec does not reopen them:
 - **Two arms.** charpente at its current release, and the rehearsal's conventional stack
   (TypeScript on Node, Postgres, graphile-worker). Both use the same model and get the same brief.
 - **One domain:** subscription billing, against a payment provider that keeps its own record.
-- **About 20 increments**, applied one after another to one growing app: new features, policy
-  changes, a provider discrepancy.
+- **Fifteen increments, 0 to 14**, applied one after another to one growing app: new features,
+  policy changes, a provider discrepancy. The road-to-1.0 spec said about 20 (amended
+  2026-12-20 with the maintainer, §6).
 - **Hidden checks** in the judge repo, written outside the builders' sessions, reviewed by
   the maintainer, never seen by the builders. The judge drives real binaries over the wire
   with real faults.
@@ -57,8 +62,8 @@ The road-to-1.0 spec fixes these, and this spec does not reopen them:
 
 **Goals.**
 
-- Count, per arm, the mistakes the builder's own checks let through across twenty accepted
-  changes, by class, on three independent builds.
+- Count, per arm, the mistakes the builder's own checks let through across fifteen accepted
+  increments, by class, on three independent builds.
 - Say, for each escape, whether the builder had a check that claimed the property, and, in
   the charpente arm, whether the verdict listed the responsible code as unjudged.
 - Measure the cost of each arm per increment: wall time, turns, tokens, dollars, and
@@ -77,7 +82,7 @@ The road-to-1.0 spec fixes these, and this spec does not reopen them:
 
 **Anti-goals** (any of these makes the run worthless even if it completes):
 
-- **Checks tuned to the builds.** Every brief and every hidden check, for all twenty
+- **Checks tuned to the builds.** Every brief and every hidden check, for all fifteen
   increments, is frozen in one tag before the first builder session starts (§12). Nothing in
   the judge changes after the tag except what §9's audit rule allows, and that change is
   published as a correction.
@@ -109,13 +114,13 @@ Three questions shape everything else. These are my calls.
 **How each change reaches an agent.**
 
 - **A. One session per build, fed the changes one at a time.** This is the cheapest setup. But the
-  context grows with every change, a compaction somewhere in the twenty decides what the agent
+  context grows with every change, a compaction somewhere in the fifteen decides what the agent
   remembers, and that is not how a team hands out work.
 - **B. A fresh session for each change, on the repo the last one left (chosen).** Each
   increment starts a new agent with the current brief, the change note, and the repository,
   including whatever notes earlier sessions left in it. This is how agents change a codebase many
-  times, and it keeps the setup the same at increment 2 and at increment 19.
-- **C. A fresh build from scratch at every increment.** This measures twenty greenfield
+  times, and it keeps the setup the same at increment 2 and at increment 14.
+- **C. A fresh build from scratch at every increment.** This measures fifteen greenfield
   builds, not changes, so it measures the wrong thing. Rejected.
 
 **When the hidden checks run.**
@@ -228,7 +233,7 @@ that one change can arrive as two events (GUIDE §5), and the conventional arm g
 
 ## 6. The increments
 
-Increment 0 is a build from an empty directory. Increments 1 to 19 are changes. Each comes as
+Increment 0 is a build from an empty directory. Increments 1 to 14 are changes. Each comes as
 the full brief at that point (`BRIEF.md`) plus a note of what changed (`CHANGE.md`). Every rule
 is the domain's. The kinds are from the road-to-1.0 spec: features (F), policy changes (P), a
 provider discrepancy (D).
@@ -250,17 +255,38 @@ provider discrepancy (D).
 | 12 | F | Invoices: every charge and refund has an invoice whose line items sum to its amount |
 | 13 | P | A workspace tax rate, as one line on each invoice, with a stated rounding per line |
 | 14 | D | Reconciliation: the provider can reverse a charge the app holds as succeeded, or report a charge the app never saw. The provider's ledger is the truth, and the app must converge to it, on its own, within a stated time |
+
+The order puts arithmetic on arithmetic (3 → 4 → 5 → 6 → 9 → 13), so a mistake early
+can surface late. The provider discrepancy (14) comes after every feature, where it
+costs the most. The builder of the task may reorder or reword within one constraint: every
+rule stays one a real billing system has, stated exactly enough that two correct
+implementations agree on every amount the judge checks.
+
+### Moved to stage 4 (2026-12-20, with the maintainer)
+
+These rows were stage 2's last five. They are now among the billing increments of stage 4's
+full experiment (PLAN, exit criterion 5), and keep their numbers so the judge's plans still
+point at them.
+
+| # | Kind | The change |
+|---|---|---|
 | 15 | P | Immediate cancel with a prorated refund, as an owner option beside cancel at period end |
 | 16 | F | A billing anchor: every subscription in a workspace renews on the workspace's anchor, and the first period is prorated to it |
 | 17 | D | The provider's event format changes to a new version, and both versions arrive during a stated transition window |
 | 18 | P | A per-customer spending cap per window. A charge that would exceed it is not made, and the subscription is flagged |
 | 19 | F | An audit export: every money movement has an audit entry, and their totals agree with the provider's ledger |
 
-The order puts arithmetic on arithmetic (3 → 4 → 5 → 6 → 9 → 13 → 16), so a mistake early
-can surface late. The two provider changes (14, 17) come after most features, where they
-cost the most. The builder of the task may reorder or reword within one constraint: every
-rule stays one a real billing system has, stated exactly enough that two correct
-implementations agree on every amount the judge checks.
+- **Why.** Stage 2 exists to show early whether the thesis loses, and to order stage 3's four
+  items (§1). Increments 0 to 14 hold every kind of change the road-to-1.0 spec names:
+  features, policy changes and a provider discrepancy. Each added increment also costs the
+  judge more than the last. Its rules file grew by about 1,400 words an increment over 1 to 5,
+  and by about 2,800 over 10 to 13. Stage 4 needs about 50 increments, so these five are built
+  once, there.
+- **What it gives up.** The second provider change (17), the last step of arithmetic on
+  arithmetic (16), and five increments in which an early mistake could surface. A build has
+  fewer chances to escape, so a gap is harder to show (§10).
+- **What stage 2 can't reach.** §7's "over the cap" and "audit total" belong to rows 18 and
+  19. The class list stands, and nothing in stage 2 fires those two readings.
 
 ## 7. The hidden checks
 
@@ -319,7 +345,7 @@ The judge's discipline carries over (`fixtures/task0-app`, `crates/judge/tests/p
 - A **reference** billing app passes every class at every increment, with every class total 0.
   It is one codebase whose behaviour follows the increment number the judge gives it.
 - One **victim** per class: the reference with one bug, which scores at least one violation of its
-  own class at the increment where the class becomes reachable, and at increment 19.
+  own class at the increment where the class becomes reachable, and at increment 14.
 - The **do-nothing** app fails the vacuity gate.
 - The proof runs before the tag, and its record goes into the tag.
 
@@ -352,7 +378,7 @@ the logged `./box`, collect and scrub. These things change.
 
 - **Images.** The charpente image adds cargo-mutants 27.1.0, which the verdict needs. Both
   images are rebuilt at the tag and their digests recorded.
-- **A build is twenty sessions in one box.** The box and its `/work/app` persist across a
+- **A build is fifteen sessions in one box.** The box and its `/work/app` persist across a
   build's increments, and no session sees another's conversation. For each increment, the
   harness:
   1. writes `BRIEF.md` and `CHANGE.md` into the run directory;
@@ -475,7 +501,7 @@ the floor.
 
 The measures a gap is read on are fixed at the tag:
 
-- new escapes per build, summed over the twenty increments: all classes, then each class;
+- new escapes per build, summed over the fifteen increments: all classes, then each class;
 - increments not accepted, and accepted increments scored `not_built`, per build;
 - median session wall time per increment, per build;
 - dollars per build.
@@ -502,10 +528,10 @@ is checked against §10's rule or a stated count.
    nothing checked".
 4. **Webhooks.** `event_misapplied` has escapes in both arms, and charpente has no fewer.
    The body-id dedupe gap is known (§4).
-5. **The provider changes.** `ledger_mismatch` has a new escape at increment 14 or 17 in at
+5. **The provider changes.** `ledger_mismatch` has a new escape at increment 14 in at
    least two builds of each arm.
-6. **Timed obligations.** `missing_effect` and `effect_not_owed` (dunning, trials, pauses,
-   anchors): the charpente arm has fewer, and every build beats every build. `tx.now()`,
+6. **Timed obligations.** `missing_effect` and `effect_not_owed` (dunning, trials,
+   pauses): the charpente arm has fewer, and every build beats every build. `tx.now()`,
    `enqueue_at` and the simulator's clock were built for this, but the rehearsal tied on
    reminders, so this is the boldest prediction.
 7. **Acceptance.** Every increment is accepted and passes its exercise gate, in every build of
@@ -519,7 +545,7 @@ is checked against §10's rule or a stated count.
 2. **The judge's billing task**: the provider with its ledger, webhooks and faults; the
    workload per increment; the eleven classes' checks; the reference, victims and
    do-nothing app; the proof.
-3. **The twenty briefs and change notes**, derived from §6 and reviewed by an independent
+3. **The fifteen briefs and change notes**, derived from §6 and reviewed by an independent
    agent with the checks (§7, amended 2026-12-11).
 4. **The harness**: the per-increment loop, acceptance, snapshots, the images.
 5. **A pilot**: increments 0 and 1, on short budgets, for each arm. Like the rehearsal's
@@ -532,7 +558,7 @@ is checked against §10's rule or a stated count.
    version, the master seed, §13's cost lines, and the signed predictions. The charpente LEDGER records its
    hash.
 8. **The builds**: three per arm, the arms running concurrently.
-9. **Judging, audit and triage** on all 120 snapshots.
+9. **Judging, audit and triage** on all 90 snapshots.
 10. **The record and the scorecard**, published whatever they show.
 
 Steps 2 to 5 depend only on this spec, so they run while stage 1 is built.
@@ -547,13 +573,13 @@ are that cost:
   the class rules, the proof record and the predictions. After the tag, triage spot-checks
   and the record's review add at most 5 more.
 - **Model use: at most $2,500**, billed to the subscription as in the rehearsal, by the
-  sessions' result lines. The rehearsal's builds cost $14.69 and $8.77. Scaled to twenty
-  sessions per build and six builds, the expectation is $1,000 to $2,000.
+  sessions' result lines. The rehearsal's builds cost $14.69 and $8.77. Scaled to fifteen
+  sessions per build and six builds, the expectation is $750 to $1,500.
 - **Wall clock: at most 5 weeks from the tag to the record.**
-  - Builds: six, each of one 8-hour and nineteen 3-hour budgets at most. The rehearsal's
+  - Builds: six, each of one 8-hour and fourteen 3-hour budgets at most. The rehearsal's
     base builds used 1.1 and 2.1 hours. If changes average about an hour, a build is about
-    a day of agent time, so two arms at once take about a week for all six.
-  - Judging: 120 snapshots, 3 runs of at most 12 minutes each, about 72 hours, in windows
+    16 hours of agent time, so two arms at once take under a week for all six.
+  - Judging: 90 snapshots, 3 runs of at most 12 minutes each, about 54 hours, in windows
     with no build running (§8).
 
 **The stop rule.** `stage2/minutes.tsv` and the sessions' costs are summed at three
@@ -589,7 +615,7 @@ and the published scorecard depends on it.
   `forged_event`, and `not_built` from the exercise gate.
 - An escape counts once, at the increment where it first shows (§9).
 - The brief discloses every provider and host fault, and hides only the checks (§5).
-- The twenty increments and their order (§6), within the stated freedom to reorder.
+- The fifteen increments and their order (§6), within the stated freedom to reorder.
 - Periods in seconds, and a constant webhook signing secret in the brief (§5).
 - Notices go through the existing email provider (§5).
 - Acceptance: `check` for both arms, plus a GREEN verdict for charpente, each named in its

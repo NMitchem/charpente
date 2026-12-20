@@ -2,7 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** A rig that runs one stage-2 build, twenty increments of the billing task in one persistent box, with the spec's acceptance, budgets, resumes and snapshots. Both arms can run at once. A rehearsal with a fake agent on real boxes proves it end to end before any model is spent.
+**Amended 2026-12-20 with the maintainer:** a build is fifteen increments, 0 to 14, and the judged snapshots are 90 (the spec's §6 and §12). `stage2.sh` as built at judge `3d07616` still defaults to 19, accepts up to 19, and walks 0 to 19. Its default, its bound and its walk all move to 14, red first, in Task 10's next round, before Task 11's rehearsal. A test value of 19 that only means "an increment this build has not reached" may stay.
+
+**Goal:** A rig that runs one stage-2 build, fifteen increments of the billing task in one persistent box, with the spec's acceptance, budgets, resumes and snapshots. Both arms can run at once. A rehearsal with a fake agent on real boxes proves it end to end before any model is spent.
 
 **Architecture:** The rehearsal's `h2h/` rig carries over, in the judge repo (worktree `~/Documents/GitHub/judge-inc`):
 - the box (`mkbox.sh`, `box.template`, `teardown.sh`), the proxy policy, `collect.sh` and `scrub.sh` are reused, with small additions;
@@ -654,7 +656,7 @@
 - [ ] **Step 4: Run it again.** Expected: ok.
 - [ ] **Step 5: Commit** `h2h: stage 2's prompts, the rehearsal's adapted to the billing task, each naming its arm's acceptance and its time limits (spec §8, ruling H-4)`.
 
-### Task 10: `stage2.sh`, one build of twenty increments
+### Task 10: `stage2.sh`, one build of fifteen increments
 
 **Files:**
 - Create: `h2h/stage2.sh`
@@ -712,7 +714,7 @@
 
     `--continue` writes a `continue` event with the live pins.
   - **The box** is made once by `mkbox.sh`, with the caps and `H2H_ETC_DIR=<run>.etc`, and persists across increments.
-  - **Each increment N**, from the first with no `increment` event through `--last` (default 19). The attempt `k` is 1, or one more than the last `interrupted` event for N.
+  - **Each increment N**, from the first with no `increment` event through `--last` (default 14, and at most 14). The attempt `k` is 1, or one more than the last `interrupted` event for N.
     1. Docker's disk must have `H2H_DOCKER_LOW_GB` (default 30) GB free, or the build stops resumably with cause `docker_disk_low`.
        - The 100 GB launch floor guards a multi-day build's start. This floor leaves room for the next acceptance box, as `launch.sh`'s 15 GB host floor leaves room for the freeze.
        - The `df` container is tried up to three times, 10 s apart. Only when all three fail does the disk count as under the floor, with `free_gb` null. This floor is the only sample that can stop a build, and one failed container start must not.
@@ -989,6 +991,6 @@
 
 ## Out of scope (later plans)
 
-- **Judging the 120 snapshots**, and the judge's refusal while a build box runs (spec §12 item 9). `stage2.sh` refuses to start beside a judge batch; the judge's side is the judging plan's.
+- **Judging the 90 snapshots**, and the judge's refusal while a build box runs (spec §12 item 9). `stage2.sh` refuses to start beside a judge batch; the judge's side is the judging plan's.
 - **The real pilot**, which spends model time and needs the maintainer's go.
 - **Rebuilding the images at the tag** with the release current then, and writing `h2h/stage2.pins`. `build.sh` and `pins.sh` do it; doing it is a tag-time step.

@@ -1,22 +1,23 @@
-# The billing task at increments 14 to 19: task plan
+# The billing task at increment 14: task plan (15 to 19 moved to stage 4)
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** the judge's billing task scores a deployment at each of increments 14 to 19, the spec's last six rows:
-- 14, reconciliation;
+**Amended 2026-12-20 with the maintainer:** stage 2 ends at increment 14 (the spec's §6). Tasks 0, 1, 2, 12 and 13 are this plan. Tasks 3 to 11 are kept below, under "Moved to stage 4", and are not run here. The task numbers stay, since the judge repo's rule-level plan uses them.
+
+**Goal:** the judge's billing task scores a deployment at increment 14, reconciliation, which is stage 2's last. Stage 4 takes the other five rows:
 - 15, an immediate cancel with a prorated refund;
 - 16, a billing anchor;
 - 17, a change of the provider's event format;
 - 18, a per-customer spending cap;
 - 19, an audit export.
 
-Each increment gets its brief and change note, the judge's rules, a reference that follows them, and a planted bug that proves them. The whole set is proven at increment 19.
+Each increment gets its brief and change note, the judge's rules, a reference that follows them, and a planted bug that proves them. The whole set is proven at increment 14.
 
 **Architecture:** plan 4's shape (`2026-12-07-stage-2-increments-10-13.md`), unchanged. Each increment is two tasks: the judge side, then the reference side with its live evidence and floor. The judge sides of increments 14 to 18 are each designed read-only and independently reviewed before any code, as plan 4's Task 6d was, because each carries ways to fail a correct app.
 
 **Tech Stack:** the judge repo's pinned Rust toolchain and its reference fixture. No new dependency.
 
-**Spec:** `docs/superpowers/specs/2026-11-29-stage-2-baseline-design.md`, §6 rows 14 to 19, read with §3, §5, §7, §12 and §16.
+**Spec:** `docs/superpowers/specs/2026-11-29-stage-2-baseline-design.md`, §6 row 14 (and, for the moved tasks, rows 15 to 19), read with §3, §5, §7, §12 and §16.
 
 **Where the detail lives.** From increment 14 on, the rule-level plan is the judge repo's `stage2/plans/2026-12-12-increments-14-19.md` (the 2026-12-08 alignment audit, decision 5). It holds the rules, the briefs' content, the provider's behaviour, the checks' reading, the step mix, the floors, the planted bugs and the tests. This file names tasks only. The promise lines, traced to the spec's rows with every call made, are in the judge repo's working notes, and are reviewed before Task 1.
 
@@ -25,7 +26,7 @@ Each increment gets its brief and change note, the judge's rules, a reference th
 - **The wall (spec §3).** This file carries no rule text, no brief route, header or event name, no class arithmetic, and nothing a builder could use. The agents that write briefs and checks write none of charpente's docs. Plan 5 edits nothing in charpente but this file and, at its end, one LEDGER entry, which passes the brief-name scan before it is committed.
 - **The maintainer's statement is the stage-2 spec** (plan 4's Global Constraints as replaced 2026-12-11).
   - These go to the maintainer before they happen: a change to the spec's text, anything that contradicts DECISIONS.md, a §13 cost line passed, the predictions, the tag, and anything pushed or published.
-  - Everything under the spec (briefs, the judge's rules, floors, mechanism) is derived from the spec and the north star. It is independently reviewed, red before green, and listed in the increment-19 record.
+  - Everything under the spec (briefs, the judge's rules, floors, mechanism) is derived from the spec and the north star. It is independently reviewed, red before green, and listed in the increment-14 record.
 - **The judge's earlier increments do not move.** Every task re-scores plan 4's saved logs, which must come out identical, and re-checks the earlier increments' workload digests.
 - **Ambiguity is never a violation.** No set-aside is narrowed without a correct-app probe first.
 - **No proof or long live run starts while a question to the maintainer is open.**
@@ -37,11 +38,12 @@ The five failure modes most likely to bite are named in the judge repo's plan, e
 
 ## Tasks
 
-The order is fixed: each increment's judge task, then its reference task, from 14 to 19, then the floors with increment 19's reference, then the proof. Increments 18 and 19 build on 14, and 18 on 16 too.
+The order is fixed: Task 0, increment 14's judge task, its reference task, the floors, then the proof.
 
 ### Task 0: Preconditions and baselines
 
 - **Goal:** start from a closed plan 4: Tasks 6d and 6e landed, and the proof at 13 and its record committed. This plan and the promise lines for 14 to 19 have had their independent review, its fixes are applied, and a re-review of the fixes approves them.
+- **First step (2026-12-20):** bring the judge repo's rule-level plan to the amended spec. Its Tasks 12 and 13 move to increment 14, and its rules, tasks and step mix for 15 to 19 are marked as stage 4's. It is independently reviewed like any derived change.
 - **Touches:** the judge repo's branch, and its working notes.
 - **Evidence:** the re-score of plan 4's saved logs and the workload digests at 0 to 13, each taken twice and byte-identical.
 
@@ -57,6 +59,22 @@ The order is fixed: each increment's judge task, then its reference task, from 1
 - **Goal:** the reference follows row 14, and one planted bug proves the check.
 - **Touches:** the reference fixture and its tests, one new target.
 - **Evidence:** 6 reference runs with no violation and no gate failure, and 1 run of the planted bug, caught. Then the increment's floor, set by the stated rule.
+
+### Task 12: The floors
+
+- **Evidence:** the reference at increment 14 × 9 runs, clean everywhere, and the new planted bug caught at 14. Task 2's 6 runs count toward the 9 if nothing they depend on has changed since.
+- **Floors:** every exercise floor, old and new, re-derived over increments 1 to 14 by the stated rule. Each must pass before the proof.
+
+### Task 13: The proof at increment 14, and the record
+
+- **Order inside:** pre-run every target once, then the final review and its one fix wave, then the proof, then the record.
+- **Evidence:** the proof, 28 targets × 3 runs, about 11 hours (the 27 at increment 13 took 10 h 39 min). It passes when the reference is clean, every planted bug is caught at least once in its three runs, and the do-nothing app fails the gate.
+- **The record:** the judge repo's `proof/billing-increment-14-<date>.md`, written as plan 4's. It lists every call made, every derived change with its review, the cases set aside, and what no promise judged.
+- **Commits:** the judge repo's proof and record. In charpente, one LEDGER entry, which passes the brief-name scan. Nothing is pushed.
+
+## Moved to stage 4 (2026-12-20)
+
+None of these run in stage 2. Increments 18 and 19 build on 14, and 18 on 16 too, so stage 4 keeps their order. Increment 19's reference and its planted bug were the first half of Task 12, and they move with these.
 
 ### Task 3: Increment 15, an immediate cancel (the judge)
 
@@ -107,15 +125,3 @@ The order is fixed: each increment's judge task, then its reference task, from 1
 - **Goal:** row 19's export, held to the provider's ledger.
 - **Touches:** the judge.
 - **Gates:** as Task 1, plus the digests at 0 to 18.
-
-### Task 12: Increment 19 (the reference and its planted bug), and the floors
-
-- **Evidence:** the reference at increments 14 to 18 × 6 runs each and 19 × 9 runs, clean everywhere, and each of the seven new planted bugs caught at 19.
-- **Floors:** every exercise floor, old and new, re-derived over increments 1 to 19 by the stated rule. Each must pass before the proof.
-
-### Task 13: The proof at increment 19, and the record
-
-- **Order inside:** pre-run every target once, then the final review and its one fix wave, then the proof, then the record.
-- **Evidence:** the proof, 33 targets × 3 runs, about 13 hours. It passes when the reference is clean, every planted bug is caught at least once in its three runs, and the do-nothing app fails the gate.
-- **The record:** the judge repo's `proof/billing-increment-19-<date>.md`, written as plan 4's. It lists every call made, every derived change with its review, the cases set aside, and what no promise judged.
-- **Commits:** the judge repo's proof and record. In charpente, one LEDGER entry, which passes the brief-name scan. Nothing is pushed.
