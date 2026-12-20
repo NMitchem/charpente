@@ -10921,3 +10921,24 @@ plan `565aacab`. No product code changed.
 - **What.** The stage-2 spec's §7, §12 item 3 and §15 now say what the 2026-12-11 entry decided; they had still described the 2026-12-08 review of a promises file and the proof's numbers. The maintainer owns the spec: §6's increments, §7's classes, §11's predictions and §13's cost lines. Everything under it is derived, reviewed by an independent agent with red-before-green evidence, and listed in the increment's record. Each increment's promise lines name the §6 row or class behind them and are kept in the judge repo as a trace, not a review surface.
 - **Why now.** Plan 4 starts no proof or long live run while a question to the maintainer is open, and the spec text was that question (the maintainer's yes, 2026-12-12). Its §13 line on the maintainer's time is unchanged.
 - **Commits.** The spec and this entry. Nothing is pushed.
+
+## 2026-12-14 — stage 2's billing task at increments 10 to 13: built, and its proof green
+
+- **Why.** The stage-2 spec (`docs/superpowers/specs/2026-11-29-stage-2-baseline-design.md`, §6–§7, §16) builds its billing task by increments, each with a reference app, a judge that scores it, and victims that prove each check fires. Increments 6 to 9 were proven on 2026-12-06. This plan, `docs/superpowers/plans/2026-12-07-stage-2-increments-10-13.md`, built increments 10 to 13 (dunning, pause and resume, invoices, and tax) in the judge repo, on branch `increments-10-13`. From increment 14 a rule's detail lives in the judge repo only, so this entry names features, not rules.
+- **The proof.** It ran at judge commit `f107471` on master seed `0x62696c6c696e67`, in one sitting from 18:14 on 2026-12-13 to 04:53 on 2026-12-14: **27 of 27 passed**.
+  - The reference scored 0 violations in every class, and its gate was empty in all three runs.
+  - Each of the 25 victims scored its own class in every run. No run was void or errored.
+  - The do-nothing app failed its gate in every run.
+  - The record is `proof/billing-increment-13-2026-12-14.md` in the judge repo (`<record commit>`).
+- **One Docker action during the proof.** About 25 minutes in, the controller removed three idle containers from an earlier probe. The run it overlapped answered the same share of requests as the same seed's runs of the targets either side, and the record finds no trace of the removal in it.
+- **The floors.** All seventeen were re-derived over the floors' runs at 1 to 13, nine new reference runs at each of 10 to 13 among them, each passing the fitted check (P(X < floor) at most 1e-4 per run). An independent review re-derived them and agreed. The first derivation stopped on two findings: one floor could pass at no value, and one victim's chance of missing its class in three runs was over the bar. Both were workload-density problems, fixed by adding density at the scarce moment rather than by loosening a floor or the bar. The review also found the per-run bar leaves about a 1e-3 chance that a correct app's three-run snapshot fails a gate by chance at 13. The record gives that rate per increment, and plan 5 moves to a bar per snapshot.
+- **Before the proof.** Review found two false violations of a correct app, both from rules coded before a correct-app probe tested them. Both were removed, and from then on each new rule had its probe before any code. A disputes rule in the briefs that contradicted the spec was brought to the spec. The final review found no false violation, and its three text fixes landed before the proof. The pre-run left two violations outside their victims' classes that no rule named. Both were verified and named in the commit the proof then ran at.
+- **After the proof.** Every one of the 910 violations outside a victim's own class traces to a written rule. Nine of them, in five shapes, had no line naming them, and each was the rules applied as written, with no judge or reference defect. The final reviewer verified them from the logs, and `4e938f8` names them. It is text-only, and the rules text is not compiled into the judge, so the judge the proof ran is unchanged.
+- **Open, carried** (the record's "What no promise judged" lists them all):
+  - floors per three-run snapshot, taken to plan 5 before increment 14;
+  - attribution reads a shape, not a cause;
+  - set-asides wider than their doubt, each waiting on a proof before any narrowing;
+  - switch direction is still the workload's guess.
+
+  Two of the four items carried from increments 6 to 9 are closed: tenant probes keep a fixed share, and the workload test that failed once was found and removed before this plan began.
+- **Commits.** In the judge repo: 86 commits, `36857c4..4e938f8` on `increments-10-13`, plus the record. The remote holds the branch to `75135ee`; the 47 commits after it and the record are unpushed. In charpente: this entry.
