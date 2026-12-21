@@ -96,6 +96,22 @@ charpente starts. For charpente, adding the neighbors' features is milestone wor
   turned off one at a time. And a candidate counts only if it still fails the same check,
   since a smaller input can move where faults land and slip to a different bug.
 
+**Proving the code instead of simulating it**
+- PDD Kit (github.com/githubnext/pdd-kit, MIT; Microsoft Research and GitHub Next, a research
+  prototype first published 2026-12, read 2026-12-21) gives a coding agent skills and tools to
+  write a spec, prove the code against it and gate CI on the proof. Its Rust backend is Verus.
+  A proof covers every input its spec allows, where a sim samples them. The database, the
+  network and the framework stay trusted, and those are what charpente runs under faults.
+- Its report labels each property proven, tested, trusted or not applicable, which is close to
+  what the verdict says (DECISIONS §16). The specs sit in the code the agent edits. Its skills
+  forbid weakening an approved one, but no check comparing a spec with its approved version was
+  found in its trust gate or progress code. Promise packs (PLAN, 1.0's stage 3) exist to make
+  that change show.
+- It mutates the spec as well as the code, and a clause whose mutant survives is one no example
+  pins. Read its `packages/core/docs/spec-quality.md` before specifying promise packs, since a
+  promise that checks nothing also passes.
+- Proving app code waits on its PLAN row. Verus has not been tried on charpente code.
+
 **Deployment/scale stance**
 - "Use One Big Server" (specbranch.com, 2022): the capacity math behind MANIFESTO §7.
 - SQLite's "when to use" doc: the original argument for being honest about what a single node
@@ -124,7 +140,9 @@ Check these quarterly. Each would change positioning if its answer flips. Last c
    sells itself as "an automated quality gate in your agentic coding loop". Agent tooling is
    table stakes everywhere (Encore "for Humans and Agents", Supabase's $500M
    agents-build-databases raise, Cloudflare Project Think). The moat is specifically determinism plus the compile-time oracle. Being
-   "agent-friendly" no longer sets anyone apart on its own.
+   "agent-friendly" no longer sets anyone apart on its own. Added 2026-12-21, outside the
+   sweep: PDD Kit (above) aims at the same feedback loop with proofs. It is a set of skills
+   and tools for an existing codebase, not a framework.
 4. Do Rust compile times improve enough (parallel frontend, cranelift backend) to void the
    compile-latency risk in PLAN.md? Not yet. The parallel frontend is still nightly-only,
    and its target was walked back to 20 to 25% at 8 threads. Cranelift is a ≈5% total
