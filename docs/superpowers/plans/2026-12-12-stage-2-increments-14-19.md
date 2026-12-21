@@ -46,13 +46,14 @@ The order is fixed: Task 0, increment 14's judge task, its reference task, the f
 - **First step (2026-12-20):** bring the judge repo's rule-level plan to the amended spec. Its Tasks 12 and 13 move to increment 14, and its rules, tasks and step mix for 15 to 19 are marked as stage 4's. It is independently reviewed like any derived change.
 - **The judge's last increment:** its code still names 19 as the billing task's last, in its rules and its command-line tests. That constant and those tests move to 14, red first, before the tag.
 - **judge-check's unreadable-increment message:** it ends "if this repeats, stop and report it", and an agent with nobody to report to may end its session on that. It should say to go on building without `judge-check`. The change goes in beside the constant, because both need the images rebuilt (the harness's final review, M5).
-- **The harness's last small fixes:** six Minors its closing re-review left open, each red first, landing with whatever the pilot finds and before the tag, because the pilot's findings change the same files.
+- **The harness's last small fixes:** six Minors its closing re-review left open and the one change the real pilot asked for (2026-12-21), each red first and before the tag.
   1. A netcheck probe that never ran (`docker exec` exiting 126, `curl` killed) still reads as a hole, and a hole closes a build for good. The netcheck runs again first, and only a second hole closes the build.
   2. The Mac's free disk is read after a red acceptance has already given its space back. It is read before the acceptance box is torn down, and recorded.
   3. A signal does not end the netcheck that follows a red acceptance, though a comment says it does.
   4. A sleep first noticed inside a rate-limit wait is not credited to the agent.
   5. A listing of the box's home that was cut short is recorded as whole.
   6. The check of the rig before each increment tries each Docker read once, so one slow answer stops a healthy build (resumably).
+  7. A session stopped at its budget loses its cost: Claude Code 2.1.353 writes no result line on TERM, and writes one, with the cost, within a second on INT. The harness sends INT first, then TERM, then KILL. A child that a script starts in the background begins with INT ignored, so the proof stops a real `claude` through `lib/session.sh` itself.
 - **Touches:** the judge repo's branch, and its working notes.
 - **Evidence:** the re-score of plan 4's saved logs and the workload digests at 0 to 13, each taken twice and byte-identical.
 
