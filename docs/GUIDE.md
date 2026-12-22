@@ -92,6 +92,16 @@ harness = false
 [lints.clippy]
 disallowed_methods = "deny"
 disallowed_types = "deny"
+
+# redb, charpente's table store, takes most of a simulated run's time, so it is
+# optimised in dev builds too.
+[profile.dev.package.redb]
+opt-level = 3
+
+# redb reads extra pages as it opens a store only with these on, and a simulated
+# read can fail. On in both builds, so a seed replays the same run in each.
+[profile.release.package.redb]
+debug-assertions = true
 ```
 
 `rust-version` is the oldest toolchain the app builds with. Cargo checks it
@@ -104,6 +114,19 @@ never links into the shipped binary. The `[[test]] name = "sim", harness =
 false` block is required for `charpente test --sim` (§8): it tells Cargo to
 build a `tests/sim.rs` binary without the default libtest harness, so the
 sim runner supplies its own `main` instead.
+
+The two `[profile]` tables are about `redb`, the table store under every
+`charpente` app. Cargo takes profiles only from the manifest at the root of the
+build, never from a dependency, so charpente cannot set them for you. The first
+changes how long a sim run takes and nothing about what it does. The second is
+what makes a seed one run: at open, `redb` checks its pages only when
+`debug-assertions` are on, each page it reads is a disk operation the simulator
+draws a delay and a possible error for, and one draw more moves every later
+one. Without the table, a seed that fails under `charpente test --sim` can pass
+in a `--release` build of the same test, and the reverse. **An app made before
+`charpente new` wrote these tables needs both added by hand**, and an app that
+is a member of a workspace needs them in the workspace root's `Cargo.toml`:
+Cargo ignores a member's profiles, with a warning.
 
 ### The fence
 

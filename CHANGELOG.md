@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- **A mutant's sim batch stops at its first failed run.** `charpente test --mutants`, and so `charpente verdict`, sets `CHARPENTE_SIM_STOP_AT_FAILURE` for each mutant, since one failed run catches it. The runs are taken in one order, run 1 of every check and then run 2, and the batch waits for every run before the first failure, so `--jobs` never changes the answer. The unmutated tests still run every run, and so does a batch whose record is read (`--format json`, `CHARPENTE_SIM_REPORT_DIR`). One answer moves: a mutant that fails a run and hangs a later one is caught, where it was a timeout. GUIDE §8.
+- **`charpente verdict` does not judge again what pass 1 misses in a file only a binary compiles**, such as `main` in `src/main.rs`. No sim check links the file and the passes differ only in how many runs a sim batch takes, so the mutant is missed either way, and still needs its argument in `verdict.toml`. Every file goes to pass 2 when a judged package has a build script or a test names a built binary. GUIDE §8.
+- **Pass 2 of a mutation run does not run the unmutated tests again.** The full-count run before pass 1 judges them at that count, and pass 1's own baseline shows that they pass in the scratch copy.
+
+### Fixed
+- **An app's seed replays the same run in dev and in release.** Cargo takes profiles only from the root manifest, so an app never had the two `redb` tables charpente's own workspace sets, and a seed could fail in one build and pass in the other. `charpente new` now writes both: `[profile.release.package.redb] debug-assertions = true`, which holds the two together, and `[profile.dev.package.redb] opt-level = 3`, which makes a sim batch faster. **Add both to an app you already have**, in its workspace root's `Cargo.toml` if it is a member of one. GUIDE §1.
+
 ## 0.8.1 (2026-12-24)
 
 **What to do:**

@@ -483,6 +483,62 @@ fn patched_scaffold(name: &str) -> PathBuf {
     app
 }
 
+/// The seed the scaffold replays in both build modes below.
+const MODES_SEED: &str = "0x1";
+
+/// The seed promise holds across build modes in an app, not only in this
+/// workspace: Cargo takes profiles from the root manifest alone, so the
+/// scaffold carries the root `Cargo.toml`'s redb tables itself. The report is
+/// the run's whole record, every fault that fired included. Without the release
+/// table redb skips its page check at open, so the same seed draws other
+/// faults: the last build below shows that the table is what holds the two
+/// together, and that this seed can tell.
+#[test]
+// Rewriting the scaffold's manifest and running cargo over it are edge tooling
+// (DESIGN.md §1): the rig setting up the builds, not code the sim exercises.
+#[allow(clippy::disallowed_methods)]
+fn a_scaffolds_seed_replays_the_same_run_in_dev_and_in_release() {
+    let app = patched_scaffold("modes");
+    let replay = |mode: &[&str]| -> String {
+        let out = Command::new("cargo")
+            .current_dir(&app)
+            .env("CARGO_TARGET_DIR", target_dir())
+            .env_remove("CHARPENTE_SIM_NO_SHRINK")
+            .arg("test")
+            .args(mode)
+            .args(["--test", "sim", "--", "--format", "json", "--seed"])
+            .arg(MODES_SEED)
+            .output()
+            .unwrap();
+        let report = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(
+            report.starts_with(&format!("{{\"seed\":\"{MODES_SEED}\"")),
+            "cargo test {mode:?} ran the seed (exit {:?})\nstdout:\n{report}\nstderr:\n{}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        report
+    };
+    let dev = replay(&[]);
+    assert_eq!(
+        dev,
+        replay(&["--release"]),
+        "seed {MODES_SEED} is one run in dev and another in release: the scaffold's Cargo.toml \
+         must keep [profile.release.package.redb] debug-assertions = true"
+    );
+
+    let manifest = read(&app.join("Cargo.toml"));
+    let table = "[profile.release.package.redb]\ndebug-assertions = true\n";
+    assert_eq!(manifest.matches(table).count(), 1, "{manifest}");
+    std::fs::write(app.join("Cargo.toml"), manifest.replace(table, "")).unwrap();
+    assert_ne!(
+        dev,
+        replay(&["--release"]),
+        "seed {MODES_SEED} no longer tells the two builds apart without the table, so this test \
+         proves nothing: pin a seed that does, or, if none does, drop the table and this test"
+    );
+}
+
 /// A patched scaffold with `delete` (whole lines of `src/lib.rs`) removed,
 /// and the sim run over the batch `--master-seed 0x1`.
 fn sim_with_line_deleted(name: &str, delete: &str) -> (PathBuf, std::process::Output) {

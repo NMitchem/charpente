@@ -19,4 +19,14 @@ harness = false
 disallowed_methods = "deny"
 disallowed_types = "deny"
 
+# redb, charpente's table store, takes most of a simulated run's time, so it is
+# optimised in dev builds too.
+[profile.dev.package.redb]
+opt-level = 3
+
+# redb reads extra pages as it opens a store only with these on, and a simulated
+# read can fail. On in both builds, so a seed replays the same run in each.
+[profile.release.package.redb]
+debug-assertions = true
+
 [workspace]
