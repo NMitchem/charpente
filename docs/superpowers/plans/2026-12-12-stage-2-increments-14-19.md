@@ -54,6 +54,8 @@ The order is fixed: Task 0, increment 14's judge task, its reference task, the f
   5. A listing of the box's home that was cut short is recorded as whole.
   6. The check of the rig before each increment tries each Docker read once, so one slow answer stops a healthy build (resumably).
   7. A session stopped at its budget loses its cost: Claude Code 2.1.353 writes no result line on TERM, and writes one, with the cost, within a second on INT. The harness sends INT first, then TERM, then KILL. A child that a script starts in the background begins with INT ignored, so the proof stops a real `claude` through `lib/session.sh` itself.
+- **What a snapshot's three runs say about a floor:** the judge's batch report reads an increment as not built when two of its three runs fall under the same floor, since one run can miss a floor by chance. It lands before the tag, which freezes scoring.
+- **Two sentences every brief gains:** the design review of increment 14 found two rules the judge has always scored and no brief said outright. Both are stated from increment 0 on, in their own commit, before increment 14's brief is written. No check, workload or floor moves.
 - **Touches:** the judge repo's branch, and its working notes.
 - **Evidence:** the re-score of plan 4's saved logs and the workload digests at 0 to 13, each taken twice and byte-identical.
 
@@ -69,12 +71,12 @@ The order is fixed: Task 0, increment 14's judge task, its reference task, the f
 - **Goal:** the reference follows row 14, and one planted bug proves the check.
 - **Touches:** the reference fixture and its tests, one new target.
 - **First, a floor design,** read-only and independently reviewed, which can run beside Task 1. The floors at 13 were set from too few runs to be steady (plan 4's record). The design says how a floor is set so that a correct app rarely fails one over the stage's snapshots and a build that leaves a feature out still does. It moves no workload at increments 0 to 13.
-- **Evidence:** 6 reference runs with no violation and no gate failure, and 1 run of the planted bug, caught. Then the increment's floor, set by the stated rule.
+- **Evidence:** 6 reference runs with no violation, and no gate failure but a floor one run may miss, and 1 run of the planted bug, caught. Then the increment's floor, set by the design's rule.
 
 ### Task 12: The floors
 
-- **Evidence:** the reference at increment 14 × 9 runs, clean everywhere, and the new planted bug caught at 14. Task 2's 6 runs count toward the 9 if nothing they depend on has changed since.
-- **Floors:** every exercise floor, old and new, re-derived over increments 1 to 14 by the stated rule. Each must pass before the proof.
+- **Evidence:** the reference at increment 14 × 9 runs, with no violation, three of them on seeds no floor has seen, and the new planted bug caught at 14. Task 2's 6 runs count toward the 9 if nothing they depend on has changed since.
+- **Floors:** the floors in force keep their values (the floor design). The nine runs check them by counting: a floor one run misses is named in the record, and one two runs miss is diagnosed before the proof.
 
 ### Task 13: The proof at increment 14, and the record
 
