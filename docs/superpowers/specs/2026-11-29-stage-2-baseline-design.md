@@ -569,9 +569,11 @@ DECISIONS §16 reopens order C if the baseline "can't be run for its stated cost
 because hidden checks can't be written in a sensible amount of the maintainer's time". These
 are that cost:
 
-- **The maintainer's time: at most 10 hours up to the tag.** That covers this spec, the briefs,
+- **The maintainer's time: at most 20 hours up to the tag.** That covers this spec, the briefs,
   the class rules, the proof record and the predictions. After the tag, triage spot-checks
-  and the record's review add at most 5 more.
+  and the record's review add at most 5 more. The line was 10 hours until 2026-12-22, when
+  the maintainer moved it, before the tag. `stage2/minutes.tsv` then summed to 904 minutes
+  (15.1 hours), counted to 18:42 EST on 2026-12-21.
 - **Model use: at most $2,500**, billed to the subscription as in the rehearsal, by the
   sessions' result lines. The rehearsal's builds cost $14.69 and $8.77. Scaled to fifteen
   sessions per build and six builds, the expectation is $750 to $1,500.
@@ -627,8 +629,8 @@ and the published scorecard depends on it.
   a passed §13 line, a DECISIONS.md contradiction, the tag and anything published (§7,
   amended 2026-12-11).
 - The wall between brief writing and stage 1's docs (§3).
-- The stated cost and the stop rule: 10 hours of the maintainer's time to the tag, $2,500,
-  and 5 weeks (§13).
+- The stated cost and the stop rule: 20 hours of the maintainer's time to the tag (10 until
+  2026-12-22), $2,500, and 5 weeks (§13).
 - The predictions in §11, all of them.
 - The model: the rehearsal's, `claude-opus-5-5` at effort `xhigh`, with Claude Code pinned at
   the tag.
