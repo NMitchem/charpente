@@ -872,7 +872,7 @@ pub(crate) fn execute(opts: &Opts, args: &[String]) -> Result<Executed, i32> {
     let over = format!("{} at the full count", opts.test_packages.join(", "));
     // `differs` is false under an explicit --timeout, so the line saying the
     // gate is green prints then too.
-    let full_timeout = if differs {
+    let full_timeout = Some(if differs {
         let derived = derived_timeout(secs);
         println!(
             "{}",
@@ -884,13 +884,11 @@ pub(crate) fn execute(opts: &Opts, args: &[String]) -> Result<Executed, i32> {
                 derived
             )
         );
-        Some(derived.to_string())
+        derived.to_string()
     } else {
         println!("mutants: `cargo test` over {over} is green ({secs:.1} s of wall time)");
-        opts.timeout
-            .clone()
-            .or_else(|| opts.baseline_secs.map(auto_timeout))
-    };
+        opts.timeout.clone().unwrap_or_else(|| auto_timeout(secs))
+    });
     let quick_timeout = pass_timeout(opts, differs, master_seed, Some(first_runs), "pass 1: ")?;
     println!(
         "mutants: pass 1 of 2, {FIRST_RUNS_ENV}={first_runs}: a MISSED or TIMEOUT line from it is \
@@ -929,7 +927,12 @@ pub(crate) fn execute(opts: &Opts, args: &[String]) -> Result<Executed, i32> {
             if settled.is_empty() { "" } else { "other " },
             count(left, "mutant")
         );
-        let mut extra = vec!["--iterate"];
+        // The unmutated tests are not run again: `secs` timed them at the full
+        // count, and pass 1's baseline showed that they pass in a scratch
+        // copy, where a suite that cannot would read as every mutant caught.
+        // Without a baseline cargo-mutants has nothing to time, so this pass
+        // always has a `full_timeout`.
+        let mut extra = vec!["--iterate", "--baseline=skip"];
         for file in &settled {
             extra.extend(["--exclude", file]);
         }
@@ -1069,7 +1072,7 @@ fn record_start(path: &std::path::Path) -> Option<String> {
     Some(record.get("start_time")?.as_str()?.to_string())
 }
 
-/// One cargo-mutants pass: `argv`, then `extra` (pass 2's `--iterate`), the
+/// One cargo-mutants pass: `argv`, then `extra` (what pass 2 adds), the
 /// pass's timeout and `--jobs`, under the pass's environment. Under the
 /// verdict's fixed environment (`opts.spawn`) the pass inherits no target
 /// directory, so each job builds in its scratch copy's own `target/` and no

@@ -1413,8 +1413,11 @@ fn mutants_over_an_app_runs_two_passes_on_one_master_seed() {
     assert!(
         gate < passes[0]
             && !recorded[passes[0]].contains("--iterate")
-            && recorded[passes[1]].contains(" --iterate"),
-        "the full-count run, pass 1, then pass 2 over the survivors; the shim saw {recorded:?}"
+            && !recorded[passes[0]].contains("--baseline")
+            && recorded[passes[1]].ends_with(" --iterate --baseline=skip --timeout 20"),
+        "the full-count run, pass 1 with cargo-mutants' own baseline, then pass 2 over the \
+         survivors without one, at the 20 s floor of 5x the full-count run; the shim saw \
+         {recorded:?}"
     );
     for (at, first_runs, stop) in [
         (gate, "unset", "unset"),
@@ -1821,7 +1824,9 @@ fn mutants_times_each_pass_at_its_own_run_count() {
             && !runs[2].0.contains("--iterate")
             && runs[2].0.ends_with(&format!(" --timeout {quick}"))
             && runs[3].1 == "unset"
-            && runs[3].0.ends_with(&format!(" --iterate --timeout {full}")),
+            && runs[3]
+                .0
+                .ends_with(&format!(" --iterate --baseline=skip --timeout {full}")),
         "the full-count run, pass 1's timing run, pass 1 at {quick} s, pass 2 at {full} s; \
          the shim saw {recorded:?}"
     );
@@ -1883,7 +1888,9 @@ fn mutants_times_each_pass_at_its_own_run_count() {
             && runs[1].1 == "32"
             && runs[1].0.ends_with(" --timeout 60")
             && runs[2].1 == "unset"
-            && runs[2].0.ends_with(" --iterate --timeout 60"),
+            && runs[2]
+                .0
+                .ends_with(" --iterate --baseline=skip --timeout 60"),
         "the full-count run, then both passes at 60 s; the shim saw {recorded:?}"
     );
     let (masked, _, timeouts) = mask_timings(&stdout);
