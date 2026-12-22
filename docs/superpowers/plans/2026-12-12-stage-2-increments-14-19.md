@@ -68,6 +68,7 @@ The order is fixed: Task 0, increment 14's judge task, its reference task, the f
 
 - **Goal:** the reference follows row 14, and one planted bug proves the check.
 - **Touches:** the reference fixture and its tests, one new target.
+- **First, a floor design,** read-only and independently reviewed, which can run beside Task 1. The floors at 13 were set from too few runs to be steady (plan 4's record). The design says how a floor is set so that a correct app rarely fails one over the stage's snapshots and a build that leaves a feature out still does. It moves no workload at increments 0 to 13.
 - **Evidence:** 6 reference runs with no violation and no gate failure, and 1 run of the planted bug, caught. Then the increment's floor, set by the stated rule.
 
 ### Task 12: The floors
