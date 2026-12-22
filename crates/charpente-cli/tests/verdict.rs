@@ -2482,8 +2482,14 @@ fn a_record_committed_inside_the_package_rechecks_against_its_own_hash() {
 fn a_fresh_scaffold_is_green_and_its_record_rechecks() {
     let _serial = serial();
     let app = patched_scaffold("recheck");
-    let (code, record, _) = verdict_of(&app);
+    let (code, record, stdout) = verdict_of(&app);
     assert_eq!(code, 0);
+    // Only the binary compiles src/main.rs, so its miss is pass 1's to report.
+    assert!(
+        stdout.contains("mutants: what pass 1 missed in src/main.rs stays missed: only a binary"),
+        "{stdout}"
+    );
+    assert_eq!(record["mutation"]["missed"], 1, "{}", record["mutation"]);
     // R48: a single-package app names the timeout every mutant ran under (never
     // cargo-mutants' unrecorded own), at least its 20 s floor.
     for pass in ["timeout_quick", "timeout_full"] {

@@ -213,6 +213,10 @@ pub(crate) struct Outcome {
     /// The pass this verdict came from; set by the verb, not read.
     #[serde(skip)]
     pass: Pass,
+    /// Pass 1 missed it and pass 2 would run the same tests again (`settle`);
+    /// set by the verb, not read.
+    #[serde(skip)]
+    settled: bool,
 }
 
 /// The pass that decided a mutant: a run's one full pass, or pass 1 or 2 of two.
@@ -902,23 +906,37 @@ pub(crate) fn execute(opts: &Opts, args: &[String]) -> Result<Executed, i32> {
         Some(first_runs),
     )?;
     let bound = PassTimeout::of(opts, quick_timeout.as_deref());
-    let first = read_pass(&outcomes, code, before.as_deref(), bound, &mut stderr)?;
-    let left = first.missed + first.timeout;
+    let mut first = read_pass(&outcomes, code, before.as_deref(), bound, &mut stderr)?;
+    let settled = settle(&mut first, &opts.bin_only);
+    for file in &settled {
+        println!(
+            "mutants: what pass 1 missed in {file} stays missed: only a binary compiles it, so no \
+             sim check runs it, and pass 2 would run the same tests again"
+        );
+    }
+    let left = to_judge_again(&first);
     let second = if left == 0 {
-        println!("mutants: pass 1 caught every viable mutant, so pass 2 has none to judge");
+        if settled.is_empty() {
+            println!("mutants: pass 1 caught every viable mutant, so pass 2 has none to judge");
+        }
         None
     } else {
         // `--iterate` skips the mutants the record in `--output` lists as
         // caught or unviable, matching on each mutant's name, and moves that
         // record to `mutants.out.old`; pass 1's is already read.
         println!(
-            "mutants: pass 2 of 2, at the full count: the {} pass 1 did not catch",
+            "mutants: pass 2 of 2, at the full count: the {}{} pass 1 did not catch",
+            if settled.is_empty() { "" } else { "other " },
             count(left, "mutant")
         );
+        let mut extra = vec!["--iterate"];
+        for file in &settled {
+            extra.extend(["--exclude", file]);
+        }
         let code = mutants_pass(
             opts,
             &argv,
-            &["--iterate"],
+            &extra,
             full_timeout.as_deref(),
             master_seed,
             None,
@@ -942,6 +960,38 @@ pub(crate) fn execute(opts: &Opts, args: &[String]) -> Result<Executed, i32> {
         full_count,
         where_,
     })
+}
+
+/// Marks as settled every mutant pass 1 missed in a file of `bin_only`, and
+/// names those files. The passes differ only in how many runs a sim batch
+/// takes, and no sim check links such a file, so pass 2 would run the same
+/// tests on the same code and miss it again. A file with a timed-out mutant is
+/// left to pass 2 whole, which may give it longer. Only a miss is settled, so
+/// a wrong `bin_only` could leave a mutant missed that the full count catches,
+/// and never the reverse.
+fn settle(first: &mut Outcomes, bin_only: &[String]) -> Vec<String> {
+    let has = |o: &Outcomes, file: &str, summary: &str| {
+        o.outcomes.iter().any(|x| {
+            matches!(&x.scenario, Scenario::Mutant(m) if m.file == file) && x.summary == summary
+        })
+    };
+    let files: Vec<String> = bin_only
+        .iter()
+        .filter(|f| has(first, f, "MissedMutant") && !has(first, f, "Timeout"))
+        .cloned()
+        .collect();
+    for x in &mut first.outcomes {
+        x.settled = x.summary == "MissedMutant"
+            && matches!(&x.scenario, Scenario::Mutant(m) if files.contains(&m.file));
+    }
+    files
+}
+
+/// How many mutants pass 1 leaves pass 2: those it missed or timed out, less
+/// the settled.
+fn to_judge_again(first: &Outcomes) -> u64 {
+    let settled = first.outcomes.iter().filter(|x| x.settled).count() as u64;
+    first.missed + first.timeout - settled
 }
 
 /// Where cargo-mutants writes the run's record: `opts.out_dir` when the caller
@@ -1632,9 +1682,9 @@ fn report(
 
 /// Pass 1's record, each mutant tagged with its pass, with pass 2's verdict in
 /// place of each mutant pass 2 judged again: the verdicts one full pass gives.
-/// Pass 2 judges exactly the mutants
-/// pass 1 missed or timed out, matched by name, so anything else is refused,
-/// and so is pass 2 calling one of them unviable: pass 1 built it.
+/// Pass 2 judges exactly the mutants pass 1 missed or timed out, less those
+/// `settle` marked, matched by name, so anything else is refused, and so is
+/// pass 2 calling one of them unviable: pass 1 built it.
 pub(crate) fn merge(
     mut first: Outcomes,
     second: Option<Outcomes>,
@@ -1646,7 +1696,7 @@ pub(crate) fn merge(
     let Some(second) = second else {
         return Ok(first);
     };
-    let left = first.missed + first.timeout;
+    let left = to_judge_again(&first);
     let mut matched = 0;
     for x in second.outcomes {
         let Scenario::Mutant(m) = &x.scenario else {
@@ -1655,6 +1705,7 @@ pub(crate) fn merge(
         let Some(slot) = first.outcomes.iter_mut().find(|y| {
             matches!(&y.scenario, Scenario::Mutant(n) if n.name == m.name)
                 && matches!(y.summary.as_str(), "MissedMutant" | "Timeout")
+                && !y.settled
         }) else {
             continue;
         };
@@ -1689,7 +1740,8 @@ pub(crate) fn merge(
         ));
     }
     first.caught += second.caught;
-    first.missed = second.missed;
+    let settled = first.missed + first.timeout - left;
+    first.missed = second.missed + settled;
     first.timeout = second.timeout;
     // Pass 2 judged only mutants pass 1 built, and an unviable among them is
     // refused above, so pass 1's unviable count is the run's.
@@ -1890,6 +1942,9 @@ pub(crate) struct Opts {
     /// The packages cargo-mutants mutates (`--package`), empty for its own
     /// choice. No flag sets it.
     pub(crate) packages: Vec<String>,
+    /// The `files` that only bin targets compile (`settle`), as cargo-mutants
+    /// spells them; empty when the caller cannot tell. No flag sets it.
+    pub(crate) bin_only: Vec<String>,
     /// Where the run's record goes, `None` for `<dir>/target/charpente-mutants`
     /// (`output_dir`). No flag sets it.
     pub(crate) out_dir: Option<PathBuf>,
@@ -1990,6 +2045,7 @@ fn parse(args: &[String]) -> Result<Opts, i32> {
         no_config: false,
         baseline_secs: None,
         packages: Vec::new(),
+        bin_only: Vec::new(),
         out_dir: None,
         target_dir: None,
         spawn: inherited,
@@ -3063,6 +3119,106 @@ mod tests {
             ),
             "{out}"
         );
+    }
+
+    /// A file only bin targets compile is in no sim check, so what pass 1
+    /// missed there is the run's answer: pass 2 is not asked for it, and the
+    /// two passes still add up to one run with every mutant counted once.
+    #[test]
+    fn a_miss_only_a_binary_compiles_is_settled_by_pass_1() {
+        let main = |line: u32, summary: &str| {
+            named(line, "main", summary).replace("src/lib.rs", "src/main.rs")
+        };
+        let read = |tag: &str, records: &[String]| {
+            let mut passes = passes_from_files(tag, records).into_iter();
+            (passes.next().expect("a record"), passes.next())
+        };
+        let bin_only = ["src/main.rs".to_string(), "src/bin/tool.rs".to_string()];
+        let missed = |o: &Outcomes| -> Vec<(String, bool)> {
+            let mut names = Vec::new();
+            for x in &o.outcomes {
+                if let Scenario::Mutant(m) = &x.scenario
+                    && x.summary == "MissedMutant"
+                {
+                    names.push((m.file.clone(), matches!(x.pass, Pass::First)));
+                }
+            }
+            names
+        };
+
+        // `main` stays missed as pass 1 left it, and pass 2 answers for the rest.
+        let (mut first, second) = read(
+            "settled",
+            &[
+                record(
+                    [4, 1, 3, 0, 0],
+                    &[
+                        named(3, "every_run", "CaughtMutant"),
+                        named(7, "in_band", "MissedMutant"),
+                        named(11, "unread", "MissedMutant"),
+                        main(2, "MissedMutant"),
+                    ],
+                ),
+                record(
+                    [2, 1, 1, 0, 0],
+                    &[
+                        named(7, "in_band", "CaughtMutant"),
+                        named(11, "unread", "MissedMutant"),
+                    ],
+                ),
+            ],
+        );
+        assert_eq!(settle(&mut first, &bin_only), ["src/main.rs"]);
+        assert_eq!(to_judge_again(&first), 2);
+        let run = merge(first, second, true).expect("the passes add up");
+        assert_eq!((run.caught, run.missed, run.timeout), (2, 2, 0));
+        assert_eq!(
+            missed(&run),
+            [
+                ("src/lib.rs".to_string(), false),
+                ("src/main.rs".to_string(), true)
+            ]
+        );
+
+        // A pass 2 that judged `main` all the same is not the run asked for.
+        let (mut first, second) = read(
+            "settled-twice",
+            &[
+                record(
+                    [2, 0, 2, 0, 0],
+                    &[named(7, "in_band", "MissedMutant"), main(2, "MissedMutant")],
+                ),
+                record(
+                    [2, 1, 1, 0, 0],
+                    &[named(7, "in_band", "CaughtMutant"), main(2, "MissedMutant")],
+                ),
+            ],
+        );
+        settle(&mut first, &bin_only);
+        let err = merge(first, second, true).err().expect("refused");
+        assert!(
+            err.contains("pass 2 did not judge exactly the mutants"),
+            "{err}"
+        );
+
+        // A timeout is no answer, so its file goes to pass 2 whole.
+        let (mut first, _) = read(
+            "settled-timeout",
+            &[record(
+                [2, 0, 1, 1, 0],
+                &[main(2, "MissedMutant"), main(5, "Timeout")],
+            )],
+        );
+        assert_eq!(settle(&mut first, &bin_only), Vec::<String>::new());
+        assert_eq!(to_judge_again(&first), 2);
+
+        // A caller that cannot tell settles nothing.
+        let (mut first, _) = read(
+            "settled-unknown",
+            &[record([1, 0, 1, 0, 0], &[main(2, "MissedMutant")])],
+        );
+        assert_eq!(settle(&mut first, &[]), Vec::<String>::new());
+        assert_eq!(to_judge_again(&first), 1);
     }
 
     /// Two passes add up to one run only when pass 2 judged exactly the
