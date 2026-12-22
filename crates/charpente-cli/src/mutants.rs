@@ -42,10 +42,10 @@
 //! passes on one master seed (0.4.0 spec §4 E). Pass 1 judges every mutant on
 //! the first `--first-runs` runs of each check, where only a failed run counts;
 //! pass 2 judges what pass 1 missed or timed out at the full count. A quick
-//! pass's runs are a prefix of the full count's for every check, so the
-//! verdicts are the ones a single full pass gives, but for one case: a mutant
-//! that fails an early run and then hangs is caught in pass 1, where a single
-//! full pass would time out on it. Before either pass the verb
+//! pass's runs are a prefix of the full count's for every check, and a mutant's
+//! batch stops at its first failed run in an order whose quick prefix is the
+//! full batch's (charpente-sim's `harness::until_failure`), so the verdicts are
+//! the ones a single full pass gives. Before either pass the verb
 //! runs the unmutated tests once at the full count, so the coverage rules and
 //! the untested rule judge the baseline even when pass 2 has nothing to judge.
 
@@ -146,6 +146,13 @@ const REPORT_DIR_ENV: &str = "CHARPENTE_SIM_REPORT_DIR";
 /// charpente-sim's `harness::FIRST_RUNS_ENV`, held equal the same way.
 const FIRST_RUNS_ENV: &str = "CHARPENTE_SIM_FIRST_RUNS";
 
+/// Set on every cargo-mutants pass and on nothing else, so an app's sim batch
+/// stops at a mutant's first failed run: one catches it, and the runs left can
+/// only repeat that. The verb's own `cargo test` runs judge the unmutated app,
+/// so they run every run whatever fails. charpente-sim's
+/// `harness::STOP_AT_FAILURE_ENV`, held equal the same way.
+const STOP_AT_FAILURE_ENV: &str = "CHARPENTE_SIM_STOP_AT_FAILURE";
+
 pub const USAGE: &str = "usage: charpente test --mutants [--file PATH]… [--re REGEX] \
 [--dir PATH] [--timeout SECS] [--jobs N] [--first-runs N] [--master-seed 0x…]\n\
        --file PATH  a source file to mutate (repeatable; inside charpente's own workspace the \
@@ -168,15 +175,15 @@ cargo-mutants' own baseline times only the mutated file's package\n\
        --first-runs N  pass 1's runs per sim check (default 32). When a --test-package has \
 a sim_tests! harness (tests/sim.rs, harness = false), pass 1 judges every mutant on the first N \
 runs of each check, failed runs only, and pass 2 judges what it missed or timed out at the full \
-count; the verdicts are a single full pass's, except that a mutant which fails an early run and \
-then hangs is caught where a full pass would time out. Packages without that harness run in full \
-in both.\n\
+count; the verdicts are a single full pass's. Packages without that harness run in full in \
+both.\n\
        --master-seed 0x…  the master seed every sim batch in the run derives its runs from \
 (default: drawn fresh and printed); the report's last line reruns the run with it\n\
        Every test the verb runs, the timing run's and each mutant's, sees \
 CHARPENTE_SIM_NO_SHRINK=1, so a failing sim check reports its first failure unshrunk: a mutant \
 needs only red or green, and a shrink would spend the timeout. Each also sees \
-CHARPENTE_SIM_MASTER_SEED, and pass 1's see CHARPENTE_SIM_FIRST_RUNS.";
+CHARPENTE_SIM_MASTER_SEED, each mutant's sees CHARPENTE_SIM_STOP_AT_FAILURE=1, so its sim batch \
+stops at the first failed run, and pass 1's see CHARPENTE_SIM_FIRST_RUNS.";
 
 /// The fields of `mutants.out/outcomes.json` this verb reads. Deserialized
 /// rather than string-scanned (unlike `sim.rs`'s scan of cargo's message
@@ -623,10 +630,13 @@ fn spread(nanos: u64) -> u64 {
 
 /// Sets the environment every process the verb starts runs under: shrinking
 /// off, the run's master seed, and pass 1's run count, or no run count at all.
+/// A pass over mutants adds `STOP_AT_FAILURE_ENV` (`mutants_pass`), removed
+/// here so an exported one cannot cut the unmutated tests short.
 fn sim_env(command: &mut Command, master_seed: u64, first_runs: Option<u64>) -> &mut Command {
     command
         .env(NO_SHRINK_ENV, "1")
         .env(MASTER_SEED_ENV, format!("{master_seed:#x}"))
+        .env_remove(STOP_AT_FAILURE_ENV)
         .env_remove(REPORT_DIR_ENV);
     match first_runs {
         Some(n) => command.env(FIRST_RUNS_ENV, n.to_string()),
@@ -1033,6 +1043,7 @@ fn mutants_pass(
         command.args(["--jobs", j]);
     }
     match sim_env(&mut command, master_seed, first_runs)
+        .env(STOP_AT_FAILURE_ENV, "1")
         .current_dir(&opts.dir)
         .status()
     {
@@ -1620,9 +1631,8 @@ fn report(
 }
 
 /// Pass 1's record, each mutant tagged with its pass, with pass 2's verdict in
-/// place of each mutant pass 2 judged again: the verdicts one full pass gives,
-/// but for a mutant that fails an early run and then hangs, which pass 1
-/// catches where a full pass would time out. Pass 2 judges exactly the mutants
+/// place of each mutant pass 2 judged again: the verdicts one full pass gives.
+/// Pass 2 judges exactly the mutants
 /// pass 1 missed or timed out, matched by name, so anything else is refused,
 /// and so is pass 2 calling one of them unviable: pass 1 built it.
 pub(crate) fn merge(

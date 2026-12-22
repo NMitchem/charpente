@@ -32,8 +32,8 @@
 //! the output).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::rng::splitmix64;
 use crate::{
@@ -79,6 +79,11 @@ pub struct HarnessArgs {
     /// `runs` or more runs every seed, so that batch is a full one, judged as
     /// one. No flag sets it: `sim_tests!` reads [`FIRST_RUNS_ENV`].
     pub first_runs: Option<u64>,
+    /// Stop at the batch's first failed run (`until_failure`), for a mutant,
+    /// which one failed run catches. A batch whose record someone reads runs
+    /// whole whatever this says: one in JSON, or with a `report_dir`. No flag
+    /// sets it: `sim_tests!` reads [`STOP_AT_FAILURE_ENV`].
+    pub stop_at_failure: bool,
     /// Where a batch also writes its JSON, as `<dir>/<package>.json`. No flag
     /// sets it: `sim_tests!` reads [`REPORT_DIR_ENV`]. A `--seed` replay
     /// never sets it.
@@ -102,6 +107,12 @@ pub const MASTER_SEED_ENV: &str = "CHARPENTE_SIM_MASTER_SEED";
 /// The environment variable that makes a batch a quick pass
 /// (`HarnessArgs::first_runs`): a positive number of runs.
 pub const FIRST_RUNS_ENV: &str = "CHARPENTE_SIM_FIRST_RUNS";
+
+/// The environment variable that makes a batch stop at its first failed run
+/// ([`HarnessArgs::stop_at_failure`]), which `charpente test --mutants` sets on
+/// its mutants and on no run of its own. An environment variable for
+/// `NO_SHRINK_ENV`'s reason.
+pub const STOP_AT_FAILURE_ENV: &str = "CHARPENTE_SIM_STOP_AT_FAILURE";
 
 /// The environment variable that names a directory a batch also writes its
 /// JSON report to, as `<dir>/<package>.json`: how `charpente verdict` reads
@@ -220,6 +231,7 @@ impl HarnessArgs {
             faults_off,
             no_shrink: false,
             first_runs: None,
+            stop_at_failure: false,
             report_dir: None,
             package: None,
         })
@@ -233,11 +245,12 @@ impl HarnessArgs {
 
     /// The harness's environment variables, each read through `var`
     /// (`sim_tests!` passes `std::env::var_os`, so they are read there and
-    /// nowhere else): [`NO_SHRINK_ENV`] into `no_shrink`, [`FIRST_RUNS_ENV`]
+    /// nowhere else): [`NO_SHRINK_ENV`] into `no_shrink`,
+    /// [`STOP_AT_FAILURE_ENV`] into `stop_at_failure`, [`FIRST_RUNS_ENV`]
     /// into `first_runs`, and [`MASTER_SEED_ENV`] into `master_seed` when
     /// `--master-seed` did not set it, and [`REPORT_DIR_ENV`] into
-    /// `report_dir`. A `--seed` replay takes none of the last three: it runs that one seed, once per check. A variable set to the
-    /// empty string is not set.
+    /// `report_dir`. A `--seed` replay takes none but the first: it runs that
+    /// one seed, once per check. A variable set to the empty string is not set.
     pub fn with_env(
         mut self,
         var: impl Fn(&str) -> Option<std::ffi::OsString>,
@@ -255,6 +268,7 @@ impl HarnessArgs {
         if self.seed.is_some() {
             return Ok(self);
         }
+        self.stop_at_failure = var(STOP_AT_FAILURE_ENV).is_some_and(|value| !value.is_empty());
         if let Some(dir) = read(REPORT_DIR_ENV)? {
             self.report_dir = Some(dir.into());
         }
@@ -1098,21 +1112,34 @@ pub fn run(tests: &[SimTest], args: &HarnessArgs, out: &mut dyn std::io::Write) 
         Some(seed) => run_single_seed(&selected, seed, args.inputs.as_deref(), &args.faults_off),
         None => {
             let master_seed = args.master_seed.unwrap_or_else(ambient_base_seed);
-            let mut batch = run_batch(
-                &selected,
+            let stop =
+                args.stop_at_failure && args.format == Format::Human && args.report_dir.is_none();
+            let plan = Plan::new(selected.len(), master_seed, args.runs, args.first_runs);
+            // DESIGN §7: the master seed is printed at startup, before any run starts
+            // — a failing batch from OS entropy must still reveal the seed that would
+            // replay it. stderr, so `--format json`'s stdout stays pure JSON.
+            eprintln!("{}", startup_line(selected.len(), plan.ran(), master_seed));
+            let rerun = rerun(
                 master_seed,
                 args.runs,
-                args.first_runs,
-                args.jobs,
-                !args.no_shrink,
-            );
-            batch.rerun = Some(rerun(
-                master_seed,
-                args.runs,
-                batch.full_runs.map(|_| batch.report.universes),
+                plan.quick,
                 args.filter.as_deref(),
                 args.no_shrink,
-            ));
+            );
+            let results = if stop {
+                match until_failure(&selected, &plan, args.jobs) {
+                    Ok(ends) => ends.into_iter().map(Ok).collect(),
+                    Err(mut stopped) => {
+                        stopped.failure.not_shrunk = args.no_shrink;
+                        write_stopped(&stopped, &rerun, out);
+                        return 1;
+                    }
+                }
+            } else {
+                run_whole(&selected, &plan, args.jobs)
+            };
+            let mut batch = judge(&selected, &plan, results, args.jobs, !args.no_shrink);
+            batch.rerun = Some(rerun);
             batch
         }
     };
@@ -1335,54 +1362,169 @@ fn startup_line(checks: usize, runs: u64, master_seed: u64) -> String {
 /// the seed each universe runs with.
 type UniverseOutcome = Result<UniverseEnd, UniverseFailure>;
 
-fn run_batch(
-    tests: &[&SimTest],
+/// A batch's runs: every check's seeds, derived on the main thread in registry
+/// order before any run starts, which is the entire reason `--jobs 1` and
+/// `--jobs 8` produce byte-identical reports. Every check's seeds are derived
+/// for the full `runs`, a quick pass's too, so its runs of each check are a
+/// prefix of the full batch's.
+struct Plan {
     master_seed: u64,
     runs: u64,
-    first_runs: Option<u64>,
+    /// A quick pass's runs per check. A count of `runs` or more runs them all,
+    /// so that batch is a full one, judged as one, and this is `None`.
+    quick: Option<u64>,
+    /// (test index, seed), `ran()` of each test in turn.
+    work: Vec<(usize, u64)>,
+}
+
+impl Plan {
+    fn new(tests: usize, master_seed: u64, runs: u64, first_runs: Option<u64>) -> Plan {
+        let quick = first_runs.filter(|&n| n < runs);
+        let ran = quick.unwrap_or(runs);
+        let mut state = master_seed;
+        let mut work: Vec<(usize, u64)> = Vec::with_capacity(tests * ran as usize);
+        for test_index in 0..tests {
+            for run in 0..runs {
+                let seed = splitmix64(&mut state);
+                if run < ran {
+                    work.push((test_index, seed));
+                }
+            }
+        }
+        Plan {
+            master_seed,
+            runs,
+            quick,
+            work,
+        }
+    }
+
+    /// How many runs of each check this batch runs.
+    fn ran(&self) -> u64 {
+        self.quick.unwrap_or(self.runs)
+    }
+}
+
+/// Every run of `plan`, in its order, whatever fails.
+// The same large-Err trade as `run_app_universe`.
+#[allow(clippy::result_large_err)]
+fn run_whole(tests: &[&SimTest], plan: &Plan, jobs: usize) -> Vec<UniverseOutcome> {
+    in_parallel(&plan.work, jobs, |&(test, seed)| {
+        run_app_universe(seed, None, &[], &tests[test].run)
+    })
+}
+
+/// A batch's first failed run, where it stopped.
+struct Stopped {
+    failure: Failure,
+    /// The failed run's number in its check, from 1, of the check's `of` runs.
+    run: u64,
+    of: u64,
+}
+
+/// Runs `plan` until one run fails: every run's end in its order when none
+/// does, else the first failure. "First" is each check's first run in turn,
+/// then each check's second, so a failure only one check sees comes as early
+/// whichever check it is.
+///
+/// Every run before the first failure is run to its end, and none after it is
+/// waited for, so the answer depends on `plan` alone, never on `jobs` or on
+/// which run finished first: a run that hangs before the first failure hangs
+/// the batch, and one that hangs after it does not. That is why the threads
+/// are not scoped, as `in_parallel`'s are: a scope would join a thread stuck
+/// in a later run. Such a thread is left behind, and ends with the process.
+fn until_failure(
+    tests: &[&SimTest],
+    plan: &Plan,
+    jobs: usize,
+) -> Result<Vec<UniverseEnd>, Box<Stopped>> {
+    let ran = plan.ran() as usize;
+    let mut order: Vec<usize> = (0..plan.work.len()).collect();
+    order.sort_by_key(|i| (i % ran, i / ran));
+    let taken: Arc<Vec<_>> = Arc::new(
+        order
+            .iter()
+            .map(|&i| (tests[plan.work[i].0].run, plan.work[i].1))
+            .collect(),
+    );
+    let next = Arc::new(AtomicUsize::new(0));
+    let failed_at = Arc::new(AtomicUsize::new(usize::MAX));
+    let (send, results) = std::sync::mpsc::channel();
+    for _ in 0..jobs.max(1) {
+        let (taken, next, failed_at) = (taken.clone(), next.clone(), failed_at.clone());
+        let send = send.clone();
+        // Harness threads outside the deterministic boundary, as `in_parallel`'s are.
+        #[allow(clippy::disallowed_methods)]
+        std::thread::spawn(move || {
+            loop {
+                let at = next.fetch_add(1, Ordering::Relaxed);
+                if at >= taken.len() || at > failed_at.load(Ordering::Relaxed) {
+                    return;
+                }
+                let (run, seed) = taken[at];
+                let result = run_app_universe(seed, None, &[], &run);
+                if result.is_err() {
+                    failed_at.fetch_min(at, Ordering::Relaxed);
+                }
+                if send.send((at, result)).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+    drop(send);
+
+    let mut ends: Vec<Option<UniverseEnd>> = order.iter().map(|_| None).collect();
+    let mut first: Option<(usize, UniverseFailure)> = None;
+    let before = |first: &Option<(usize, UniverseFailure)>| {
+        first.as_ref().map_or(plan.work.len(), |(at, _)| *at)
+    };
+    for (at, result) in results {
+        match result {
+            Ok(end) => ends[at] = Some(end),
+            Err(failed) if at < before(&first) => first = Some((at, failed)),
+            Err(_) => {}
+        }
+        if first.is_some() && ends[..before(&first)].iter().all(Option::is_some) {
+            break;
+        }
+    }
+    assert!(
+        ends[..before(&first)].iter().all(Option::is_some),
+        "every run before the first failure ended: a harness thread died"
+    );
+    if let Some((at, failed)) = first {
+        let (test, seed) = plan.work[order[at]];
+        return Err(Box::new(Stopped {
+            failure: Failure::of(tests[test].name, seed, &failed),
+            run: (order[at] % ran) as u64 + 1,
+            of: plan.ran(),
+        }));
+    }
+    let mut whole: Vec<(usize, UniverseEnd)> =
+        order.into_iter().zip(ends.into_iter().flatten()).collect();
+    whole.sort_by_key(|(i, _)| *i);
+    Ok(whole.into_iter().map(|(_, end)| end).collect())
+}
+
+/// The batch a plan's `results`, one per run in its order, make.
+fn judge(
+    tests: &[&SimTest],
+    plan: &Plan,
+    results: Vec<UniverseOutcome>,
     jobs: usize,
     shrinks: bool,
 ) -> Batch {
-    // A quick pass runs the first `ran` of each check's `runs`. A count of
-    // `runs` or more runs them all, so that batch is a full one, judged as one.
-    let quick = first_runs.filter(|&n| n < runs);
-    let ran = quick.unwrap_or(runs);
-    // DESIGN §7: the master seed is printed at startup, before any run starts
-    // — a failing batch from OS entropy must still reveal the seed that would
-    // replay it. stderr, so `--format json`'s stdout stays pure JSON.
-    eprintln!("{}", startup_line(tests.len(), ran, master_seed));
-
+    let ran = plan.ran();
     let mut report = Report {
-        master_seed,
+        master_seed: plan.master_seed,
         universes: ran,
         failures: Vec::new(),
         coverage: BTreeMap::new(),
         missing_coverage: Vec::new(),
         outcomes: Vec::new(),
     };
-
-    // Pre-derive every universe's seed on the main thread, in registry
-    // order, before any work is distributed — this is the entire reason
-    // `--jobs 1` and `--jobs 8` produce byte-identical reports. Every check's
-    // seeds are derived for the full `runs`, a quick pass's too, so its runs
-    // of each check are a prefix of the full batch's.
-    let mut state = master_seed;
-    let mut work: Vec<(usize, u64)> = Vec::with_capacity(tests.len() * ran as usize);
-    for test_index in 0..tests.len() {
-        for run in 0..runs {
-            let seed = splitmix64(&mut state);
-            if run < ran {
-                work.push((test_index, seed));
-            }
-        }
-    }
-
-    // The same large-Err trade as `run_app_universe`.
-    #[allow(clippy::result_large_err)]
-    let results: Vec<UniverseOutcome> = in_parallel(&work, jobs, |&(test, seed)| {
-        run_app_universe(seed, None, &[], &tests[test].run)
-    });
-    let mut results = results.into_iter().zip(&work);
+    let mut results = results.into_iter().zip(&plan.work);
 
     // Each test's first failure in seed order (universe index, never
     // completion order), with where its `Failure` sits in the report.
@@ -1419,7 +1561,7 @@ fn run_batch(
         checks.push(check.into_extras());
         merge(&mut report.coverage, &covered);
         // A quick pass leaves `require` to the full count.
-        let required: &[&str] = match quick {
+        let required: &[&str] = match plan.quick {
             None => test.require,
             Some(_) => &[],
         };
@@ -1451,7 +1593,7 @@ fn run_batch(
         checks,
         rerun: None,
         replay: None,
-        full_runs: quick.map(|_| runs),
+        full_runs: plan.quick.map(|_| plan.runs),
     }
 }
 
@@ -2035,6 +2177,21 @@ fn write_human(batch: &Batch, out: &mut dyn std::io::Write) {
     }
 }
 
+/// What a batch that stopped at its first failed run prints: that run's block,
+/// as a whole batch prints one, where the batch stopped, and the command that
+/// runs all of it (`whole`). No check gets a line and nothing is counted: the
+/// runs that did not run would read as runs that tested nothing.
+fn write_stopped(stopped: &Stopped, whole: &str, out: &mut dyn std::io::Write) {
+    let _ = write!(out, "{}", human_failure_block(&stopped.failure));
+    let _ = writeln!(
+        out,
+        "\nsim result: FAILED, stopped at the batch's first failed run, run {} of {} of {}, \
+         because {STOP_AT_FAILURE_ENV} is set (charpente test --mutants sets it: one failed run \
+         catches a mutant). No later run is reported.\nrun the whole batch: {whole}",
+        stopped.run, stopped.of, stopped.failure.test
+    );
+}
+
 /// A `--seed` replay in the batch's language: the failure blocks, a line per
 /// check saying ok, FAILED or skipped (a skipped run's reason, detail and
 /// `fired:` line under it), and a result line naming the seed and what the
@@ -2288,6 +2445,20 @@ mod tests {
 
     fn parse(flags: &[&str]) -> Result<HarnessArgs, String> {
         HarnessArgs::parse(flags.iter().map(|s| s.to_string()))
+    }
+
+    /// A whole batch, as `run` runs one.
+    fn run_batch(
+        tests: &[&SimTest],
+        master_seed: u64,
+        runs: u64,
+        first_runs: Option<u64>,
+        jobs: usize,
+        shrinks: bool,
+    ) -> Batch {
+        let plan = Plan::new(tests.len(), master_seed, runs, first_runs);
+        let results = run_whole(tests, &plan, jobs);
+        judge(tests, &plan, results, jobs, shrinks)
     }
 
     // ---------------------------------------------------------- arg parsing
@@ -6633,6 +6804,196 @@ mod tests {
         assert!(with_env(&[], &[(NO_SHRINK_ENV, "1")]).unwrap().no_shrink);
         assert!(!with_env(&[], &[(NO_SHRINK_ENV, "")]).unwrap().no_shrink);
         assert!(!with_env(&[], &[]).unwrap().no_shrink);
+    }
+
+    // ------------------------------------------ stopping at the first failure
+
+    /// `tests` run by `flags` with the mutants' variable set.
+    fn stopping(tests: &[SimTest], flags: &[&str]) -> (i32, String) {
+        let args = with_env(flags, &[(STOP_AT_FAILURE_ENV, "1"), (NO_SHRINK_ENV, "1")]).unwrap();
+        let mut out = Vec::new();
+        let code = run(tests, &args, &mut out);
+        (code, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn the_stop_env_reads_as_the_no_shrink_one_and_a_replay_takes_none() {
+        let stops = |flags: &[&str], value: &str| {
+            with_env(flags, &[(STOP_AT_FAILURE_ENV, value)])
+                .unwrap()
+                .stop_at_failure
+        };
+        assert!(stops(&[], "1"));
+        assert!(!stops(&[], ""));
+        assert!(!stops(&["--seed", "0x2"], "1"));
+        assert!(!with_env(&[], &[]).unwrap().stop_at_failure);
+    }
+
+    /// The runs `counts_and_fails_on_its_third` started, which only one test uses.
+    static STARTED: AtomicUsize = AtomicUsize::new(0);
+
+    fn counts_and_fails_on_its_third(_sim: &mut Sim) -> Result<(), String> {
+        match STARTED.fetch_add(1, Ordering::Relaxed) {
+            2 => Err("the third run".into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// One failed run ends the batch, on one thread so what started is exact:
+    /// two checks, taken in turn, so the third run of the first one is the
+    /// fifth of the batch's 16. The output says where it stopped and gives no
+    /// check a line, since a check with runs left would read as judged.
+    #[test]
+    fn a_stopping_batch_starts_nothing_after_its_first_failure_and_says_where_it_stopped() {
+        let tests = [
+            sim_test("fails_on_its_third", counts_and_fails_on_its_third),
+            sim_test("always_passes", always_ok),
+        ];
+        let flags = ["--runs", "8", "--master-seed", "0x1234", "--jobs", "1"];
+        let (code, out) = stopping(&tests, &flags);
+        assert_eq!(code, 1, "{out}");
+        assert_eq!(STARTED.load(Ordering::Relaxed), 3, "{out}");
+        let block = first_block(&out, "fails_on_its_third");
+        assert_eq!(
+            line(block, "  seed:   "),
+            Some(format!("{:#018x}", batch_seeds(0x1234, 8)[2]).as_str()),
+            "the seed a whole batch gives that run: {out}"
+        );
+        assert!(line(block, "  repro:  ").is_some(), "{block}");
+        assert!(!out.contains("\ncheck "), "{out}");
+        assert!(
+            out.ends_with(
+                "\nsim result: FAILED, stopped at the batch's first failed run, run 3 of 8 of \
+                 fails_on_its_third, because CHARPENTE_SIM_STOP_AT_FAILURE is set (charpente test \
+                 --mutants sets it: one failed run catches a mutant). No later run is reported.\n\
+                 run the whole batch: CHARPENTE_SIM_NO_SHRINK=1 charpente test --sim --master-seed \
+                 0x1234 --runs 8\n"
+            ),
+            "{out}"
+        );
+    }
+
+    fn never_ends(_sim: &mut Sim) -> Result<(), String> {
+        loop {
+            std::thread::park();
+        }
+    }
+
+    /// A run that hangs after the first failure in the batch's order does not
+    /// hold it, with the hung run already started: it would hold a scope. The
+    /// answer is the same on one thread, which never starts that run.
+    #[test]
+    fn a_run_that_hangs_after_the_first_failure_does_not_hold_the_batch() {
+        let tests = [
+            sim_test("always_fails", always_fails),
+            sim_test("never_ends", never_ends),
+        ];
+        let on = |jobs: &str| {
+            let flags = ["--runs", "4", "--master-seed", "0x1234", "--jobs", jobs];
+            stopping(&tests, &flags)
+        };
+        let one = on("1");
+        assert_eq!(one.0, 1, "{}", one.1);
+        assert!(one.1.contains("run 1 of 4 of always_fails"), "{}", one.1);
+        for jobs in ["2", "8"] {
+            assert_eq!(on(jobs), one, "--jobs {jobs}");
+        }
+    }
+
+    /// Whether `fails_at_once` has run, which only one test uses.
+    static FAILED_AT_ONCE: std::sync::Barrier = std::sync::Barrier::new(2);
+
+    fn fails_at_once(_sim: &mut Sim) -> Result<(), String> {
+        FAILED_AT_ONCE.wait();
+        Err("second in order, first to fail".into())
+    }
+
+    fn fails_after_it(_sim: &mut Sim) -> Result<(), String> {
+        FAILED_AT_ONCE.wait();
+        // Long enough for the other run's failure to be recorded first.
+        #[allow(clippy::disallowed_methods)] // a test's own threads, outside the simulator
+        std::thread::sleep(Duration::from_millis(200));
+        Err("first in order, second to fail".into())
+    }
+
+    /// The first failure is the first in the batch's order, whichever run
+    /// finished first, so two machines stop at the same one.
+    #[test]
+    fn a_stopping_batch_waits_for_every_run_before_the_failure_it_reports() {
+        let tests = [
+            sim_test("fails_after_it", fails_after_it),
+            sim_test("fails_at_once", fails_at_once),
+        ];
+        let flags = ["--runs", "1", "--master-seed", "0x1234", "--jobs", "2"];
+        let (code, out) = stopping(&tests, &flags);
+        assert_eq!(code, 1, "{out}");
+        assert!(out.contains("sim failure in fails_after_it: "), "{out}");
+        assert!(!out.contains("first to fail"), "{out}");
+    }
+
+    /// With no failed run there is nothing to stop at, so the batch is the one
+    /// a plain run gives, byte for byte: every run ran, and an unmet `require`
+    /// and an untested check still fail it at the full count.
+    #[test]
+    fn a_stopping_batch_with_no_failed_run_is_the_whole_batch() {
+        let tests = [
+            SimTest {
+                name: "unmet",
+                run: covers_something_else,
+                require: &["never:happens"],
+            },
+            sim_test("draws", draws_two),
+            sim_test("always_gives_up", always_gives_up),
+        ];
+        let flags = ["--runs", "8", "--master-seed", "0x1234"];
+        let args = with_env(&flags, &[(NO_SHRINK_ENV, "1")]).unwrap();
+        let mut whole = Vec::new();
+        let code = run(&tests, &args, &mut whole);
+        let whole = (code, String::from_utf8(whole).unwrap());
+        assert_eq!(whole.0, 1, "{}", whole.1);
+        assert!(
+            whole.1.contains("requirement failed in unmet"),
+            "{}",
+            whole.1
+        );
+        assert_eq!(stopping(&tests, &flags), whole);
+    }
+
+    fn draws_two(sim: &mut Sim) -> Result<(), String> {
+        let i = sim.input();
+        i.between("a", 0, 1000);
+        i.between("b", 0, 1000);
+        Ok(())
+    }
+
+    /// A record of the batch is of all of it: JSON, and the report a
+    /// `report_dir` gets, which is what `charpente verdict` judges its
+    /// baseline by, so no variable a cargo config sets can cut that short.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // the test's own scratch directory
+    fn a_batch_whose_record_is_read_never_stops() {
+        let tests = [sim_test("always_fails", always_fails)];
+        let flags = ["--runs", "5", "--master-seed", "0x1234", "--format", "json"];
+        let (code, json) = stopping(&tests, &flags);
+        assert_eq!(code, 1, "{json}");
+        assert!(
+            json.contains("\"runs\":5,\"passed\":0,\"failed\":5,"),
+            "{json}"
+        );
+
+        let dir = std::env::temp_dir().join(format!("charpente-stop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vars = [
+            (STOP_AT_FAILURE_ENV, "1"),
+            (NO_SHRINK_ENV, "1"),
+            (REPORT_DIR_ENV, dir.to_str().unwrap()),
+        ];
+        let args = with_env(&flags[..4], &vars).unwrap().with_package("app");
+        let mut out = Vec::new();
+        assert_eq!(run(&tests, &args, &mut out), 1);
+        let report = std::fs::read_to_string(dir.join("app.json")).unwrap();
+        assert_eq!(report + "\n", json, "the same whole batch");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// R16: a check prints one failure block, its first in seed order, which

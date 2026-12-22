@@ -6819,17 +6819,41 @@ Its `repro:` replays that run, `--format json` gives it `"replays":0` and
 `"not_shrunk":"CHARPENTE_SIM_NO_SHRINK is set"`, and every run and verdict is
 the one a plain batch reaches. The batch's rerun line starts
 `CHARPENTE_SIM_NO_SHRINK=1 charpente test --sim …`, so pasted from a mutant's
-log it prints that report again. A caught mutant then costs about its green
+log it prints that report again. A caught mutant then costs at most about its green
 baseline: no shrink is added, so cargo-mutants' own five-times timeout holds for an app
 (`--file src/… --test-package <app>`), and so does the verb's derived one. It
 is an environment variable rather than a harness flag because a test set can
 mix your sim with libtest binaries, which refuse a flag they do not know. A
 test of yours that spawns a sim inherits it under `--mutants` too, with the
-two variables below; "Two passes" says which to remove.
+three variables below; "Two passes" says which to remove.
+
+One failed run catches a mutant, and the runs left can only repeat it. So the
+verb also sets `CHARPENTE_SIM_STOP_AT_FAILURE=1` on cargo-mutants, and on
+none of its own `cargo test` runs: the unmutated app runs every run whatever
+fails. Set to any non-empty value, it stops a batch at its first failed run.
+The batch takes each check's first run in turn, then each check's second, and
+"first" is in that order whatever `--jobs` is: every run before the failed one
+is run to its end, and none after it is waited for. It exits 1 and prints that
+run's failure block, where it stopped, and the command that runs the whole
+batch. It prints no line per check and no counts, since a check with runs left
+was not judged:
+
+<!-- pinned -->
+```text
+sim result: FAILED, stopped at the batch's first failed run, run <n> of <runs> of <check>, because CHARPENTE_SIM_STOP_AT_FAILURE is set (charpente test --mutants sets it: one failed run catches a mutant). No later run is reported.
+run the whole batch: <command>
+```
+
+A batch with no failed run is the whole batch, `require` and untested checks
+judged as ever. So is one whose record is read, `--format json` or
+`CHARPENTE_SIM_REPORT_DIR` (below): it never stops early. A mutant that makes
+one run fail and another hang gets the answer of whichever comes first: caught,
+since a check failed on it and its seed replays that, or timed out.
 
 `sim_tests!` reads two more variables at startup, for the same reason, and
 exits 2 naming the variable when it cannot read one. Each is unset when
-empty, and a `--seed` replay ignores both: it runs its one seed.
+empty, and a `--seed` replay ignores both, and the one above: it runs its one
+seed.
 `CHARPENTE_SIM_MASTER_SEED=0x…` is the batch's master seed when
 `--master-seed` is not given (the flag wins), so every test binary a run
 starts judges the same runs. `CHARPENTE_SIM_FIRST_RUNS=N`, a number of 1 or
@@ -6861,9 +6885,7 @@ at the full count only the mutants pass 1 missed or timed out: cargo-mutants'
 quick pass's runs are a prefix of the full count's for every check, so a run
 that fails in pass 1 fails at the full count too, and every mutant pass 1 did
 not catch gets the full count in pass 2. Each mutant's verdict is therefore
-the one a single full pass gives, with one difference, where pass 1 is the
-stricter: a mutant that fails an early run and then hangs is caught in pass 1,
-where a single full pass would time out on it. A pass 2 that does not add up
+the one a single full pass gives. A pass 2 that does not add up
 with pass 1, because it judged another set of mutants than pass 1 left or
 called one that pass 1 built unviable, makes the verb exit 2 rather than mix
 two runs' verdicts: rerun with the same `--master-seed`. Before either pass
@@ -6907,12 +6929,12 @@ rerun exactly this mutation run: charpente test --mutants <flags> --master-seed 
 
 A value in the rerun line that a shell would split or expand, such as a
 `--re` holding `.*`, is single-quoted. A test of yours that spawns a sim and
-asserts on its exit code or its shrink inherits all three variables under
-`--mutants`. Under pass 1's `CHARPENTE_SIM_FIRST_RUNS` an unmet `require` or
+asserts on its exit code, its output or its shrink inherits all four variables
+under `--mutants`. Under pass 1's `CHARPENTE_SIM_FIRST_RUNS` an unmet `require` or
 a check that tested nothing exits 0. Remove them from the child's environment
 (`Command::env_remove("CHARPENTE_SIM_NO_SHRINK")`, and the same for
-`CHARPENTE_SIM_MASTER_SEED` and `CHARPENTE_SIM_FIRST_RUNS`), as charpente's own
-CLI tests do. `charpente verdict` (below) also sets `CHARPENTE_SIM_REPORT_DIR`
+`CHARPENTE_SIM_STOP_AT_FAILURE`, `CHARPENTE_SIM_MASTER_SEED` and
+`CHARPENTE_SIM_FIRST_RUNS`), as charpente's own CLI tests do. `charpente verdict` (below) also sets `CHARPENTE_SIM_REPORT_DIR`
 on its baseline, and a child batch that kept it would write its own report over
 the verdict's: remove that one too.
 

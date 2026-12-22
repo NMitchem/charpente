@@ -4,10 +4,11 @@ use std::process::Command;
 // (DESIGN.md §1) — this test drives the built `charpente` binary as a real
 // subprocess, exactly as a user would. `charpente test --mutants` exports
 // CHARPENTE_SIM_NO_SHRINK, CHARPENTE_SIM_MASTER_SEED and, in its first pass,
-// CHARPENTE_SIM_FIRST_RUNS to every test it runs, these included, and
-// `charpente verdict`'s baseline adds CHARPENTE_SIM_REPORT_DIR; removed here,
-// so the batches below shrink, draw their own seeds, run in full and write no
-// report over the verdict's, asserting the same exit codes whatever runs them.
+// CHARPENTE_SIM_FIRST_RUNS to every test it runs, these included, with
+// CHARPENTE_SIM_STOP_AT_FAILURE on a mutant's, and `charpente verdict`'s
+// baseline adds CHARPENTE_SIM_REPORT_DIR; removed here, so the batches below
+// shrink, draw their own seeds, run in full and write no report over the
+// verdict's, asserting the same exit codes whatever runs them.
 #[allow(clippy::disallowed_methods)]
 fn charpente() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_charpente"));
@@ -15,6 +16,7 @@ fn charpente() -> Command {
         .env_remove("CHARPENTE_SIM_NO_SHRINK")
         .env_remove("CHARPENTE_SIM_MASTER_SEED")
         .env_remove("CHARPENTE_SIM_FIRST_RUNS")
+        .env_remove("CHARPENTE_SIM_STOP_AT_FAILURE")
         .env_remove("CHARPENTE_SIM_REPORT_DIR");
     command
 }
@@ -782,9 +784,10 @@ fn mutants_refuses_env_sourced_parallel_jobs_under_a_shared_target_dir() {
 
 /// A `cargo` placed first on PATH so the verb's `Command::new("cargo")`
 /// resolves to it. It records every invocation's arguments, one line each,
-/// in call order, each followed by three indented lines with the
-/// CHARPENTE_SIM_NO_SHRINK, CHARPENTE_SIM_FIRST_RUNS and
-/// CHARPENTE_SIM_MASTER_SEED it saw (`unset` when absent). It answers the verb's install probe, `cargo mutants
+/// in call order, each followed by four indented lines with the
+/// CHARPENTE_SIM_NO_SHRINK, CHARPENTE_SIM_FIRST_RUNS,
+/// CHARPENTE_SIM_MASTER_SEED and CHARPENTE_SIM_STOP_AT_FAILURE it saw (`unset`
+/// when absent). It answers the verb's install probe, `cargo mutants
 /// --version`, with exit 0. For `cargo mutants` it also records whether the `--output`
 /// directory existed at call time, then exits with `$SHIM_EXIT`; any other
 /// cargo call (the verb's own timing run) exits `$SHIM_TEST_EXIT`. The real tool needs that
@@ -905,6 +908,7 @@ fn run_mutants_with_cargo_shim_in(
          echo \"  CHARPENTE_SIM_NO_SHRINK=${CHARPENTE_SIM_NO_SHRINK-unset}\" >> \"$SHIM_RECORD\"\n\
          echo \"  CHARPENTE_SIM_FIRST_RUNS=${CHARPENTE_SIM_FIRST_RUNS-unset}\" >> \"$SHIM_RECORD\"\n\
          echo \"  CHARPENTE_SIM_MASTER_SEED=${CHARPENTE_SIM_MASTER_SEED-unset}\" >> \"$SHIM_RECORD\"\n\
+         echo \"  CHARPENTE_SIM_STOP_AT_FAILURE=${CHARPENTE_SIM_STOP_AT_FAILURE-unset}\" >> \"$SHIM_RECORD\"\n\
          if [ \"$1\" = metadata ]; then cat \"$SHIM_METADATA\"; exit 0; fi\n\
          if [ \"$1\" = test ] && [ \"$2\" = --no-run ]; then exit \"${SHIM_BUILD_EXIT:-$SHIM_TEST_EXIT}\"; fi\n\
          if [ \"$1\" = test ] && [ -n \"$SHIM_TEST_STDOUT\" ]; then cat \"$SHIM_TEST_STDOUT\"; fi\n\
@@ -1338,17 +1342,18 @@ fn pass_record(
     dir
 }
 
-/// The three variables the shim recorded under the call at `at`.
+/// The four variables the shim recorded under the call at `at`.
 #[cfg(unix)]
 fn env_under(recorded: &[String], at: usize) -> &[String] {
-    &recorded[at + 1..at + 4]
+    &recorded[at + 1..at + 5]
 }
 
 /// Spec §4 E over an app (a `--test-package` with a `sim_tests!` harness): the
 /// unmutated tests at the full count first, then pass 1 with
 /// CHARPENTE_SIM_FIRST_RUNS=32, then pass 2 over pass 1's survivors through
 /// cargo-mutants' `--iterate` with no run count at all, every process on the
-/// given master seed. The report tags each mutant with the pass that decided
+/// given master seed. Both passes stop a mutant's batch at its first failed
+/// run, and the unmutated full-count run never does. The report tags each mutant with the pass that decided
 /// it and ends on the command that reruns the run.
 #[cfg(unix)]
 #[allow(clippy::disallowed_methods)] // scratch records are edge tooling (DESIGN.md §1)
@@ -1411,13 +1416,18 @@ fn mutants_over_an_app_runs_two_passes_on_one_master_seed() {
             && recorded[passes[1]].contains(" --iterate"),
         "the full-count run, pass 1, then pass 2 over the survivors; the shim saw {recorded:?}"
     );
-    for (at, first_runs) in [(gate, "unset"), (passes[0], "32"), (passes[1], "unset")] {
+    for (at, first_runs, stop) in [
+        (gate, "unset", "unset"),
+        (passes[0], "32", "1"),
+        (passes[1], "unset", "1"),
+    ] {
         assert_eq!(
             env_under(&recorded, at),
             [
                 "  CHARPENTE_SIM_NO_SHRINK=1".to_string(),
                 format!("  CHARPENTE_SIM_FIRST_RUNS={first_runs}"),
                 "  CHARPENTE_SIM_MASTER_SEED=0xabc".to_string(),
+                format!("  CHARPENTE_SIM_STOP_AT_FAILURE={stop}"),
             ],
             "`{}`: the shim saw {recorded:?}",
             recorded[at]
@@ -1606,9 +1616,9 @@ fn mutants_draws_a_master_seed_prints_it_and_sets_it_on_every_test() {
         .and_then(|l| l.strip_prefix("mutants: master seed "))
         .and_then(|l| l.split(',').next())
         .unwrap_or_else(|| panic!("the seed is the first line: {stdout}"));
-    for run in [
-        "cargo test --package pkg-a --package pkg-b",
-        "cargo mutants --output",
+    for (run, stop) in [
+        ("cargo test --package pkg-a --package pkg-b", "unset"),
+        ("cargo mutants --output", "1"),
     ] {
         let at = recorded
             .iter()
@@ -1619,6 +1629,7 @@ fn mutants_draws_a_master_seed_prints_it_and_sets_it_on_every_test() {
             [
                 "  CHARPENTE_SIM_FIRST_RUNS=unset".to_string(),
                 format!("  CHARPENTE_SIM_MASTER_SEED={seed}"),
+                format!("  CHARPENTE_SIM_STOP_AT_FAILURE={stop}"),
             ],
             "`{run}`: the shim saw {recorded:?}"
         );
@@ -1626,7 +1637,8 @@ fn mutants_draws_a_master_seed_prints_it_and_sets_it_on_every_test() {
 }
 
 /// An exported CHARPENTE_SIM_FIRST_RUNS never reaches a full-count run: the
-/// verb removes it from every process but pass 1's, which it sets itself.
+/// verb removes it from every process but pass 1's, which it sets itself. Nor
+/// does an exported CHARPENTE_SIM_STOP_AT_FAILURE reach the unmutated tests.
 #[cfg(unix)]
 #[allow(clippy::disallowed_methods)] // scratch records are edge tooling (DESIGN.md §1)
 #[test]
@@ -1663,22 +1675,32 @@ fn mutants_removes_an_exported_run_count_from_every_full_count_run() {
             ("SHIM_OUTCOMES", &first),
             ("SHIM_OUTCOMES_ITERATE", &second),
             ("CHARPENTE_SIM_FIRST_RUNS", std::path::Path::new("2")),
+            ("CHARPENTE_SIM_STOP_AT_FAILURE", std::path::Path::new("1")),
         ],
     );
     let _ = std::fs::remove_dir_all(&base);
-    let seen: Vec<&str> = (0..recorded.len())
+    let seen: Vec<[&str; 2]> = (0..recorded.len())
         .filter(|&i| {
             recorded[i].starts_with("cargo test --package")
                 || recorded[i].starts_with("cargo mutants --output")
         })
-        .map(|i| recorded[i + 2].as_str())
+        .map(|i| [i + 2, i + 4].map(|at| recorded[at].trim_start()))
         .collect();
     assert_eq!(
         seen,
         [
-            "  CHARPENTE_SIM_FIRST_RUNS=unset",
-            "  CHARPENTE_SIM_FIRST_RUNS=8",
-            "  CHARPENTE_SIM_FIRST_RUNS=unset",
+            [
+                "CHARPENTE_SIM_FIRST_RUNS=unset",
+                "CHARPENTE_SIM_STOP_AT_FAILURE=unset"
+            ],
+            [
+                "CHARPENTE_SIM_FIRST_RUNS=8",
+                "CHARPENTE_SIM_STOP_AT_FAILURE=1"
+            ],
+            [
+                "CHARPENTE_SIM_FIRST_RUNS=unset",
+                "CHARPENTE_SIM_STOP_AT_FAILURE=1"
+            ],
         ],
         "the shim saw {recorded:?}"
     );
