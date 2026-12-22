@@ -444,13 +444,16 @@ the logged `./box`, collect and scrub. These things change.
 - per class, the runs with a violation (of 3) and the violation count.
 
 **An escape** is a class with at least one violation at an increment, in a snapshot that was
-accepted, where the previous increment's snapshot had none of that class (at increment 0,
-any violation). Builders never see
+accepted, where the last earlier snapshot that was accepted and has a reading had none of that
+class (any violation, where no earlier one was accepted and read). Until 2026-12-22 the comparison
+was with the previous increment's snapshot, accepted or not. A mistake that first showed in a
+version that failed acceptance, and stayed into the next accepted one, was then never counted. The
+maintainer amended it before the tag. Builders never see
 a hidden result, so a defect usually stays once it is in. Counting it at every later increment
 would let one early mistake outweigh the rest of a build, and it would rank the classes that
 are reachable early above the rest.
 
-- **A new escape counts once,** at the increment where it first shows.
+- **A new escape counts once,** at the first accepted increment that shows it.
 - **How long it lasts** (the increments until the class is clean again) is reported beside
   it, never added to it.
 - **Two defects of one class at one increment count as one.** That undercount is stated in the
@@ -504,7 +507,9 @@ The measures a gap is read on are fixed at the tag:
 - new escapes per build, summed over the fifteen increments: all classes, then each class;
 - increments not accepted, and accepted increments scored `not_built`, per build;
 - median session wall time per increment, per build;
-- dollars per build.
+- dollars per build;
+- new escapes of `missing_effect` and `effect_not_owed` together, per build, which prediction 6
+  names (added 2026-12-22 with the maintainer, before the tag).
 
 The ranked list of escape classes (stage 3's input) orders the classes, and `not_built`, by new
 escapes summed over all six builds, with each arm's share and each class's exposure. That ranking needs no gap. It reads which mistakes
@@ -530,14 +535,16 @@ is checked against §10's rule or a stated count.
    The body-id dedupe gap is known (§4).
 5. **The provider changes.** `ledger_mismatch` has a new escape at increment 14 in at
    least two builds of each arm.
-6. **Timed obligations.** `missing_effect` and `effect_not_owed` (dunning, trials,
-   pauses): the charpente arm has fewer, and every build beats every build. `tx.now()`,
-   `enqueue_at` and the simulator's clock were built for this, but the rehearsal tied on
-   reminders, so this is the boldest prediction.
+6. **Timed obligations.** New escapes of `missing_effect` and `effect_not_owed`, added together
+   over all fifteen increments: the charpente arm has fewer, and every build beats every build.
+   Most of what these two classes judge is timed (trials, renewals, dunning, pauses), but not all
+   of it, and the sum takes the whole of both. `tx.now()`, `enqueue_at` and the simulator's clock
+   were built for this, but the rehearsal tied on reminders, so this is the boldest prediction.
 7. **Acceptance.** Every increment is accepted and passes its exercise gate, in every build of
    both arms.
-8. **Cost.** The charpente arm's median session wall time per increment is at most twice the
-   conventional arm's, in every build. The rehearsal's base build ran at 1.94×, before F1.
+8. **Cost.** A build's median session wall time per increment is, for every charpente build, at
+   most twice that of every conventional build. So the slowest charpente build is read against
+   the fastest conventional one. The rehearsal's base build ran at 1.94×, before F1.
 
 ## 12. Order of work, and what waits on stage 1
 
