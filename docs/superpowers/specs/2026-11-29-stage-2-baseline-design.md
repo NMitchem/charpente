@@ -425,7 +425,14 @@ the logged `./box`, collect and scrub. These things change.
   each session's start and end, as in the rehearsal.
 - **No judge batch runs while a build box is running.** A renewal charge's grace is 10
   seconds, so host load can score `missing_effect`, and the audit can only exclude judge
-  defects. Judging gets its own windows, with nothing else running.
+  defects. Judging gets its own windows, with no other heavy work in them. Up to seven batches
+  may run at once: one increment's six snapshots and the correct app, which shows whether the
+  machine kept up. (Until 2026-12-22 a batch ran with nothing else running. The maintainer
+  amended it before the tag, on the condition of a test whose rule was fixed before its first
+  result was read. A Node and Postgres app, seven at once on three seeds, scored nothing in 21
+  runs, answered as many writes as it did alone, and used at most 4 % of any grace. Beside three
+  copies of the correct app it used at most 17 %. It was the rehearsal's app and not a billing
+  app, so the correct app beside each group stays the guard.)
 - **`judge-check --task billing --increment N`** is the smoke check a builder may run. It
   covers boots, signup, a plan, a subscription, one charge reaching the provider, and one
   webhook acknowledged. It says nothing about any class.
