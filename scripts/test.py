@@ -65,7 +65,9 @@ COST = {
 }
 
 RESULT = re.compile(r"^(?:test|sim) result: ", re.M)
-COUNTS = re.compile(r"^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored", re.M)
+COUNTS = re.compile(
+    r"^(?:test|sim) result: [\w ]+\. (\d+) passed; (\d+) failed(?:; (\d+) ignored)?", re.M
+)
 
 
 def note_down(folder, argv):
@@ -141,7 +143,7 @@ def finish(job, status, usage):
     elif not RESULT.search(output):
         job["problem"] = "exited 0 without printing a result line, so its tests did not all run"
     # The last one: a test that runs a cargo test of its own prints that one's line first.
-    job["counts"] = [tuple(map(int, c)) for c in COUNTS.findall(output)[-1:]]
+    job["counts"] = [tuple(int(n or 0) for n in c) for c in COUNTS.findall(output)[-1:]]
     print(f"{job['title']}\n{output}", flush=True)
 
 
