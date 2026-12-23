@@ -498,7 +498,9 @@ const MODES_SEED: &str = "0x52d5d22eb51aa6c3";
 /// the run's whole record, every fault that fired included. Without the release
 /// table redb skips a page check at open, and where that check reads the disk
 /// the same seed draws other faults: the last build below shows that the table
-/// is what holds the two together, and that this seed can tell.
+/// is what holds the two together, and that this seed can tell. The scaffold's
+/// text is held elsewhere; only building it both ways shows that cargo applies
+/// the table and that redb still needs it.
 #[test]
 // Rewriting the scaffold's manifest and running cargo over it are edge tooling
 // (DESIGN.md §1): the rig setting up the builds, not code the sim exercises.
@@ -509,6 +511,9 @@ fn a_scaffolds_seed_replays_the_same_run_in_dev_and_in_release() {
         let out = Command::new("cargo")
             .current_dir(&app)
             .env("CARGO_TARGET_DIR", target_dir())
+            // Optimising is most of a release build and moves no draw: the two
+            // modes differ here only in what debug assertions gate.
+            .env("CARGO_PROFILE_RELEASE_OPT_LEVEL", "0")
             .env_remove("CHARPENTE_SIM_NO_SHRINK")
             .arg("test")
             .args(mode)
