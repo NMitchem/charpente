@@ -8,7 +8,7 @@
 - **Pass 2 of a mutation run does not run the unmutated tests again.** The full-count run before pass 1 judges them at that count, and pass 1's own baseline shows that they pass in the scratch copy.
 
 ### Fixed
-- **An app's seed replays the same run in dev and in release.** Cargo takes profiles only from the root manifest, so an app never had the two `redb` tables charpente's own workspace sets, and a seed could fail in one build and pass in the other. `charpente new` now writes both: `[profile.release.package.redb] debug-assertions = true`, which holds the two together, and `[profile.dev.package.redb] opt-level = 3`, which makes a sim batch faster. **Add both to an app you already have**, in its workspace root's `Cargo.toml` if it is a member of one. GUIDE §1.
+- **An app's seed replays the same run in dev and in release.** Cargo takes profiles only from the root manifest, so an app never had the two `redb` tables charpente's own workspace sets, and a rare seed was one run in dev and another in release. `charpente new` now writes both: `[profile.release.package.redb] debug-assertions = true`, which holds the two together, and `[profile.dev.package.redb] opt-level = 3`, which makes a sim batch faster. **Add both to an app you already have**, in its workspace root's `Cargo.toml` if it is a member of one. GUIDE §1.
 
 ## 0.8.1 (2026-12-24)
 

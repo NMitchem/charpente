@@ -120,10 +120,11 @@ The two `[profile]` tables are about `redb`, the table store under every
 build, never from a dependency, so charpente cannot set them for you. The first
 changes how long a sim run takes and nothing about what it does. The second is
 what makes a seed one run: at open, `redb` checks its pages only when
-`debug-assertions` are on, each page it reads is a disk operation the simulator
-draws a delay and a possible error for, and one draw more moves every later
-one. Without the table, a seed that fails under `charpente test --sim` can pass
-in a `--release` build of the same test, and the reverse. **An app made before
+`debug-assertions` are on, each page that check reads from the disk is an
+operation the simulator draws a delay and a possible error for, and one draw
+more moves every later one. Without the table, a rare seed is one run under
+`charpente test --sim` and another in a `--release` build of the same test, so
+a failure can be missing where you go to replay it. **An app made before
 `charpente new` wrote these tables needs both added by hand**, and an app that
 is a member of a workspace needs them in the workspace root's `Cargo.toml`:
 Cargo ignores a member's profiles, with a warning.
