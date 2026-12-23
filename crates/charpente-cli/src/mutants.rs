@@ -966,12 +966,15 @@ pub(crate) fn execute(opts: &Opts, args: &[String]) -> Result<Executed, i32> {
 }
 
 /// Marks as settled every mutant pass 1 missed in a file of `bin_only`, and
-/// names those files. The passes differ only in how many runs a sim batch
-/// takes, and no sim check links such a file, so pass 2 would run the same
-/// tests on the same code and miss it again. A file with a timed-out mutant is
-/// left to pass 2 whole, which may give it longer. Only a miss is settled, so
-/// a wrong `bin_only` could leave a mutant missed that the full count catches,
-/// and never the reverse.
+/// names those files. No test can catch one in pass 2. A test that is not a
+/// sim batch, one that runs the binary included, ran in full in pass 1 and
+/// missed it. A sim batch links none of the file, so under the mutant it is
+/// the unmutated batch on the same master seed, which the full-count run
+/// before pass 1 showed green. A file with a timed-out mutant is left to pass
+/// 2 whole, which may give it longer. A wrong `bin_only` could leave missed a
+/// mutant the full count catches, and an argument for it standing where the
+/// full count calls it stale, so what fills it leaves out every file it can see
+/// a batch reach (`fence::Sources`).
 fn settle(first: &mut Outcomes, bin_only: &[String]) -> Vec<String> {
     let has = |o: &Outcomes, file: &str, summary: &str| {
         o.outcomes.iter().any(|x| {

@@ -109,10 +109,13 @@ pub struct Sources {
     pub packaged: BTreeSet<PathBuf>,
     pub units: BTreeSet<PathBuf>,
     /// The files only bin targets compile, so no sim check links them: a sim
-    /// batch runs the same whatever they hold. Empty when anything else could
-    /// reach one: a judged package has a build script, which can read any file,
-    /// or a target that is not a bin names a built binary
-    /// (`env!("CARGO_BIN_EXE_…")`), which it can then run.
+    /// batch runs the same whatever they hold. Empty when a sim batch could
+    /// reach one all the same, each way the source shows: a build script reads
+    /// it (a judged package has one); code outside these files runs the built
+    /// binary, which it names (`env!("CARGO_BIN_EXE_…")`) or finds for itself
+    /// (`process::`), or reads a file with a denied call; or a bin's own unit
+    /// tests run a batch (one of these files names `charpente_sim`). A
+    /// dependency that launches the binary for a check is not seen.
     pub bin_only: BTreeSet<PathBuf>,
 }
 
@@ -449,6 +452,20 @@ pub fn forced_clippy(app: &App, scratch: &Path) -> Result<Forced, String> {
         }
     }
     sort_holes(&mut uses);
+    let bin_only: BTreeSet<PathBuf> = in_bins.difference(&elsewhere).cloned().collect();
+    // A file that is not text, from an `include_bytes!`, names nothing.
+    #[allow(clippy::disallowed_methods)] // edge tooling reads what rustc compiled
+    let names = |files: &BTreeSet<PathBuf>, what: &str| {
+        files
+            .iter()
+            .any(|f| std::fs::read_to_string(f).is_ok_and(|text| text.contains(what)))
+    };
+    let reachable = runs_a_bin
+        || uses
+            .iter()
+            .any(|u| !bin_only.contains(&real(&app.root.join(&u.file))))
+        || names(&elsewhere, "process::")
+        || names(&bin_only, "charpente_sim");
     Ok(Forced {
         clippy: Clippy {
             passed,
@@ -458,9 +475,9 @@ pub fn forced_clippy(app: &App, scratch: &Path) -> Result<Forced, String> {
         uses,
         compiled,
         units,
-        bin_only: match runs_a_bin {
+        bin_only: match reachable {
             true => BTreeSet::new(),
-            false => in_bins.difference(&elsewhere).cloned().collect(),
+            false => bin_only,
         },
         out_dirs,
     })

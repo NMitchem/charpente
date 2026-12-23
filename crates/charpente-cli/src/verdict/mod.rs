@@ -1516,9 +1516,9 @@ mod tests {
     }
 
     /// The files pass 2 may skip: what bin targets alone compile. A module the
-    /// lib compiles too is not one, and nothing is once a test names a built
-    /// binary, which it can run, or the package has a build script, which can
-    /// read any file.
+    /// lib compiles too is not one, and nothing is once a sim batch could reach
+    /// a bin's file some other way: through the built binary, a build script, a
+    /// denied call, or a batch the bin's own tests run.
     #[test]
     #[allow(clippy::disallowed_methods)] // removes its scratch apps
     fn only_a_file_no_test_can_reach_is_bin_only() {
@@ -1577,6 +1577,36 @@ mod tests {
             bin_only("bin-scripted", &[("build.rs", "fn main() {}\n")]),
             none,
             "a build script can read it"
+        );
+        for (name, body, why) in [
+            (
+                "bin-found",
+                "let _ = std::process::Command::new(\"target/debug/bx\");",
+                "a test can find the binary with no name in its dep-info",
+            ),
+            (
+                "bin-read",
+                "#[allow(clippy::disallowed_methods)]\n    let _ = std::fs::read(\"src/main.rs\");",
+                "a test can read the source with a denied call",
+            ),
+        ] {
+            let test = format!("#[test]\nfn reaches_it() {{\n    {body}\n}}\n");
+            assert_eq!(
+                bin_only(name, &[("tests/reaches.rs", &test)]),
+                none,
+                "{why}"
+            );
+        }
+        assert_eq!(
+            bin_only(
+                "bin-batch",
+                &[(
+                    "src/bin/batch.rs",
+                    "// its own unit tests run charpente_sim's harness\nfn main() {}\n",
+                )]
+            ),
+            none,
+            "a bin's own tests can run a sim batch"
         );
     }
 
