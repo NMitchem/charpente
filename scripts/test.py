@@ -29,29 +29,31 @@ import tempfile
 import time
 
 # Seconds, and cores kept busy, for each binary worth scheduling with care. Anything not named
-# counts as (1, 1). A stale entry costs time, never coverage. ALONE takes the whole machine:
-# those tests judge real elapsed time.
+# counts as (1, 1). A stale entry costs time, never coverage. The seconds are the longer of two
+# medians: eight CI runs (2026-12-02 to 12-21) and nine local gates on 12 cores (2026-12-02).
+# The cores are CPU time over elapsed time in a run on 12 cores (2026-12-23), rounded up. ALONE
+# takes the whole machine: those tests judge real elapsed time.
 ALONE = 10_000
 COST = {
-    "charpente-cli::demo": (121, 12),
-    "charpente-cli::new": (109, 6),
-    "charpente::replication": (71, 4),
+    "charpente-cli::demo": (121, 4),
+    "charpente-cli::new": (109, 4),
+    "charpente::replication": (71, 2),
     "charpente-macros::trybuild": (56, 1),
     "charpente::archive": (55, 2),
-    "charpente::clock": (51, 4),
+    "charpente::clock": (51, 3),
     "charpente::auth": (44, 1),
+    "charpente-cli::verdict": (39, 2),
     "charpente::intents": (33, 1),
-    "charpente-cli::cli": (32, 4),
+    "charpente-cli::cli": (32, 2),
     "charpente-sim::drive": (22, 2),
-    "charpente-cli::verdict": (21, 4),
-    "edge-harness::unopenable_store": (13, 4),
-    "invoicing::sim": (8, 12),
-    "charpente::outbound": (7, 2),
-    "charpente-sim::determinism": (6, 2),
+    "edge-harness::unopenable_store": (13, 2),
+    "invoicing::sim": (8, 8),
+    "bench-harness::phase_trace": (7, ALONE),
+    "charpente::outbound": (7, 1),
+    "charpente-sim::determinism": (6, 1),
     "charpente::realtime": (6, 2),
-    "charpente::kernel": (6, 4),
-    "merge-fixture::sim": (5, 12),
-    "bench-harness::phase_trace": (5, ALONE),
+    "charpente::kernel": (6, 3),
+    "merge-fixture::sim": (5, 2),
     "bench-harness::bench_harness": (1, ALONE),
     "bench-harness::harness": (1, ALONE),
 }
@@ -165,9 +167,11 @@ def run(jobs, cores):
     except KeyboardInterrupt:
         for job, process in running.values():
             process.terminate()
-        names = ", ".join(sorted(job["name"] for job, _ in running.values()))
-        print(f"\ntest.py: interrupted while running {names}", file=sys.stderr)
-        sys.exit(130)
+            job["problem"] = "interrupted while running"
+        for job in waiting:
+            job["problem"] = "interrupted before it started"
+        return False
+    return True
 
 
 def main(args):
@@ -192,11 +196,11 @@ def main(args):
         return code or 101
     built = time.monotonic()
     jobs = split_in_parts(every, parts)[part - 1]
-    run(jobs, cores)
+    completed = run(jobs, cores)
 
-    print("slowest binaries (seconds, cores busy):")
+    print("binaries that took a second or more (seconds, cores busy):")
     timed = [job for job in jobs if "took" in job]
-    for job in sorted(timed, key=lambda job: -job["took"])[:12]:
+    for job in sorted((j for j in timed if j["took"] >= 1), key=lambda job: -job["took"]):
         print(f"  {job['took']:6.1f} {job['cpu'] / job['took']:5.1f}  {job['name']}")
     passed, failed, ignored = (sum(c[i] for j in timed for c in j["counts"]) for i in range(3))
     of = f" of {len(every)} (part {part} of {parts})" if parts > 1 else ""
@@ -209,6 +213,8 @@ def main(args):
         print(f"FAILED {job['name']}: {job['problem']}")
     if code:
         print(f"FAILED cargo's own pass (build and doctests): exit code {code}")
+    if not completed:
+        return 130
     return 101 if problems or code else 0
 
 
