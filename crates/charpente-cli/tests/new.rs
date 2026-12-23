@@ -483,11 +483,13 @@ fn patched_scaffold(name: &str) -> PathBuf {
     app
 }
 
-/// The seed the scaffold replays in both build modes below, one of the few that
-/// tell them apart. Found on 2026-12-23 by running the scaffold's batch,
-/// `--runs 4000 --master-seed 0x1`, in release with the redb table and without
-/// it: of the 16000 runs, this seed's was the only one whose outcome moved (a
-/// run that gave up with the table and passed without it).
+/// The seed the scaffold replays in both build modes below, chosen because it
+/// tells them apart without the redb table, which few seeds do: 1 of 2500
+/// random ones, each replayed on 2026-12-23 in release with the table and
+/// without it. So a seed picked at random would let this test pass with the
+/// table gone. This one came from the scaffold's batch, `--runs 4000
+/// --master-seed 0x1`, run both ways: its run gave up with the table and
+/// passed without it, the one outcome of 16000 that moved.
 const MODES_SEED: &str = "0x52d5d22eb51aa6c3";
 
 /// The seed promise holds across build modes in an app, not only in this
