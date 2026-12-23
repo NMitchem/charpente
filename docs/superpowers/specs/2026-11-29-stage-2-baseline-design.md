@@ -2,8 +2,8 @@
 
 **Status:** drafted 2026-11-29 by the builder. The maintainer said to make the design calls from
 MANIFESTO, DESIGN, DECISIONS §16 and the essay. §15 lists every call made in drafting so they
-can be checked. The predictions (§11) are a draft. They are registered when the maintainer
-signs them into the tag that freezes the experiment (§12).
+can be checked. The maintainer signed the predictions (§11) on 2026-12-23, as written. They are
+registered by the tag that freezes the experiment (§12).
 
 **Amended 2026-12-20 with the maintainer:** stage 2 ends at increment 14, and rows 15 to 19
 move to stage 4 (§6, "Moved to stage 4"). No builder session had run, so no result shaped
@@ -522,10 +522,11 @@ The ranked list of escape classes (stage 3's input) orders the classes, and `not
 escapes summed over all six builds, with each arm's share and each class's exposure. That ranking needs no gap. It reads which mistakes
 get through at all.
 
-## 11. Predictions (draft, registered at the tag)
+## 11. Predictions (signed 2026-12-23, registered at the tag)
 
-These are the builder's proposal. The maintainer edits them and signs them into the tag. Each
-is checked against §10's rule or a stated count.
+These were the builder's proposal. **The maintainer signed all eight as written on 2026-12-23**,
+before any scored build had started, and after being told how a feature is read as `not_built`,
+which prediction 7 rests on. Each is checked against §10's rule or a stated count.
 
 1. **The platform classes.** `lost_write`, `double_apply`, `cross_tenant`,
    `unauthenticated` and the client re-send half of `duplicate_effect`: the charpente arm has
