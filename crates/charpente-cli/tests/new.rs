@@ -492,6 +492,36 @@ fn patched_scaffold(name: &str) -> PathBuf {
 /// passed without it, the one outcome of 16000 that moved.
 const MODES_SEED: &str = "0x52d5d22eb51aa6c3";
 
+/// `app`'s JSON report of `MODES_SEED`, from `cargo test` in `mode`, its release
+/// profile's `opt-level` set to `opt_level` when given.
+#[allow(clippy::disallowed_methods)] // running cargo over the scaffold is edge tooling
+fn replay_modes_seed(app: &Path, mode: &[&str], opt_level: Option<&str>) -> String {
+    let mut cargo = Command::new("cargo");
+    cargo
+        .current_dir(app)
+        .env("CARGO_TARGET_DIR", target_dir())
+        .env_remove("CARGO_PROFILE_RELEASE_OPT_LEVEL")
+        .env_remove("CHARPENTE_SIM_NO_SHRINK");
+    if let Some(level) = opt_level {
+        cargo.env("CARGO_PROFILE_RELEASE_OPT_LEVEL", level);
+    }
+    let out = cargo
+        .arg("test")
+        .args(mode)
+        .args(["--test", "sim", "--", "--format", "json", "--seed"])
+        .arg(MODES_SEED)
+        .output()
+        .unwrap();
+    let report = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        report.starts_with(&format!("{{\"seed\":\"{MODES_SEED}\"")),
+        "cargo test {mode:?} ran the seed (exit {:?})\nstdout:\n{report}\nstderr:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    report
+}
+
 /// The scaffold's release table holds a seed to the run it is in dev. Cargo
 /// takes profiles from the root manifest alone, so the scaffold carries the
 /// root `Cargo.toml`'s redb tables itself. The report is the run's whole
@@ -503,38 +533,18 @@ const MODES_SEED: &str = "0x52d5d22eb51aa6c3";
 /// table and that redb still needs it.
 ///
 /// Its release builds are not optimised, so it says nothing about what an
-/// optimiser does to a run. CI's "Cross-build-mode seed replay" steps
-/// (`.github/workflows/ci.yml`) replay pinned seeds in optimised release
-/// builds of this workspace.
+/// optimiser does to a run: `a_scaffolds_seed_is_one_run_in_dev_and_in_an_optimised_release_build`
+/// does, by hand, and CI's "Cross-build-mode seed replay" steps
+/// (`.github/workflows/ci.yml`) replay this workspace's pinned seeds so.
 #[test]
 // Rewriting the scaffold's manifest and running cargo over it are edge tooling
 // (DESIGN.md §1): the rig setting up the builds, not code the sim exercises.
 #[allow(clippy::disallowed_methods)]
 fn the_scaffolds_redb_table_holds_a_seed_to_one_run_in_an_unoptimised_release_build() {
     let app = patched_scaffold("modes");
-    let replay = |mode: &[&str]| -> String {
-        let out = Command::new("cargo")
-            .current_dir(&app)
-            .env("CARGO_TARGET_DIR", target_dir())
-            // The table is about debug assertions, and optimising is most of a
-            // release build's time.
-            .env("CARGO_PROFILE_RELEASE_OPT_LEVEL", "0")
-            .env_remove("CHARPENTE_SIM_NO_SHRINK")
-            .arg("test")
-            .args(mode)
-            .args(["--test", "sim", "--", "--format", "json", "--seed"])
-            .arg(MODES_SEED)
-            .output()
-            .unwrap();
-        let report = String::from_utf8_lossy(&out.stdout).into_owned();
-        assert!(
-            report.starts_with(&format!("{{\"seed\":\"{MODES_SEED}\"")),
-            "cargo test {mode:?} ran the seed (exit {:?})\nstdout:\n{report}\nstderr:\n{}",
-            out.status.code(),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        report
-    };
+    // The table is about debug assertions, and optimising is most of a release
+    // build's time.
+    let replay = |mode: &[&str]| replay_modes_seed(&app, mode, Some("0"));
     let dev = replay(&[]);
     assert_eq!(
         dev,
@@ -552,6 +562,21 @@ fn the_scaffolds_redb_table_holds_a_seed_to_one_run_in_an_unoptimised_release_bu
         replay(&["--release"]),
         "seed {MODES_SEED} no longer tells the two builds apart without the table, so this test \
          proves nothing: pin a seed that does, or, if none does, drop the table and this test"
+    );
+}
+
+/// The build a user ships: the scaffold's release profile as it is written,
+/// optimised, replays dev's run of the seed. CI replays only this workspace's
+/// seeds that way, never a new app's.
+#[test]
+#[ignore = "builds a scaffold optimised: cargo test -p charpente-cli --test new -- --ignored \
+            a_scaffolds_seed_is_one_run_in_dev_and_in_an_optimised_release_build"]
+fn a_scaffolds_seed_is_one_run_in_dev_and_in_an_optimised_release_build() {
+    let app = patched_scaffold("optimised");
+    assert_eq!(
+        replay_modes_seed(&app, &[], None),
+        replay_modes_seed(&app, &["--release"], None),
+        "seed {MODES_SEED} is one run in dev and another in an optimised release build"
     );
 }
 
