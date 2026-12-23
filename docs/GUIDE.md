@@ -6870,9 +6870,14 @@ run the whole batch: <command>
 
 A batch with no failed run is the whole batch, `require` and untested checks
 judged as ever. So is one whose record is read, `--format json` or
-`CHARPENTE_SIM_REPORT_DIR` (below): it never stops early. A mutant that makes
-one run fail and another hang gets the answer of whichever comes first: caught,
-since a check failed on it and its seed replays that, or timed out.
+`CHARPENTE_SIM_REPORT_DIR` (below): it never stops early.
+
+**This changes what the verb reports for one kind of mutant**, one that makes a
+run fail and a later run hang. Up to 0.8.0 each pass ran its whole batch, so
+the hang made it `TIMEOUT` and the verb exited 1. Now it is caught, and a run
+with nothing else uncaught exits 0: a check did fail on it, and the printed
+seed replays that failure. A mutant that hangs a run before any run fails is
+still `TIMEOUT`, and a timeout is still not a catch.
 
 `sim_tests!` reads two more variables at startup, for the same reason, and
 exits 2 naming the variable when it cannot read one. Each is unset when
