@@ -1607,7 +1607,7 @@ fn in_parallel<T: Sync, R: Send>(
     let next = AtomicUsize::new(0);
     let slots: Mutex<Vec<Option<R>>> = Mutex::new((0..items.len()).map(|_| None).collect());
     // The one sanctioned thread-spawning site in the workspace besides prod
-    // impls: the harness orchestrates universes from OUTSIDE the deterministic
+    // impls and `until_failure`: the harness orchestrates universes from OUTSIDE the deterministic
     // boundary — each universe inside a worker is a sealed, single-threaded,
     // seed-determined world, and results are ordered by item index so the
     // pool's scheduling is unobservable.
@@ -6900,7 +6900,7 @@ mod tests {
         }
     }
 
-    /// Whether `fails_at_once` has run, which only one test uses.
+    /// Holds each of the two runs below until both have started.
     static FAILED_AT_ONCE: std::sync::Barrier = std::sync::Barrier::new(2);
 
     fn fails_at_once(_sim: &mut Sim) -> Result<(), String> {
