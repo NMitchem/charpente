@@ -7159,19 +7159,7 @@ default is built, judged and hashed like any other. The run, in order:
    rewrites and which lists a build script's files too). The mutants are judged by every test of the judged
    packages, with `--no-config`, so an app's `.cargo/mutants.toml` hides
    nothing. The two passes, the derived timeout and the refusals are the ones
-   above, but for two. A mutant pass 1 misses in a file only `[[bin]]` targets
-   compile, such as `main` in `src/main.rs`, is missed, and pass 2 does not
-   judge it again, because no test could catch it there. A test that is not a
-   sim batch, one that runs the binary included, ran in full in pass 1 and
-   missed it. A sim batch links none of that file, so under the mutant it is
-   the unmutated batch on the same master seed, which the full-count run
-   already showed green. The verdict reads which targets compile a file from
-   the same dep-info, and leaves every file to pass 2 when a sim batch might
-   reach one some other way: a judged package has a build script, code outside
-   those files names a built binary (`env!("CARGO_BIN_EXE_…")`), says
-   `process::` or makes a deny-listed call, or one of those files names
-   `charpente_sim`. It does not see a dependency that launches your binary for
-   a sim check. And the fixed environment (below) never passes
+   above, but for one: the fixed environment (below) never passes
    `CARGO_TARGET_DIR`, so each job builds in its own copy's `target/`, and
    `--jobs N` is not refused for an inherited one. A `build.target-dir` in any
    cargo config the build reads points every job at one directory, where cargo

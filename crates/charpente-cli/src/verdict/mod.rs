@@ -505,11 +505,6 @@ pub fn judge(app: &App, master_seed: u64, opts: &RunOpts) -> Result<Record, i32>
             no_config: true,
             baseline_secs: Some(baseline.secs),
             packages: names.clone(),
-            bin_only: files
-                .iter()
-                .filter(|f| sources.bin_only.contains(&canonical(app.root.join(f))))
-                .cloned()
-                .collect(),
             out_dir: Some(scratch.join("mutants")),
             target_dir: Some(build.clone()),
             spawn,
@@ -1512,101 +1507,6 @@ mod tests {
         assert_eq!(
             files,
             ["gen/extra.rs", "lib.rs", "src/bin/tool.rs", "src/main.rs"]
-        );
-    }
-
-    /// The files pass 2 may skip: what bin targets alone compile. A module the
-    /// lib compiles too is not one, and nothing is once a sim batch could reach
-    /// a bin's file some other way: through the built binary, a build script, a
-    /// denied call, or a batch the bin's own tests run.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // removes its scratch apps
-    fn only_a_file_no_test_can_reach_is_bin_only() {
-        let app = [
-            (
-                "Cargo.toml",
-                "[package]\nname = \"bx\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
-            ),
-            (
-                "src/lib.rs",
-                "mod shared;\n\npub fn double(x: u32) -> u32 {\n    shared::two() * x\n}\n",
-            ),
-            ("src/shared.rs", "pub fn two() -> u32 {\n    2\n}\n"),
-            (
-                "src/main.rs",
-                "mod own;\nmod shared;\n\nfn main() {\n    println!(\"{}\", bx::double(shared::two()) + own::one());\n}\n",
-            ),
-            ("src/own.rs", "pub fn one() -> u32 {\n    1\n}\n"),
-            ("src/bin/tool.rs", "fn main() {}\n"),
-            (
-                "tests/sim.rs",
-                "#[test]\nfn doubles() {\n    assert_eq!(bx::double(2), 4);\n}\n",
-            ),
-            (".gitignore", "/target\n"),
-        ];
-        let bin_only = |name: &str, more: &[(&str, &str)]| -> Vec<String> {
-            let dir = committed(name, &[&app[..], more].concat());
-            let app = app::resolve(&dir).unwrap();
-            let scratch = dir.join("target/scratch");
-            let (_, _, sources) = fence::check(&app, &scratch).unwrap();
-            let files = sources
-                .bin_only
-                .iter()
-                .map(|f| f.strip_prefix(&app.root).unwrap().display().to_string())
-                .collect();
-            let _ = std::fs::remove_dir_all(&dir);
-            files
-        };
-        assert_eq!(
-            bin_only("bin-only", &[]),
-            ["src/bin/tool.rs", "src/main.rs", "src/own.rs"]
-        );
-        let none: [String; 0] = [];
-        assert_eq!(
-            bin_only(
-                "bin-run",
-                &[(
-                    "tests/runs.rs",
-                    "#[test]\nfn names_the_binary() {\n    assert!(!env!(\"CARGO_BIN_EXE_bx\").is_empty());\n}\n",
-                )]
-            ),
-            none,
-            "a test that names the binary can run it"
-        );
-        assert_eq!(
-            bin_only("bin-scripted", &[("build.rs", "fn main() {}\n")]),
-            none,
-            "a build script can read it"
-        );
-        for (name, body, why) in [
-            (
-                "bin-found",
-                "let _ = std::process::Command::new(\"target/debug/bx\");",
-                "a test can find the binary with no name in its dep-info",
-            ),
-            (
-                "bin-read",
-                "#[allow(clippy::disallowed_methods)]\n    let _ = std::fs::read(\"src/main.rs\");",
-                "a test can read the source with a denied call",
-            ),
-        ] {
-            let test = format!("#[test]\nfn reaches_it() {{\n    {body}\n}}\n");
-            assert_eq!(
-                bin_only(name, &[("tests/reaches.rs", &test)]),
-                none,
-                "{why}"
-            );
-        }
-        assert_eq!(
-            bin_only(
-                "bin-batch",
-                &[(
-                    "src/bin/batch.rs",
-                    "// its own unit tests run charpente_sim's harness\nfn main() {}\n",
-                )]
-            ),
-            none,
-            "a bin's own tests can run a sim batch"
         );
     }
 

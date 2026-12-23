@@ -96,8 +96,6 @@ pub struct Forced {
     /// dep-info: never a build script's files, the files it watches, or a path
     /// dependency's, which cargo's uplifted dep-info lists too.
     pub units: BTreeSet<PathBuf>,
-    /// `Sources::bin_only`, before the build scripts are weighed.
-    pub bin_only: BTreeSet<PathBuf>,
     /// Each judged package's build-script `OUT_DIR`, canonical, in each profile,
     /// with the package's name.
     pub out_dirs: Vec<(PathBuf, String)>,
@@ -108,25 +106,6 @@ pub struct Forced {
 pub struct Sources {
     pub packaged: BTreeSet<PathBuf>,
     pub units: BTreeSet<PathBuf>,
-    /// The files only bin targets compile, so no sim check links them: a sim
-    /// batch runs the same whatever they hold. Empty when a sim batch could
-    /// reach one all the same, each way the source shows: a build script reads
-    /// it (a judged package has one); code outside these files runs the built
-    /// binary, which it names (`env!("CARGO_BIN_EXE_…")`) or finds for itself
-    /// (`process::`), or reads a file with a denied call; or a bin's own unit
-    /// tests run a batch (one of these files names `charpente_sim`). A
-    /// dependency that launches the binary for a check is not seen.
-    pub bin_only: BTreeSet<PathBuf>,
-}
-
-/// One artifact the forced run built for a judged package.
-#[derive(Debug, PartialEq)]
-struct Artifact {
-    path: PathBuf,
-    /// A non-test lib or bin unit.
-    unit: bool,
-    /// A bin target's, its unit tests' build included.
-    bin: bool,
 }
 
 fn fence_hole(file: &str, line: u32, name: String) -> Hole {
@@ -178,7 +157,7 @@ fn about_clippy(message: &Value) -> bool {
 /// Reads one run's `--message-format=json` stdout: each disallowed use and each
 /// `cfg(clippy)` predicate into `uses`, each error into `errors`, the
 /// artifacts it built for the judged packages (not their build scripts) into
-/// `artifacts`, and each
+/// `artifacts`, each marked when it is a non-test lib or bin unit, and each
 /// judged package's build-script `OUT_DIR` into `out_dirs`. Lines that are
 /// not cargo's JSON are not clippy's and are skipped.
 fn read_run(
@@ -186,7 +165,7 @@ fn read_run(
     app: &App,
     uses: &mut Vec<Hole>,
     errors: &mut BTreeSet<String>,
-    artifacts: &mut Vec<Artifact>,
+    artifacts: &mut Vec<(PathBuf, bool)>,
     out_dirs: &mut Vec<(PathBuf, String)>,
 ) {
     let judged: BTreeSet<PathBuf> = app
@@ -248,18 +227,13 @@ fn read_run(
                     && !kinds
                         .iter()
                         .any(|k| k == "test" || k == "bench" || k == "example");
-                let bin = kinds.iter().any(|k| k == "bin");
                 artifacts.extend(
                     j["filenames"]
                         .as_array()
                         .into_iter()
                         .flatten()
                         .filter_map(Value::as_str)
-                        .map(|f| Artifact {
-                            path: PathBuf::from(f),
-                            unit,
-                            bin,
-                        }),
+                        .map(|f| (PathBuf::from(f), unit)),
                 );
             }
             _ => {}
@@ -428,9 +402,8 @@ pub fn forced_clippy(app: &App, scratch: &Path) -> Result<Forced, String> {
     ];
     let mut compiled = BTreeSet::new();
     let mut units = BTreeSet::new();
-    let (mut in_bins, mut elsewhere, mut runs_a_bin) = (BTreeSet::new(), BTreeSet::new(), false);
-    for Artifact { path, unit, bin } in artifacts {
-        let dep_info = dep_info_of(&path)?;
+    for (artifact, unit) in artifacts {
+        let dep_info = dep_info_of(&artifact)?;
         #[allow(clippy::disallowed_methods)] // edge tooling reads what rustc compiled
         let text = std::fs::read_to_string(&dep_info).map_err(|e| {
             format!(
@@ -438,12 +411,9 @@ pub fn forced_clippy(app: &App, scratch: &Path) -> Result<Forced, String> {
                 dep_info.display()
             )
         })?;
-        runs_a_bin |= !bin && text.contains("# env-dep:CARGO_BIN_EXE_");
         for source in dep_info_sources(&text) {
             let source = real(&app.root.join(source));
             if !not_sources.contains(&source) {
-                let targets = if bin { &mut in_bins } else { &mut elsewhere };
-                targets.insert(source.clone());
                 if unit {
                     units.insert(source.clone());
                 }
@@ -452,20 +422,6 @@ pub fn forced_clippy(app: &App, scratch: &Path) -> Result<Forced, String> {
         }
     }
     sort_holes(&mut uses);
-    let bin_only: BTreeSet<PathBuf> = in_bins.difference(&elsewhere).cloned().collect();
-    // A file that is not text, from an `include_bytes!`, names nothing.
-    #[allow(clippy::disallowed_methods)] // edge tooling reads what rustc compiled
-    let names = |files: &BTreeSet<PathBuf>, what: &str| {
-        files
-            .iter()
-            .any(|f| std::fs::read_to_string(f).is_ok_and(|text| text.contains(what)))
-    };
-    let reachable = runs_a_bin
-        || uses
-            .iter()
-            .any(|u| !bin_only.contains(&real(&app.root.join(&u.file))))
-        || names(&elsewhere, "process::")
-        || names(&bin_only, "charpente_sim");
     Ok(Forced {
         clippy: Clippy {
             passed,
@@ -475,10 +431,6 @@ pub fn forced_clippy(app: &App, scratch: &Path) -> Result<Forced, String> {
         uses,
         compiled,
         units,
-        bin_only: match reachable {
-            true => BTreeSet::new(),
-            false => bin_only,
-        },
         out_dirs,
     })
 }
@@ -685,14 +637,9 @@ pub fn check(app: &App, scratch: &Path) -> Result<(Vec<Hole>, Clippy, Sources), 
         holes.push(hole);
     }
     sort_holes(&mut holes);
-    let scripted = app.packages.iter().any(|p| !p.build_scripts.is_empty());
     let sources = Sources {
         packaged,
         units: forced.units,
-        bin_only: match scripted {
-            true => BTreeSet::new(),
-            false => forced.bin_only,
-        },
     };
     Ok((holes, forced.clippy, sources))
 }
@@ -733,7 +680,6 @@ mod tests {
         let error = r##"{"reason":"compiler-message","message":{"message":"mismatched types","code":{"code":"E0308"},"level":"error","spans":[{"file_name":"src/lib.rs","line_start":9,"is_primary":true,"expansion":null}]}}"##;
         let aborting = r##"{"reason":"compiler-message","message":{"message":"aborting due to 1 previous error","code":null,"level":"error","spans":[]}}"##;
         let artifact = r##"{"reason":"compiler-artifact","manifest_path":"/w/Cargo.toml","target":{"kind":["lib"]},"profile":{"test":false},"filenames":["/t/debug/deps/libapp-1.rmeta"]}"##;
-        let bin_test_unit = r##"{"reason":"compiler-artifact","manifest_path":"/w/Cargo.toml","target":{"kind":["bin"]},"profile":{"test":true},"filenames":["/t/debug/deps/libapp-7.rmeta"]}"##;
         let test_unit = r##"{"reason":"compiler-artifact","manifest_path":"/w/Cargo.toml","target":{"kind":["lib"]},"profile":{"test":true},"filenames":["/t/debug/deps/libapp-4.rmeta"]}"##;
         let build_script = r##"{"reason":"compiler-artifact","manifest_path":"/w/Cargo.toml","target":{"kind":["custom-build"]},"filenames":["/t/debug/build/app-2/build_script_build-2"]}"##;
         let dependency = r##"{"reason":"compiler-artifact","manifest_path":"/registry/dep/Cargo.toml","target":{"kind":["lib"]},"filenames":["/t/debug/deps/libdep-3.rmeta"]}"##;
@@ -749,7 +695,6 @@ mod tests {
             aborting,
             artifact,
             test_unit,
-            bin_test_unit,
             build_script,
             dependency,
             out_dir,
@@ -795,13 +740,10 @@ mod tests {
         );
         assert_eq!(
             artifacts,
-            [(1, true, false), (4, false, false), (7, false, true)].map(|(n, unit, bin)| {
-                Artifact {
-                    path: PathBuf::from(format!("/t/debug/deps/libapp-{n}.rmeta")),
-                    unit,
-                    bin,
-                }
-            })
+            [
+                (PathBuf::from("/t/debug/deps/libapp-1.rmeta"), true),
+                (PathBuf::from("/t/debug/deps/libapp-4.rmeta"), false),
+            ]
         );
     }
 
