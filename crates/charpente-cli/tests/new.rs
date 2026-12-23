@@ -492,27 +492,32 @@ fn patched_scaffold(name: &str) -> PathBuf {
 /// passed without it, the one outcome of 16000 that moved.
 const MODES_SEED: &str = "0x52d5d22eb51aa6c3";
 
-/// The seed promise holds across build modes in an app, not only in this
-/// workspace: Cargo takes profiles from the root manifest alone, so the
-/// scaffold carries the root `Cargo.toml`'s redb tables itself. The report is
-/// the run's whole record, every fault that fired included. Without the release
-/// table redb skips a page check at open, and where that check reads the disk
-/// the same seed draws other faults: the last build below shows that the table
-/// is what holds the two together, and that this seed can tell. The scaffold's
-/// text is held elsewhere; only building it both ways shows that cargo applies
-/// the table and that redb still needs it.
+/// The scaffold's release table holds a seed to the run it is in dev. Cargo
+/// takes profiles from the root manifest alone, so the scaffold carries the
+/// root `Cargo.toml`'s redb tables itself. The report is the run's whole
+/// record, every fault that fired included. Without the release table redb
+/// skips a page check at open, and where that check reads the disk the same
+/// seed draws other faults: the last build below shows that the table is what
+/// holds the two together, and that this seed can tell. The scaffold's text is
+/// held elsewhere; only building it both ways shows that cargo applies the
+/// table and that redb still needs it.
+///
+/// Its release builds are not optimised, so it says nothing about what an
+/// optimiser does to a run. CI's "Cross-build-mode seed replay" steps
+/// (`.github/workflows/ci.yml`) replay pinned seeds in optimised release
+/// builds of this workspace.
 #[test]
 // Rewriting the scaffold's manifest and running cargo over it are edge tooling
 // (DESIGN.md §1): the rig setting up the builds, not code the sim exercises.
 #[allow(clippy::disallowed_methods)]
-fn a_scaffolds_seed_replays_the_same_run_in_dev_and_in_release() {
+fn the_scaffolds_redb_table_holds_a_seed_to_one_run_in_an_unoptimised_release_build() {
     let app = patched_scaffold("modes");
     let replay = |mode: &[&str]| -> String {
         let out = Command::new("cargo")
             .current_dir(&app)
             .env("CARGO_TARGET_DIR", target_dir())
-            // Optimising is most of a release build and moves no draw: the two
-            // modes differ here only in what debug assertions gate.
+            // The table is about debug assertions, and optimising is most of a
+            // release build's time.
             .env("CARGO_PROFILE_RELEASE_OPT_LEVEL", "0")
             .env_remove("CHARPENTE_SIM_NO_SHRINK")
             .arg("test")

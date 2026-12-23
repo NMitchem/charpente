@@ -1635,9 +1635,9 @@ fn report(
 
 /// Pass 1's record, each mutant tagged with its pass, with pass 2's verdict in
 /// place of each mutant pass 2 judged again: the verdicts one full pass gives.
-/// Pass 2 judges exactly the mutants
-/// pass 1 missed or timed out, matched by name, so anything else is refused,
-/// and so is pass 2 calling one of them unviable: pass 1 built it.
+/// Pass 2 judges exactly the mutants pass 1 missed or timed out, matched by
+/// name, so anything else is refused, and so is pass 2 calling one of them
+/// unviable: pass 1 built it.
 pub(crate) fn merge(
     mut first: Outcomes,
     second: Option<Outcomes>,
