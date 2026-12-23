@@ -10929,7 +10929,7 @@ plan `565aacab`. No product code changed.
   - The reference scored 0 violations in every class, and its gate was empty in all three runs.
   - Each of the 25 victims scored its own class in every run. No run was void or errored.
   - The do-nothing app failed its gate in every run.
-  - The record is `proof/billing-increment-13-2026-12-14.md` in the judge repo (`<record commit>`).
+  - The record is `proof/billing-increment-13-2026-12-14.md` in the judge repo (`2cdbb9d`).
 - **One Docker action during the proof.** About 25 minutes in, the controller removed three idle containers from an earlier probe. The run it overlapped answered the same share of requests as the same seed's runs of the targets either side, and the record finds no trace of the removal in it.
 - **The floors.** All seventeen were re-derived over the floors' runs at 1 to 13, nine new reference runs at each of 10 to 13 among them, each passing the fitted check (P(X < floor) at most 1e-4 per run). An independent review re-derived them and agreed. The first derivation stopped on two findings: one floor could pass at no value, and one victim's chance of missing its class in three runs was over the bar. Both were workload-density problems, fixed by adding density at the scarce moment rather than by loosening a floor or the bar. The review also found the per-run bar leaves about a 1e-3 chance that a correct app's three-run snapshot fails a gate by chance at 13. The record gives that rate per increment, and plan 5 moves to a bar per snapshot.
 - **Before the proof.** Review found two false violations of a correct app, both from rules coded before a correct-app probe tested them. Both were removed, and from then on each new rule had its probe before any code. A disputes rule in the briefs that contradicted the spec was brought to the spec. The final review found no false violation, and its three text fixes landed before the proof. The pre-run left two violations outside their victims' classes that no rule named. Both were verified and named in the commit the proof then ran at.
@@ -10963,3 +10963,23 @@ plan `565aacab`. No product code changed.
 - **What it asked for.** No session reached its budget, so that was probed apart. Claude Code writes no cost on TERM and does on INT, so the harness is to send INT first. That change and six Minors from the re-review land before the tag (Task 0 of the increment-14 plan).
 - **Still owed before the tag.** Increment 14, the judge's own last increment moved to 14, the images rebuilt, the signed predictions, and the maintainer's minutes since 2026-12-12 in `stage2/minutes.tsv`.
 - **Commits.** In the judge repo: the merge `1d8f10f` on `increments-10-13` (94 commits, `75135ee..674a694`) and the pilot's results, `69b4ac6`. On the merged result every self-test that needs no Docker passed (187), and the Rust suite, 19 of 19 suites, 915 passed. In charpente: this entry and the plan's new item. Nothing is pushed.
+
+## 2026-12-22 — stage 2's judge is proved at increment 14, its last
+
+- **What.** Increment 14, the provider discrepancy, is stage 2's last. It is built in the judge repo by `docs/superpowers/plans/2026-12-12-stage-2-increments-14-19.md`. A rule's detail lives in that repo only.
+- **The proof.** It ran at judge commit `5ecc208` on master seed `0x62696c6c696e67`, 17:25 to 19:01 on 2026-12-22: **28 of 28 passed**.
+  - The reference scored 0 violations in all three runs, with no gate failure.
+  - Each of the 26 victims scored its own class in every run, and the do-nothing app failed its gate in every run.
+  - No run of the 84 was void or errored.
+  - The record is `proof/billing-increment-14-2026-12-22.md` in the judge repo (`24b0fbb`).
+- **Why there were two.** A first proof, at `4a6f883` the same afternoon, also passed. A live test then found that the judge could take a broken app's own crash for a fault of the host, and so not score it. A search found the opposite: some faults of the host were scored against the app. Three commits fix both. How a finished run's log is scored did not change, but every target ran again.
+- **What the second does not show.**
+  - It has the first's apps and seeds, so it says nothing about unseen seeds.
+  - None of the faults those commits handle came up in it. The fixes rest on their tests and, for some, on live runs.
+  - Seven targets ran at a time, so it is not evidence of a run alone.
+  - What a run's log cannot settle, the judge does not score. The record lists it.
+- **The violations outside a victim's own class.** A script tied 957 of the 959 to the victim's planted bug and a written rule. Two were traced by hand and checked by an independent agent: both are true, one under a poor label. The script's newest rows were written from the first proof's violations, so the second tests them only weakly.
+- **The one new floor.** Three sets of runs, set aside for the host's load, would have given a lower one. The rule that set the first aside was written after its counts had been read.
+- **The maintainer's time.** Spec §13's line before the tag moved from 10 hours to 20, at the maintainer's word.
+- **Next.** The judging plan, which fixes how the builds are judged, and the harness's last fixes. Then the tag, with the images rebuilt and the predictions signed. Then the builds.
+- **Commits.** In the judge repo: 84 commits, `69b4ac6..24b0fbb` on `increment-14`. In charpente: the spec, the plan and this entry.
