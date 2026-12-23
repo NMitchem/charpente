@@ -30,27 +30,33 @@ import time
 
 # Seconds, and cores kept busy, for each binary worth scheduling with care. Anything not named
 # counts as (1, 1). A stale entry costs time, never coverage. The seconds are the longer of two
-# medians: eight CI runs (2026-12-02 to 12-21) and nine local gates on 12 cores (2026-12-02).
-# The cores are CPU time over elapsed time in a run on 12 cores (2026-12-23), rounded up. ALONE
-# takes the whole machine: those tests judge real elapsed time.
+# figures: the median of eight CI runs (2026-12-02 to 12-21), and the time the binary takes in
+# this script with the others beside it on 12 cores (2026-12-23), where trybuild, intents and
+# verdict take two to three times what they take alone. The cores are CPU time over elapsed
+# time, from this script's own report. ALONE takes the whole machine: those tests judge real
+# elapsed time.
 ALONE = 10_000
 COST = {
     "charpente-cli::demo": (121, 4),
+    "charpente-macros::trybuild": (111, 1),
     "charpente-cli::new": (109, 4),
     "charpente::replication": (71, 2),
-    "charpente-macros::trybuild": (56, 1),
+    "charpente::intents": (60, 1),
+    "charpente-cli::verdict": (57, 2),
     "charpente::archive": (55, 2),
-    "charpente::clock": (51, 3),
+    "charpente::clock": (51, 2),
     "charpente::auth": (44, 1),
-    "charpente-cli::verdict": (39, 2),
-    "charpente::intents": (33, 1),
     "charpente-cli::cli": (32, 2),
     "charpente-sim::drive": (22, 2),
+    "charpente-cli::charpente": (20, 2),
     "edge-harness::unopenable_store": (13, 2),
+    "charpente::outbound": (11, 1),
+    "charpente-sim::determinism": (10, 1),
+    "charpente-cli::restore": (8, 1),
     "invoicing::sim": (8, 8),
     "bench-harness::phase_trace": (7, ALONE),
-    "charpente::outbound": (7, 1),
-    "charpente-sim::determinism": (6, 1),
+    "charpente-cli::repro_meta": (6, 1),
+    "charpente-cli::genclient": (6, 1),
     "charpente::realtime": (6, 2),
     "charpente::kernel": (6, 3),
     "merge-fixture::sim": (5, 2),
@@ -198,10 +204,11 @@ def main(args):
     jobs = split_in_parts(every, parts)[part - 1]
     completed = run(jobs, cores)
 
-    print("binaries that took a second or more (seconds, cores busy):")
+    print("binaries that took a second or more (started at, seconds, cores busy):")
     timed = [job for job in jobs if "took" in job]
     for job in sorted((j for j in timed if j["took"] >= 1), key=lambda job: -job["took"]):
-        print(f"  {job['took']:6.1f} {job['cpu'] / job['took']:5.1f}  {job['name']}")
+        at = job["started"] - built
+        print(f"  {at:6.1f} {job['took']:6.1f} {job['cpu'] / job['took']:5.1f}  {job['name']}")
     passed, failed, ignored = (sum(c[i] for j in timed for c in j["counts"]) for i in range(3))
     of = f" of {len(every)} (part {part} of {parts})" if parts > 1 else ""
     print(
