@@ -1655,6 +1655,62 @@ fn a_check_that_reads_fault_state_is_green_once_argued() {
     let _ = std::fs::remove_dir_all(app.parent().unwrap());
 }
 
+/// The unmutated tests can turn red between the passes, and then every mutant
+/// pass 2 judges fails its tests whatever it changed. Here pass 1's mutant of
+/// `tidy` leaves a file that fails the app's test from then on, after pass 1
+/// has missed `unread`'s mutants, which no test can catch. Pass 2's own run of
+/// the unmutated tests is what sees it: without it both would read as caught,
+/// and the verdict would be GREEN over a function nothing tests.
+#[test]
+#[ignore = "runs cargo-mutants 27.1.0 over a stand-in: \
+            cargo test -p charpente-cli --test verdict -- --ignored tests_that_turn_red_between_the_passes"]
+#[allow(clippy::disallowed_methods)] // removes its scratch app
+fn tests_that_turn_red_between_the_passes_are_a_refusal_and_never_green() {
+    let _serial = serial();
+    let app = stand_in("red-between", Some(GREEN_REPORT), 0);
+    let left = app.parent().unwrap().join("left-behind");
+    // Mutated in this order, so `unread` is judged while the tests still pass.
+    write(
+        &app,
+        "src/lib.rs",
+        "pub fn unread() -> u32 {\n    7\n}\n\npub fn tidy(left: &std::path::Path) {\n    let _ = std::fs::remove_file(left);\n}\n",
+    );
+    edit(&app, "src/main.rs", "stand_in::one()", "stand_in::unread()");
+    write(
+        &app,
+        "tests/tidy.rs",
+        &format!(
+            "#[test]\nfn what_it_writes_is_tidied() {{\n    let left = std::path::Path::new({left:?});\n    assert!(!left.exists(), \"an earlier run left it\");\n    std::fs::write(left, \"\").unwrap();\n    stand_in::tidy(left);\n    assert!(!left.exists());\n}}\n"
+        ),
+    );
+    let mut arguments = read(&app.join("verdict.toml"));
+    for file in ["src/lib.rs", "tests/tidy.rs"] {
+        arguments.push_str(&format!(
+            "\n[[fence]]\nat = \"{file}\"\nwhy = \"the fixture leaves a file behind\"\n"
+        ));
+    }
+    write(&app, "verdict.toml", &arguments);
+    commit(&app);
+
+    let out = app.parent().unwrap().join("verdict.json");
+    let r = run(verdict().arg("--dir").arg(&app).arg("--out").arg(&out));
+    let said = format!("{}{}", r.stdout, r.stderr);
+    assert!(left.exists(), "`tidy`'s mutant left the file: {said}");
+    assert!(
+        r.stdout.contains("mutants: pass 2 of 2"),
+        "pass 1 was green and left `unread` to pass 2: {said}"
+    );
+    assert_eq!(r.code, 2, "{said}");
+    assert!(
+        r.stderr
+            .contains("error: the UNMUTATED baseline was not green (Failure)"),
+        "{said}"
+    );
+    assert!(!r.stdout.contains("verdict: GREEN"), "{said}");
+    assert!(!out.exists(), "a refusal leaves no record");
+    let _ = std::fs::remove_dir_all(app.parent().unwrap());
+}
+
 /// A batch whose one check passes exactly when `stand_in::one()` is 1.
 const ONE_IS_ONE: &str = r#"fn main() {
     let (status, exit) = if stand_in::one() == 1 { ("ok", 0) } else { ("FAILED", 1) };
