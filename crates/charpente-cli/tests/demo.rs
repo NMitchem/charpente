@@ -13,6 +13,8 @@
 //! cites that guard, and only a run of the example can show it is what stops
 //! a second charge.
 
+mod support;
+
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -56,7 +58,7 @@ rerun exactly this batch: charpente test --sim --master-seed 0x434841524745
 // mutation run's or a verdict's exports cannot change the batches below.
 #[allow(clippy::disallowed_methods)]
 fn charpente() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_charpente"));
+    let mut command = support::without_package_env(Command::new(env!("CARGO_BIN_EXE_charpente")));
     command
         .env_remove("CHARPENTE_SIM_NO_SHRINK")
         .env_remove("CHARPENTE_SIM_MASTER_SEED")
@@ -180,7 +182,7 @@ fn batch(app: &Path, master: &str) -> Output {
 
 fn cargo_ok(app: &Path, args: &[&str]) {
     #[allow(clippy::disallowed_methods)]
-    let out = Command::new("cargo")
+    let out = support::without_package_env(Command::new("cargo"))
         .current_dir(app)
         .env("CARGO_TARGET_DIR", target_dir())
         .args(args)
