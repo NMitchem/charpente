@@ -6903,33 +6903,35 @@ it left to the full count:
 quick pass: the first <n> of each check's <runs> runs, failed runs judged only — coverage and untested checks are judged at the full count
 ```
 
-**Two passes over an app, on one master seed.** The verb uses both variables.
-When a `--test-package` has a `sim_tests!` harness (a `[[test]]` named `sim`
-with `harness = false`, as `charpente new` writes it), the run is two passes.
-Pass 1 judges every mutant with `CHARPENTE_SIM_FIRST_RUNS=32` (`--first-runs N`
-sets another count), so only a failed run counts, and a mutant that one of
-those runs notices is judged on them alone. Pass 2 judges at the full count
-only the mutants pass 1 missed or timed out: cargo-mutants' `--iterate` skips
-the ones pass 1's record lists as caught or unviable. A quick pass's runs are a
-prefix of the full count's for every check, so a run that fails in pass 1 fails
-at the full count too, and every mutant pass 1 did not catch gets the full
-count in pass 2. Each mutant's verdict is therefore the one a single full pass
-gives. cargo-mutants first runs the unmutated tests in the scratch copy it
-mutates, and does so in pass 1 only: a suite that passes in your tree and fails
-in a copy would read as every mutant caught, and pass 1's baseline rules that
-out for both. Pass 2 skips it (`--baseline=skip`), since the full-count run
-below has already judged those tests at that count. A pass 2 that does not add
-up with pass 1, because it judged another set of mutants than pass 1 left or
+**Two passes over an app, on one master seed.** The verb uses both
+variables. When a `--test-package` has a `sim_tests!` harness (a `[[test]]`
+named `sim` with `harness = false`, as `charpente new` writes it), the run is
+two passes. Pass 1 judges every mutant with `CHARPENTE_SIM_FIRST_RUNS=32`
+(`--first-runs N` sets another count), so only a failed run counts, and a
+mutant that one of those runs notices is judged on them alone. Pass 2 judges
+at the full count only the mutants pass 1 missed or timed out: cargo-mutants'
+`--iterate` skips the ones pass 1's record lists as caught or unviable. A
+quick pass's runs are a prefix of the full count's for every check, so a run
+that fails in pass 1 fails at the full count too, and every mutant pass 1 did
+not catch gets the full count in pass 2. Each mutant's verdict is therefore
+the one a single full pass gives. A pass 2 that does not add up
+with pass 1, because it judged another set of mutants than pass 1 left or
 called one that pass 1 built unviable, makes the verb exit 2 rather than mix
-two runs' verdicts: rerun with the same `--master-seed`. Before either pass the
-verb runs `cargo test` over the test set once at the full count (with
-`--property`'s filter when it is given). That run is the baseline pass 2 judges
-against. An unmet `require` or a check that tested nothing makes it red, and
-the verb exits 2 before any mutant runs, even when pass 1 leaves pass 2 nothing
-to judge. A test package with no `sim_tests!` harness, such as charpente's own
-`run_universes!` suites, which write their run counts in source, runs in full
-in both passes, and the report names it. When no test package has the harness,
-the run is one full pass.
+two runs' verdicts: rerun with the same `--master-seed`. Before either pass
+the verb runs `cargo test` over the test set once at the full count (with
+`--property`'s filter when it is given). That run is the baseline pass 2
+judges against. An unmet `require` or a check that tested nothing makes it
+red, and the verb exits 2 before any mutant runs, even when pass 1 leaves pass
+2 nothing to judge. A test package with no `sim_tests!` harness, such as
+charpente's own `run_universes!` suites, which write their run counts in
+source, runs in full in both passes, and the report names it. When no test
+package has the harness, the run is one full pass.
+
+Each pass starts with cargo-mutants' own run of the unmutated tests, in the
+scratch copy it mutates, and a red one makes the verb exit 2. Pass 2's is not a
+repeat of pass 1's: a mutant can leave a file or a port behind, and a service
+your tests need can stop. From then on every test fails whatever is mutated, and
+without that run every mutant pass 2 judges would read as caught.
 
 Every process the verb starts gets the run's master seed as
 `CHARPENTE_SIM_MASTER_SEED`: `--master-seed 0x…` if you give one, else one it
