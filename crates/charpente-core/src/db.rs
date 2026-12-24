@@ -67,8 +67,9 @@ use crate::io::{Disk, Entropy, File, WallTime};
 use crate::job::JobRow;
 use crate::log::{MAX_RECORD_BYTES, WalConfig, parse_segment_name, segment_name};
 use crate::table::{
-    Codec, Id, IndexDef, ReadableBy, Rejection, Row, RowShape, Snapshot, Store, StoreRejected,
-    UnscopedEvent, UnscopedJob, UnscopedRow, View, WHOLE, WritableRow, Writer, index_table,
+    Codec, INDEX_CHUNK, Id, IndexDef, ReadableBy, Rejection, Row, RowShape, Snapshot, Store,
+    StoreRejected, UnscopedEvent, UnscopedJob, UnscopedRow, View, WHOLE, WritableRow, Writer,
+    index_table,
 };
 
 // ---------------------------------------------------------------- config
@@ -454,8 +455,8 @@ struct TableOps {
     apply_put: fn(&mut Writer<'_>, u64, &[u8]) -> io::Result<()>,
     apply_delete: fn(&mut Writer<'_>, u64, u64) -> io::Result<()>,
     // Rebuilds the named secondary index from the table's rows; see
-    // `Unindexed`.
-    rebuild_index: fn(&mut Writer<'_>, &str) -> io::Result<()>,
+    // `Unindexed`. The number is how many entries it holds in memory.
+    rebuild_index: fn(&mut Writer<'_>, &str, usize) -> io::Result<()>,
     version: u32,
     fingerprint: Option<u64>,
     // `Row::Scope != Unscoped` — which wire tag (`0x00`/`0x01` vs
@@ -488,9 +489,9 @@ fn apply_delete<R: Row>(w: &mut Writer<'_>, scope: u64, id: u64) -> io::Result<(
     w.delete::<R>(scope, Id::from_raw(id))
 }
 
-fn rebuild_index<R: Row>(w: &mut Writer<'_>, name: &str) -> io::Result<()> {
+fn rebuild_index<R: Row>(w: &mut Writer<'_>, name: &str, chunk: usize) -> io::Result<()> {
     let mut named = R::INDEXES.iter().filter(|i| i.name == name);
-    named.try_for_each(|i| w.rebuild_index(i))
+    named.try_for_each(|i| w.rebuild_index(i, chunk))
 }
 
 /// One registered table's introspectable identity — the describe walk's raw
@@ -546,11 +547,21 @@ pub struct Schema {
     /// amendment A4). Not part of `schema_digest_of`: job shapes are refused
     /// at promote, never compared in Hello (spec §8).
     job_shapes: BTreeMap<&'static str, (u64, DeclaredTenancy, Option<&'static str>)>,
+    /// `INDEX_CHUNK`, unless a test has set another.
+    index_chunk: Option<usize>,
 }
 
 impl Schema {
     pub fn new() -> Schema {
         Schema::default()
+    }
+
+    /// How many entries a build of an index holds in memory. Not for apps: a
+    /// test makes it small, so that a few rows take several chunks.
+    #[doc(hidden)]
+    pub fn index_chunk(mut self, entries: usize) -> Schema {
+        self.index_chunk = Some(entries);
+        self
     }
 
     pub fn table<R: Row>(mut self) -> Schema {
@@ -3141,6 +3152,7 @@ impl TableMachine {
         let mut rest = self.unindexed.clone();
         rest.remove(table, index);
         let ops = self.schema.ops(table, "Db::build_indexes")?;
+        let chunk = self.schema.index_chunk.unwrap_or(INDEX_CHUNK);
         let rows = self.store.len(table)?;
         eprintln!(
             "charpente: building the index \"{index}\" of table \"{table}\" from {rows} rows; the \
@@ -3148,7 +3160,7 @@ impl TableMachine {
         );
         self.store
             .build(|w| {
-                (ops.rebuild_index)(w, index)?;
+                (ops.rebuild_index)(w, index, chunk)?;
                 rest.save(&self.schema, w)
             })
             .map_err(|e| {
@@ -3271,13 +3283,14 @@ impl StateMachine for TableMachine {
                             && (ops.fingerprint.is_none() || ops.version == new.version)
                             && let Some(missing) = unindexed.tables.remove(new.table.as_str())
                         {
+                            let chunk = schema.index_chunk.unwrap_or(INDEX_CHUNK);
                             for index in missing {
                                 eprintln!(
                                     "charpente: building the index \"{index}\" of table \"{}\", \
                                      which has been migrated",
                                     new.table
                                 );
-                                (ops.rebuild_index)(w, index)?;
+                                (ops.rebuild_index)(w, index, chunk)?;
                             }
                             unindexed.saved = false;
                         }

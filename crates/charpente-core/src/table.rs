@@ -1064,6 +1064,10 @@ pub(crate) fn index_table(table: &str, index: &str) -> String {
     format!("{table}.{index}")
 }
 
+/// How many entries a build of an index holds in memory. Fewer would take
+/// longer, more would take more memory.
+pub(crate) const INDEX_CHUNK: usize = 1_000_000;
+
 fn index_table_name<R: Row>(index: &IndexDef<R>) -> String {
     index_table(R::TABLE, index.name)
 }
@@ -1846,21 +1850,36 @@ impl Writer<'_> {
 
     /// Drops and rebuilds every one of `R`'s secondary index tables.
     pub fn rebuild_indexes_for<R: Row>(&mut self) -> io::Result<()> {
-        R::INDEXES.iter().try_for_each(|i| self.rebuild_index(i))
+        let mut indexes = R::INDEXES.iter();
+        indexes.try_for_each(|i| self.rebuild_index(i, INDEX_CHUNK))
     }
 
     /// Drops and rebuilds one of `R`'s secondary index tables from the rows
     /// table. Index entries are derived, store-local data — never logged,
     /// deterministic, idempotent — so this is safe to redo after a crash at
-    /// any point. It streams the rows table once and holds the index's entries
-    /// in memory, so that they go in sorted. In row order each would land on
-    /// another page of a large index.
-    pub(crate) fn rebuild_index<R: Row>(&mut self, index: &IndexDef<R>) -> io::Result<()> {
+    /// any point. It streams the rows table once and puts the entries in
+    /// `chunk` at a time, each chunk sorted. In row order each entry would land
+    /// on another page of a large index. The chunks are all in this
+    /// transaction, so a crash between two leaves neither.
+    pub(crate) fn rebuild_index<R: Row>(
+        &mut self,
+        index: &IndexDef<R>,
+        chunk: usize,
+    ) -> io::Result<()> {
         let name = index_table_name(index);
         self.txn
             .delete_table(index_def(&name))
             .map_err(|e| io::Error::other(format!("rebuild_indexes: dropping {name}: {e}")))?;
         let mut entries: Vec<Vec<u8>> = Vec::new();
+        let txn = self.txn;
+        let insert = |entries: &mut Vec<Vec<u8>>| -> io::Result<()> {
+            entries.sort_unstable();
+            let mut table = txn.open_table(index_def(&name)).map_err(redb_err)?;
+            for entry in entries.drain(..) {
+                table.insert(entry.as_slice(), ()).map_err(redb_err)?;
+            }
+            Ok(())
+        };
         if row_is_scoped::<R>() {
             let rows = self
                 .txn
@@ -1883,6 +1902,9 @@ impl Writer<'_> {
                 let mut key = Vec::new();
                 (index.key)(&row, &mut key);
                 entries.push(scoped_index_entry(scope, key, id));
+                if entries.len() >= chunk {
+                    insert(&mut entries)?;
+                }
             }
         } else {
             let rows = self
@@ -1895,14 +1917,12 @@ impl Writer<'_> {
                 let mut key = Vec::new();
                 (index.key)(&row, &mut key);
                 entries.push(index_entry(key, k.value()));
+                if entries.len() >= chunk {
+                    insert(&mut entries)?;
+                }
             }
         }
-        entries.sort_unstable();
-        let mut table = self.txn.open_table(index_def(&name)).map_err(redb_err)?;
-        for entry in &entries {
-            table.insert(entry.as_slice(), ()).map_err(redb_err)?;
-        }
-        Ok(())
+        insert(&mut entries)
     }
 
     /// Decode-free overwrite: the `MigratePut` apply (spec §3). The bytes

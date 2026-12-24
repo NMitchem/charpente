@@ -309,14 +309,16 @@ An index isn't part of a table's shape, so it needs no new version (§12). Put `
 field and the next start builds the index from the rows that are there, before anything is
 served. Take it away and charpente stops keeping its entries. Put it back and it is built again.
 
-A build reads the whole table once for each index it builds, and holds that index's keys in
-memory while it does. How long that takes for a large table is **not measured yet**. A line on
-stderr before and after each index names it, its table and the number of rows. Only an index that
-was finished survives a kill: the next start keeps those, and begins the one it was building
-again. A table that is migrated in the same start (§12) is the exception: all its indexes are
-built in one transaction at the end of the migration, with one line for each and no count, and
-after a kill they begin again. The store lists the indexes that match their rows, and an ordinary
-start builds nothing.
+A build reads the whole table once for each index it builds, and holds up to a million of its
+entries in memory. The time grows with the rows and with the number of indexes, and nothing is
+served until it is done. For a large table, time it first on a copy of the data directory, taken
+while the app is stopped, and check that your deploy waits that long. A line on stderr before and
+after each index names it, its table and the number of rows. Only an index that was finished
+survives a kill: the next start keeps those, and begins the one it was building again. A table
+that is migrated in the same start (§12) is the exception: all its indexes are built in one
+transaction at the end of the migration, with one line for each and no count, and after a kill
+they begin again. The store lists the indexes that match their rows, and an ordinary start builds
+nothing.
 
 A build has to decode every row of the table. If one doesn't decode, the start is refused with the
 table's name, and no row has changed. That happens when a type inside the row changed without a

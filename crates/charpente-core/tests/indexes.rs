@@ -5,6 +5,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::marker::PhantomData;
+use std::rc::Rc;
 use std::{fmt, io};
 
 use charpente_core::db::{Db, DbConfig, Schema, Seeder, Tenant, Tx};
@@ -13,17 +14,28 @@ use charpente_core::io::{Disk, File, WallTime};
 use charpente_core::migration::{MigrationError, TableMigration};
 use charpente_core::table::{Codec, Id, IndexDef, Row, RowShape, UNSCOPED, Unscoped, View};
 use charpente_sim::{FaultConfig, Sim};
-use redb::{ReadableTable, StorageBackend, TableDefinition};
+use redb::{ReadableTable, ReadableTableMetadata, StorageBackend, TableDefinition};
 
 thread_local! {
     /// How many keys `Counted`'s indexes have written, and `Flag`'s.
     static KEYS: [Cell<u32>; 3] = const { [Cell::new(0), Cell::new(0), Cell::new(0)] };
     /// Whether a `Counted` fails to decode.
     static UNREADABLE: Cell<bool> = const { Cell::new(false) };
+    /// The disk dies while an index writes this key, counted from here.
+    static DIES_AT: RefCell<Option<(u32, Rc<Sim>)>> = const { RefCell::new(None) };
 }
 
 fn key(index: usize, value: u32, out: &mut Vec<u8>) {
     KEYS.with(|keys| keys[index].set(keys[index].get() + 1));
+    DIES_AT.with_borrow_mut(|at| {
+        let now = |(left, _): &mut (u32, _)| {
+            *left -= 1;
+            *left == 0
+        };
+        if at.as_mut().is_some_and(now) {
+            at.take().unwrap().1.crash_disk_after(0);
+        }
+    });
     value.encode(out);
 }
 
@@ -199,8 +211,10 @@ fn versioned<const V: u32, const I: usize, T: Table>(schema: Schema) -> Schema {
     schema
 }
 
+/// Every index is built two entries at a time.
 fn tables<const V: u32, const I: usize>() -> Schema {
-    versioned::<V, I, Room>(versioned::<V, I, Widget>(Schema::new())).table::<Counted<V, I, Tag>>()
+    let schema = Schema::new().index_chunk(2);
+    versioned::<V, I, Room>(versioned::<V, I, Widget>(schema)).table::<Counted<V, I, Tag>>()
 }
 
 /// A build of the app: `V` is the version of its tables and `I` how many indexes each has.
@@ -699,6 +713,57 @@ fn an_index_that_a_killed_start_has_built_is_not_built_again() {
         }
     }
     assert!(seen.iter().copied().eq(0..=6), "{seen:?}");
+}
+
+const FIVE: [(u64, u32); 5] = [(1, 5), (2, 3), (3, 8), (4, 1), (5, 6)];
+
+/// The power goes while an index writes any of its keys, so also when some of its chunks are in and
+/// others aren't. What it had written is gone, and the index isn't on the list.
+#[test]
+fn a_start_that_is_killed_between_two_chunks_leaves_nothing_of_the_index() {
+    let indexes = 2 * 3; // of three tables
+    for nth in 1..=5 * indexes {
+        let sim = Rc::new(founded(0x2EB7_004A));
+        run::<0>(&sim, &FIVE, &[]);
+        DIES_AT.set(Some((nth, sim.clone())));
+        assert!(open(&sim, app::<1, 2>()).is_err(), "at key {nth}");
+        assert!(DIES_AT.take().is_none(), "there was no key {nth}");
+        sim.restart();
+        let mut listed = list(&sim, None);
+        listed.retain(|(key, _)| key.ends_with(".by_count") || key.ends_with(".by_half"));
+        let built = (nth - 1) / 5;
+        assert_eq!(listed.len() as u32, built, "at key {nth}: {listed:?}");
+        keys();
+        assert_eq!(rows::<1, 2>(&start::<1, 2>(&sim)), FIVE, "at key {nth}");
+        assert_eq!(keys().iter().sum::<u32>(), 5 * (indexes - built));
+    }
+}
+
+/// What a build would leave that committed its chunks one by one: the first entries of the index,
+/// and no word of it on the list. They aren't believed, and the build doesn't go on from them.
+#[test]
+fn an_index_with_only_some_of_its_entries_is_built_from_the_start() {
+    let sim = founded(0x2EB7_004B);
+    run::<1>(&sim, &FIVE, &[]);
+    let mut listed = list(&sim, None);
+    listed.retain(|(key, _)| !key.ends_with(".by_count"));
+    list(&sim, Some(&listed));
+    let file = Raw(sim.disk().open("t.redb").unwrap());
+    let store = redb::Builder::new().create_with_backend(file).unwrap();
+    let txn = store.begin_write().unwrap();
+    for table in [Widget::NAME, Room::NAME, Tag::NAME] {
+        let name = format!("{table}.by_count");
+        let index = TableDefinition::<&[u8], ()>::new(&name);
+        let mut index = txn.open_table(index).unwrap();
+        while index.len().unwrap() > 2 {
+            index.pop_last().unwrap();
+        }
+    }
+    txn.commit().unwrap();
+    drop(store);
+    keys();
+    assert_eq!(rows::<1, 1>(&start::<1, 1>(&sim)), FIVE);
+    assert_eq!(keys(), [15, 0, 0], "five rows in each of three tables");
 }
 
 /// Killed at every one of its disk operations: while it replays, between that and the first build,

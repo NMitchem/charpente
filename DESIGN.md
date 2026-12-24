@@ -1276,7 +1276,9 @@ later release room to say something else there. A row applied undecoded takes it
 indexes off the list in the same transaction, and building them puts them back on. The first
 record a binary applies takes off every index that this binary doesn't have, because it won't
 keep them. `Db::open` builds what isn't listed, after the gate. Each index is one durable
-transaction with its place on the list, so what is finished survives a kill. It leaves out
+transaction with its place on the list, so what is finished survives a kill. Its entries go in a
+million at a time (`INDEX_CHUNK`), each chunk sorted, which bounds the memory. The chunks share
+that transaction, so none of them outlives a crash without the others. It leaves out
 tables that are still to be migrated, whose close-out does it, also when the migration found no
 row. Beside the list is the `applied_seq` it was true for (`indexed_seq`), written with every
 batch. A release from before the list (0.8.0) moves `applied_seq` alone, and then nothing on the
