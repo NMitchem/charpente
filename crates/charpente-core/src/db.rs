@@ -68,7 +68,7 @@ use crate::job::JobRow;
 use crate::log::{MAX_RECORD_BYTES, WalConfig, parse_segment_name, segment_name};
 use crate::table::{
     Codec, Id, IndexDef, ReadableBy, Rejection, Row, RowShape, Snapshot, Store, StoreRejected,
-    UnscopedEvent, UnscopedJob, UnscopedRow, View, WritableRow, Writer,
+    UnscopedEvent, UnscopedJob, UnscopedRow, View, WHOLE, WritableRow, Writer, index_table,
 };
 
 // ---------------------------------------------------------------- config
@@ -453,9 +453,9 @@ struct TableOps {
     // holds both the record's tag and the table's own `scoped` bit.
     apply_put: fn(&mut Writer<'_>, u64, &[u8]) -> io::Result<()>,
     apply_delete: fn(&mut Writer<'_>, u64, u64) -> io::Result<()>,
-    // Rebuilds every one of the table's secondary indexes from its rows;
-    // invoked by the migration close-out trigger in `TableMachine::apply`.
-    rebuild_indexes: fn(&mut Writer<'_>) -> io::Result<()>,
+    // Rebuilds the named secondary index from the table's rows; see
+    // `Unindexed`.
+    rebuild_index: fn(&mut Writer<'_>, &str) -> io::Result<()>,
     version: u32,
     fingerprint: Option<u64>,
     // `Row::Scope != Unscoped` — which wire tag (`0x00`/`0x01` vs
@@ -488,8 +488,9 @@ fn apply_delete<R: Row>(w: &mut Writer<'_>, scope: u64, id: u64) -> io::Result<(
     w.delete::<R>(scope, Id::from_raw(id))
 }
 
-fn rebuild_indexes<R: Row>(w: &mut Writer<'_>) -> io::Result<()> {
-    w.rebuild_indexes_for::<R>()
+fn rebuild_index<R: Row>(w: &mut Writer<'_>, name: &str) -> io::Result<()> {
+    let mut named = R::INDEXES.iter().filter(|i| i.name == name);
+    named.try_for_each(|i| w.rebuild_index(i))
 }
 
 /// One registered table's introspectable identity — the describe walk's raw
@@ -571,7 +572,7 @@ impl Schema {
             TableOps {
                 apply_put: apply_put::<R>,
                 apply_delete: apply_delete::<R>,
-                rebuild_indexes: rebuild_indexes::<R>,
+                rebuild_index: rebuild_index::<R>,
                 version: R::VERSION,
                 fingerprint: R::FINGERPRINT,
                 scoped: crate::table::row_is_scoped::<R>(),
@@ -3036,6 +3037,136 @@ struct TableMachine {
     /// and the barrier fires (fail-closed preserved) unless it is a resumable
     /// in-flight migration to the compiled target.
     saw_below: BTreeSet<String>,
+    unindexed: Unindexed,
+}
+
+/// The indexes whose entries don't match their table's rows. Without it such
+/// an index is an ordinary one, and a lookup through it misses rows, finds
+/// them by what they used to hold, or panics on one that is gone. In a run of
+/// one binary there are none.
+///
+/// The store lists the ones that do match (`Writer::set_indexed`), so an index
+/// has to be built when it is new to the table, when the binary that wrote
+/// here last doesn't have it or keeps no list, and when a binary of another
+/// version applied rows it couldn't decode. A migration's close-out builds a
+/// table's, and `Db::build_indexes` the rest before anything reads them.
+#[derive(Clone)]
+struct Unindexed {
+    tables: BTreeMap<&'static str, BTreeSet<&'static str>>,
+    /// Whether the store's list agrees. At open it may not: it can name an
+    /// index that this binary doesn't have and so won't keep. The first record
+    /// this binary applies then corrects it, in the same transaction, and
+    /// until then nothing in the store has changed.
+    saved: bool,
+}
+
+impl Unindexed {
+    fn at_open(store: &Store, schema: &Schema) -> io::Result<Unindexed> {
+        let listed = store.indexed()?;
+        let is_listed = |name: &str| {
+            let value = listed.as_ref().and_then(|names| names.get(name));
+            value == Some(&WHOLE)
+        };
+        let mut tables = BTreeMap::new();
+        for (&table, ops) in &schema.tables {
+            let mut missing = BTreeSet::new();
+            for &index in &ops.index_names {
+                let name = index_table(table, index);
+                // Without rows, an index without entries is right.
+                if !is_listed(&name) && !(store.len(table)? == 0 && store.len(&name)? == 0) {
+                    missing.insert(index);
+                }
+            }
+            if !missing.is_empty() {
+                tables.insert(table, missing);
+            }
+        }
+        let mut unindexed = Unindexed {
+            tables,
+            saved: false,
+        };
+        unindexed.saved = listed == Some(unindexed.indexed(schema));
+        Ok(unindexed)
+    }
+
+    /// A row of `table` was written or deleted without its index entries.
+    fn add(&mut self, schema: &Schema, table: &str) {
+        let Some((&table, ops)) = schema.tables.get_key_value(table) else {
+            return;
+        };
+        if ops.index_names.is_empty() {
+            return;
+        }
+        let missing = self.tables.entry(table).or_default();
+        if missing.len() < ops.index_names.len() {
+            missing.extend(&ops.index_names);
+            self.saved = false;
+        }
+    }
+
+    /// `index` of `table` has been built.
+    fn remove(&mut self, table: &str, index: &str) {
+        if let Some(missing) = self.tables.get_mut(table) {
+            missing.remove(index);
+        }
+        self.tables.retain(|_, missing| !missing.is_empty());
+    }
+
+    /// The list for the store: the index tables of `schema` whose entries do
+    /// match.
+    fn indexed(&self, schema: &Schema) -> BTreeMap<String, u64> {
+        let mut indexed = BTreeMap::new();
+        for (table, ops) in &schema.tables {
+            let missing = self.tables.get(table);
+            for index in &ops.index_names {
+                if !missing.is_some_and(|missing| missing.contains(index)) {
+                    indexed.insert(index_table(table, index), WHOLE);
+                }
+            }
+        }
+        indexed
+    }
+
+    fn save(&mut self, schema: &Schema, w: &mut Writer<'_>) -> io::Result<()> {
+        w.set_indexed(&self.indexed(schema))?;
+        self.saved = true;
+        Ok(())
+    }
+}
+
+impl TableMachine {
+    /// Builds one index and lists it, in a transaction of their own: what is
+    /// done survives a kill, so on a large table each start gets further.
+    fn build_index(&mut self, table: &'static str, index: &'static str) -> io::Result<()> {
+        let mut rest = self.unindexed.clone();
+        rest.remove(table, index);
+        let ops = self.schema.ops(table, "Db::build_indexes")?;
+        let rows = self.store.len(table)?;
+        eprintln!(
+            "charpente: building the index \"{index}\" of table \"{table}\" from {rows} rows; the \
+             app starts when every index is built"
+        );
+        self.store
+            .build(|w| {
+                (ops.rebuild_index)(w, index)?;
+                rest.save(&self.schema, w)
+            })
+            .map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!(
+                        "table \"{table}\" has an index, \"{index}\", that this binary has to \
+                         build before it starts, and that failed: {e}. No row was changed, so it \
+                         can be started again. If it is a row that doesn't decode, a type inside \
+                         the row has changed without a new version of the table: start the build \
+                         that wrote the row, or change the type back (GUIDE §12)"
+                    ),
+                )
+            })?;
+        eprintln!("charpente: built the index \"{index}\" of table \"{table}\" from {rows} rows");
+        self.unindexed = rest;
+        Ok(())
+    }
 }
 
 impl StateMachine for TableMachine {
@@ -3063,6 +3194,7 @@ impl StateMachine for TableMachine {
             return Ok(());
         }
 
+        let last = live[live.len() - 1].0;
         let schema = &self.schema;
         // The dynamic version map is mutated in pass 1 (adoption/watermark
         // rows declare their table's version) and read in pass 2 (the gate);
@@ -3070,6 +3202,7 @@ impl StateMachine for TableMachine {
         // `self.store` the `apply_batch` call borrows.
         let versions = &mut self.versions;
         let saw_below = &mut self.saw_below;
+        let unindexed = &mut self.unindexed;
         // `w.materialize_job` returns the new id; collected locally because
         // the closure can't also hold `&mut self.enqueued` while `schema`
         // (borrowed from `self`) is captured — and, load-bearing now that the
@@ -3095,10 +3228,11 @@ impl StateMachine for TableMachine {
                     && table == crate::migration::SchemaVersion::TABLE
                 {
                     // Close-out detection (spec §3): a version transition
-                    // with the in-flight marker clearing rebuilds the
-                    // migrated table's indexes — at apply, so primary,
-                    // replay, and followers rebuild at the same log
-                    // position.
+                    // with no in-flight marker rebuilds the migrated table's
+                    // indexes — at apply, so primary, replay, and followers
+                    // rebuild at the same log position. A table that was
+                    // empty never had the marker, and there is nothing to
+                    // rebuild unless an entry was left behind.
                     let new = crate::migration::SchemaVersion::decode_row(row)?;
                     let ops = schema.ops(table, "a log record")?;
                     let old = w
@@ -3110,11 +3244,8 @@ impl StateMachine for TableMachine {
                         .transpose()?;
                     let resolved = resolve_effect_scope(table, ops.scoped, *scope, "Put")?;
                     (ops.apply_put)(w, resolved, row)?;
-                    let closed_out = old.as_ref().is_some_and(|o| {
-                        o.migrating_to.is_some()
-                            && new.migrating_to.is_none()
-                            && new.version > o.version
-                    });
+                    let closed_out = new.migrating_to.is_none()
+                        && old.as_ref().is_some_and(|o| new.version > o.version);
                     if closed_out {
                         // LOAD-BEARING (T4 review): the rebuild presumes every
                         // migrated row is already durably applied. A MigratePut
@@ -3132,7 +3263,24 @@ impl StateMachine for TableMachine {
                              the rewritten rows",
                             new.table
                         );
-                        (schema.ops(&new.table, "a log record")?.rebuild_indexes)(w)?;
+                        // Rows of another version than this binary's don't
+                        // decode as its type, so they can't be indexed here. If
+                        // a later record migrates them again, that close-out
+                        // does it. If they are newer, the gate refuses.
+                        if let Some(ops) = schema.tables.get(new.table.as_str())
+                            && (ops.fingerprint.is_none() || ops.version == new.version)
+                            && let Some(missing) = unindexed.tables.remove(new.table.as_str())
+                        {
+                            for index in missing {
+                                eprintln!(
+                                    "charpente: building the index \"{index}\" of table \"{}\", \
+                                     which has been migrated",
+                                    new.table
+                                );
+                                (ops.rebuild_index)(w, index)?;
+                            }
+                            unindexed.saved = false;
+                        }
                     }
                     versions.insert(new.table.clone(), (new.version, new.fingerprint));
                 }
@@ -3164,6 +3312,7 @@ impl StateMachine for TableMachine {
                             // own scope even decode-free.
                             let id = row_id_prefix(row)?;
                             saw_below.insert(table.clone());
+                            unindexed.add(schema, table);
                             w.put_raw(table, ops.scoped.then_some(resolved), id, row)?;
                         } else {
                             check_replay_version(schema, versions, table)?;
@@ -3177,6 +3326,7 @@ impl StateMachine for TableMachine {
                             // `delete_raw` carries the resolved scope; see the
                             // Put arm above.
                             saw_below.insert(table.clone());
+                            unindexed.add(schema, table);
                             w.delete_raw(table, ops.scoped.then_some(resolved), *id)?;
                         } else {
                             check_replay_version(schema, versions, table)?;
@@ -3196,6 +3346,7 @@ impl StateMachine for TableMachine {
                         let ops = schema.ops(table, "a log record")?;
                         let resolved =
                             resolve_effect_scope(table, ops.scoped, *scope, "MigratePut")?;
+                        unindexed.add(schema, table);
                         w.put_raw(table, ops.scoped.then_some(resolved), *id, row)?;
                     }
                     Effect::Enqueue {
@@ -3234,6 +3385,12 @@ impl StateMachine for TableMachine {
                     }
                 }
             }
+            if !unindexed.saved {
+                unindexed.save(schema, w)?;
+            }
+            if seq == last {
+                w.set_indexed_seq(seq)?; // once a transaction is enough
+            }
             Ok(())
         });
 
@@ -3244,11 +3401,11 @@ impl StateMachine for TableMachine {
             }
             // A rolled-back batch applied nothing, so the count is 0 — with one
             // transaction per batch there is no longer a mid-batch boundary to
-            // report. `versions` and `saw_below` are in-memory and were mutated
-            // inside the closure, so they keep mutations the store discarded.
-            // That divergence is tolerable ONLY because this path poisons the
-            // engine: the process must restart and recover, and recovery
-            // rebuilds both from the log. Do not try to roll them back.
+            // report. `versions`, `saw_below` and `unindexed` are in-memory and
+            // were mutated inside the closure, so they keep mutations the store
+            // discarded. That divergence is tolerable ONLY because this path
+            // poisons the engine: the process must restart and recover, and
+            // recovery rebuilds them all. Do not try to roll them back.
             Err(error) => Err(SubmitFailure { applied: 0, error }),
         }
     }
@@ -3973,6 +4130,7 @@ impl Db {
             }
         }
         let machine = TableMachine {
+            unindexed: Unindexed::at_open(&store, &schema)?,
             store,
             schema,
             skip_through,
@@ -4016,7 +4174,7 @@ impl Db {
         // store (a drifted/downgraded table with a CLEAN tail still refuses;
         // a bump with a clean tail is fine here — the executor runs later, on
         // a writable node, via migrate_schema).
-        db.check_schema_gate()?;
+        let behind = db.check_schema_gate()?;
         db.reload_adopted()?;
         // Persist-store-at-open-after-replay (spec §2): makes "boot the
         // previous binary once" the complete barrier remedy. Conditional on
@@ -4027,6 +4185,7 @@ impl Db {
         if replayed {
             db.persist_store_at_open()?;
         }
+        db.build_indexes(&behind)?;
         Ok(db)
     }
 
@@ -4703,8 +4862,10 @@ impl Db {
         self.engine.machine().store.failed()
     }
 
-    /// The pure post-replay gate walk: returns the first named refusal.
-    fn check_schema_gate(&self) -> io::Result<()> {
+    /// The pure post-replay gate walk: returns the first named refusal, or
+    /// the tables that `migrate_schema` still has to bring to this version.
+    fn check_schema_gate(&self) -> io::Result<BTreeSet<&'static str>> {
+        let mut behind = BTreeSet::new();
         let snap = self.snapshot()?;
         let schema = &self.engine.machine().schema;
         let saw_below = &self.engine.machine().saw_below;
@@ -4754,8 +4915,27 @@ impl Db {
                             version,
                         ))));
                     }
+                    behind.insert(table);
                 }
-                _ => {}
+                GateStatus::Migrate { .. } => {
+                    behind.insert(table);
+                }
+                GateStatus::Current | GateStatus::Adopt => {}
+            }
+        }
+        Ok(behind)
+    }
+
+    /// Builds the indexes that don't match their rows (`Unindexed`), except
+    /// those of the tables in `behind`: their rows don't decode yet, and the
+    /// end of their migration does it.
+    fn build_indexes(&mut self, behind: &BTreeSet<&'static str>) -> io::Result<()> {
+        let machine = self.engine.machine_mut();
+        let mut todo = machine.unindexed.tables.clone();
+        todo.retain(|table, _| !behind.contains(table));
+        for (table, indexes) in todo {
+            for index in indexes {
+                machine.build_index(table, index)?;
             }
         }
         Ok(())
@@ -4857,7 +5037,8 @@ impl Db {
                 &steps,
             )?;
         }
-        Ok(())
+        // Every table is at this binary's version now.
+        self.build_indexes(&BTreeSet::new())
     }
 
     /// Spec §3's loop. Every batch commits its `MigratePut`s AND the
@@ -5655,9 +5836,18 @@ impl Seeder {
             disk,
             cfg,
             schema,
+            import_schema,
             store,
-            ..
         } = self;
+        // `rows` wrote every row's index entries, into a store that had none.
+        let mut unindexed = Unindexed {
+            tables: BTreeMap::new(),
+            saved: false,
+        };
+        store.import(|w| {
+            unindexed.save(&import_schema, w)?;
+            w.set_indexed_seq(applied_seq)
+        })?;
         store.set_import_meta(applied_seq, next_job_id, next_event_id, frontier_crc)?;
         store.checkpoint()?;
         // Horizon breadcrumb (Design A), after the store checkpoint above

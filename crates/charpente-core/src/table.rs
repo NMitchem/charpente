@@ -15,6 +15,7 @@
 //! indexes arrive when a real query pattern demands an order-preserving key
 //! encoding.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::marker::PhantomData;
@@ -23,7 +24,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use redb::{
-    Builder, Database, Durability, ReadableDatabase, ReadableTable, StorageBackend, TableDefinition,
+    Builder, Database, Durability, ReadableDatabase, ReadableTable, ReadableTableMetadata,
+    StorageBackend, TableDefinition,
 };
 
 use crate::io::{Disk, File, WallTime};
@@ -284,6 +286,12 @@ mod id_wire_tests {
 
 // ---------------------------------------------------------------- Row
 
+/// The store knows an index by its `name` alone. Change what `key` writes for a
+/// row that is already stored, and the entries that are there no longer match.
+/// Give the index a new name then, and it is built from the rows at the next
+/// start. `#[table]` can't get this wrong by itself, because a field's name and
+/// type are both in the table's fingerprint. A hand-written `Row` can, and so
+/// can a changed `Codec` of a type that a field holds (GUIDE §12).
 pub struct IndexDef<R> {
     pub name: &'static str,
     pub key: fn(&R, &mut Vec<u8>),
@@ -784,6 +792,23 @@ pub struct Store {
 
 const META: TableDefinition<&str, u64> = TableDefinition::new("charpente.meta");
 
+/// In `META`, before the name of each index table whose entries match its
+/// rows (`Writer::set_indexed`), with the value `WHOLE`. One that isn't listed
+/// is built before it is read (`Db::build_indexes`).
+const INDEXED: &str = "indexed/";
+
+/// Any other value counts as not listed, so that a later release can write one
+/// for an index that this release must not trust.
+pub(crate) const WHOLE: u64 = 1;
+
+/// The first key past all that start with `INDEXED`: '0' comes after '/'.
+const INDEXED_END: &str = "indexed0";
+
+/// In `META`, what `applied_seq` was when a binary that keeps that list last
+/// wrote here. charpente 0.8.0 and earlier move `applied_seq` alone. So after
+/// one of them the two differ, and the list says nothing.
+const INDEXED_SEQ: &str = "indexed_seq";
+
 fn rows_def(table: &str) -> TableDefinition<'_, u64, &'static [u8]> {
     TableDefinition::new(table)
 }
@@ -1035,8 +1060,12 @@ mod scoped_key_tests {
     }
 }
 
+pub(crate) fn index_table(table: &str, index: &str) -> String {
+    format!("{table}.{index}")
+}
+
 fn index_table_name<R: Row>(index: &IndexDef<R>) -> String {
-    format!("{}.{}", R::TABLE, index.name)
+    index_table(R::TABLE, index.name)
 }
 
 fn index_entry(mut key: Vec<u8>, id: u64) -> Vec<u8> {
@@ -1074,6 +1103,17 @@ const SCHEDULE_SEED: u64 = 0xcbf2_9ce4_8422_2325;
 /// so "applied 40 records, then checkpointed" cannot collide with a 40-record
 /// batch that did not.
 const SCHEDULE_CHECKPOINT: u64 = u64::MAX;
+
+/// The `schedule` marker for `Store::build`.
+const SCHEDULE_BUILD: u64 = u64::MAX - 1;
+
+/// `INDEXED_SEQ`. Only what keeps the list may write it, in the transaction
+/// that moves `applied_seq` or changes the list.
+fn set_indexed_seq(txn: &redb::WriteTransaction, seq: u64) -> io::Result<()> {
+    let mut meta = txn.open_table(META).map_err(redb_err)?;
+    meta.insert(INDEXED_SEQ, seq).map_err(redb_err)?;
+    Ok(())
+}
 
 /// One record's effects inside an already-open write transaction: the
 /// negative-space counter checks and the `applied_seq` bump. Free rather than
@@ -1291,6 +1331,62 @@ impl Store {
         }
     }
 
+    /// The list of index tables, with the value of each (`WHOLE`). `None` if
+    /// the last binary to write here was one that keeps no list: there may be
+    /// an old one, and it must be replaced before `INDEXED_SEQ` is written
+    /// again.
+    pub(crate) fn indexed(&self) -> io::Result<Option<BTreeMap<String, u64>>> {
+        let mut names = BTreeMap::new();
+        let txn = self.db.begin_read().map_err(redb_err)?;
+        let meta = match txn.open_table(META) {
+            Ok(meta) => meta,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Some(names)),
+            Err(e) => return Err(redb_err(e)),
+        };
+        let seq = |key: &str| -> io::Result<Option<u64>> {
+            Ok(meta.get(key).map_err(redb_err)?.map(|g| g.value()))
+        };
+        if seq(INDEXED_SEQ)? != seq("applied_seq")? {
+            return Ok(None);
+        }
+        for entry in meta.range(INDEXED..INDEXED_END).map_err(redb_err)? {
+            let (key, value) = entry.map_err(redb_err)?;
+            names.insert(key.value()[INDEXED.len()..].to_string(), value.value());
+        }
+        Ok(Some(names))
+    }
+
+    /// How many rows or index entries a table has. Reads none of its pages.
+    pub(crate) fn len(&self, name: &str) -> io::Result<u64> {
+        let txn = self.db.begin_read().map_err(redb_err)?;
+        match txn.open_untyped_table(rows_def(name)) {
+            Ok(table) => table.len().map_err(redb_err),
+            Err(redb::TableError::TableDoesNotExist(_)) => Ok(0),
+            Err(e) => Err(redb_err(e)),
+        }
+    }
+
+    /// Runs `f`, which builds an index, in one transaction that is durable when
+    /// this returns. Outside the log: what it writes follows from the rows.
+    pub(crate) fn build(
+        &self,
+        f: impl FnOnce(&mut Writer<'_>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let applied = self.applied_seq()?;
+        let txn = self.db.begin_write().map_err(redb_err)?;
+        f(&mut Writer {
+            txn: &txn,
+            jobs_materialized: 0,
+            events_materialized: 0,
+        })?;
+        if let Some(seq) = applied {
+            set_indexed_seq(&txn, seq)?;
+        }
+        txn.commit().map_err(redb_err)?;
+        self.mix_schedule(SCHEDULE_BUILD);
+        Ok(())
+    }
+
     /// Applies one log record's table effects, atomically with the seq bump.
     /// Not durable by itself — the WAL is the durability story; `checkpoint`
     /// persists. Seqs must be gapless: replay the WAL in order. `f` returns
@@ -1371,9 +1467,9 @@ impl Store {
 
     /// A digest of the write transactions this handle has committed, in order:
     /// one entry per `apply`/`apply_batch` (the number of records that shared
-    /// the transaction) and one per `checkpoint`. NOT a hash of the data — two
-    /// handles fed identical records disagree here exactly when they grouped
-    /// those records into transactions differently.
+    /// the transaction), one per `checkpoint` and one per `build`. NOT a hash
+    /// of the data — two handles fed identical records disagree here exactly
+    /// when they grouped those records into transactions differently.
     ///
     /// It exists because redb's physical layout is a function of that grouping
     /// (DESIGN §1, property 1): equal digests are the condition under which two
@@ -1728,59 +1824,83 @@ impl Writer<'_> {
         Ok(id)
     }
 
-    /// Drops and rebuilds every one of `R`'s secondary index tables from
-    /// the rows table. Index entries are derived, store-local data —
-    /// never logged, deterministic, idempotent — so this is safe to redo
-    /// after a crash at any point (spec §3: triggered by applying a
-    /// migration close-out record). Memory is bounded by index keys, not
-    /// rows: each pass streams the rows table once per index.
+    /// See the function of this name.
+    pub(crate) fn set_indexed_seq(&mut self, seq: u64) -> io::Result<()> {
+        set_indexed_seq(self.txn, seq)
+    }
+
+    /// Makes `names` the index tables that the store vouches for (`INDEXED`),
+    /// in this transaction.
+    pub(crate) fn set_indexed(&mut self, names: &BTreeMap<String, u64>) -> io::Result<()> {
+        let mut meta = self.txn.open_table(META).map_err(redb_err)?;
+        meta.retain_in(INDEXED..INDEXED_END, |key, _| {
+            names.contains_key(&key[INDEXED.len()..])
+        })
+        .map_err(redb_err)?;
+        for (name, value) in names {
+            meta.insert(format!("{INDEXED}{name}").as_str(), value)
+                .map_err(redb_err)?;
+        }
+        Ok(())
+    }
+
+    /// Drops and rebuilds every one of `R`'s secondary index tables.
     pub fn rebuild_indexes_for<R: Row>(&mut self) -> io::Result<()> {
-        for index in R::INDEXES {
-            let name = index_table_name(index);
-            self.txn
-                .delete_table(index_def(&name))
-                .map_err(|e| io::Error::other(format!("rebuild_indexes: dropping {name}: {e}")))?;
-            let mut entries: Vec<Vec<u8>> = Vec::new();
-            if row_is_scoped::<R>() {
-                let rows = self
-                    .txn
-                    .open_table(scoped_rows_def(R::TABLE))
-                    .map_err(|e| scoped_open_err(R::TABLE, e))?;
-                for item in rows.iter().map_err(redb_err)? {
-                    let (k, v) = item.map_err(redb_err)?;
-                    let row = R::decode_row(v.value())?;
-                    let key_bytes = k.value();
-                    let scope = u64::from_be_bytes(
-                        key_bytes[..8]
-                            .try_into()
-                            .expect("scoped key carries a leading 8-byte scope"),
-                    );
-                    let id = u64::from_be_bytes(
-                        key_bytes[8..]
-                            .try_into()
-                            .expect("scoped key carries a trailing 8-byte id"),
-                    );
-                    let mut key = Vec::new();
-                    (index.key)(&row, &mut key);
-                    entries.push(scoped_index_entry(scope, key, id));
-                }
-            } else {
-                let rows = self
-                    .txn
-                    .open_table(rows_def(R::TABLE))
-                    .map_err(|e| unscoped_open_err(R::TABLE, e))?;
-                for item in rows.iter().map_err(redb_err)? {
-                    let (k, v) = item.map_err(redb_err)?;
-                    let row = R::decode_row(v.value())?;
-                    let mut key = Vec::new();
-                    (index.key)(&row, &mut key);
-                    entries.push(index_entry(key, k.value()));
-                }
+        R::INDEXES.iter().try_for_each(|i| self.rebuild_index(i))
+    }
+
+    /// Drops and rebuilds one of `R`'s secondary index tables from the rows
+    /// table. Index entries are derived, store-local data — never logged,
+    /// deterministic, idempotent — so this is safe to redo after a crash at
+    /// any point. It streams the rows table once and holds the index's entries
+    /// in memory, so that they go in sorted. In row order each would land on
+    /// another page of a large index.
+    pub(crate) fn rebuild_index<R: Row>(&mut self, index: &IndexDef<R>) -> io::Result<()> {
+        let name = index_table_name(index);
+        self.txn
+            .delete_table(index_def(&name))
+            .map_err(|e| io::Error::other(format!("rebuild_indexes: dropping {name}: {e}")))?;
+        let mut entries: Vec<Vec<u8>> = Vec::new();
+        if row_is_scoped::<R>() {
+            let rows = self
+                .txn
+                .open_table(scoped_rows_def(R::TABLE))
+                .map_err(|e| scoped_open_err(R::TABLE, e))?;
+            for item in rows.iter().map_err(redb_err)? {
+                let (k, v) = item.map_err(redb_err)?;
+                let row = R::decode_row(v.value())?;
+                let key_bytes = k.value();
+                let scope = u64::from_be_bytes(
+                    key_bytes[..8]
+                        .try_into()
+                        .expect("scoped key carries a leading 8-byte scope"),
+                );
+                let id = u64::from_be_bytes(
+                    key_bytes[8..]
+                        .try_into()
+                        .expect("scoped key carries a trailing 8-byte id"),
+                );
+                let mut key = Vec::new();
+                (index.key)(&row, &mut key);
+                entries.push(scoped_index_entry(scope, key, id));
             }
-            let mut table = self.txn.open_table(index_def(&name)).map_err(redb_err)?;
-            for entry in &entries {
-                table.insert(entry.as_slice(), ()).map_err(redb_err)?;
+        } else {
+            let rows = self
+                .txn
+                .open_table(rows_def(R::TABLE))
+                .map_err(|e| unscoped_open_err(R::TABLE, e))?;
+            for item in rows.iter().map_err(redb_err)? {
+                let (k, v) = item.map_err(redb_err)?;
+                let row = R::decode_row(v.value())?;
+                let mut key = Vec::new();
+                (index.key)(&row, &mut key);
+                entries.push(index_entry(key, k.value()));
             }
+        }
+        entries.sort_unstable();
+        let mut table = self.txn.open_table(index_def(&name)).map_err(redb_err)?;
+        for entry in &entries {
+            table.insert(entry.as_slice(), ()).map_err(redb_err)?;
         }
         Ok(())
     }

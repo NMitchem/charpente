@@ -1266,6 +1266,23 @@ encoded as `[1][scope: u64 le][id: u64 le]` (`migrating_to` is always `Some` exa
 from before scoped tables existed is refused by name, not misread as a fabricated scope.
 An idle row (`[0]`, no in-flight migration) is byte-identical either way.
 
+**Which indexes match their rows.** Entries are written only when a row is applied as this
+binary's own type. So an index that is new to a table has none for the rows that were there, one
+that was away for a while has old ones, and a row replayed undecoded gets none, which a refused
+start leaves in the store for the binary it sends you back to. Nothing about the table's version
+or fingerprint shows any of that. The store therefore lists the indexes that do match, one key
+each in `charpente.meta` with the value 1. Any other value counts as not listed, which leaves a
+later release room to say something else there. A row applied undecoded takes its table's
+indexes off the list in the same transaction, and building them puts them back on. The first
+record a binary applies takes off every index that this binary doesn't have, because it won't
+keep them. `Db::open` builds what isn't listed, after the gate. Each index is one durable
+transaction with its place on the list, so what is finished survives a kill. It leaves out
+tables that are still to be migrated, whose close-out does it, also when the migration found no
+row. Beside the list is the `applied_seq` it was true for (`indexed_seq`), written with every
+batch. A release from before the list (0.8.0) moves `applied_seq` alone, and then nothing on the
+list is believed. A build happens outside the log on each node, so it counts in the store's
+write schedule (§1).
+
 **Migrations: replication.** Followers never migrate locally. The primary's migration is
 ordinary log records, received through the existing shipping path unchanged. A follower
 applies `MigratePut` decode-free and rebuilds indexes at the close-out apply like any

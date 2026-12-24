@@ -303,6 +303,31 @@ than" scan, which `#[index]` doesn't support in v0 — the fallback is
 `tx.scan::<Invoice>()` filtered in Rust: correct, just not indexed. Reach
 for that before assuming a `Codec` field can't be indexed at all.
 
+### Adding and removing an index
+
+An index isn't part of a table's shape, so it needs no new version (§12). Put `#[index]` on a
+field and the next start builds the index from the rows that are there, before anything is
+served. Take it away and charpente stops keeping its entries. Put it back and it is built again.
+
+A build reads the whole table once for each index it builds, and holds that index's keys in
+memory while it does. How long that takes for a large table is **not measured yet**. A line on
+stderr before and after each index names it, its table and the number of rows. Only an index that
+was finished survives a kill: the next start keeps those, and begins the one it was building
+again. A table that is migrated in the same start (§12) is the exception: all its indexes are
+built in one transaction at the end of the migration, with one line for each and no count, and
+after a kill they begin again. The store lists the indexes that match their rows, and an ordinary
+start builds nothing.
+
+A build has to decode every row of the table. If one doesn't decode, the start is refused with the
+table's name, and no row has changed. That happens when a type inside the row changed without a
+new version of the table (§12). Change the type back, or start the build that wrote the row. If
+the table has rows of both shapes by now, write the type's `Codec` by hand so that it reads both.
+
+That list knows an index by its name. **If you write a `Row` by hand and change what an
+`IndexDef`'s `key` writes, change its `name` too**, or lookups go on using the old entries. With
+`#[table]` the name is the field's. A new type for the field is a new version of the table, and so
+is a `Codec` you change by hand (§12), and a migration builds the table's indexes again.
+
 ### Generating ids for rows created inside a transaction
 
 Every example above takes a row's `id` from somewhere outside the
