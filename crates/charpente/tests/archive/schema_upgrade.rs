@@ -307,6 +307,40 @@ fn a_backup_survives_a_deploy_that_changes_a_table() {
     assert_restores(&bucket, 2, 2, db.last_applied().unwrap(), &model);
 }
 
+/// A bucket as an app on 0.8 leaves it, with the machine gone before or after the deploy has reached
+/// it. In the same situation the new version on 0.8.1 fails at the first old row, after it has
+/// discarded the destination, with an error that reads like a damaged backup ("schema drift or
+/// corruption"). The bucket is whole: this release restores it, also when it is installed only after
+/// the loss.
+#[test]
+fn a_bucket_from_0_8_restores_after_a_deploy_that_changed_a_table() {
+    for deployed in [false, true] {
+        let (sim, bucket, mut model) = (fresh_sim(), Bucket::default(), Model::new());
+        let mut db = open(&sim, 1);
+        for n in 0..4 {
+            commit::<1>(&mut db, &mut model, n);
+        }
+        let mut arc = Archive::open(cadence(0), &mut db).unwrap();
+        settle(&mut arc, &db, &bucket);
+        if deployed {
+            db.checkpoint().unwrap();
+            drop((arc, db));
+            db = open(&sim, 2);
+            arc = Archive::open(cadence(0), &mut db).unwrap();
+            db.migrate_schema().unwrap();
+            for n in 4..8 {
+                commit::<2>(&mut db, &mut model, n);
+            }
+            settle(&mut arc, &db, &bucket);
+        }
+        as_0_8_0_wrote_it(&bucket, false);
+        let m = manifest(&bucket).unwrap();
+        assert_eq!((m.format, m.applied_seq), (FORMAT_WITHOUT_CHECKSUM, 3));
+        assert_eq!(m.segments.is_empty(), !deployed);
+        assert_restores(&bucket, 2, 2, db.last_applied().unwrap(), &model);
+    }
+}
+
 type Log = Vec<(u64, Vec<u8>)>;
 
 /// The log of an app that is deployed twice, each time with both tables changed, and after each of

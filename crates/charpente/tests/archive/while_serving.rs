@@ -1922,6 +1922,43 @@ fn a_bucket_from_0_8_0_stops_the_archive_until_somebody_chooses() {
     }
 }
 
+/// The bucket holds 12 records, and the app starts on an empty directory. In the same situation 0.8.1
+/// takes the backup for its own and loses it, without a word. With `snapshot_every: 10` it replaces
+/// and deletes it at the 22nd commit. With 0 it adds its first full segment to it, and a restore then
+/// succeeds with rows of both databases. Here the archive stops, says why and leaves the bucket as it
+/// is.
+#[test]
+fn an_empty_directory_neither_replaces_nor_extends_a_backup_whatever_wrote_it() {
+    for snapshot_every in [0, 10] {
+        for from_0_8 in [false, true] {
+            let case = format!("snapshot_every {snapshot_every}, from 0.8: {from_0_8}");
+            let (owner, bucket) = node(12);
+            if from_0_8 {
+                as_0_8_0_wrote_it(&bucket, false);
+            }
+            let before = bucket.contents();
+
+            let mut db = small_db(&world());
+            let mut arc = Archive::open(cadence(snapshot_every), &mut db).unwrap();
+            let mut notices = Vec::new();
+            for commit in 0..200 {
+                write_other_records(&mut db, commit, 1);
+                for _ in 0..20 {
+                    arc.catch_up();
+                    if let Err(e) = arc.step(&db, &bucket) {
+                        notices.push(e.to_string());
+                    }
+                }
+            }
+            println!("## {case}: {notices:?}");
+            assert!(sealed_segment_count(&db) > 1, "{case}: too few commits");
+            assert!(arc.stopped() && bucket.contents() == before, "{case}");
+            assert_eq!(notices.len(), 1, "{case}: {notices:?}");
+            assert_restores_everything(&bucket, &reopen(&owner));
+        }
+    }
+}
+
 /// The value `Archive::reclaim_bound_notice` prints, restated here so that
 /// moving the constant without re-reading the notice fails a test rather
 /// than passing one: `MANIFEST_MAX_BYTES` (16 MiB) / 16 bytes per
