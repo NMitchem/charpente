@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.8.1 (unreleased)
+## 0.8.1 (2026-12-24)
 
 **What to do:**
 1. **Deploy this release by itself, with no other change to your app.** If a table's version changes in the same deploy, the version that a refused start sends you back to runs on 0.8.0, which can't tell that its indexes are wrong. And the first start builds every index with the types it finds. If a type inside a field changes in the same deploy, without a new version of the table, and you later change it back, lookups can miss rows, and no start repairs that (GUIDE §2).
