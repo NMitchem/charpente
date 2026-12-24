@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+**Coming from 0.8.0 or older, read "What to do" under 0.8.1 first.** The first start builds every index again for you too.
+
+### Changed
+- **Correction to 0.8.1's notes: a later start builds an index that is new, or one that a refused start took off the list.** The notes name only the new one. A build that is refused for a table's shape can take that table's indexes off the list (0.8.1, under Fixed), and the next start of the build that can read the rows builds them again.
+
 ## 0.8.1 (2026-12-24)
 
 **What to do:**
