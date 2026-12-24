@@ -1267,23 +1267,27 @@ from before scoped tables existed is refused by name, not misread as a fabricate
 An idle row (`[0]`, no in-flight migration) is byte-identical either way.
 
 **Which indexes match their rows.** Entries are written only when a row is applied as this
-binary's own type. So an index that is new to a table has none for the rows that were there, one
-that was away for a while has old ones, and a row replayed undecoded gets none, which a refused
-start leaves in the store for the binary it sends you back to. Nothing about the table's version
-or fingerprint shows any of that. The store therefore lists the indexes that do match, one key
-each in `charpente.meta` with the value 1. Any other value counts as not listed, which leaves a
-later release room to say something else there. A row applied undecoded takes its table's
-indexes off the list in the same transaction, and building them puts them back on. The first
-record a binary applies takes off every index that this binary doesn't have, because it won't
-keep them. `Db::open` builds what isn't listed, after the gate. Each index is one durable
-transaction with its place on the list, so what is finished survives a kill. Its entries go in a
-million at a time (`INDEX_CHUNK`), each chunk sorted, which bounds the memory. The chunks share
-that transaction, so none of them outlives a crash without the others. It leaves out
-tables that are still to be migrated, whose close-out does it, also when the migration found no
-row. Beside the list is the `applied_seq` it was true for (`indexed_seq`), written with every
-batch. A release from before the list (0.8.0) moves `applied_seq` alone, and then nothing on the
-list is believed. A build happens outside the log on each node, so it counts in the store's
-write schedule (§1).
+binary's own type. So an index that is new to a table has none for the rows that were there,
+one that was away for a while has old ones, and a row replayed undecoded gets none, which a
+refused start leaves in the store for the binary it sends you back to. Nothing about the
+table's version or fingerprint shows any of that. The store therefore lists the indexes that do
+match, one key each in `charpente.meta` with the value 1. Any other value counts as not listed,
+which leaves a later release room to say something else there. A row applied undecoded takes
+its table's indexes off the list in the same transaction, and building them puts them back on.
+A binary that writes the list leaves out every index of a table whose `schema_versions` row has
+another version or fingerprint than its own. It may misread those rows, and can get as far as an
+index before anything refuses it: it replays the end of a migration to its own version with
+another shape, or restores an archive of an older version. The binary that can read the rows
+then builds the index. The first record a binary applies takes off every index that this
+binary doesn't have, because it won't keep them. `Db::open` builds what isn't listed, after the
+gate. Each index is one durable transaction with its place on the list, so what is finished
+survives a kill. Its entries go in a million at a time (`INDEX_CHUNK`), each chunk sorted,
+which bounds the memory. The chunks share that transaction, so none of them outlives a crash
+without the others. It leaves out tables that are still to be migrated, whose close-out does
+it, also when the migration found no row. Beside the list is the `applied_seq` it was true for
+(`indexed_seq`), written with every batch. A release from before the list (0.8.0) moves
+`applied_seq` alone, and then nothing on the list is believed. A build happens outside the log
+on each node, so it counts in the store's write schedule (§1).
 
 **Migrations: replication.** Followers never migrate locally. The primary's migration is
 ordinary log records, received through the existing shipping path unchanged. A follower

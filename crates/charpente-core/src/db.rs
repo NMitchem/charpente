@@ -481,6 +481,18 @@ struct TableOps {
     scope_type_name: &'static str,
 }
 
+impl TableOps {
+    /// Whether rows recorded at this version and fingerprint, if there is a
+    /// record, are of this binary's type. A type without a fingerprint isn't
+    /// checked, here or by the gate.
+    fn is_type_of(&self, recorded: Option<&(u32, u64)>) -> bool {
+        match (self.fingerprint, recorded) {
+            (Some(own), Some(recorded)) => (self.version, own) == *recorded,
+            _ => true,
+        }
+    }
+}
+
 fn apply_put<R: Row>(w: &mut Writer<'_>, scope: u64, row: &[u8]) -> io::Result<()> {
     w.put(scope, &R::decode_row(row)?)
 }
@@ -3059,8 +3071,9 @@ struct TableMachine {
 /// The store lists the ones that do match (`Writer::set_indexed`), so an index
 /// has to be built when it is new to the table, when the binary that wrote
 /// here last doesn't have it or keeps no list, and when a binary of another
-/// version applied rows it couldn't decode. A migration's close-out builds a
-/// table's, and `Db::build_indexes` the rest before anything reads them.
+/// version or shape applied rows it couldn't read. A migration's close-out
+/// builds a table's, and `Db::build_indexes` the rest before anything reads
+/// them.
 #[derive(Clone)]
 struct Unindexed {
     tables: BTreeMap<&'static str, BTreeSet<&'static str>>,
@@ -3100,7 +3113,8 @@ impl Unindexed {
         Ok(unindexed)
     }
 
-    /// A row of `table` was written or deleted without its index entries.
+    /// None of `table`'s indexes can be relied on: a row was written or deleted
+    /// without its entries, or they come from rows that were misread.
     fn add(&mut self, schema: &Schema, table: &str) {
         let Some((&table, ops)) = schema.tables.get_key_value(table) else {
             return;
@@ -3138,7 +3152,21 @@ impl Unindexed {
         indexed
     }
 
-    fn save(&mut self, schema: &Schema, w: &mut Writer<'_>) -> io::Result<()> {
+    /// Writes the list, which nothing else does. Whatever the caller has built
+    /// or kept, an index goes on it only if its table's rows are recorded as
+    /// this binary's type (`versions`). Any others it can at best misread, and
+    /// the binary that can read them builds the index.
+    fn save(
+        &mut self,
+        schema: &Schema,
+        versions: &BTreeMap<String, (u32, u64)>,
+        w: &mut Writer<'_>,
+    ) -> io::Result<()> {
+        for (&table, ops) in &schema.tables {
+            if !ops.is_type_of(versions.get(table)) {
+                self.add(schema, table);
+            }
+        }
         w.set_indexed(&self.indexed(schema))?;
         self.saved = true;
         Ok(())
@@ -3161,7 +3189,7 @@ impl TableMachine {
         self.store
             .build(|w| {
                 (ops.rebuild_index)(w, index, chunk)?;
-                rest.save(&self.schema, w)
+                rest.save(&self.schema, &self.versions, w)
             })
             .map_err(|e| {
                 io::Error::new(
@@ -3275,12 +3303,12 @@ impl StateMachine for TableMachine {
                              the rewritten rows",
                             new.table
                         );
-                        // Rows of another version than this binary's don't
-                        // decode as its type, so they can't be indexed here. If
-                        // a later record migrates them again, that close-out
-                        // does it. If they are newer, the gate refuses.
+                        // Rows of another version or shape than this binary's
+                        // can't be indexed here. If a later record migrates
+                        // them again, that close-out does it. If none does, the
+                        // gate refuses.
                         if let Some(ops) = schema.tables.get(new.table.as_str())
-                            && (ops.fingerprint.is_none() || ops.version == new.version)
+                            && ops.is_type_of(Some(&(new.version, new.fingerprint)))
                             && let Some(missing) = unindexed.tables.remove(new.table.as_str())
                         {
                             let chunk = schema.index_chunk.unwrap_or(INDEX_CHUNK);
@@ -3399,7 +3427,7 @@ impl StateMachine for TableMachine {
                 }
             }
             if !unindexed.saved {
-                unindexed.save(schema, w)?;
+                unindexed.save(schema, versions, w)?;
             }
             if seq == last {
                 w.set_indexed_seq(seq)?; // once a transaction is enough
@@ -3621,6 +3649,24 @@ fn is_below_compiled(
     versions
         .get(table)
         .is_some_and(|&(v, _)| v < compiled_version)
+}
+
+/// What the store records of `schema`'s versioned tables: each one's version
+/// and fingerprint.
+fn recorded_versions(store: &Store, schema: &Schema) -> io::Result<BTreeMap<String, (u32, u64)>> {
+    let mut versions = BTreeMap::new();
+    let snap = store.snapshot()?;
+    for table in schema.table_names() {
+        if !matches!(schema.table_meta(table), Some((_, Some(_)))) {
+            continue; // FINGERPRINT: None — not a versioned table.
+        }
+        if let Some(row) =
+            snap.get::<crate::migration::SchemaVersion>(crate::migration::schema_version_id(table))?
+        {
+            versions.insert(row.table.clone(), (row.version, row.fingerprint));
+        }
+    }
+    Ok(versions)
 }
 
 /// The row id is a version-independent prefix: every `#[table]`/`#[row_shape]`
@@ -4128,20 +4174,7 @@ impl Db {
         // Seed the replay-time version map (the two-pass gate) from the
         // CHECKPOINTED store; tail records update it live as their
         // adoption/watermark rows apply.
-        let mut versions: BTreeMap<String, (u32, u64)> = BTreeMap::new();
-        {
-            let snap = store.snapshot()?;
-            for table in schema.table_names() {
-                if !matches!(schema.table_meta(table), Some((_, Some(_)))) {
-                    continue; // FINGERPRINT: None — not a versioned table.
-                }
-                if let Some(row) = snap.get::<crate::migration::SchemaVersion>(
-                    crate::migration::schema_version_id(table),
-                )? {
-                    versions.insert(row.table.clone(), (row.version, row.fingerprint));
-                }
-            }
-        }
+        let versions = recorded_versions(&store, &schema)?;
         let machine = TableMachine {
             unindexed: Unindexed::at_open(&store, &schema)?,
             store,
@@ -5853,12 +5886,24 @@ impl Seeder {
             store,
         } = self;
         // `rows` wrote every row's index entries, into a store that had none.
+        // `save` leaves out those of rows that it misread: the gate hasn't been
+        // asked yet, and an archive can be of an older version or another shape.
         let mut unindexed = Unindexed {
             tables: BTreeMap::new(),
             saved: false,
         };
+        let mut versions = recorded_versions(&store, &import_schema)?;
+        for (&table, ops) in &import_schema.tables {
+            // Rows without a record are at version 1, as in `gate_status`.
+            if let Some(own) = ops.fingerprint
+                && !versions.contains_key(table)
+                && store.len(table)? > 0
+            {
+                versions.insert(table.to_string(), (1, own));
+            }
+        }
         store.import(|w| {
-            unindexed.save(&import_schema, w)?;
+            unindexed.save(&import_schema, &versions, w)?;
             w.set_indexed_seq(applied_seq)
         })?;
         store.set_import_meta(applied_seq, next_job_id, next_event_id, frontier_crc)?;

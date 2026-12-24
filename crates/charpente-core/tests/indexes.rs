@@ -11,7 +11,7 @@ use std::{fmt, io};
 use charpente_core::db::{Db, DbConfig, Schema, Seeder, Tenant, Tx};
 use charpente_core::intent::{IntentReply, IntentRow};
 use charpente_core::io::{Disk, File, WallTime};
-use charpente_core::migration::{MigrationError, TableMigration};
+use charpente_core::migration::{MigrationError, SchemaVersion, TableMigration, schema_version_id};
 use charpente_core::table::{Codec, Id, IndexDef, Row, RowShape, UNSCOPED, Unscoped, View};
 use charpente_sim::{FaultConfig, Sim};
 use redb::{ReadableTable, ReadableTableMetadata, StorageBackend, TableDefinition};
@@ -200,6 +200,44 @@ impl<const F: u64, const I: usize> Row for Flag<F, I> {
     }
 }
 
+/// Version `V` of `T` by someone who changed a field and forgot the version. The bytes of any
+/// version decode as one, and its index gets another count out of them. It writes back the bytes
+/// it read, as two fields that have changed places do: a restore puts every row through its type.
+struct Misread<const V: u32, T> {
+    id: Id<Self>,
+    stored: u32,
+    count: u32,
+    of: PhantomData<T>,
+}
+
+impl<const V: u32, T: Table> Row for Misread<V, T> {
+    type Scope = T::Scope;
+    const TABLE: &'static str = T::NAME;
+    const INDEXES: &'static [IndexDef<Self>] = &[IndexDef {
+        name: "by_count",
+        key: |r, out| key(0, r.count + 1, out),
+    }];
+    const VERSION: u32 = V;
+    const FINGERPRINT: Option<u64> = Some(0x7F00 + V as u64);
+    fn id(&self) -> Id<Self> {
+        self.id
+    }
+    fn encode_row(&self, out: &mut Vec<u8>) {
+        self.id.encode(out);
+        self.stored.encode(out);
+        self.count.encode(out);
+    }
+    fn decode_row(bytes: &[u8]) -> io::Result<Self> {
+        let input = &mut &bytes[..];
+        Ok(Misread {
+            id: Id::decode(input)?,
+            stored: u32::decode(input)?,
+            count: u32::decode(input)?,
+            of: PhantomData,
+        })
+    }
+}
+
 fn versioned<const V: u32, const I: usize, T: Table>(schema: Schema) -> Schema {
     let mut schema = schema.table::<Counted<V, I, T>>();
     if V >= 2 {
@@ -225,6 +263,16 @@ fn app<const V: u32, const I: usize>() -> Schema {
 /// A build that is refused, for a reason that has nothing to do with the three tables.
 fn drifted<const I: usize>() -> Schema {
     tables::<1, I>().table::<Flag<2, 1>>()
+}
+
+/// A build that misreads the rows of the two tables that have versions.
+fn misreading<const V: u32>() -> Schema {
+    Schema::new()
+        .index_chunk(2)
+        .table::<Misread<V, Widget>>()
+        .table::<Misread<V, Room>>()
+        .table::<Counted<V, 1, Tag>>()
+        .table::<Flag<1, 1>>()
 }
 
 fn cfg() -> DbConfig {
@@ -359,6 +407,38 @@ fn run<const I: usize>(sim: &Sim, puts: &[(u64, u32)], gone: &[u64]) {
     let mut db = start::<1, I>(sim);
     commit::<1, I>(&mut db, puts, gone);
     stop(db);
+}
+
+fn encoded(row: &impl Row) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    row.encode_row(&mut bytes);
+    bytes
+}
+
+/// A new directory with what version 1 had, put there by `build` as a restore does it. If it isn't
+/// `recorded`, nothing says which version the rows are, as in data from before that was kept.
+fn seeded(seed: u64, build: Schema, recorded: bool) -> (Sim, io::Result<Db>) {
+    let sim = world(seed);
+    let mut seeder = Seeder::new(Box::new(sim.disk()), cfg(), build).unwrap();
+    for (table, scope) in [("Widget", UNSCOPED), ("Tag", UNSCOPED), ("Room", ORG)] {
+        let rows = [(1, 5), (2, 6)]
+            .map(|(id, count)| (scope, id, encoded(&row::<1, 2, Widget>(id, count))));
+        seeder.rows(table, &rows).unwrap();
+        if recorded && table != Tag::NAME {
+            let version = SchemaVersion {
+                id: schema_version_id(table),
+                table: table.into(),
+                version: 1,
+                fingerprint: 0x7001,
+                migrating_through: None,
+                migrating_to: None,
+            };
+            let rows = [(UNSCOPED, version.id.raw(), encoded(&version))];
+            seeder.rows(SchemaVersion::TABLE, &rows).unwrap();
+        }
+    }
+    let db = seeder.finish(7, 0, 0, 0);
+    (sim, db)
 }
 
 /// Whether a start has written nothing to the store.
@@ -556,6 +636,7 @@ fn refused_after(
 }
 
 const BARRIER: &str = "run the previous binary once";
+const DRIFTED: &str = "'s shape changed but its #[table(version";
 
 #[test]
 fn a_row_added_before_a_refused_start_is_found_through_the_index() {
@@ -598,6 +679,37 @@ fn a_refusal_that_is_not_about_the_table_costs_no_build() {
     assert_eq!(rows::<1, 1>(&db), [(2, 6)]);
 }
 
+/// Version 2 migrated the tables and died before a checkpoint, so the log still holds the end of
+/// the migration. A build of version 2 with another shape replays it, and is refused. The one that
+/// wrote the rows goes on, and must not be told that an index of misread rows is right.
+#[test]
+fn a_build_refused_for_its_shape_vouches_for_no_index() {
+    let sim = founded(0x2EB7_0050);
+    run::<1>(&sim, &[(1, 5), (2, 6)], &[]);
+    let db = start::<2, 1>(&sim);
+    kill(&sim, db);
+    let text = open(&sim, misreading::<2>()).unwrap_err().to_string();
+    assert!(text.contains(DRIFTED), "{text}");
+    assert_eq!(rows::<2, 1>(&start::<2, 1>(&sim)), [(1, 5), (2, 6)]);
+}
+
+/// A restore puts an archive's rows in through the types of the build that runs it, and that can
+/// be a newer version, which is let in to migrate them, or one that is refused for its shape. The
+/// version that wrote the rows is started on the directory after it.
+#[test]
+fn a_restore_by_a_build_that_misreads_the_rows_vouches_for_no_index() {
+    for (build, recorded, let_in) in [
+        (misreading::<1>(), true, false),
+        (misreading::<2>(), true, true),
+        (misreading::<2>(), false, true),
+    ] {
+        let (sim, db) = seeded(0x2EB7_0051, build, recorded);
+        assert_eq!(db.is_ok(), let_in);
+        drop(db);
+        assert_eq!(rows::<1, 1>(&start::<1, 1>(&sim)), [(1, 5), (2, 6)]);
+    }
+}
+
 /// The store file is gone and the log holds both migrations. The rows that the first one leaves
 /// are older than this build, so only the end of the last one can index them.
 #[test]
@@ -634,19 +746,11 @@ fn a_second_start_builds_nothing() {
     assert!(!wrote_nothing(&db));
     drop(db);
 
-    let seeded = world(0x2EB7_0043);
-    let mut seeder = Seeder::new(Box::new(seeded.disk()), cfg(), app::<1, 2>()).unwrap();
-    for (table, scope) in [("Widget", UNSCOPED), ("Tag", UNSCOPED), ("Room", ORG)] {
-        let rows = [(1, 5), (2, 6)].map(|(id, count)| {
-            let mut bytes = Vec::new();
-            Row::encode_row(&row::<1, 2, Widget>(id, count), &mut bytes);
-            (scope, id, bytes)
-        });
-        seeder.rows(table, &rows).unwrap();
-    }
-    let db = seeder.finish(7, 0, 0, 0).unwrap();
-    assert!(wrote_nothing(&db), "it was seeded with the indexes");
-    drop(db);
+    let (seeded, db) = seeded(0x2EB7_0043, app::<1, 2>(), true);
+    assert!(
+        wrote_nothing(&db.unwrap()),
+        "it was seeded with the indexes"
+    );
 
     for sim in [new, given_an_index, after_0_8_0, seeded] {
         let db = open(&sim, app::<1, 2>()).unwrap();
@@ -896,10 +1000,11 @@ fn a_list_entry_with_another_value_counts_as_none() {
 const OLDER: &str = "the binary is older than the data";
 
 /// What a start may be refused for, by what it says.
-const REFUSALS: [&str; 4] = [
+const REFUSALS: [&str; 5] = [
     BARRIER,
     OLDER,
     "\"Flag\"'s shape changed",
+    DRIFTED,
     "the Schema does not include it",
 ];
 
@@ -907,21 +1012,22 @@ thread_local! {
     static REFUSED: RefCell<BTreeSet<&'static str>> = const { RefCell::new(BTreeSet::new()) };
 }
 
-/// Starts a build as an app does, unless it is refused for one of the `REFUSALS`.
+/// Opens a build, unless it is refused for one of the `REFUSALS`.
+fn opened(sim: &Sim, build: Schema) -> Result<Db, &'static str> {
+    open(sim, build).map_err(|e| {
+        let text = e.to_string();
+        let why = REFUSALS.iter().find(|why| text.contains(**why));
+        let why = *why.unwrap_or_else(|| panic!("{text}"));
+        REFUSED.with_borrow_mut(|met| met.insert(why));
+        why
+    })
+}
+
+/// Starts a build as an app does, unless it is refused.
 fn accepted(sim: &Sim, build: Schema) -> Result<Db, &'static str> {
-    match open(sim, build) {
-        Ok(mut db) => {
-            db.migrate_schema().unwrap();
-            Ok(db)
-        }
-        Err(e) => {
-            let text = e.to_string();
-            let why = REFUSALS.iter().find(|why| text.contains(**why));
-            let why = *why.unwrap_or_else(|| panic!("{text}"));
-            REFUSED.with_borrow_mut(|met| met.insert(why));
-            Err(why)
-        }
-    }
+    let mut db = opened(sim, build)?;
+    db.migrate_schema().unwrap();
+    Ok(db)
 }
 
 type End = fn(&Sim, Db);
@@ -958,6 +1064,22 @@ fn idle<const V: u32, const I: usize>(sim: &Sim) {
     }
 }
 
+/// Rows of version 1, which version 2 migrates before it dies. The end of the migration is in the
+/// log and in no checkpoint.
+fn migrated(sim: &Sim, n: u64) {
+    live::<1, 1>(sim, n, STOP);
+    if let Ok(db) = accepted(sim, app::<2, 1>()) {
+        kill(sim, db);
+    }
+}
+
+/// A build that misreads the rows. If it isn't refused, it stops before it migrates any.
+fn misread<const V: u32>(sim: &Sim) {
+    if let Ok(db) = opened(sim, misreading::<V>()) {
+        stop(db);
+    }
+}
+
 /// A build without the three tables.
 fn without_the_tables(sim: &Sim, n: u64) {
     if let Ok(mut db) = accepted(sim, Schema::new().table::<Flag<1, 1>>()) {
@@ -973,7 +1095,7 @@ fn without_the_tables(sim: &Sim, n: u64) {
 type Run = (&'static str, fn(&Sim, u64));
 
 /// One kind of run each. The first `USUAL` are the ones that `no_three_…` puts together.
-const RUNS: [Run; 28] = [
+const RUNS: [Run; 31] = [
     ("1 without an index", |s, n| live::<1, 0>(s, n, STOP)),
     ("1 with one", |s, n| live::<1, 1>(s, n, STOP)),
     ("1 with one, killed", |s, n| live::<1, 1>(s, n, KILL)),
@@ -1030,6 +1152,9 @@ const RUNS: [Run; 28] = [
         on_0_8_0(s, || idle::<1, 1>(s))
     }),
     ("3 with one", |s, n| live::<3, 1>(s, n, STOP)),
+    ("1, then 2, killed when it has migrated", migrated),
+    ("1 of another shape", |s, _| misread::<1>(s)),
+    ("2 of another shape", |s, _| misread::<2>(s)),
 ];
 const USUAL: usize = 10;
 const VERSION_3: usize = 27;
@@ -1062,7 +1187,7 @@ fn ends_well(history: &[usize]) {
     }
 }
 
-/// Every pair of the 28 kinds. Each start compares every index with its table.
+/// Every pair of the 31 kinds. Each start compares every index with its table.
 #[test]
 fn no_two_runs_leave_an_index_that_is_wrong() {
     for first in 0..RUNS.len() {
