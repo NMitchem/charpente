@@ -321,9 +321,10 @@ they begin again. The store lists the indexes that match their rows, and an ordi
 nothing.
 
 A build has to decode every row of the table. If one doesn't decode, the start is refused with the
-table's name, and no row has changed. That happens when a type inside the row changed without a
-new version of the table (§12). Change the type back, or start the build that wrote the row. If
-the table has rows of both shapes by now, write the type's `Codec` by hand so that it reads both.
+names of the table and the row, and no row has changed. That happens when a type inside the row
+changed without a new version of the table (§12). Change the type back, or start the build that
+wrote the row. If the table has rows of both shapes by now, write the type's `Codec` by hand so
+that it reads both.
 
 That list knows an index by its name. **If you write a `Row` by hand and change what an
 `IndexDef`'s `key` writes, change its `name` too**, or lookups go on using the old entries. With

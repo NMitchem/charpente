@@ -1068,6 +1068,15 @@ pub(crate) fn index_table(table: &str, index: &str) -> String {
 /// longer, more would take more memory.
 pub(crate) const INDEX_CHUNK: usize = 1_000_000;
 
+/// A row that stops the build of an index. The same bytes fail the same way at
+/// every restart, so it is a refusal and not an IO failure.
+fn undecodable<R: Row>(id: u64, e: io::Error) -> io::Error {
+    io::Error::other(crate::db::Refusal(format!(
+        "table \"{}\" row {id} doesn't decode: {e}",
+        R::TABLE
+    )))
+}
+
 fn index_table_name<R: Row>(index: &IndexDef<R>) -> String {
     index_table(R::TABLE, index.name)
 }
@@ -1887,7 +1896,6 @@ impl Writer<'_> {
                 .map_err(|e| scoped_open_err(R::TABLE, e))?;
             for item in rows.iter().map_err(redb_err)? {
                 let (k, v) = item.map_err(redb_err)?;
-                let row = R::decode_row(v.value())?;
                 let key_bytes = k.value();
                 let scope = u64::from_be_bytes(
                     key_bytes[..8]
@@ -1899,6 +1907,7 @@ impl Writer<'_> {
                         .try_into()
                         .expect("scoped key carries a trailing 8-byte id"),
                 );
+                let row = R::decode_row(v.value()).map_err(|e| undecodable::<R>(id, e))?;
                 let mut key = Vec::new();
                 (index.key)(&row, &mut key);
                 entries.push(scoped_index_entry(scope, key, id));
@@ -1913,7 +1922,7 @@ impl Writer<'_> {
                 .map_err(|e| unscoped_open_err(R::TABLE, e))?;
             for item in rows.iter().map_err(redb_err)? {
                 let (k, v) = item.map_err(redb_err)?;
-                let row = R::decode_row(v.value())?;
+                let row = R::decode_row(v.value()).map_err(|e| undecodable::<R>(k.value(), e))?;
                 let mut key = Vec::new();
                 (index.key)(&row, &mut key);
                 entries.push(index_entry(key, k.value()));

@@ -248,7 +248,8 @@ pub(crate) const RESTORE_IS_A_RESEED: &str = "For a follower, or a primary once 
 /// guess about — a Pending job of a foreign shape
 /// (`Db::pending_job_shape_refusal`), an enqueue of a mounted job name under
 /// another shape or a write the `Schema` disagrees with about its table
-/// (`Group::stage`, as `TxError::Io`), a table-gate barrier, a
+/// (`Group::stage`, as `TxError::Io`), a table-gate barrier, a row that
+/// doesn't decode where an index is built from it (`Db::build_indexes`), a
 /// witness conflict, a strict-witness deadline, a replicated record decoded
 /// under a mismatched or unscoped shape (`resolve_effect_scope`,
 /// `check_replay_version`), the primary's refusal of a diverged or
@@ -3192,16 +3193,21 @@ impl TableMachine {
                 rest.save(&self.schema, &self.versions, w)
             })
             .map_err(|e| {
-                io::Error::new(
-                    e.kind(),
-                    format!(
-                        "table \"{table}\" has an index, \"{index}\", that this binary has to \
-                         build before it starts, and that failed: {e}. No row was changed, so it \
-                         can be started again. If it is a row that doesn't decode, a type inside \
-                         the row has changed without a new version of the table: start the build \
-                         that wrote the row, or change the type back (GUIDE §12)"
-                    ),
-                )
+                let failed = format!(
+                    "table \"{table}\" has an index, \"{index}\", that this binary has to build \
+                     before it starts, and that failed: {e}. No row was changed"
+                );
+                if Refusal::of(&e).is_none() {
+                    return io::Error::new(
+                        e.kind(),
+                        format!("{failed}, so it can be started again"),
+                    );
+                }
+                io::Error::other(Refusal(format!(
+                    "{failed}. Unless its bytes are damaged, a type inside the row has changed \
+                     without a new version of the table: start the build that wrote the row, or \
+                     change the type back (GUIDE §12)"
+                )))
             })?;
         eprintln!("charpente: built the index \"{index}\" of table \"{table}\" from {rows} rows");
         self.unindexed = rest;

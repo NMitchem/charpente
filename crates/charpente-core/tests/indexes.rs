@@ -8,7 +8,7 @@ use std::marker::PhantomData;
 use std::rc::Rc;
 use std::{fmt, io};
 
-use charpente_core::db::{Db, DbConfig, Schema, Seeder, Tenant, Tx};
+use charpente_core::db::{Db, DbConfig, Refusal, Schema, Seeder, Tenant, Tx};
 use charpente_core::intent::{IntentReply, IntentRow};
 use charpente_core::io::{Disk, File, WallTime};
 use charpente_core::migration::{MigrationError, SchemaVersion, TableMigration, schema_version_id};
@@ -782,8 +782,10 @@ fn a_build_that_fails_is_done_by_the_next_start() {
     keys();
     for _ in 0..2 {
         UNREADABLE.set(true);
-        let text = open(&sim, app::<1, 1>()).unwrap_err().to_string();
+        let err = open(&sim, app::<1, 1>()).unwrap_err();
         UNREADABLE.set(false);
+        assert!(Refusal::of(&err).is_some(), "no restart clears it: {err}");
+        let text = err.to_string();
         for needle in ["\"Room\"", "\"by_count\"", "a version 1 row", "GUIDE §12"] {
             assert!(text.contains(needle), "no {needle:?} in: {text}");
         }
