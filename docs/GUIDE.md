@@ -9821,7 +9821,7 @@ memorizing a list:
 
 ```json
 {
-  "charpente_version": "0.8.0",
+  "charpente_version": "0.8.1",
   "tables": [
     {
       "name": "ApiKey",
