@@ -93,14 +93,18 @@ def ask_cargo(cargo_args, folder):
     command += ["--config", f"target.{host}.runner={runner}", *cargo_args[split:]]
     cargo = subprocess.Popen(command, env=env, stderr=subprocess.PIPE, text=True)
     announced = {}
-    for line in cargo.stderr:
-        plain = COLOUR.sub("", line).rstrip()
-        running = re.match(r"\s+Running (.+) \((.+)\)$", plain)
-        if running:
-            announced[os.path.basename(running[2])] = plain
-        else:
-            print(line, end="", file=sys.stderr, flush=True)
-    code = cargo.wait()
+    try:
+        for line in cargo.stderr:
+            plain = COLOUR.sub("", line).rstrip()
+            running = re.match(r"\s+Running (.+) \((.+)\)$", plain)
+            if running:
+                announced[os.path.basename(running[2])] = plain
+            else:
+                print(line, end="", file=sys.stderr, flush=True)
+        code = cargo.wait()
+    except KeyboardInterrupt:
+        cargo.terminate()
+        sys.exit(130)
 
     jobs = []
     for name in os.listdir(folder):
@@ -191,6 +195,8 @@ def run(jobs, cores):
         for job, process in running.values():
             process.terminate()
             job["problem"] = "interrupted while running"
+            job["log"].seek(0)
+            print(f"{job['title']}\n{job['log'].read().decode(errors='replace')}")
         for job in waiting:
             job["problem"] = "interrupted before it started"
         return False
@@ -216,6 +222,7 @@ def main(args):
     with tempfile.TemporaryDirectory() as folder:
         code, every = ask_cargo(args or ["--workspace"], folder)
     if not every:
+        print("test.py: cargo started no test binary", file=sys.stderr)
         return code or 101
     built = time.monotonic()
     jobs = split_in_parts(every, parts)[part - 1]
