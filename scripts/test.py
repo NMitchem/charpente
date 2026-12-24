@@ -64,6 +64,7 @@ COST = {
     "bench-harness::harness": (1, ALONE),
 }
 
+COLOUR = re.compile(r"\x1b\[[0-9;]*m")
 RESULT = re.compile(r"^(?:test|sim) result: ", re.M)
 COUNTS = re.compile(
     r"^(?:test|sim) result: [\w ]+\. (\d+) passed; (\d+) failed(?:; (\d+) ignored)?", re.M
@@ -92,9 +93,10 @@ def ask_cargo(cargo_args, folder):
     cargo = subprocess.Popen(command, env=env, stderr=subprocess.PIPE, text=True)
     announced = {}
     for line in cargo.stderr:
-        running = re.match(r"\s+Running (.+) \((.+)\)$", line)
+        plain = COLOUR.sub("", line).rstrip()
+        running = re.match(r"\s+Running (.+) \((.+)\)$", plain)
         if running:
-            announced[os.path.basename(running[2])] = line.rstrip()
+            announced[os.path.basename(running[2])] = plain
         else:
             print(line, end="", file=sys.stderr, flush=True)
     code = cargo.wait()
