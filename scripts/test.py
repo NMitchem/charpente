@@ -113,7 +113,9 @@ def ask_cargo(cargo_args, folder):
         if job["title"] is None:
             sys.exit(f"test.py: cargo started {name} without announcing it; fix note_down's rule")
         job["name"] = f"{job['env']['CARGO_PKG_NAME']}::{name.rsplit('-', 1)[0]}"
-        job["key"] = (job["name"], name)
+        # Its source tells a package's lib from its main.rs. Cargo's hash would too, but may
+        # differ between machines, and the CI parts must agree on the order.
+        job["key"] = (job["name"], job["title"].rsplit(" (", 1)[0].split("Running ")[1])
         job["seconds"], job["cores"] = COST.get(job["name"], (1, 1))
         jobs.append(job)
     if announced and code == 0:
@@ -125,6 +127,7 @@ def ask_cargo(cargo_args, folder):
 def split_in_parts(jobs, parts):
     """Longest first, each into the part with the least work so far. It depends on nothing but
     the list and COST, so every CI job computes the same split."""
+    assert len({job["key"] for job in jobs}) == len(jobs)
     split = [[] for _ in range(parts)]
     for job in jobs:
         min(split, key=lambda part: sum(j["seconds"] for j in part)).append(job)
@@ -221,7 +224,7 @@ def main(args):
     )
     problems = [job for job in jobs if "problem" in job]
     for job in problems:
-        print(f"FAILED {job['name']}: {job['problem']}")
+        print(f"FAILED {' '.join(job['key'])}: {job['problem']}")
     if code:
         print(f"FAILED cargo's own pass (build and doctests): exit code {code}")
     if not completed:
