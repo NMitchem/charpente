@@ -66,6 +66,7 @@ COST = {
 
 COLOUR = re.compile(r"\x1b\[[0-9;]*m")
 RESULT = re.compile(r"^(?:test|sim) result: ", re.M)
+START_OR_RESULT = re.compile(r"^(?:running \d+ tests?$|test result: )", re.M)
 COUNTS = re.compile(
     r"^(?:test|sim) result: [\w ]+\. (\d+) passed; (\d+) failed(?:; (\d+) ignored)?", re.M
 )
@@ -135,6 +136,15 @@ def split_in_parts(jobs, parts):
     return split
 
 
+def cut_short(output):
+    """Whether a run in `output` started and printed no result. One result line is not enough: a
+    test that runs a cargo test of its own prints that one's lines among the binary's."""
+    unfinished = 0
+    for line in START_OR_RESULT.findall(output):
+        unfinished = unfinished + 1 if line.startswith("running") else max(0, unfinished - 1)
+    return unfinished > 0 or not RESULT.search(output)
+
+
 def finish(job, status, usage):
     job["took"] = time.monotonic() - job["started"]
     job["cpu"] = usage.ru_utime + usage.ru_stime
@@ -145,8 +155,8 @@ def finish(job, status, usage):
         job["problem"] = f"killed by {signal.Signals(os.WTERMSIG(status)).name}"
     elif os.WEXITSTATUS(status) != 0:
         job["problem"] = f"exit code {os.WEXITSTATUS(status)}"
-    elif not RESULT.search(output):
-        job["problem"] = "exited 0 without printing a result line, so its tests did not all run"
+    elif cut_short(output):
+        job["problem"] = "exited 0 without printing its result line, so its tests did not all run"
     # The last one: a test that runs a cargo test of its own prints that one's line first.
     job["counts"] = [tuple(int(n or 0) for n in c) for c in COUNTS.findall(output)[-1:]]
     print(f"{job['title']}\n{output}", flush=True)
