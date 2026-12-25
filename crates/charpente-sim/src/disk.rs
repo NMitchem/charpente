@@ -55,17 +55,34 @@ pub(crate) fn apply(mut bytes: Vec<u8>, ops: &[PendingOp]) -> Vec<u8> {
             PendingOp::Write { offset, data } => {
                 let offset = usize::try_from(*offset).expect("file offset exceeds usize");
                 let end = offset + data.len();
-                if bytes.len() < end {
-                    bytes.resize(end, 0);
-                }
+                grow(&mut bytes, end);
                 bytes[offset..end].copy_from_slice(data);
             }
             PendingOp::SetLen { len } => {
-                bytes.resize(usize::try_from(*len).expect("file length exceeds usize"), 0);
+                let len = usize::try_from(*len).expect("file length exceeds usize");
+                bytes.truncate(len);
+                grow(&mut bytes, len);
             }
         }
     }
     bytes
+}
+
+/// What `grow` copies from, a piece at a time.
+static ZEROS: [u8; 1 << 16] = [0; 1 << 16];
+
+/// Appends zeros until `bytes` is `len` long, and leaves a longer `bytes`
+/// alone. `Vec::resize` gives the same bytes, but it writes them one by one in
+/// a build that is not optimised, which is the build an app simulates in, and
+/// redb makes every new store file at least 1 MiB long. Copying is fast in
+/// both builds. The zeros are a `static` so that a file that grows often by a
+/// little allocates nothing for them.
+fn grow(bytes: &mut Vec<u8>, len: usize) {
+    bytes.reserve(len.saturating_sub(bytes.len()));
+    while bytes.len() < len {
+        let piece = ZEROS.len().min(len - bytes.len());
+        bytes.extend_from_slice(&ZEROS[..piece]);
+    }
 }
 
 impl FileState {
@@ -389,6 +406,48 @@ mod tests {
             saw_non_prefix,
             "subset tears must include non-prefix patterns"
         );
+    }
+
+    /// `Vec::resize` is the oracle for `grow`, across the edges of a piece of
+    /// zeros and over every byte a shrink left behind in the buffer: a file is
+    /// marked before each shrink, and what grows back must read as zeros.
+    #[test]
+    fn a_file_grows_in_pieces_to_what_resize_gives() {
+        let piece = ZEROS.len() as u64;
+        let mut file = Vec::new();
+        let mut want: Vec<u8> = Vec::new();
+        for len in [
+            1,
+            piece - 1,
+            piece,
+            piece + 1,
+            7,
+            3 * piece + 5,
+            piece,
+            2 * piece,
+            0,
+            0,
+            piece + 1,
+            piece + 2,
+        ] {
+            let at = want.len() as u64 + len;
+            file = apply(
+                file,
+                &[
+                    PendingOp::SetLen { len },
+                    PendingOp::Write {
+                        offset: at,
+                        data: vec![0xBB; 3],
+                    },
+                ],
+            );
+            want.resize(len as usize, 0);
+            want.resize(want.len().max(at as usize + 3), 0);
+            want[at as usize..at as usize + 3].fill(0xBB);
+            assert!(file == want, "length {len}, then a write at {at}");
+            file.fill(0xAA);
+            want.fill(0xAA);
+        }
     }
 
     /// `view()` is the oracle. The fast paths must agree with it for every
