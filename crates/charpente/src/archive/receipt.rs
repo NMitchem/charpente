@@ -17,7 +17,10 @@
 //!
 //! **It judges the log too.** Each name comes with the checksum of the newest
 //! record its manifest holds. A log that has lost that record, or has another
-//! one there, is not the log this directory archived.
+//! one there, is not the log this directory archived. And one that has dropped
+//! it can't be told from such a log, so it counts as one. That is why the pin
+//! keeps that record in the log (`Archive::keep_comparable`), and why the
+//! receipt names a later one when the pin can't.
 //!
 //! `Disk` has no rename, so the file is two copies written in turn, as the
 //! horizon breadcrumb is (`charpente-core/src/db.rs`), and a torn write leaves
@@ -33,7 +36,7 @@ use charpente_core::io::Disk;
 use super::manifest::Manifest;
 use super::{end_of, frontier_crc};
 
-const COPY_BYTES: usize = 61;
+const COPY_BYTES: usize = 73;
 const COPY_STRIDE: u64 = 4096;
 
 pub(super) fn path(store_path: &str) -> String {
@@ -77,6 +80,9 @@ pub(super) struct Receipt {
     /// The older one first. Both `None` is a directory that has archived
     /// nothing here, or one that `disown` was called on.
     named: [Option<Named>; 2],
+    /// A later record of this log than the newest manifest holds, and its
+    /// `frame_crc`: what the log is judged by once it has let that one go.
+    seen: Option<(u64, u32)>,
     /// Which write of the file this is. Odd and even ones take turns.
     turn: u64,
     /// This process has made the file's directory entry durable.
@@ -94,6 +100,7 @@ impl Receipt {
             timeline: db.seed_frontier()?,
             landed: false,
             named: [None, None],
+            seen: None,
             turn: found.as_ref().map_or(0, |r| r.turn),
             entry_synced: false,
         };
@@ -114,22 +121,53 @@ impl Receipt {
         self.named[1]
     }
 
+    /// The seq and `frame_crc` of the record that tells whether a log is the
+    /// one that was archived. `None` where nothing has been.
+    pub(super) fn judged_by(&self) -> Option<(u64, u32)> {
+        self.seen.or(self.named[1].map(|n| (n.end, n.end_crc)))
+    }
+
     /// Announces that `next` is about to replace `current`. Must return `Ok`
     /// before the PUT starts. Costs nothing when a retry announces the same.
+    ///
+    /// `next` can end below the record the log is judged by, as when a broken
+    /// generation is closed. The log may hold nothing that old by now, so it
+    /// goes on being judged by the later one.
     pub(super) fn swap(&mut self, db: &Db, current: Option<Named>, next: Named) -> io::Result<()> {
         let named = [current, Some(next)];
         let landed = self.landed || current.is_some();
-        if self.named == named && self.landed == landed {
+        let seen = self.judged_by().filter(|(seq, _)| *seq > next.end);
+        if (self.named, self.landed, self.seen) == (named, landed, seen) {
             return Ok(());
         }
-        self.update(db, named, landed)
+        let swapped = Receipt {
+            named,
+            seen,
+            landed,
+            ..self.clone()
+        };
+        self.update(db, swapped)
     }
 
     pub(super) fn note_landed(&mut self, db: &Db) -> io::Result<()> {
         if self.landed {
             return Ok(());
         }
-        self.update(db, self.named, true)
+        let landed = Receipt {
+            landed: true,
+            ..self.clone()
+        };
+        self.update(db, landed)
+    }
+
+    /// From now on the log is judged by its record at `seq`. Only for a log
+    /// that has been judged by this receipt already and holds that record.
+    pub(super) fn note_seen(&mut self, db: &Db, seq: u64, crc: u32) -> io::Result<()> {
+        let seen = Receipt {
+            seen: Some((seq, crc)),
+            ..self.clone()
+        };
+        self.update(db, seen)
     }
 
     /// Records for good that this log is not the one that was archived. It
@@ -137,18 +175,24 @@ impl Receipt {
     /// copies: the older one still has the names, and would be believed if
     /// the newer one were damaged.
     pub(super) fn disown(&mut self, db: &Db) -> io::Result<()> {
-        self.update(db, [None, None], true)?;
-        self.update(db, [None, None], true)
+        let nothing = Receipt {
+            named: [None, None],
+            seen: None,
+            landed: true,
+            ..self.clone()
+        };
+        self.update(db, nothing.clone())?;
+        self.update(db, nothing)
     }
 
-    /// Writes the copy that isn't the newest, and makes it durable. After an
-    /// error the newest one is still whole, and the next call tries again.
-    fn update(&mut self, db: &Db, named: [Option<Named>; 2], landed: bool) -> io::Result<()> {
+    /// Writes `next` over the copy that isn't the newest, and makes it
+    /// durable. After an error the newest one is still whole, and the next
+    /// call tries again.
+    fn update(&mut self, db: &Db, next: Receipt) -> io::Result<()> {
         let mut next = Receipt {
-            named,
-            landed,
             turn: self.turn + 1,
-            ..self.clone()
+            entry_synced: self.entry_synced,
+            ..next
         };
         let (disk, store_path) = db.beside_the_store();
         let path = path(store_path);
@@ -169,7 +213,8 @@ impl Receipt {
         let flags = bit(self.timeline.is_some(), 0)
             | bit(self.landed, 1)
             | bit(a.is_some(), 2)
-            | bit(b.is_some(), 3);
+            | bit(b.is_some(), 3)
+            | bit(self.seen.is_some(), 4);
         let (seed_seq, seed_crc) = self.timeline.unwrap_or_default();
         let mut out = Vec::with_capacity(COPY_BYTES);
         out.extend_from_slice(&self.turn.to_le_bytes());
@@ -182,6 +227,9 @@ impl Receipt {
             out.extend_from_slice(&n.map_or(0, |n| n.end).to_le_bytes());
             out.extend_from_slice(&n.map_or(0, |n| n.end_crc).to_le_bytes());
         }
+        let (seen_seq, seen_crc) = self.seen.unwrap_or_default();
+        out.extend_from_slice(&seen_seq.to_le_bytes());
+        out.extend_from_slice(&seen_crc.to_le_bytes());
         out.extend_from_slice(&crc32(&out).to_le_bytes());
         out.try_into().expect("the fields add up to COPY_BYTES")
     }
@@ -205,6 +253,7 @@ impl Receipt {
             timeline: on(0).then(|| (u64_at(13), u32_at(21))),
             landed: on(1),
             named: [named(25, 2), named(41, 3)],
+            seen: on(4).then(|| (u64_at(57), u32_at(65))),
             turn: u64_at(0),
             entry_synced: false,
         })
@@ -248,5 +297,12 @@ pub(super) fn remove(disk: &dyn Disk, store_path: &str) -> io::Result<()> {
 pub(super) fn claim(db: &Db, prefix: &str, m: &Manifest) -> io::Result<()> {
     let end_crc = frontier_crc(db, end_of(m), u64::MAX, &mut None)?
         .expect("a walk with no bound ends at the record or with an error");
-    Receipt::load(db, prefix)?.update(db, [None, Some(Named::of(m, end_crc))], true)
+    let mut receipt = Receipt::load(db, prefix)?;
+    let claimed = Receipt {
+        named: [None, Some(Named::of(m, end_crc))],
+        seen: None,
+        landed: true,
+        ..receipt.clone()
+    };
+    receipt.update(db, claimed)
 }

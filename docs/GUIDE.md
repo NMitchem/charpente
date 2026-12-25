@@ -11268,17 +11268,17 @@ behave in ways worth reading before you pick a value.
   snapshot's. `0` leaves it to that, and is the right value unless you want restores to replay
   fewer records.
 
-`pin_segments` is the archive's retention-pin bound, in sealed WAL segments. While the
-archive is behind, it holds the log above the segment it still needs; past this many, it
-releases and lets `Wal::gc` proceed. That is the direction the trade always runs — **on an
-object-store outage the archive yields, never the primary** — and it is why the number is
-not a correctness knob: too small costs wasted uploads and gap churn, too large costs held
-WAL on disk. Size it for the longer of the two waits it covers: an object-store outage you
-want to ride out, and the time one full snapshot takes to upload, during which nothing else
-ships at all. `read_budget_bytes` bounds the payload one segment-shipping step reads
-(8 MiB against the 64 MiB production segment size is eight steps per segment), and how much of
-the log one step walks to find its place after a restart; it exists so
-one kernel step is never a 64 MiB read.
+`pin_segments` is the archive's retention-pin bound, in sealed WAL segments. While the archive
+is behind, it holds the log above the segment it still needs; past this many, it releases and
+lets `Wal::gc` proceed. (One segment more stays for the record that the next start compares,
+below.) That is the direction the trade always runs — **on an object-store outage the archive
+yields, never the primary** — and it is why the number is not a correctness knob: too small
+costs wasted uploads and gap churn, too large costs held WAL on disk. Size it for the longer of
+the two waits it covers: an object-store outage you want to ride out, and the time one full
+snapshot takes to upload, during which nothing else ships at all. `read_budget_bytes` bounds
+the payload one segment-shipping step reads (8 MiB against the 64 MiB production segment size
+is eight steps per segment), and how much of the log one step walks to find its place after a
+restart; it exists so one kernel step is never a 64 MiB read.
 
 Two things to know before you deploy this:
 
@@ -11365,8 +11365,9 @@ own bucket before you rely on a number.
 
 The archive keeps a **receipt** in the data directory, `tables.redb.archive`: the last two
 manifests this directory put in the bucket, and the checksum of the newest record in each. It
-goes on only from one of those, and only while the log still holds that record. If the bucket
-has any other manifest, or there is no receipt, the archive **stops without touching the
+goes on only from one of those, and only if the log still holds the newer one's last record. As
+long as the archive runs, the log keeps that record. If the bucket has any other manifest, the
+log can't show the record, or there is no receipt, the archive **stops without touching the
 bucket**:
 
 ```text
@@ -11381,9 +11382,9 @@ one, shut this one down, and do not restore here: whichever of the two uploads n
 the other's backup. Otherwise, to go back to what the archive holds, stop this process, run
 `<app> restore --from <bucket> --prefix node-a --to <new directory>` and start the app on that
 directory with the same prefix. To keep this directory's records instead, as on the machine
-that replaced another or after an upgrade from 0.8, restart with a prefix nothing has used
-(ArchiveConfig::prefix, or --archive-prefix), which starts a new backup and leaves the old one
-alone.
+that replaced another, after a time without the archive or after an upgrade from 0.8, restart
+with a prefix nothing has used (ArchiveConfig::prefix, or --archive-prefix), which starts a new
+backup and leaves the old one alone.
 ```
 
 **Coming from 0.8, give the node a new prefix.** 0.8 kept no receipt, so on the old prefix the
@@ -11408,17 +11409,24 @@ What each directory gets:
 
 | the data directory | the archive |
 |---|---|
-| ran on, or was off for any length of time | goes on by itself |
+| ran with its archive on until it stopped or died, also during an outage | goes on by itself, however long it was off |
+| ran without its archive for a while, and its log still holds the last record the receipt names | goes on by itself |
+| ran without its archive until its log had dropped that record | stops, at this start and at every later one, and needs a new prefix: nothing shows any more whether that log lost records first |
 | is empty, or was rolled back, even by one manifest | stops, at this start and at every later one |
-| kept its receipt, but its log lost records the archive has | the same |
+| kept its receipt, but its log ends below that record or has another one there | the same |
 | was restored from this bucket, by one `restore` | goes on with the same prefix |
 | is one of two copies restored from it | the first to upload goes on; the other finds a manifest it didn't write, and stops |
 | was half restored when the machine died | stops, because `restore` writes the receipt last |
 | has no receipt (last archived by 0.8), or a damaged one | stops, whatever its log holds |
 
-The receipt costs one small write and sync per manifest, at most about one a second, and an app that
-doesn't archive has none. Copying a data directory copies its receipt too, so give a copy that
-runs beside the original its own prefix.
+**Don't run the app without its archive for long** and then expect to go on with the old
+prefix. A checkpoint may drop the last archived record once the log has two newer segments (64
+MiB each by default), and from then on the old backup stays as it is and a new one needs a new
+prefix.
+
+The receipt costs one small write and sync per manifest, at most about one a second, one per
+log segment during an outage, and an app that doesn't archive has none. Copying a data
+directory copies its receipt too, so give a copy that runs beside the original its own prefix.
 
 **Only one machine may use a prefix, so switch the old one off before you restore somewhere
 else.** Two on one prefix is a mistake the archive finds but can't prevent, and an old machine

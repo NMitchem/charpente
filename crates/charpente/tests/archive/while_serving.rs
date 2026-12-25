@@ -1035,8 +1035,8 @@ fn a_restored_node_continues_the_archive_it_came_from() {
     }
 }
 
-/// What the refusal tells the operator to do, done: restore, start there, keep the prefix. A guard,
-/// as `an_archive_that_was_off_for_long_goes_on_by_itself` is.
+/// What the refusal tells the operator to do, done: restore, start there, keep the prefix. A guard:
+/// it passes without any of the ownership checks, and fails when one of them is too strict.
 #[test]
 fn after_a_stop_a_restored_directory_carries_on_with_the_same_prefix() {
     let bucket = bucket_of(30);
@@ -1166,29 +1166,305 @@ fn a_directory_rolled_back_by_one_manifest_never_replaces_the_backup() {
     }
 }
 
-/// Nobody has to do anything when an archive was only switched off, however long. A guard: it
-/// passes without any of the ownership checks, and fails when one of them is too strict.
+/// A directory whose log lost everything from `kept` on, while its receipt stayed. The app then ran
+/// without its archive until a checkpoint had dropped the newest record the receipt names, `past`.
+/// `kept` 0 is also another node's directory with this receipt copied in.
+fn lost_its_tail_and_ran_on(owner: &Sim, kept: u64, past: u64) -> Sim {
+    let sim = world();
+    let mut db = small_db(&sim);
+    write_records_at(&mut db, 0, kept);
+    give_receipt(owner, &sim);
+    drop(db);
+    let mut db = reopen(&sim);
+    outgrow(&mut db, past);
+    sim
+}
+
+/// The archive is switched on again, and neither the log nor the bucket can show the loss. The
+/// bucket holds the only copy of what the log lost.
 #[test]
-fn an_archive_that_was_off_for_long_goes_on_by_itself() {
+fn a_log_that_can_no_longer_be_compared_never_costs_the_backup() {
+    for kept in [0, 15] {
+        let (owner, bucket) = node(30);
+        let before = bucket.contents();
+        let sim = lost_its_tail_and_ran_on(&owner, kept, 29);
+        for start in 1..=2 {
+            let mut db = reopen(&sim);
+            assert!(db.log_base() > 29, "the log can still be compared");
+            let arc = run_on(&mut db, &bucket, 400);
+            assert!(
+                arc.stopped() && bucket.contents() == before,
+                "kept {kept}, start {start}: the bucket is at generation {:?}, and {:?} are deleted",
+                manifest(&bucket).map(|m| m.generation),
+                bucket.state().deletes
+            );
+        }
+        assert_eq!(restored(&bucket).0.applied_seq, 29);
+    }
+}
+
+/// The same, and the log starts at the very next seq. So the backup looks as if it could simply go
+/// on, and would hold the start of one history and the end of another.
+#[test]
+fn a_log_that_starts_right_after_the_backup_does_not_extend_it() {
+    // Where this log starts once it has dropped seq 29. A backup that ends just below that comes
+    // from a node that got as far.
+    let base = {
+        let (owner, _) = node(30);
+        reopen(&lost_its_tail_and_ran_on(&owner, 15, 29)).log_base()
+    };
+    let (owner, bucket) = node(base);
+    let before = bucket.contents();
+    let sim = lost_its_tail_and_ran_on(&owner, 15, base - 1);
+    let mut db = reopen(&sim);
+    assert_eq!(db.log_base(), base, "the case is about the next seq");
+
+    // No cadence, so nothing but the archive's own start decides about the generation.
+    let mut arc = Archive::open(cadence(0), &mut db).unwrap();
+    for _ in 0..400 {
+        arc.catch_up();
+        let _ = arc.step(&db, &bucket);
+    }
+    let (report, rows) = restored(&bucket);
+    let mut lost = small_db(&world());
+    write_records_at(&mut lost, 0, base);
+    assert!(
+        rows == logical_rows(&lost),
+        "generation {:?} went on through seq {}, over the records of another history",
+        manifest(&bucket).map(|m| m.generation),
+        report.applied_seq
+    );
+    assert!(arc.stopped() && bucket.contents() == before);
+}
+
+/// Nothing was lost here: the archive was only switched off, until its log had dropped the last
+/// record it shares with the backup. But that is all there is to see in the two tests above as
+/// well. So it stops too, and says why, and with a new prefix it goes on beside the old backup.
+#[test]
+fn an_archive_that_was_off_until_its_log_moved_on_needs_a_new_prefix() {
     let (sim, bucket) = node(30);
+    let old = bucket.contents();
     let mut db = reopen(&sim);
     outgrow(&mut db, 29);
+    let base = db.log_base();
     drop(db);
 
+    for start in 1..=2 {
+        let mut db = reopen(&sim);
+        let text = refusal(&mut db, &bucket);
+        let starts = format!("this log now starts at seq {base}");
+        for needle in ["seq 29", &starts, "without the archive", NEW_PREFIX] {
+            assert!(
+                text.contains(needle),
+                "start {start}: no {needle:?} in: {text}"
+            );
+        }
+    }
+
     let mut db = reopen(&sim);
-    let mut arc = Archive::open(cadence(0), &mut db).unwrap();
+    let cfg = ArchiveConfig {
+        prefix: "node-a-2".to_string(),
+        ..cadence(0)
+    };
+    let mut arc = Archive::open(cfg, &mut db).unwrap();
     settle(&mut arc, &db, &bucket);
-    let next = db.last_applied().unwrap() + 1;
-    write_other_records(&mut db, next, 1);
+    let now = bucket.contents();
+    assert!(old.iter().all(|(key, bytes)| now.get(key) == Some(bytes)));
+    let dst = fresh_sim();
+    let opts = RestoreOpts {
+        prefix: "node-a-2".to_string(),
+        ..restore_opts()
+    };
+    run_restore(&bucket.revive(), &dst, opts).unwrap();
+    let copy = Db::open(Box::new(dst.disk()), restore_cfg(), restore_schema()).unwrap();
+    assert_eq!(logical_rows(&copy), logical_rows(&db));
+}
+
+/// The other side of the three above. With its archive on, a node's log never drops the record that
+/// the next start compares, so no restart needs a person: not after a busy hour, not in the middle
+/// of a snapshot, and not after an outage that the log couldn't wait for.
+///
+/// The app commits and checkpoints all the time, and the process dies every `life` steps. A third of
+/// the way in the store goes away, failing or silent, for long enough to break the chain.
+#[test]
+fn a_node_that_dies_with_its_archive_on_goes_on_by_itself() {
+    for (life, silent) in (5..230).step_by(19).flat_map(|n| [(n, false), (n, true)]) {
+        let sim = world();
+        let bucket = Bucket::default();
+        let cfg = || archive_config_bounded(90, 8 << 20, 2);
+        let mut db = small_db(&sim);
+        let mut arc = Archive::open(cfg(), &mut db).unwrap();
+        let mut gaps = 0;
+        for i in 0..900 {
+            match i {
+                300 if silent => bucket.state().dead = true,
+                300 => bucket.state().down_until = Some((sim.clock(), u64::MAX)),
+                600 => {
+                    bucket.state().dead = false;
+                    bucket.state().down_until = None;
+                }
+                _ => {}
+            }
+            if i > 0 && i % life == 0 {
+                drop((arc, db));
+                bucket.state().in_flight = None;
+                if i % 2 == 0 {
+                    sim.crash_disk_now();
+                    sim.restart();
+                }
+                db = reopen(&sim);
+                arc = Archive::open(cfg(), &mut db).unwrap();
+            }
+            write_records_at(&mut db, i * 2, 2);
+            if i % 4 == 0 {
+                db.checkpoint().unwrap();
+            }
+            arc.catch_up();
+            let was = arc.gapped();
+            let said = arc.step(&db, &bucket);
+            gaps += usize::from(arc.gapped() && !was);
+            assert!(
+                !arc.stopped(),
+                "a life of {life} steps, silent {silent}: stopped at step {i}: {said:?}"
+            );
+        }
+        // A silent store's gap is only declared once it answers, and a short life sees none.
+        assert!(
+            gaps > 0 || silent || life < 140,
+            "a life of {life} steps, and the outage broke no chain"
+        );
+        settle(&mut arc, &db, &bucket);
+        assert_restores_everything(&bucket, &db);
+        db.checkpoint().unwrap();
+        let end = db.last_applied().unwrap();
+        assert!(
+            db.log_base() + 300 > end,
+            "the log is held from seq {} with {end} applied",
+            db.log_base()
+        );
+    }
+}
+
+/// A snapshot holds what the chain before it never shipped. So the log lets go of that when the
+/// snapshot begins and not when it has arrived, and stays comparable all the same.
+#[test]
+fn a_snapshot_taken_late_frees_the_log_and_leaves_it_comparable() {
+    let (sim, bucket) = node(30);
+    let mut db = reopen(&sim);
+    let mut arc = Archive::open(cadence(60), &mut db).unwrap();
     settle(&mut arc, &db, &bucket);
-    assert!(!arc.stopped());
-    assert_eq!(manifest(&bucket).unwrap().generation, 1);
-    let old = format!("{PREFIX}/{:020}/", 0);
+    // Half a dozen segments that no chain will ever ship, and the snapshot's first object hangs.
+    write_records_at(&mut db, 30, 250);
+    bucket.state().dead = true;
+    for _ in 0..20 {
+        arc.catch_up();
+        arc.step(&db, &bucket).unwrap();
+    }
+    db.checkpoint().unwrap();
+    assert!(!arc.gapped() && bucket.state().in_flight.is_some());
     assert!(
-        !bucket.contents().keys().any(|k| k.starts_with(&old)),
-        "the generation it wrote and replaced is still there"
+        db.log_base() > 150,
+        "the log is held from seq {}",
+        db.log_base()
     );
+    drop((arc, db));
+
+    let bucket = bucket.revive();
+    let mut db = reopen(&sim);
+    let mut arc = Archive::open(cadence(60), &mut db).unwrap();
+    settle(&mut arc, &db, &bucket);
     assert_restores_everything(&bucket, &db);
+}
+
+/// The same at the first backup, before any receipt names a record for the log to keep. The store
+/// goes silent at one operation, the log can't wait for it, and the process dies a few steps after
+/// the answer. What the receipt then names must still be there.
+#[test]
+fn a_first_backup_that_the_log_outran_leaves_it_comparable() {
+    let mut hung = 0;
+    for (hang_at, steps) in (1..=8).flat_map(|h| (0..8).map(move |s| (h, s))) {
+        let sim = world();
+        let bucket = Bucket::default();
+        let mut db = small_db(&sim);
+        let mut arc = Archive::open(archive_config_bounded(0, 8 << 20, 1), &mut db).unwrap();
+        write_records_at(&mut db, 0, 1);
+        for _ in 0..100 {
+            if bucket.state().ops == hang_at {
+                break;
+            }
+            arc.catch_up();
+            arc.step(&db, &bucket).unwrap();
+        }
+        if bucket.state().in_flight.is_none() {
+            assert!(manifest(&bucket).is_some(), "it never got to {hang_at}");
+            continue;
+        }
+        hung += 1;
+        let burst = |db: &mut Db| {
+            let next = db.last_applied().unwrap() + 1;
+            write_records_at(db, next, 100);
+            db.checkpoint().unwrap();
+        };
+        bucket.state().dead = true;
+        for _ in 0..4 {
+            burst(&mut db);
+            arc.step(&db, &bucket).unwrap();
+        }
+        bucket.state().dead = false;
+        for _ in 0..steps {
+            arc.catch_up();
+            let _ = arc.step(&db, &bucket);
+            burst(&mut db);
+        }
+        drop((arc, db));
+        bucket.state().in_flight = None;
+
+        let mut db = reopen(&sim);
+        let mut arc = Archive::open(cadence(0), &mut db).unwrap();
+        for _ in 0..20 {
+            arc.catch_up();
+            let said = arc.step(&db, &bucket);
+            assert!(
+                !arc.stopped(),
+                "silent at operation {hang_at}, dead {steps} steps after it answered: {said:?}"
+            );
+        }
+        settle(&mut arc, &db, &bucket);
+        assert_restores_everything(&bucket, &db);
+    }
+    // The look at the bucket, a batch, the meta, the look before the manifest, and the manifest.
+    assert!(hung >= 5 * 8, "only {hung} runs had an operation to hang");
+}
+
+/// The bound on the log it holds may cost an archive its chain, but not the comparison: that comes
+/// first, however much is committed between two steps. Nor does it cost the next start its own,
+/// whichever step this one dies after.
+#[test]
+fn bursts_between_the_first_steps_leave_the_log_comparable() {
+    for steps in 0..6 {
+        let (sim, bucket) = node(30);
+        let mut db = reopen(&sim);
+        let mut arc = Archive::open(archive_config_bounded(0, 8 << 20, 1), &mut db).unwrap();
+        let burst = |db: &mut Db| {
+            let next = db.last_applied().unwrap() + 1;
+            write_records_at(db, next, 200);
+            db.checkpoint().unwrap();
+        };
+        for _ in 0..steps {
+            burst(&mut db);
+            arc.catch_up();
+            let said = arc.step(&db, &bucket);
+            assert!(!arc.stopped(), "{steps} steps: {said:?}");
+        }
+        burst(&mut db);
+        drop((arc, db));
+        bucket.state().in_flight = None;
+
+        let mut db = reopen(&sim);
+        let mut arc = Archive::open(cadence(0), &mut db).unwrap();
+        settle(&mut arc, &db, &bucket);
+        assert_restores_everything(&bucket, &db);
+    }
 }
 
 /// Two copies restored from one backup, both started with the prefix it came from. They commit at
@@ -2124,9 +2400,9 @@ fn a_receipt_from_before_the_log_was_replaced_counts_as_none() {
 fn has_receipt(sim: &Sim) -> bool {
     let file = sim.disk().open(RECEIPT).unwrap();
     (0..2).any(|slot| {
-        let mut copy = [0u8; 61];
+        let mut copy = [0u8; 73];
         let read = file.read_at(slot * 4096, &mut copy);
-        read.is_ok() && crc32(&copy[..57]).to_le_bytes() == copy[57..]
+        read.is_ok() && crc32(&copy[..69]).to_le_bytes() == copy[69..]
     })
 }
 
@@ -2693,6 +2969,10 @@ fn serving_universe(sim: &mut Sim) -> Result<(), String> {
     let checkpoint_every = [4_096, 25][below(2) as usize];
     let mut acked: BTreeMap<u64, u64> = BTreeMap::new();
     let mut held: Option<u64> = None;
+    // A life without the archive has dropped the last record the bucket holds, so the next one
+    // may stop. Then the bucket stays as it was at that moment.
+    let mut outgrown = false;
+    let mut left_alone: Option<BTreeMap<String, Vec<u8>>> = None;
     let mut sent = 0u64;
 
     let lives = 2 + below(3);
@@ -2773,6 +3053,10 @@ fn serving_universe(sim: &mut Sim) -> Result<(), String> {
                 break "power cut";
             }
             let through = match kernel.archive_for_tests() {
+                Some(archive) if archive.stopped() && outgrown => {
+                    left_alone.get_or_insert_with(|| bucket.contents());
+                    held
+                }
                 Some(archive) if archive.stopped() => {
                     return Err(format!(
                         "life {life}: the archive refused its own history: {:?}",
@@ -2804,6 +3088,13 @@ fn serving_universe(sim: &mut Sim) -> Result<(), String> {
         }
         if !archived && held.is_some_and(|h| h < kernel.app().db().log_base()) {
             sim.cover("serving:outgrew_the_backup_while_off");
+            outgrown = true;
+        }
+        if let Some(before) = &left_alone {
+            if bucket.contents() != *before {
+                return Err(format!("life {life}: a stopped archive changed the bucket"));
+            }
+            sim.cover("serving:left_a_backup_alone");
         }
         if end == "done" && kernel.app().db().last_applied() == held {
             sim.cover("serving:caught_up");
@@ -2935,6 +3226,7 @@ fn what_the_archive_received_is_what_restore_brings_back() {
             "serving:power_cut_before_the_manifest",
             "serving:power_cut_after_the_manifest",
             "serving:outgrew_the_backup_while_off",
+            "serving:left_a_backup_alone",
             "fault:crash",
             "restart",
             "restart:process",

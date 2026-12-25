@@ -85,13 +85,14 @@
 //! it** (`receipt`). Both are destructive in any other: continuing splices two
 //! histories, and superseding deletes the one in the bucket. So the archive
 //! goes on from no manifest but the ones its data directory says it put there
-//! (`look`), and from no log that has lost what the last of them holds
-//! (`check_history`). It looks again before every PUT of a manifest, because
-//! another machine may have replaced this one while it slept. That machine
-//! goes on from the same generation, and derives the same numbers. So every
-//! other object's key ends in a checksum of the generation up to there
-//! (`manifest::segment_key`), and what this one uploads before it finds out
-//! replaces nothing of the other's.
+//! (`look`), and from no log that has lost what the last of them holds, or
+//! that can't show it has it (`check_history`). While an archive runs, its log
+//! always can (`keep_comparable`). It looks again before every PUT of a
+//! manifest, because another machine may have replaced this one while it
+//! slept. That machine goes on from the same generation, and derives the same
+//! numbers. So every other object's key ends in a checksum of the generation
+//! up to there (`manifest::segment_key`), and what this one uploads before it
+//! finds out replaces nothing of the other's.
 //!
 //! **Cadence is seq-driven, and structurally so** (§3). `step` receives no
 //! clock, `Db` exposes none, and nothing in this module names one — so
@@ -190,6 +191,12 @@
 //! means an object-store outage grows the WAL until the disk fills and the
 //! log poisons — the archive would have acquired the power to stop the thing
 //! it derives from." On outage the archive yields, never the primary.
+//!
+//! **One record more, always.** The next start compares the log with the
+//! receipt at the last record that was archived, and that one is just below
+//! what this archive still needs. So the pin keeps it as well, in both states
+//! (`Pin::judged_by`). It costs one segment at most, because the receipt moves
+//! on to a later record whenever the log moves on without the archive.
 //!
 //! **The release is a STATE, not a VALUE** (ruling 49). `Db::retention_floor`
 //! is a *min* over pin closures and `db.rs` documents `u64::MAX` as what "a
@@ -541,6 +548,9 @@ pub struct ArchiveConfig {
     /// on disk: the snapshot's own frontier is where its chain starts, so
     /// what sealed before it was taken is released rather than held.)
     ///
+    /// The log keeps one segment more than this for the record that the next
+    /// start compares with the receipt (`check_history`).
+    ///
     /// Must be at least 1; `open` asserts it. Zero would yield at the first
     /// un-archived segment and make every generation one segment long.
     pub pin_segments: usize,
@@ -719,6 +729,11 @@ struct Pin {
     /// documents as what "a pin that is not holding returns" and which is
     /// the identity element of `Db::retention_floor`'s min.
     holding: bool,
+    /// The seq of the record the next start judges this log by, which the
+    /// closure reports whether or not the archive holds `floor`. `None` until
+    /// this start has judged the log, where there is no receipt, and once the
+    /// archive has stopped.
+    judged_by: Option<u64>,
 }
 
 /// A manifest on its way into the bucket.
@@ -1075,8 +1090,8 @@ pub struct Archive {
     receipt: Receipt,
     /// Its file, for the notice of a directory that has none.
     receipt_file: String,
-    /// Whether this log still holds what the receipt says it archived
-    /// (`check_history`). Asked once: a log isn't cut while it runs.
+    /// This log holds what the receipt says it archived (`check_history`).
+    /// Asked once: a log isn't cut while it runs.
     history_checked: bool,
     /// Backs `Archive::manifest_missing`.
     missing: bool,
@@ -1119,6 +1134,7 @@ impl Drop for Archive {
     fn drop(&mut self) {
         let mut pin = self.pin.lock().unwrap_or_else(|e| e.into_inner());
         pin.holding = false;
+        pin.judged_by = None;
     }
 }
 
@@ -1153,6 +1169,7 @@ impl Archive {
         let pin = Arc::new(Mutex::new(Pin {
             floor: db.log_base(),
             holding: true,
+            judged_by: None,
         }));
         let opening_tail = db
             .sealed_segments()?
@@ -1166,7 +1183,8 @@ impl Archive {
             // holding" — its identity element.
             move || {
                 let pin = pin.lock().expect("uncontended");
-                if pin.holding { pin.floor } else { u64::MAX }
+                let floor = if pin.holding { pin.floor } else { u64::MAX };
+                pin.judged_by.map_or(floor, |seq| seq.min(floor))
             }
         }));
         Ok(Archive {
@@ -1453,12 +1471,22 @@ impl Archive {
         }
         self.idle = false;
         self.gave_up_an_object = false;
+        // Before the bound, which may let go of the record this compares. The
+        // bound still holds for a log that can't be read, which would
+        // otherwise be kept for as long as that lasts.
+        if !self.history_checked {
+            return match self.check_history(db) {
+                Err(e) if !self.stopped() => self.yield_or_bound(db).and(Err(e)),
+                done => done,
+            };
+        }
         // Before the transition, never inside one: the bound is about how
         // far behind the archive IS, which grows while it is stuck retrying
         // an upload — and a stuck retry is exactly what an outage leaves it
         // doing, so a check that only ran from `Idle` would never run at all
         // in the case it exists for.
         self.yield_or_bound(db)?;
+        self.keep_comparable(db)?;
         match std::mem::replace(&mut self.state, State::Idle) {
             State::Opening { started } => self.step_opening(db, store, started),
             State::ClosingGeneration { bytes, started } => {
@@ -1617,6 +1645,31 @@ impl Archive {
         Err(self.gap(db, behind)?)
     }
 
+    /// Keeps in the log the one record that the next start will judge it by
+    /// (`check_history`). Runs before every transition (`step`) and as soon as
+    /// the receipt names another one. The pin follows the receipt, and never
+    /// goes ahead of it.
+    ///
+    /// While the archive holds nothing, the log goes on without it, and would
+    /// be held at that record for as long as an outage lasts. So the receipt
+    /// moves on as well, to the first record of the newest segment. This start
+    /// has judged the log already, and a log isn't cut while it runs, so a log
+    /// that has that record also had the one before.
+    fn keep_comparable(&mut self, db: &Db) -> io::Result<()> {
+        if !self.holding()
+            && let Some((seq, _)) = self.receipt.judged_by()
+            && let Some(tail) = db.sealed_segments()?.last().map(|s| s.layout_end + 1)
+            && seq < tail
+            && db.last_applied().is_some_and(|last| last >= tail)
+            && let Some(crc) = frontier_crc(db, tail, self.max_walk(), &mut None)?
+        {
+            self.receipt.note_seen(db, tail, crc)?;
+        }
+        let judged_by = self.receipt.judged_by().map(|(seq, _)| seq);
+        self.pin.lock().expect("uncontended").judged_by = judged_by;
+        Ok(())
+    }
+
     /// Gives up the generation being built, and every sealed segment held
     /// for it. Returns the notice that says so.
     fn gap(&mut self, db: &Db, behind: usize) -> io::Result<io::Error> {
@@ -1710,6 +1763,7 @@ impl Archive {
     fn stop(&mut self, notice: io::Error) -> io::Error {
         let floor = self.pin_floor();
         self.yield_pin(floor);
+        self.pin.lock().expect("uncontended").judged_by = None;
         self.state = State::Stopped;
         self.idle = true;
         notice
@@ -1965,9 +2019,6 @@ impl Archive {
         store: &dyn ObjectStore,
         mut started: bool,
     ) -> io::Result<()> {
-        if !self.history_checked {
-            return self.check_history(db);
-        }
         match self.look(store, &mut started, false) {
             Ok(Some(found)) => self.adopt(db, found),
             // `self.state` is the placeholder `Idle` on entry (`step`'s
@@ -1983,10 +2034,10 @@ impl Archive {
         }
     }
 
-    /// Reads the receipt, and compares the newest record it says was archived
-    /// with what the log holds at that seq, before anything is built on it. A log that was
-    /// cut and ran on looks whole, and its archive would replace the only
-    /// copy of what it lost.
+    /// Reads the receipt, and compares the record it judges a log by with
+    /// what this log holds at that seq, before anything is built on it. A log
+    /// that was cut and ran on looks whole, and its archive would replace the
+    /// only copy of what it lost.
     ///
     /// It comes before the first look at the bucket, because the bucket has
     /// no part in it and may not answer for days, while the log grows past
@@ -1996,49 +2047,60 @@ impl Archive {
     fn check_history(&mut self, db: &Db) -> io::Result<()> {
         self.state = State::Opening { started: false };
         self.receipt = Receipt::load(db, &self.cfg.prefix)?;
-        let Some(archived) = self.receipt.newest() else {
+        let Some((seq, expected)) = self.receipt.judged_by() else {
             self.history_checked = true;
             return Ok(());
         };
         // Where the log ended when the archive OPENED. By now it may have
-        // been taken past `end`, with other records.
+        // been taken past `seq`, with other records.
         let lost = match self.opened_at {
             None => "this data directory was empty when the archive opened".to_string(),
-            Some(at) if at < archived.end => {
+            Some(at) if at < seq => {
                 format!("this data directory's log ended at seq {at} when the archive opened")
             }
-            Some(_) => match frontier_crc(db, archived.end, self.max_walk(), &mut self.position) {
+            Some(_) => match frontier_crc(db, seq, self.max_walk(), &mut self.position) {
                 Ok(None) => return Ok(()),
-                Ok(Some(crc)) if crc != archived.end_crc => {
-                    format!(
-                        "this data directory's log holds a different record at seq {}",
-                        archived.end
-                    )
+                Ok(Some(crc)) if crc != expected => {
+                    format!("this data directory's log holds a different record at seq {seq}")
                 }
+                // The pin learns of the record now, and not a step later,
+                // when the bound may already have let go of the log.
                 Ok(Some(_)) => {
                     self.history_checked = true;
-                    return Ok(());
+                    return self.keep_comparable(db);
                 }
-                // The log has moved past it: the archive was off for that
-                // long. The receipt still says whose the backup is, so
-                // nobody has to come.
-                Err(e)
-                    if e.kind() == io::ErrorKind::InvalidData && archived.end < db.log_base() =>
-                {
-                    self.history_checked = true;
-                    return Ok(());
+                // The log has dropped it. With its archive on it never does
+                // (`keep_comparable`), so it went on without. That is all
+                // there is to see: a log that was only left alone and one
+                // that lost its end first look the same from here on. The
+                // receipt stays as it is, and says the same at every start.
+                Err(e) if e.kind() == io::ErrorKind::InvalidData && seq < db.log_base() => {
+                    let notice = self.history_refusal(format!(
+                        "Archive: {}, but this log now starts at seq {}, so nothing shows any \
+                         more that it is the same one. It went on without the archive until it \
+                         had dropped that record, or it is another node's log.",
+                        self.held_by_the_receipt(seq),
+                        db.log_base()
+                    ));
+                    return Err(self.stop(notice));
                 }
                 Err(e) => return Err(e),
             },
         };
         self.receipt.disown(db)?;
         let notice = self.history_refusal(format!(
-            "Archive: prefix \"{}\" has received this node's records through seq {}, but {lost}. \
-             The disk lost records, or an older log was put in this directory, or it went on \
-             without its archive after one of those.",
-            self.cfg.prefix, archived.end
+            "Archive: {}, but {lost}. The disk lost records, or an older log was put in this \
+             directory, or it went on without its archive after one of those.",
+            self.held_by_the_receipt(seq)
         ));
         Err(self.stop(notice))
+    }
+
+    fn held_by_the_receipt(&self, seq: u64) -> String {
+        format!(
+            "the receipt \"{}\" says that the log archived to prefix \"{}\" held seq {seq}",
+            self.receipt_file, self.cfg.prefix
+        )
     }
 
     /// SPEC §4 rule 2: reads the manifest, and answers with it only if this
@@ -2165,8 +2227,9 @@ impl Archive {
              stop the other's backup. Otherwise, to go back to what the archive holds, stop this \
              process, run `<app> restore --from <bucket> --prefix {} --to <new directory>` and \
              start the app on that directory with the same prefix. To keep this directory's \
-             records instead, as on the machine that replaced another or after an upgrade from \
-             0.8, {NEW_PREFIX}, which starts a new backup and leaves the old one alone.",
+             records instead, as on the machine that replaced another, after a time without the \
+             archive or after an upgrade from 0.8, {NEW_PREFIX}, which starts a new backup and \
+             leaves the old one alone.",
             self.cfg.prefix
         ))
     }
@@ -2466,6 +2529,13 @@ impl Archive {
                  the records between (the Db has applied {last_applied})",
                 self.next_needed - 1
             )));
+        }
+        // An archive that is behind lets go of what it never shipped here, and
+        // the record the log is judged by lies below that. So the receipt
+        // moves on first (`keep_comparable`).
+        let judged_by = self.receipt.judged_by();
+        if judged_by.is_some_and(|(seq, _)| seq.saturating_add(1) < start) {
+            self.receipt.note_seen(db, applied_seq, frontier_crc)?;
         }
         self.next_needed = start;
         self.catch_up = false;
@@ -2895,10 +2965,18 @@ impl Archive {
         // is non-empty by then.
         let opens = swap.commits.is_some();
         let looked = match self.look(store, &mut started, opens) {
+            // The log has let go of this chain while the store was asked
+            // (`overran`). The receipt must not name a record that is gone,
+            // or the next start couldn't compare. The next step finds the gap.
+            Ok(Some(_)) if db.log_base() > swap.next.end => Ok(None),
+            // And one that isn't gone yet is held from here on, before
+            // anything else is committed.
             Ok(Some(found)) => {
                 let current = found.as_ref().map(|(_, named)| *named);
                 let announced = self.receipt.swap(db, current, swap.next);
-                announced.map(|()| Some(found))
+                announced
+                    .and_then(|()| self.keep_comparable(db))
+                    .map(|()| Some(found))
             }
             other => other,
         };

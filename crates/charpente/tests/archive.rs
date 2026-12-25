@@ -4298,7 +4298,8 @@ fn dropping_an_archive_releases_its_retention_pin() {
     let (mut db, store, mut arc) = archive_fixture();
     snapshot_then_chain(&mut arc, &mut db, &store, 3 * RECORDS_PER_SEGMENT);
 
-    let held = arc.pin_floor();
+    // One below what it still has to ship: the next start compares the last record it has shipped.
+    let held = arc.pin_floor() - 1;
     assert_eq!(
         db.retention_floor(),
         held,

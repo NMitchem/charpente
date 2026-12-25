@@ -110,13 +110,14 @@ time.
 
 ## Two histories
 
-Changed twice on 2026-12-23. The first version compared the bucket's newest record with the log,
-and took a log that no longer held it for one that had merely been off for long. A review found
-that this deletes the backup one restart later: the archive stops on an empty directory, the app
-serves on, its log outgrows the bucket's last seq, checkpoints drop it, and the next start finds
-nothing to compare and opens a new generation over the old one. The second version added the
-receipt and kept the comparison for directories without one. A second review found that most of
-its rules were about that case, so they went, and with them the case: no receipt means stop.
+Changed twice on 2026-12-23, and once on 2026-12-25 (below, "A log that can't be compared").
+The first version compared the bucket's newest record with the log, and took a log that no
+longer held it for one that had merely been off for long. A review found that this deletes the
+backup one restart later: the archive stops on an empty directory, the app serves on, its log
+outgrows the bucket's last seq, checkpoints drop it, and the next start finds nothing to
+compare and opens a new generation over the old one. The second version added the receipt and
+kept the comparison for directories without one. A second review found that most of its rules
+were about that case, so they went, and with them the case: no receipt means stop.
 
 **What goes wrong if this is wrong.** A new generation supersedes the old one, and once its
 manifest lands the archive deletes the old one's objects. Take the ordinary disaster: the
@@ -132,7 +133,8 @@ keeps the checksum of the newest record the manifest holds.
 | | |
 |---|---|
 | lost acknowledgement, or a crash on either side of the PUT | the bucket holds one of the two |
-| archive off for long | the bucket still holds the last one, so no person is needed |
+| archive off for a while | the bucket still holds the last one, and the log still holds its newest record |
+| archive off until the log has dropped that record | nothing shows whose log it is: stops at every start |
 | empty or rolled-back directory | it names none, or an older one: stops at every start |
 | two copies restored from one backup | both name the same manifest; the first to write changes it, and the other stops |
 | a second node on the prefix | the same |
@@ -144,12 +146,56 @@ directory, one last archived by 0.8, a damaged receipt, and a restore that didn'
 has happened to the log since. The cost is that a node coming from 0.8 needs a new prefix, which
 DECISIONS §15 allows, and the notice says so.
 
-**A log that lost its end** can keep its receipt: a disk that lost records, or an older log copied
-over a newer one. So the archive first looks at its own log. If it ended below the last record
-the receipt names, or holds another record there, the archive stops, and the receipt gives its
-names up, so that a later start can't talk itself out of it. This comes before the first look at
-the bucket, which may not answer until the log has dropped that record. If the log has dropped it
-already, the archive was off for long, and the receipt alone decides.
+**A log that lost its end** can keep its receipt: a disk that lost records, or an older log
+copied over a newer one. So the archive first looks at its own log. If it ended below the last
+record the receipt names, or holds another record there, the archive stops, and the receipt
+gives its names up, so that a later start can't talk itself out of it. This comes before the
+first look at the bucket, which may not answer until the log has dropped that record.
+
+**A log that can't be compared** any more, because it has dropped that record, stops the
+archive too. Until 2026-12-25 it went on, on the receipt's word that the bucket's manifest was
+this directory's. A review found the order in which that deletes a backup:
+
+1. The log loses its end, and the receipt stays.
+2. The app runs once without its archive, commits past the last record the bucket holds, and a
+   checkpoint drops that record.
+3. The archive is on again. The receipt names the bucket's manifest, and there is nothing to
+   compare. So it opens a new generation and deletes the old one, the only copy of what the log
+   lost. If the log starts at the very next seq, it even extends the old one, and a restore
+   brings back the start of one history and the end of another.
+
+From step 3 on, this log and one that was only left alone look the same. So what can't be
+compared is never extended and never replaced. That alone would stop healthy archives as well,
+because the pin used to hold only what still had to be shipped: once a segment had been
+shipped, a checkpoint could drop it, and the last record in it is the one to compare. An
+ordinary restart of a busy app, a crash during a snapshot and an outage longer than
+`pin_segments` all end there. So there is a second half: **while its archive runs, a log never
+drops the record it is judged by.** The pin holds that record as well, which costs at most one
+more segment. When the log has to go on without the archive, in an outage, the receipt first
+moves on to a later record of the same log, once per segment. The same when a snapshot begins
+while the archive is behind. The process that writes it down has compared the log at its start,
+so a log that holds the later record also held the earlier one.
+
+What it costs: an app that ran without its archive until the log had dropped that record needs
+a new prefix. With the defaults that takes a checkpoint (4,096 records) and two newer log
+segments of 64 MiB.
+
+*Two other ways were considered.*
+
+- **Comparing at every start, also without the archive,** and giving the receipt up for good
+  when the log ends too low. That sees the loss at step 2, the one start that can prove it. But
+  it only helps if that start is there to see it, and these are not: a start with 0.8, which
+  knows no receipt; one that can't read it; and a directory that never lost anything because it
+  is another node's, with this receipt copied in, as somebody might do who reads "has no
+  receipt" in the notice. Each ends in step 3, so the stop is needed anyway. With it, this
+  check would add one case: the app runs on without its archive after the loss, and commits, at
+  exactly the seq that is compared, a record that is the same byte for byte. It is left out,
+  and named here, because it takes a disk that lost synced records, a start without the archive
+  right after it, and that coincidence.
+- **A new generation that keeps the old one.** `restore` finds a backup through the one
+  manifest under its prefix. Once that is overwritten, nothing names the old generation's
+  objects, and they are as lost as deleted ones. Keeping it would take a second manifest key
+  and a way to restore from it. A new prefix is that already.
 
 **Why not one fixed identity** in the directory and in the manifest. It settles an empty
 directory. But a directory that was rolled back or copied keeps its identity, so it doesn't settle
@@ -245,8 +291,9 @@ including the empty ones that deletes leave behind. What the mark doesn't catch 
 
 With the maintainer, and not built. Today the app serves on, and stderr repeats the notice.
 
-**Known from the data directory alone**, before the store is asked anything: a log that ends below
-what the receipt says was archived, or holds a different record there.
+**Known from the data directory alone**, before the store is asked anything: a log that ends
+below what the receipt says was archived, holds a different record there, or no longer holds
+that record.
 
 **Known from the bucket's first answer**, one GET of the manifest, before anything is written:
 
@@ -390,9 +437,11 @@ Tests come first, in this order:
    prefix of the acknowledged writes; the same run resumes after a crash at every
    operation, and with every operation failing once.
 3. A log cut below the archive, a log that diverged from it, an empty directory, one rolled
-   back by a single manifest, and a machine that comes back after its backup moved on: the archive stops, and not one object in the bucket has changed.
-   It still does after checkpoints have dropped everything it could compare, and after another
-   restart.
+   back by a single manifest, and a machine that comes back after its backup moved on: the
+   archive stops, and not one object in the bucket has changed. It still does after checkpoints
+   have dropped everything it could compare, and after another restart. The same if the app ran
+   without its archive until then. And a node that dies with its archive on, at any step of an
+   ordinary run or of an outage, goes on by itself.
 4. A segment that seals in the middle of a shipped span: the chain stays contiguous and
    every record is there.
 5. In virtual time, requests are answered while a PUT is pending, the kernel doesn't spin
@@ -400,7 +449,8 @@ Tests come first, in this order:
 6. A seeded property over disk faults, store faults, crashes and restarts, with power cuts
    between the receipt and its manifest and between the manifest and its acknowledgement, and
    lives with the archive switched off: what the archive reported as received is what `restore`
-   brings back, and it never stops on its own history.
+   brings back, and it never stops on its own history, unless such a life has dropped the
+   record to compare. Then the bucket stays as it was.
 7. Over real TCP, a stock binary is killed with SIGKILL under load, and restored into a
    clean directory.
 

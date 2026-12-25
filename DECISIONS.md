@@ -570,13 +570,16 @@ answer until a second machine has the write.
 An archive goes on only from a manifest its data directory says it wrote, in a small receipt
 beside the store. Anything else in the bucket stops it, and it leaves the bucket alone. So does
 having no such receipt, whatever the log holds, which means that a node coming from 0.8 needs a
-new prefix. The log can't decide this: an app whose archive has stopped serves on, and checkpoints soon drop
-the only record that could be compared. A fixed identity for the directory can't either, since a
-directory that was rolled back or copied keeps it. The alternative was to open a new generation,
-which is what a gap does. It was refused because a new generation deletes the one it
-supersedes: a replacement machine started on an empty directory, before anyone has run
-`restore`, would snapshot the empty database and delete the only backup. The cost is that such
-a node runs with no backup until an operator acts, and says so on stderr every 10 minutes.
+new prefix. The log can't decide this: an app whose archive has stopped serves on, and
+checkpoints soon drop the only record that could be compared. For the same reason a log that
+has dropped the last record the receipt names stops the archive, receipt or not. While its
+archive runs, a log never drops it, so only an app that ran without its archive gets there, and
+it needs a new prefix. A fixed identity for the directory can't either, since a directory that
+was rolled back or copied keeps it. The alternative was to open a new generation, which is what
+a gap does. It was refused because a new generation deletes the one it supersedes: a
+replacement machine started on an empty directory, before anyone has run `restore`, would
+snapshot the empty database and delete the only backup. The cost is that such a node runs with
+no backup until an operator acts, and says so on stderr every 10 minutes.
 
 Every object's key ends in a checksum of the generation up to there (`MANIFEST_FORMAT` 7), so
 two nodes on one prefix can't replace each other's objects. What an unclean stop leaves behind is
