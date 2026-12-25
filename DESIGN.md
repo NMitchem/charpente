@@ -2731,3 +2731,14 @@ hand-rolled, and it lives in `charpente`, never inside the deterministic `charpe
    them the syncs could go, and on a slow or busy disk that is a large part of the time
    (docs/BENCH.md, "Restoring from an archive"). To settle first: the receipt that a restore
    writes last names the manifest, so at least that one has to be durable.
+8. **A restore could build its indexes after the rows.** It writes each row's index entries with
+   the row, so they land all over the index: 12.2 s for a million rows with three indexes, and
+   2.35 s without (docs/BENCH.md). `Writer::rebuild_index` already puts the entries in sorted,
+   a large chunk at a time, and could run once at the end. This is read from the code and not
+   measured.
+9. **A restore could replay its log with less work for each write.** Every write opens the
+   metadata table twice, reads two counters twice and stores its seq, which once for each object
+   of the log would do. The checkpoints could wait for the end, because a restore that is cut
+   off starts again from nothing. This too is read from the code and not measured. Of the 27 s
+   for the longest log, about 4 are syncs, one for each of its 1,125 objects at 3 to 4 ms. What
+   the rest is needs a profile first.
