@@ -88,8 +88,10 @@ use std::path::{Path, PathBuf};
 /// for a header argument of another type (2026-12-02); 74 with `Losses::opened`'s
 /// gate and the commit-keyed excuse (2026-12-02); 78 with `#[route]`'s `status` and
 /// `Conflict` refusals, the `FLAGS` text, the mount refusal of a status outside
-/// 200 to 202 and the kernel's three held-to-declaration refusals (2026-12-02).
-const PINNED_FLOOR: usize = 78;
+/// 200 to 202 and the kernel's three held-to-declaration refusals (2026-12-02);
+/// 80 with the archive's `caught up` and `behind` lines (2026-12-22); 81 with
+/// `restore`'s refusal of a table this binary dropped (2026-12-23).
+const PINNED_FLOOR: usize = 81;
 
 /// Below this a fragment is not evidence — `usage:` or `id: 1.0` would match
 /// almost any corpus. Long enough that a coincidental hit is implausible,

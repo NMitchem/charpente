@@ -555,3 +555,46 @@ Reopen if:
 - the baseline (stage 2) can't be run for its stated cost, for example because hidden
   checks can't be written in a sensible amount of the maintainer's time. This reopens order C (spec
   §5): the work falls back to A, and the gate stays (proposed, not the maintainer's own hand).
+
+## 17. A serving app backs itself up, and its archive never replaces a history it lacks (2026-12-22, **proposed**)
+
+Proposed on `feat/archive-while-serving`, not ratified. The design is
+docs/design/2026-12-22-archive-while-serving.md.
+
+An app that serves HTTP archives itself (`serve_archiving`, `launch --archive-to`): the log's
+newest records ship about once a second, as ordinary spans of the existing bucket format. A
+request is never held for the archive, so this is a backup whose age is reported, and has no
+limit while the store is down, and not a second replica. Replication is asynchronous too, so nothing here holds an
+answer until a second machine has the write.
+
+An archive goes on only from a manifest its data directory says it wrote, in a small receipt
+beside the store. Anything else in the bucket stops it, and it leaves the bucket alone. So does
+having no such receipt, whatever the log holds, which means that a node coming from 0.8 needs a
+new prefix. The log can't decide this: an app whose archive has stopped serves on, and checkpoints soon drop
+the only record that could be compared. A fixed identity for the directory can't either, since a
+directory that was rolled back or copied keeps it. The alternative was to open a new generation,
+which is what a gap does. It was refused because a new generation deletes the one it
+supersedes: a replacement machine started on an empty directory, before anyone has run
+`restore`, would snapshot the empty database and delete the only backup. The cost is that such
+a node runs with no backup until an operator acts, and says so on stderr every 10 minutes.
+
+Every object's key ends in a checksum of the generation up to there (`MANIFEST_FORMAT` 7), so
+two nodes on one prefix can't replace each other's objects. What an unclean stop leaves behind is
+no longer written over, and nothing deletes it. This is an exception to §15, asked for in this one
+case: format 6 is still read by `restore`, because its objects hold the same, and only the
+checksums and a count are missing. Nothing is converted, and an archive never extends a format 6
+generation.
+
+The archive doesn't look for damaged objects. It used to read two of them at the start, which
+found damage in those two and in no other. `restore` is what checks a backup.
+
+The pace (1 s), the retry (1 s) and the age that is reported (60 s) are constants in the
+kernel and not configuration.
+
+Reopen if:
+- an operator needs a different pace, or a machine-readable lag. Either is a small addition.
+- a node must refuse to serve at all on a directory its bucket is ahead of. That trades
+  availability for the certainty that no write lands in neither history.
+- a store with a conditional PUT ships. The manifest is the one key two nodes share, and a PUT of
+  it that arrives late can still put an old machine's backup back over the live one. Only a PUT
+  that fails when the object has changed closes that. It is the follow-up to this entry.
