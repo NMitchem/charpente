@@ -11437,7 +11437,8 @@ What each directory gets:
 last archived record once the log has two newer segments. With the defaults that is after 64 to
 128 MiB of log: 11 to 22 minutes for an app that commits 100 KB a second, and days for a quiet
 one. It only counts while the app runs. From then on the old backup stays as it is, and a new
-one needs a new prefix.
+one needs a new prefix. This also applies if the power went during the very first backup. The old
+prefix may then hold no complete backup at all.
 
 **A stop that you can repair has a limit as well.** Two stops end with a repair and a restart:
 a manifest that couldn't be read, once it is put back, and a node that was given another

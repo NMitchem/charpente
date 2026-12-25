@@ -3673,7 +3673,11 @@ fn serving_universe(sim: &mut Sim) -> Result<(), String> {
                         kernel.take_archive_notice()
                     ));
                 }
-                Some(archive) => archive.archived_through(),
+                Some(archive) => {
+                    // This start has compared the log, so the time off is no excuse for a later one.
+                    outgrown &= archive.archived_through().is_none();
+                    archive.archived_through()
+                }
                 None => None,
             };
             if through < held && through.is_some() {
@@ -3698,14 +3702,20 @@ fn serving_universe(sim: &mut Sim) -> Result<(), String> {
         }
         if !archived {
             // What the bucket holds, and not what an archive has heard of: the power can go before
-            // the answer. With no manifest there, a receipt may still name any record.
+            // the answer. With no manifest there, a receipt may still name any record, but only once
+            // a whole snapshot has been sent. Before that there is no receipt, and no excuse to stop.
             let ends =
                 manifest(&bucket).map(|m| m.segments.last().map_or(m.applied_seq, |s| s.end_seq));
+            let sent_whole = bucket
+                .state()
+                .puts
+                .iter()
+                .any(|k| k.contains("/snapshot/meta"));
             let base = kernel.app().db().log_base();
             if ends.is_some_and(|end| end < base) {
                 sim.cover("serving:outgrew_the_backup_while_off");
             }
-            outgrown |= ends.map_or(base > 0, |end| end < base);
+            outgrown |= ends.map_or(sent_whole && base > 0, |end| end < base);
         }
         if let Some(before) = &left_alone {
             if bucket.contents() != *before {
