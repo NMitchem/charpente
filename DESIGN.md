@@ -2703,3 +2703,16 @@ hand-rolled, and it lives in `charpente`, never inside the deterministic `charpe
    Reopening it on inner-loop grounds needs the decomposition that reading does not have:
    split the 436 ms into macro expansion, typecheck, codegen and link, and show link
    dominant.
+6. **Why a backup ends on a fresh snapshot more often** than in 0.8.1, seen in the
+   simulator on 2026-12-25 and not explained. Over 24 bases, in the 2,420 universes whose
+   source has no disk faults, 36 backups no longer have a log after their last snapshot
+   and 14 newly have one (sign test, p = 0.003). All of them restore and verify as before.
+   With disk faults it evens out, 539 against 549, so the rate of `archive:chained` holds.
+   The archive doesn't take more snapshots: over four of the bases, 1,171 in both
+   versions, and 1,326 against 1,331 with a scoped table. Giving a snapshot up when the
+   log runs over `pin_segments` was the first suspect, and is at work in 1 of the 35
+   looked at. Two leads are untested. `Archive::check_history` takes a step before the
+   first look at the bucket, and a replaced generation's objects are deleted one manifest
+   swap later. Undoing each and counting the same universes again would tell. Also not
+   explained: opening the source again takes between 1.3% fewer and 0.8% more store writes
+   than in 0.8.1.

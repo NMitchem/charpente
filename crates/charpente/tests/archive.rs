@@ -7561,35 +7561,45 @@ const CONV_DISK_ERROR_DIVISOR: f64 = 16.0;
 /// |---|---|---|
 /// | `CONV_CHAINED_FLOOR` | 176 | 175 |
 ///
-/// **Re-set 2026-12-23** at both bases for `State::CheckingHistory` (one or two
-/// more GETs and one log read per process) and `Wal::read_on` (a reader no
-/// longer walks a segment again for every bite, so `fault:read_error` fell by a
-/// third), which re-key every universe. Two floors fell. By GUIDE §8's re-key
-/// rule, over ten fresh bases (`0x5E5F_2C01`..`0x5E5F_2C0A`), the parent
-/// (b5941e32) reads `restored_substantial` mean 233.70, sd 4.03, and this tree
-/// 231.90, sd 4.56 (-0.94 Welch SE), and the scoped base 232.40, sd 4.30,
-/// against 230.90, sd 4.68 (-0.75 SE). Both are inside the rule, but both fell,
-/// and by over two standard errors when each base is compared with itself. In
-/// every universe that fell below 200 records it was the SOURCE that had died
-/// sooner; the archive's lag was the same. So the question was asked again of
-/// ten bases nobody had looked at (`0x7D19_4B01`..`0x7D19_4B0A`), with one
-/// paired standard error over both properties as the bar set beforehand: 232.90
-/// against 232.30, and 233.10 against 233.80, +0.05 together (+0.07 SE). No
-/// decay. `restored`, `chained` and `source_unrecoverable` are inside one Welch
-/// standard error in both sets.
+/// **Re-set 2026-12-25** at both bases, two identical batches each, for backups
+/// while serving. Before each manifest swap the archive writes and syncs its
+/// receipt on the source's disk (`Receipt::update`). Counted in universes
+/// without disk faults, that is 0.055 writes and syncs more per commit, and
+/// 0.074 with the scoped table. Each rolls a fault and shifts every later roll
+/// on that disk, which re-keys every universe with disk faults. The unscoped
+/// base's 6 universes without a verdict are `nothing_published` 4 and
+/// `restore_never_completed` 2; the scoped base's 7 are all
+/// `nothing_published`.
+///
+/// **Two floors fell, both `restored_substantial`.** By GUIDE §8's re-key rule,
+/// over the same 24 fresh bases (`0x51D2_0001`..`0x51D2_0018`), 0.8.1
+/// (e3b78f89) reads mean 232.42, sd 4.77, and this tree 232.62, sd 4.90 (+0.15
+/// Welch SE), and with the scoped table 232.50, sd 4.30, against 232.29, sd
+/// 4.21 (-0.17 SE), so no decay: 0.8.1's own counts at the pinned bases were
+/// above its mean. Of the 1,210 universes of each property without disk faults,
+/// none gained or lost the key. Of those with them, 86 lost it and 91 gained
+/// it, and 106 and 101 with the scoped table. In 190 of the 192 that lost it
+/// the source has died, as it had in 111 of them before.
+///
+/// `chained` is where it was, or one above (172.04 against 171.17, -0.36 SE,
+/// and 163.96 against 164.33). What moves it without disk faults is an open
+/// question in DESIGN §9.
 ///
 /// | floor | was | now |
 /// |---|---|---|
-/// | `CONV_SUBSTANTIAL_FLOOR` | 236 | 230 |
-/// | `CONV_CHAINED_FLOOR` | 175 | 177 |
-/// | `CONV_SCOPED_RESTORED_FLOOR` | 238 | 242 |
-/// | `CONV_SCOPED_CHAINED_FLOOR` | 168 | 166 |
+/// | `CONV_RESTORED_FLOOR` | 238 | 250 |
+/// | `CONV_SUBSTANTIAL_FLOOR` | 236 | 232 |
+/// | `CONV_SCOPED_RESTORED_FLOOR` | 238 | 249 |
+/// | `CONV_SCOPED_SUBSTANTIAL_FLOOR` | 238 | 234 |
+/// | `CONV_SCOPED_CHAINED_FLOOR` | 168 | 169 |
 ///
 /// `restored_substantial` can exceed `restored`: it is covered once the
 /// manifest's frontier is known, before the restore and its verification run.
-const CONV_RESTORED_FLOOR: u64 = 238;
-const CONV_SUBSTANTIAL_FLOOR: u64 = 230;
-const CONV_CHAINED_FLOOR: u64 = 177;
+const CONV_RESTORED_FLOOR: u64 = 250;
+// Lower than 0.8.1's 236: the receipt's extra write and sync shift the fault
+// draws. Over 24 fresh bases the mean is 232.4 in 0.8.1 and 232.6 here.
+const CONV_SUBSTANTIAL_FLOOR: u64 = 232;
+const CONV_CHAINED_FLOOR: u64 = 175;
 
 /// `archive_converges_with_a_scoped_table`'s own base and floors. Separate
 /// numbers because they are rates against a different workload — one extra row
@@ -7622,19 +7632,20 @@ const CONV_CHAINED_FLOOR: u64 = 177;
 /// real floor rather than a decoration.
 ///
 /// Re-measured 2026-09-30 for redb 4.3.0 with the three above, and re-set
-/// 2026-10-01 with them; the tables and the reasons are at
+/// 2026-10-01 and 2026-12-25 with them; the tables and the reasons are at
 /// `CONV_RESTORED_FLOOR`.
 const ARCHIVE_SCOPED_CONVERGENCE_BASE: u64 = 0xA2C0_5C09;
-const CONV_SCOPED_RESTORED_FLOOR: u64 = 242;
-const CONV_SCOPED_SUBSTANTIAL_FLOOR: u64 = 238; // 164, then 160 after the 2026-09-07 open-path barrier; see CONV_RESTORED_FLOOR
-const CONV_SCOPED_CHAINED_FLOOR: u64 = 166;
+const CONV_SCOPED_RESTORED_FLOOR: u64 = 249;
+// Lower than 0.8.1's 238: the receipt's extra write and sync shift the fault
+// draws. Over 24 fresh bases the mean is 232.5 in 0.8.1 and 232.3 here.
+const CONV_SCOPED_SUBSTANTIAL_FLOOR: u64 = 234; // 164, then 160 after the 2026-09-07 open-path barrier; see CONV_RESTORED_FLOOR
+const CONV_SCOPED_CHAINED_FLOOR: u64 = 169;
 
-/// The give-up caps, exact at the two pinned bases: 18 and 18 of 256 universes
-/// gave up in two identical batches each (2026-10-01, S5 with D1; 19 and 16 at
-/// their parent, 796bff2). The breakdown is at `CONV_RESTORED_FLOOR`. The
-/// scoped cap came down to 14 on 2026-12-23, with the floors.
-const CONV_GAVE_UP_CEILING: u64 = 18;
-const CONV_SCOPED_GAVE_UP_CEILING: u64 = 14;
+/// The give-up caps, exact at the two pinned bases: 6 and 7 of 256 universes
+/// gave up in two identical batches each (2026-12-25, with the floors; 18 and 18
+/// before). The breakdown is at `CONV_RESTORED_FLOOR`.
+const CONV_GAVE_UP_CEILING: u64 = 6;
+const CONV_SCOPED_GAVE_UP_CEILING: u64 = 7;
 
 /// A restored `Db` this size or larger counts as a substantial verdict.
 /// `require:`'s floor is one occurrence, which catches an oracle that
@@ -8917,6 +8928,7 @@ fn archive_convergence_universe(sim: &mut Sim, mode: ConvMode) -> Result<(), Str
     conv_settle(&store);
     let Some(m) = conv_read_manifest(&store, 16) else {
         sim.cover("archive:nothing_published");
+        eprintln!("no verdict, nothing_published: {:#x}", sim.seed());
         sim.give_up(
             "no manifest was ever read back from the archive, so there was no frontier to \
              restore to",
@@ -8950,6 +8962,7 @@ fn archive_convergence_universe(sim: &mut Sim, mode: ConvMode) -> Result<(), Str
 
     let Some(report) = conv_restore_into(sim, &store, "dst", false, mode)? else {
         sim.cover("archive:restore_never_completed");
+        eprintln!("no verdict, restore_never_completed: {:#x}", sim.seed());
         sim.give_up(
             "the restore never completed past injected faults, so nothing restored was checked",
             "",
@@ -8996,6 +9009,7 @@ fn archive_convergence_universe(sim: &mut Sim, mode: ConvMode) -> Result<(), Str
     }
     if !verified {
         sim.cover("archive:verify_never_read_cleanly");
+        eprintln!("no verdict, verify_never_read_cleanly: {:#x}", sim.seed());
         sim.give_up(
             "the restored destination never read cleanly in 64 attempts, so the restore was never verified",
             "",
@@ -9307,11 +9321,35 @@ fn conv_swarm_sim(seed: u64) -> Sim {
 /// Each of the four arms that ends a convergence universe before the oracle
 /// ran gives up rather than passing, and keeps its own coverage key beside
 /// the give-up (LEDGER 2026-09-30, follow-up 9). The source arm is forced (every
-/// disk op faults); the other three are universes of `archive_converges`'s
-/// pinned base, found by printing each arm's seed over that batch. The verify
-/// arm was re-found that way on 2026-10-01 for S5 with D1, which re-key every
-/// universe: `0x5228c3f6c429ed5e` no longer ends there, and `0xdcaa7c9885fba707`
-/// (universe 28) is the first of the 12 that do.
+/// disk op faults); the other three are universes of `archive_converges`, whose
+/// arms print their seeds:
+///
+/// ```text
+/// cargo test -p charpente --test archive -- --exact archive_converges --show-output | grep 'no verdict'
+/// ```
+///
+/// Two of them were re-found on 2026-12-25, when backups while serving re-keyed
+/// the universes. `0xb490dbc6323e9ed3` is the first of the pinned base's two
+/// that end in `restore_never_completed`; `0x7cc5c55010b64fd8` no longer does.
+/// None of its universes ends in `verify_never_read_cleanly` any more, probably
+/// because a restore now ends in a checkpoint and leaves the next open nothing
+/// to replay. `0x2b48da5baf82f4e8` is the first that does in the fresh bases
+/// from `0x3C7A_5D01` on, tried in order with `CHARPENTE_BASE_SEED`. It is in
+/// `0x3C7A_5D03`.
+///
+/// **Known cases.** Over those fresh bases, `..01` to `..0C`, these eight
+/// restored and verified before the last act of a restore was a checkpoint and a
+/// receipt, and don't within 64 tries since. `CHARPENTE_SEED` replays one:
+///
+/// | property | arm | seeds |
+/// |---|---|---|
+/// | `archive_converges` | restore | `0x6683f4a5ea62a5da`, `0x4743c89be1d7eb08`, `0x38b6aa8d89908bed` |
+/// | `archive_converges` | verify | `0xdb48672f8ac96e7d`, `0x5b09aa2038d372e3` |
+/// | `archive_converges_with_a_scoped_table` | restore | `0x2b5f5085292016a5`, `0xc8fb276f00cafe39`, `0xce5fb7c95b5b4da9` |
+///
+/// They are unlucky and not stuck: with 4,096 tries, every universe that ends in
+/// one of these two arms at those bases or the pinned one finished, after 73 to
+/// 531 of them.
 #[test]
 fn every_convergence_arm_that_reaches_no_verdict_gives_up() {
     // Control: the same seed with no faults reaches a verdict.
@@ -9347,12 +9385,12 @@ fn every_convergence_arm_that_reaches_no_verdict_gives_up() {
             "no manifest was ever read back",
         ),
         (
-            conv_swarm_sim(0x7cc5_c550_10b6_4fd8),
+            conv_swarm_sim(0xb490_dbc6_323e_9ed3),
             "archive:restore_never_completed",
             "the restore never completed",
         ),
         (
-            conv_swarm_sim(0xdcaa_7c98_85fb_a707),
+            conv_swarm_sim(0x2b48_da5b_af82_f4e8),
             "archive:verify_never_read_cleanly",
             "the restored destination never read cleanly",
         ),
