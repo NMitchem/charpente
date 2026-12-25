@@ -7562,11 +7562,14 @@ const CONV_DISK_ERROR_DIVISOR: f64 = 16.0;
 /// | `CONV_CHAINED_FLOOR` | 176 | 175 |
 ///
 /// **Re-set 2026-12-25** at both bases, two identical batches each, for backups
-/// while serving. Before each manifest swap the archive writes and syncs its
-/// receipt on the source's disk (`Receipt::update`). Counted in universes
-/// without disk faults, that is 0.055 writes and syncs more per commit, and
-/// 0.074 with the scoped table. Each rolls a fault and shifts every later roll
-/// on that disk, which re-keys every universe with disk faults. The unscoped
+/// while serving. Two changes move the source's disk operations, each of which
+/// rolls a fault and shifts every later roll on that disk, so every universe
+/// with disk faults is re-keyed. Over the first 4 of the 24 bases below, per
+/// commit while the app runs, with the scoped table's count second:
+/// `Wal::read_on` reads the log less, because a reader no longer walks a segment
+/// again from its start (4.14 -> 3.27 reads, 3.88 -> 3.03), and the archive
+/// writes and syncs its receipt before each manifest swap (`Receipt::update`:
+/// 0.12 operations more, and 0.16). The unscoped
 /// base's 6 universes without a verdict are `nothing_published` 4 and
 /// `restore_never_completed` 2; the scoped base's 7 are all
 /// `nothing_published`.
@@ -7580,6 +7583,12 @@ const CONV_DISK_ERROR_DIVISOR: f64 = 16.0;
 /// none gained or lost the key. Of those with them, 86 lost it and 91 gained
 /// it, and 106 and 101 with the scoped table. In 190 of the 192 that lost it
 /// the source has died, as it had in 111 of them before.
+///
+/// One comparison did report a fall. Against the commit before the receipt
+/// (cf19847e), over the same bases, the scoped mean fell from 232.83 to 232.29,
+/// 1.05 paired standard errors where more than one counts as a finding, and
+/// the unscoped from 232.75 to 232.62, 0.28. Against 0.8.1 the scoped one
+/// is down 0.27 paired standard errors, and the unscoped one is up 0.26.
 ///
 /// `chained` is where it was, or one above (172.04 against 171.17, -0.36 SE,
 /// and 163.96 against 164.33). What moves it without disk faults is an open
@@ -7596,8 +7605,9 @@ const CONV_DISK_ERROR_DIVISOR: f64 = 16.0;
 /// `restored_substantial` can exceed `restored`: it is covered once the
 /// manifest's frontier is known, before the restore and its verification run.
 const CONV_RESTORED_FLOOR: u64 = 250;
-// Lower than 0.8.1's 236: the receipt's extra write and sync shift the fault
-// draws. Over 24 fresh bases the mean is 232.4 in 0.8.1 and 232.6 here.
+// Lower than 0.8.1's 236: fewer log reads (`Wal::read_on`) and the receipt's
+// write and sync shift the fault draws. Over 24 fresh bases the mean is 232.4
+// in 0.8.1 and 232.6 here.
 const CONV_SUBSTANTIAL_FLOOR: u64 = 232;
 const CONV_CHAINED_FLOOR: u64 = 175;
 
@@ -7636,8 +7646,8 @@ const CONV_CHAINED_FLOOR: u64 = 175;
 /// `CONV_RESTORED_FLOOR`.
 const ARCHIVE_SCOPED_CONVERGENCE_BASE: u64 = 0xA2C0_5C09;
 const CONV_SCOPED_RESTORED_FLOOR: u64 = 249;
-// Lower than 0.8.1's 238: the receipt's extra write and sync shift the fault
-// draws. Over 24 fresh bases the mean is 232.5 in 0.8.1 and 232.3 here.
+// Lower than 0.8.1's 238, for the same two reasons: over 24 fresh bases the mean
+// is 232.5 in 0.8.1 and 232.3 here.
 const CONV_SCOPED_SUBSTANTIAL_FLOOR: u64 = 234; // 164, then 160 after the 2026-09-07 open-path barrier; see CONV_RESTORED_FLOOR
 const CONV_SCOPED_CHAINED_FLOOR: u64 = 169;
 
