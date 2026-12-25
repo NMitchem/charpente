@@ -1806,7 +1806,7 @@ fn a_restored_snapshot_is_backed_up_before_the_first_commit() {
 ///
 /// The log keeps the record that the receipt names until the receipt names a later one. With a
 /// receipt that can't be written that would be for ever, and a full disk stops the app. So it is held
-/// for twice the bound and one, counted in segments from its own, and then let go. Once the receipt can
+/// for 2 × (`pin_segments` + 1) segments, counted from its own, and then let go. Once the receipt can
 /// be written again, the archive goes on by itself, and so does the next start.
 #[test]
 fn a_receipt_that_cannot_be_written_does_not_hold_the_log() {
@@ -1916,7 +1916,7 @@ fn a_stop_can_be_repaired_until_the_log_has_grown_past_the_bound() {
         if renamed {
             cfg.writer = "node-renamed".to_string();
         }
-        let mut arc = Archive::open(cfg, &mut db).unwrap();
+        let mut arc = Archive::open(cfg.clone(), &mut db).unwrap();
         let mut notices = Vec::new();
         // Two newer segments are enough for a log to let go of a record that nothing holds. In time is
         // up to six, counted from the record's own, with a bound of 2.
@@ -1943,6 +1943,14 @@ fn a_stop_can_be_repaired_until_the_log_has_grown_past_the_bound() {
         assert!(notices[0].contains(until), "{case}: {}", notices[0]);
         assert_eq!(db.log_base() > 29, late, "{case}: {}", db.log_base());
         drop((arc, db));
+        if !late {
+            // Started again before it is repaired, with nothing left of the limit.
+            let mut db = reopen(&sim);
+            let mut arc = Archive::open(cfg, &mut db).unwrap();
+            let said = (0..20).find_map(|_| arc.step(&db, &bucket).err());
+            let said = said.expect("it went on").to_string();
+            assert!(said.contains("only if you restart at once"), "{said}");
+        }
 
         bucket.state().objects = good.clone();
         if !late {
@@ -1978,8 +1986,12 @@ fn short_lives_after_a_stop_do_not_keep_the_log_forever() {
         db.checkpoint().unwrap();
         bucket.state().in_flight = None;
     }
-    // Six for the record, and at most two more until the checkpoint that finds them too many.
-    assert!(longest <= 8, "{longest} sealed segments with a bound of 2");
+    // Six for the record, and one or two more until the checkpoint that finds them too many. Fewer would
+    // mean that the record was never kept.
+    assert!(
+        (7..=8).contains(&longest),
+        "{longest} sealed segments with a bound of 2"
+    );
 }
 
 /// Overwrites the older half of the receipt as a later release would lay it out: the version, the

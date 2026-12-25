@@ -771,8 +771,8 @@ impl Pin {
 ///
 /// Counted from the record, because that and the segments are on disk: a count
 /// that began with the process would begin again with every restart, and an app
-/// that restarts often enough would keep its whole log. Twice the bound and one,
-/// because at a gap the bound and one lie above the record already.
+/// that restarts often enough would keep its whole log. 2 × (`pin_segments` + 1),
+/// because at a gap `pin_segments` + 1 lie above the record already.
 fn kept_for_the_next_start(pin_segments: usize) -> usize {
     pin_segments.saturating_add(1).saturating_mul(2)
 }
@@ -2035,11 +2035,18 @@ impl Archive {
             return String::new();
         };
         let since = sealed.iter().filter(|s| s.layout_end >= seq).count();
+        let left = kept_for_the_next_start(self.cfg.pin_segments).saturating_sub(since);
+        if left == 0 {
+            return "Putting the manifest or the old writer name back helps only if you restart at \
+                    once: the next checkpoint may drop the record that a restart compares with the \
+                    receipt, and after that only a new prefix helps. "
+                .to_string();
+        }
         format!(
             "Putting the manifest or the old writer name back helps only until the log has grown by \
              {} more segments. Until then it keeps the record that a restart compares with the \
              receipt, and after that only a new prefix helps. ",
-            kept_for_the_next_start(self.cfg.pin_segments).saturating_sub(since)
+            left
         )
     }
 
