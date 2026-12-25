@@ -553,7 +553,8 @@ pub struct ArchiveConfig {
     /// receipt (`check_history`). That is one segment more. After a stop that
     /// can be repaired, or while the receipt can't be written, the log grows by
     /// `pin_segments` + 1 segments for it, on top of what the archive held until
-    /// then, and lets go of it.
+    /// then, and lets go of it. If the app seals more than that between two steps
+    /// of an archive that is behind, a crash right then can stop the next start.
     ///
     /// Must be at least 1; `open` asserts it. Zero would yield at the first
     /// un-archived segment and make every generation one segment long.
@@ -2033,9 +2034,9 @@ impl Archive {
             return String::new();
         }
         format!(
-            "Do either before the log has grown by {} more segments: until then it keeps the \
-             record that a restart compares with the receipt, and after that only a new prefix \
-             helps. ",
+            "Putting the manifest or the old writer name back helps only until the log has grown by \
+             {} more segments. Until then it keeps the record that a restart compares with the \
+             receipt, and after that only a new prefix helps. ",
             self.cfg.pin_segments.saturating_add(1)
         )
     }

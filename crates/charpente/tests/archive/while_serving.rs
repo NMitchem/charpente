@@ -1893,7 +1893,7 @@ fn a_stop_can_be_repaired_until_the_log_has_grown_past_the_bound() {
         }
         db.checkpoint().unwrap();
         assert!(arc.stopped() && notices.len() == 1, "{case}: {notices:?}");
-        let until = "before the log has grown by 3 more segments";
+        let until = "only until the log has grown by 3 more segments";
         assert!(notices[0].contains(until), "{case}: {}", notices[0]);
         assert_eq!(db.log_base() > 29, late, "{case}: {}", db.log_base());
         drop((arc, db));

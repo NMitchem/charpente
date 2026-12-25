@@ -11269,13 +11269,18 @@ behave in ways worth reading before you pick a value.
   does not delay the first, which is taken at the first commit. `0` means "no cadence
   configured". A generation also rolls, at any setting, once its chain holds more objects than
   its snapshot plus 1,024, so a restore reads at most twice the snapshot's objects plus 1,024.
-  For a small database that is mostly the 1,024. `0` leaves it to that, and is the right value
-  unless you want restores to replay fewer records.
+  For a small database that is mostly the 1,024. Requests are more than objects, because each
+  object of the log is read twice, once to check it and once to replay it: 2,354 GETs for the
+  longest log over a snapshot of 100,000 rows (docs/BENCH.md). `0` leaves it to that, and is
+  the right value unless you want restores to replay fewer records.
 
 `pin_segments` is the archive's retention-pin bound, in sealed WAL segments. While the archive
 is behind, it holds the log above the segment it still needs; past this many, it releases and
 lets `Wal::gc` proceed. (One segment more stays for the record that the next start compares,
-and up to `pin_segments` + 1 after a stop you can repair, below.) That is the direction the
+and up to `pin_segments` + 1 after a stop you can repair, below. Between two steps of the
+archive, a second at most while it is behind, the app may not seal more than that either, or a
+crash right then can stop the next start. With the defaults that is over 576 MiB of log in a
+second, so it only matters if you make the segments much smaller.) That is the direction the
 trade always runs — **on an object-store outage the archive yields, never the primary** — and
 it is why the number is not a correctness knob: too small costs wasted uploads and gap churn,
 too large costs held WAL on disk. Size it for the longer of the two waits it covers: an
@@ -11364,8 +11369,8 @@ last error, or that nothing has failed and the store is slow or not answering.
 
 The upload is retried once a second for as long as it takes. How long a restore takes depends
 on your database, your disk and your connection. docs/BENCH.md ("Restoring from an archive")
-says how it is measured, what has been measured so far, and what that can't show. Rehearse one
-on a copy of your own bucket before you rely on a number.
+describes how restores are measured, what that can't show, and whether there are figures yet.
+Rehearse one on a copy of your own bucket before you rely on a number.
 
 ### A data directory the bucket is ahead of
 
@@ -11544,10 +11549,12 @@ inside the pin bound therefore produces **no notice at all**, on purpose: it is 
 shape of an object store having a bad minute. One that lasts longer than that minute gets the
 `behind` line above.
 
-Those two lines, the refusal above and the three conditions below print on stderr, prefixed
-`charpente archive:`. That is the entire operator surface — the kernel owns the `Archive`, and
-there is no handle to poll — so this is what to watch. A caller that drives its own `Kernel`
-reads the same lines from `Kernel::take_archive_notice`.
+Those two lines, the refusal above, the `no longer keeps seq` line above and the three
+conditions below print on stderr, prefixed `charpente archive:`. That is the entire operator
+surface — the kernel owns the `Archive`, and there is no handle to poll — so this is what to
+watch. A caller that drives its own `Kernel` reads the same lines from
+`Kernel::take_archive_notice`, except `no longer keeps seq`: a checkpoint prints that one, also
+when the archive has stopped, and it goes to stderr only.
 
 **A gap.** The archive fell more than `pin_segments` behind, released its pin so `Wal::gc`
 could proceed, and abandoned the generation it was building. The notice names the bound, how

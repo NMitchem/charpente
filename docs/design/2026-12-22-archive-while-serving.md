@@ -177,8 +177,10 @@ ordinary restart of a busy app, a crash during a snapshot and an outage longer t
 drops the record it is judged by.** The pin holds that record as well, which costs one more
 segment. When the log has to go on without the archive, in an outage, the receipt first moves
 on to a later record of the same log, once per segment. The same when a snapshot begins while
-the archive is behind. The process that writes it down has compared the log at its start, so a
-log that holds the later record also held the earlier one.
+the archive is behind. It moves on in the step that lets go of the log, so what the app seals
+until the next step, a second later at most, has to stay within the limit below. The process
+that writes it down has compared the log at its start, so a log that holds the later record
+also held the earlier one.
 
 **The limit.** Two things keep the receipt from moving on: it can't be written, or the archive
 has stopped. Then the log would be held at that record until the disk is full and the app
