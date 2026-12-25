@@ -65,7 +65,7 @@ use crate::event::EventRow;
 use crate::intent::{COMMITTED_AT_INDEX, IntentRow};
 use crate::io::{Disk, Entropy, File, WallTime};
 use crate::job::JobRow;
-use crate::log::{MAX_RECORD_BYTES, WalConfig, parse_segment_name, segment_name};
+use crate::log::{LogPosition, MAX_RECORD_BYTES, WalConfig, parse_segment_name, segment_name};
 use crate::table::{
     Codec, INDEX_CHUNK, Id, IndexDef, ReadableBy, Rejection, Row, RowShape, Snapshot, Store,
     StoreRejected, UnscopedEvent, UnscopedJob, UnscopedRow, View, WHOLE, WritableRow, Writer,
@@ -4743,6 +4743,30 @@ impl Db {
             return Ok(Vec::new());
         }
         self.engine.wal().read_from(from_seq, last, max_bytes)
+    }
+
+    /// `read_log` through `up_to` at most, going on from where this reader's
+    /// last call stopped (`Wal::read_on`) instead of walking the segment
+    /// again from its start: what a reader that comes back every second
+    /// needs, on the thread that also serves requests. It returns no frames
+    /// once it has walked `max_walk` bytes on the way to `from_seq`, and the
+    /// next call goes on from there.
+    #[doc(hidden)]
+    pub fn read_log_on(
+        &self,
+        from_seq: u64,
+        up_to: u64,
+        max_bytes: usize,
+        max_walk: u64,
+        at: &mut Option<LogPosition>,
+    ) -> io::Result<Vec<(u64, Vec<u8>)>> {
+        match self.engine.last_applied().map(|last| last.min(up_to)) {
+            Some(end) if from_seq <= end => self
+                .engine
+                .wal()
+                .read_on(from_seq, end, max_bytes, max_walk, at),
+            _ => Ok(Vec::new()),
+        }
     }
 
     pub fn last_applied(&self) -> Option<u64> {
