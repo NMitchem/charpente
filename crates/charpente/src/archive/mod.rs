@@ -525,8 +525,8 @@ pub struct ArchiveConfig {
     /// ```
     ///
     /// Both right-hand inputs are DEPLOYMENT properties, not properties of
-    /// charpente, and the dominant one is unmeasured: `docs/BENCH.md` carries
-    /// no archive or object-store coverage at all, so no defensible constant
+    /// charpente, and the dominant one is unmeasured: `docs/BENCH.md` times a
+    /// restore, but no upload to an object store, so no defensible constant
     /// can be quoted for it today (CLAUDE.md makes BENCH.md the only source
     /// of quotable performance numbers). 8 is therefore kept as-is rather
     /// than re-picked, because raising it would look like a re-derivation

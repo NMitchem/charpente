@@ -11369,7 +11369,7 @@ last error, or that nothing has failed and the store is slow or not answering.
 
 The upload is retried once a second for as long as it takes. How long a restore takes depends
 on your database, your disk and your connection. docs/BENCH.md ("Restoring from an archive")
-describes how restores are measured, what that can't show, and whether there are figures yet.
+has figures for four databases on one laptop, how they were measured, and what they can't show.
 Rehearse one on a copy of your own bucket before you rely on a number.
 
 ### A data directory the bucket is ahead of

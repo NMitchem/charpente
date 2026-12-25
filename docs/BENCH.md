@@ -1827,11 +1827,36 @@ an explanation found after its refusal.
 
 ---
 
-## Restoring from an archive (not measured yet)
+## Restoring from an archive
 
-**The method below has not been run yet, so this section has no figures from it.** Reproduce
-with `cargo run --release -p bench-harness --bin bench -- restore`, with `--dir PATH` to measure
-another disk.
+**On one laptop, a database of 1,000,000 rows is back and answering in 2.5 seconds, and in 12.4
+seconds with three indexes. 100,000 rows take 0.4 seconds, and 28 seconds with the longest log
+that the defaults allow.** All of that is without the download, which depends on your connection
+("What it can't show"). Reproduce with `cargo run --release -p bench-harness --bin bench --
+restore`, with `--dir PATH` to measure another disk.
+
+Taken on 2026-12-25 (Apple M4 Pro, 12 cores, Darwin 27.2.0 arm64, apfs, F_FULLFSYNC, `release`
+with redb's debug assertions on), in one invocation. In seconds:
+
+| case | total, median of 5 | lowest to highest | download | check | rows | replay | start |
+|---|---|---|---|---|---|---|---|
+| 1M rows | **2.480** | 2.459 to 2.949 | 0.006 | 0.040 | 2.351 | 0.000 | 0.083 |
+| 100k rows, longest log | **28.101** | 27.316 to 28.629 | 0.012 | 0.573 | 0.299 | 26.856 | 0.362 |
+| 1M rows, 3 indexes | **12.401** | 12.312 to 12.496 | 0.006 | 0.031 | 12.188 | 0.000 | 0.175 |
+| 100k rows | **0.368** | 0.358 to 0.395 | 0.000 | 0.035 | 0.311 | 0.000 | 0.021 |
+
+No run was refused. The spreads are 20%, 5%, 1% and 10%, and before each run the disk took 3.0 to
+4.0 ms for its 4 KiB, with a limit of 6.06 ms.
+
+- **Replaying a write costs about ten times what storing a row does.** The longest log holds
+  1,121,000 writes, 24 µs each. A row of the snapshot takes 2.4 µs without an index. So for a small
+  database the log since the last snapshot decides how long a restore takes, and
+  `ArchiveConfig::snapshot_every` can keep it shorter.
+- **Three indexes made the same restore five times as long.** They add 9.8 s for a million rows,
+  about 3.3 µs for each index entry.
+- **The first start was slower.** In the very first run the app took 0.474 s to answer, and 0.077 to
+  0.096 s in the other four of that case. That run alone makes the spread of 20%. A new machine
+  starts the app for the first time as well, so it may see the longer time. Nothing here says why.
 
 ### What it measures
 
