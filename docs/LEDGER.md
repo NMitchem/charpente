@@ -10983,3 +10983,27 @@ plan `565aacab`. No product code changed.
 - **The maintainer's time.** Spec §13's line before the tag moved from 10 hours to 20, at the maintainer's word.
 - **Next.** The judging plan, which fixes how the builds are judged, and the harness's last fixes. Then the tag, with the images rebuilt and the predictions signed. Then the builds.
 - **Commits.** In the judge repo: 84 commits, `69b4ac6..24b0fbb` on `increment-14`. In charpente: the spec, the plan and this entry.
+
+## 2026-12-25 — stage 2's judge could blame a correct app; it is mended, proved a fourth time, and everything the tag freezes is ready
+
+- **Why there is a third proof, 2026-12-24.** On this Mac every program shares 16,384 local ports. When another program uses them up, the judge's requests fail before they leave it, and the judge read that as the app's silence. A connection that fails for want of a port, of room in the file table or of a buffer is now the judge's own error, and the run is made again. The third proof ran at judge commit `0ec0cfc`: 28 of 28 passed (`proof/billing-increment-14-2026-12-24.md` in the judge repo).
+- **Why there is a fourth.** A search on machines that run the real apps much faster than Docker does found that the third proof's judge accused the correct app in 3 of 441 fresh runs. The causes are rare moments around pauses, resumes and renewals that a credit paid whole, and events that share a millisecond. The proofs and the correct app's own runs had all passed without anybody seeing it; one such accusation stood unnoticed in the proof at increment 13.
+- **What changed.** Only how a finished run's log is scored, in the judge's commits `aeb8acf..5167e67`. The client, the faults, the providers, the reference and the victims are the same.
+- **How the mends were checked.** 3,010 fresh runs of four correct apps on the fast machines: none accused. On 5,716 runs of a model app harmed by planted defects, the old judge catches 4,819 and the new one 4,818. An agent that wrote none of the mends reviewed them in four rounds.
+- **The fourth proof.** It ran at judge commit `5167e67` on master seed `0x62696c6c696e67`, 2026-12-25, 10:29 to 12:03: **28 of 28 passed**.
+  - The reference scored 0 violations in all three runs, with no gate failure.
+  - Each of the 26 victims scored its own class in every run, and the do-nothing app failed its gate in every run.
+  - No run of the 84 was void or errored.
+  - Scored again by the third proof's judge, one of the reference's three runs has a violation, and it is a false one: that proof would have failed.
+  - The record is `proof/billing-increment-14-2026-12-25.md` in the judge repo (d463ddb). An agent that wrote none of it recounted it from the raw files twice, and found 35 things to mend in its text.
+- **What it does not show.**
+  - It has the earlier proofs' apps and seeds, so it says nothing about unseen seeds.
+  - The judge can still accuse a correct app in five rare cases, which the record lists. In one of them two sentences of the brief disagree. None accused a run shaped like the workload. If one meets a build, two auditors who work apart can strike the violation; for the disputed one that is not sure.
+- **The violations outside a victim's own class.** A script tied 973 of the 983 to the victim's planted bug and a written rule. Two agents traced the other ten apart from each other: all are true, and some carry a poor label.
+- **The master seed was drawn twice more,** as the judging plan asks when the judge changes after a draw. Nothing but the correct app ever ran on the first two. All three stay in the judge repo until the builds are over, and are published with the record.
+- **The correct app on the third seed.** 63 runs, the 45 the plan asks for and 18 that filled empty places: 0 violations, no gate failure, no missed floor, none void or errored. It ran on 2026-12-25, 12:09 to 13:21, up to seven at a time.
+- **The release under test is 0.8.1,** the current one. The images were rebuilt for it, and every self-test of the harness passed on them. Its public docs were read against the frozen briefs before it was released, by a reader who does not write them, and nothing had to be cut.
+- **The maintainer's time** to the third draw is 1,077 of the 1,200 minutes that spec §13 allows before the tag.
+- **The tag.** `prereg-stage2` in the judge repo, 42b30db on commit 0f19c6a. It freezes what spec §12 item 7 lists, and starts §13's five weeks.
+- **Next.** The builds.
+- **Commits.** In the judge repo: `24b0fbb..0f19c6a` on `increment-14`. In charpente: the spec's signed predictions and this entry.
