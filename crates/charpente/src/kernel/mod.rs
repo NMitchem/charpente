@@ -37,6 +37,25 @@ use crate::kernel::dispatch::flatten;
 use crate::kernel::tail::Tail;
 use crate::repl::{REPL_TICK_NANOS, Repl};
 
+/// The least time between the starts of two tail spans: how far behind the
+/// archive of a healthy store runs, against how many objects it writes.
+const ARCHIVE_TAIL_NANOS: u64 = 1_000_000_000;
+
+/// How long the archive arm waits before it polls a store operation again.
+const ARCHIVE_POLL_NANOS: u64 = 5_000_000;
+
+/// How long the archive arm waits after a failed operation. The retry copies
+/// up to a whole segment on this thread, so a store that is down must not be
+/// retried at request speed.
+const ARCHIVE_RETRY_NANOS: u64 = 1_000_000_000;
+
+/// How old the oldest unarchived write gets before the operator is told.
+const ARCHIVE_BEHIND_NANOS: u64 = 60_000_000_000;
+
+/// How often the operator is told again while there is no current backup. The
+/// app goes on serving, so nothing else shows it.
+const ARCHIVE_REMIND_NANOS: u64 = 600_000_000_000;
+
 /// The least time from an intent sweep that leaves records behind to the
 /// next (retry-safe-writes spec §4.4). The next is due when the oldest
 /// record left ages out, but no sooner than this: under steady writes a
@@ -205,23 +224,32 @@ pub struct Kernel {
     /// Answers exactly one question — CAN NEW WORK EXIST — and is written
     /// only by a step that left the archive idle.
     archive_idle_at: Option<Option<u64>>,
-    /// THE RETRY HOLD. True while the archive's last step FAILED and the
-    /// loop has not moved on since.
-    ///
-    /// Answers the OTHER question — SHOULD A FAILED OPERATION BE RETRIED —
-    /// and the two must not be conflated, which is the bug this pair
-    /// replaces. A retry's precondition is ATTEMPTS PASSING, not new data: a
-    /// healthy archive with no commits genuinely has nothing to do, while a
-    /// FAILED archive with no commits has a whole backlog to retry. Keying
-    /// the retry on the data watermark made the second look like the first,
-    /// and an archive that hit one PUT error under a flood of non-committing
-    /// requests then stopped shipping permanently and silently.
-    archive_retry_held: bool,
+    /// When the arm may next step the archive, whatever the watermark says:
+    /// set after a step that found its store operation still running, or
+    /// that failed. It is a time and never the watermark, because a failed
+    /// archive with no new commits has a whole backlog to retry, and nothing
+    /// but the kernel's own deadline wakes a quiet app to do it.
+    archive_wait_until: Option<u64>,
+    /// When the next tail span may start (`Archive::catch_up`).
+    archive_tail_at: u64,
+    /// An applied seq the archive did not hold yet, and when the arm first
+    /// saw that. Moves on once the archive holds it, so its age is how old
+    /// the oldest unarchived write is, to within the arm's own pace.
+    archive_unshipped: Option<(u64, u64)>,
+    /// The store's last error since `archive_unshipped` was set.
+    archive_last_error: Option<String>,
+    /// Which of the two lag lines was printed last; `None` before either.
+    archive_said_behind: Option<bool>,
+    /// Whether the last line said that the bucket's manifest is missing.
+    archive_said_missing: bool,
     /// `gapped()`/`stopped()` as of the last archive step, so the arm can
     /// raise spec §7's two operator notices on the EDGE rather than once per
     /// retry.
     archive_gapped: bool,
-    archive_stopped: bool,
+    /// When the archive stopped for good, and the notice it stopped with.
+    archive_stop: Option<(u64, String)>,
+    /// When a stopped or `behind` archive is next reported again.
+    archive_remind_at: u64,
     /// The last notice the archive raised, left for a driver that would
     /// rather route it than read stderr (`Repl::take_witness_notice`'s
     /// precedent).
@@ -420,9 +448,15 @@ impl Kernel {
             // been stepped, so it has never had a chance to find nothing to
             // do, and its opening manifest GET is real work.
             archive_idle_at: None,
-            archive_retry_held: false,
+            archive_wait_until: None,
+            archive_tail_at: 0,
+            archive_unshipped: None,
+            archive_last_error: None,
+            archive_said_behind: None,
+            archive_said_missing: false,
             archive_gapped: false,
-            archive_stopped: false,
+            archive_stop: None,
+            archive_remind_at: 0,
             archive_notice: None,
             outbound,
             opened_at: wall,
@@ -582,8 +616,8 @@ impl Kernel {
         {
             ready.push(Ready::Repl);
         }
-        // THE ARCHIVE ARM'S READY PREDICATE (archive spec §4; ruling 57).
-        // Four clauses, and none of them is optional — each rules out a
+        // THE ARCHIVE ARM'S READY PREDICATE (archive spec §4; ruling 57),
+        // `archive_due`. None of its clauses is optional — each rules out a
         // different way of getting this wrong, and three of the four were
         // reached for first and are WRONG:
         //
@@ -632,37 +666,22 @@ impl Kernel {
         // which is what makes the gate OPENING re-arm the arm with no step
         // in between (spec §4 rule 1).
         //
-        // `archive_retry_held` is the SEPARATE question, and keeping it
-        // separate is the point. A failed `start` leaves the archive in a
-        // non-`Idle` state permanently, so without a hold the arm would be
-        // ready forever and retry at loop speed, doing a `Disk::list` inside
-        // `yield_or_bound` on every one of those iterations. But the hold
-        // must not be released by the DATA watermark: that conflates "new
-        // work can exist" with "a failed operation should be retried", and
-        // the two come apart exactly where it hurts — a flood of requests
-        // that stage no record leaves the ready set non-empty on every
-        // iteration (so the kernel never parks) and `last_applied` where it
-        // was (so no commit fires either). An archive that hit one PUT error
-        // there stopped shipping forever, silently, with a backlog it could
-        // still see. So the hold is released by ATTEMPTS PASSING — any
-        // kernel iteration the archive arm did not itself consume — which
-        // covers a parked kernel, a committing kernel and a saturated
-        // read-only kernel under one rule instead of three special cases.
+        // `archive_wait_until` is the SEPARATE question, and keeping it
+        // separate is the point: a failed or pending operation leaves the
+        // archive in a non-`Idle` state, so without a wait the arm would be
+        // ready forever, and spin. The wait must not be ended by the DATA
+        // watermark: an archive that hit one PUT error on an app that then
+        // stopped committing would never ship again, silently, with a
+        // backlog it could still see. So it ends by TIME, and the idle
+        // branch below parks no later than that.
         //
-        // No clock and no constant. Spec §8 PERMITS this shape rather than
-        // forcing it: it forbids reading wall-clock time (which is also why
-        // `snapshot_every` counts records rather than seconds), and a
-        // counter-based backoff would be clock-free too. What rules a
-        // counter out is that it would need a tuning constant nothing in
-        // `docs/BENCH.md` can justify.
-        if let Some((archive, _)) = &self.archive
-            && !archive.stopped()
-            && !self.app.db().verifying()
-            && !self.archive_retry_held
-            && self.archive_idle_at != Some(self.app.db().last_applied())
-        {
+        // The watermark alone is not enough either: records in the open
+        // segment ship at the kernel's pace, so an archive that found
+        // nothing to do is due again when the next tail span is.
+        if self.archive_due(mono) {
             ready.push(Ready::Archive);
         }
+        self.remind_of_stopped_archive(mono);
         // The Tail source only ever joins via data state, never a timer: a
         // tail becomes eligible the instant some commit moves
         // `next_event_id` past it, and the guard here skips the read
@@ -691,13 +710,6 @@ impl Kernel {
             ready.push(Ready::IntentSweep);
         }
         if ready.is_empty() {
-            // An iteration that services nothing is still an iteration
-            // the archive arm did not consume, so it releases the retry hold
-            // by the same rule as the site below. The DATA watermark is
-            // deliberately untouched: a caught-up archive has nothing to
-            // re-check, and clearing it here would cost one archive step per
-            // park forever.
-            self.archive_retry_held = false;
             // Gate the job/cron/sweep deadlines on `writable` too: a node with
             // a due-but-gated job must not busy-spin on a deadline already in
             // the past — the park tick (below) is what wakes it to re-check.
@@ -723,6 +735,7 @@ impl Kernel {
                 self.dispatcher
                     .next_outbound_deadline()
                     .map(Instant::from_nanos),
+                self.archive_deadline(mono).map(Instant::from_nanos),
             ]
             .into_iter()
             .flatten()
@@ -764,7 +777,7 @@ impl Kernel {
                  component that named it holds a deadline at or before now: job {:?} (writable \
                  {writable}; a wall time), cron {:?} (a wall time), intent sweep {:?} (a wall \
                  time), repl {:?}, outbound timeout \
-                 {:?}, outbound wake {:?} with {} in flight. Fix the pair that disagrees so a \
+                 {:?}, archive {:?}, outbound wake {:?} with {} in flight. Fix the pair that disagrees so a \
                  component is ready whenever its own deadline has passed, or names only the \
                  future: job \
                  Dispatcher::has_due/next_deadline (kernel/dispatch.rs), cron \
@@ -772,7 +785,8 @@ impl Kernel {
                  Kernel::step's Ready::IntentSweep push and next_intent_sweep (kernel/mod.rs), \
                  repl Repl::has_work/next_deadline \
                  (repl/mod.rs), outbound timeout Dispatcher::outbound_ready/\
-                 next_outbound_deadline (kernel/dispatch.rs), outbound wake the Outbound \
+                 next_outbound_deadline (kernel/dispatch.rs), archive \
+                 Kernel::archive_due/archive_deadline (kernel/mod.rs), outbound wake the Outbound \
                  impl's poll/next_wake",
                 now.wall,
                 self.dispatcher.next_deadline(),
@@ -780,6 +794,7 @@ impl Kernel {
                 self.next_intent_sweep,
                 self.repl.as_ref().and_then(|r| r.next_deadline(mono)),
                 self.dispatcher.next_outbound_deadline(),
+                self.archive_deadline(mono),
                 (self.dispatcher.in_flight_len() > 0)
                     .then(|| self.outbound.as_ref().map(|o| o.next_wake())),
                 self.dispatcher.in_flight_len(),
@@ -794,15 +809,6 @@ impl Kernel {
         } else {
             ready[(self.app.entropy().next_u64() % ready.len() as u64) as usize]
         };
-        // ATTEMPTS PASSING — the retry hold's one release rule (with the
-        // `ready.is_empty()` site above, which is the same rule for an
-        // iteration that services nothing). Sited BEFORE the `match` rather
-        // than after it, so the arms that return early — a poisoned engine, a
-        // commit failure, a `begin_group` that could not open — cannot skip
-        // it.
-        if !matches!(choice, Ready::Archive) {
-            self.archive_retry_held = false;
-        }
         match choice {
             Ready::Request => {
                 // Drain into ONE group, commit once, then reply (spec §1).
@@ -1173,7 +1179,7 @@ impl Kernel {
                 // EARLY and idle in both of these states, so a step taken in
                 // either would record a "nothing to do" watermark against a
                 // `Db` that has work behind the gate — after which
-                // `archive_waiting_at` never differs again and the gate
+                // `archive_idle_at` never differs again and the gate
                 // opening is never observed. Measured: removing the
                 // `verifying()` clause from the ready predicate makes a
                 // resolved verification a PERMANENT archive outage, and the
@@ -1190,14 +1196,39 @@ impl Kernel {
                 // `Archive::step`'s own `read_budget_bytes` exists precisely
                 // so no single call reads a whole 64 MiB segment, and that
                 // bound is worth nothing if the arm drains the archive here.
+                let last = self.app.db().last_applied();
+                if mono >= self.archive_tail_at && archive.archived_through() != last {
+                    archive.catch_up();
+                }
+                let could_catch_up = archive.may_catch_up();
+                let was_in_flight = archive.op_in_flight();
+                let superseded = archive.superseded_generation();
                 let outcome = archive.step(self.app.db(), &**store);
                 let (idle, gapped, stopped) = (archive.idle(), archive.gapped(), archive.stopped());
                 self.stats.archive_steps += 1;
-                // The two pieces of predicate state, written apart because
-                // they answer different questions (see their docs). Both
-                // taken AFTER the step, against the `Db` it actually saw.
-                self.archive_idle_at = idle.then(|| self.app.db().last_applied());
-                self.archive_retry_held = outcome.is_err();
+                // The pieces of predicate state, written apart because they
+                // answer different questions (see their docs). All taken
+                // AFTER the step, against the `Db` it actually saw.
+                self.archive_idle_at = idle.then_some(last);
+                // `idle`: it could do nothing with the permission just now,
+                // so asking again at once would spin.
+                if could_catch_up && (idle || !archive.may_catch_up()) {
+                    self.archive_tail_at = mono.saturating_add(ARCHIVE_TAIL_NANOS);
+                }
+                // A roll has landed. The next manifest deletes what it
+                // replaced, unless another machine's lands before that.
+                if archive.superseded_generation() > superseded {
+                    self.archive_tail_at = mono.saturating_add(ARCHIVE_TAIL_NANOS);
+                }
+                // One operation per step, so one in flight on both sides is
+                // the same one, and the poll between them found it running.
+                self.archive_wait_until = if outcome.is_err() && !archive.gave_up_an_object() {
+                    Some(mono.saturating_add(ARCHIVE_RETRY_NANOS))
+                } else if was_in_flight && archive.op_in_flight() {
+                    Some(mono.saturating_add(ARCHIVE_POLL_NANOS))
+                } else {
+                    None
+                };
                 // Spec §7's last row and §8's first invariant: an archive
                 // failure is NOT a database failure. A `?` here would kill a
                 // serving node over a transient PUT, which is precisely the
@@ -1215,9 +1246,22 @@ impl Kernel {
                 // gap churn described in `yield_or_bound` (measured at 750
                 // notices over 3,000 steps) collapses to one, and a
                 // within-bound retry storm produces none at all, which is
-                // what §7's first row asks for.
-                if let Err(e) = outcome
-                    && ((gapped && !self.archive_gapped) || (stopped && !self.archive_stopped))
+                // what §7's first row asks for. What a store that stays
+                // broken does produce is the `behind` line below, and a
+                // stopped archive is reported again by the clock
+                // (`remind_of_stopped_archive`), never by a step.
+                let through = archive.archived_through();
+                if let Err(e) = &outcome {
+                    self.archive_last_error = Some(e.to_string());
+                }
+                if stopped
+                    && self.archive_stop.is_none()
+                    && let Err(e) = &outcome
+                {
+                    self.on_archive_stop(mono, e.to_string())?;
+                } else if let Err(e) = outcome
+                    && gapped
+                    && !self.archive_gapped
                 {
                     // Written from inside the loop for the reason
                     // `Repl::emit_witness_notice` gives for the same choice:
@@ -1228,9 +1272,10 @@ impl Kernel {
                     // it.
                     eprintln!("charpente archive: {e}");
                     self.archive_notice = Some(e.to_string());
+                } else if !stopped {
+                    self.note_archive_lag(mono, last, through);
                 }
                 self.archive_gapped = gapped;
-                self.archive_stopped = stopped;
             }
             Ready::Outbound => {
                 assert!(
@@ -1593,16 +1638,157 @@ impl Kernel {
             .expect("invariant: a built kernel's wall hold took a reading at its open")
     }
 
+    /// Whether the archive arm has something to do now (`step`'s ready set).
+    fn archive_due(&self, mono: u64) -> bool {
+        let Some((archive, _)) = &self.archive else {
+            return false;
+        };
+        let last = self.app.db().last_applied();
+        !archive.stopped()
+            && !self.app.db().verifying()
+            && self.archive_wait_until.is_none_or(|at| mono >= at)
+            && (self.archive_idle_at != Some(last)
+                || (archive.archived_through() != last && mono >= self.archive_tail_at))
+    }
+
+    /// When `archive_due` next turns true with nothing else happening, for
+    /// an arm that is not due now, or a stopped archive is next reported.
+    /// `None` when only a commit can do it.
+    fn archive_deadline(&self, mono: u64) -> Option<u64> {
+        let (archive, _) = self.archive.as_ref()?;
+        if archive.stopped() {
+            return self.archive_stop.as_ref().map(|_| self.archive_remind_at);
+        }
+        if self.app.db().verifying() {
+            return None;
+        }
+        if let Some(at) = self.archive_wait_until.filter(|at| mono < *at) {
+            return Some(at);
+        }
+        (archive.archived_through() != self.app.db().last_applied()).then_some(self.archive_tail_at)
+    }
+
+    /// THE ONE PLACE that decides what a stopped archive does to the app.
+    /// Every stop comes through here, once, with its notice: another
+    /// writer's manifest, an unreadable one, and a bucket that isn't this
+    /// directory's past.
+    ///
+    /// Today the app serves on without a backup and says so, because an
+    /// archive failure has never been a database failure. Returning
+    /// `Err(io::Error::other(notice))` here instead ends the kernel, and
+    /// with it the process, which is what refusing to serve would be. Which
+    /// of the two it should be is the maintainer's to decide (DECISIONS §17,
+    /// and "Open: what a stop should do to the app" in the design).
+    fn on_archive_stop(&mut self, mono: u64, notice: String) -> io::Result<()> {
+        eprintln!("charpente archive: {notice}");
+        self.archive_stop = Some((mono, notice.clone()));
+        self.archive_remind_at = mono.saturating_add(ARCHIVE_REMIND_NANOS);
+        self.archive_notice = Some(notice);
+        Ok(())
+    }
+
+    /// Says again that the archive has stopped. It takes no more steps, so
+    /// without this one line at the start would be the only sign that the
+    /// app is running without a backup.
+    fn remind_of_stopped_archive(&mut self, mono: u64) {
+        let Some((at, notice)) = &self.archive_stop else {
+            return;
+        };
+        if mono < self.archive_remind_at {
+            return;
+        }
+        let line = format!(
+            "Archive: still stopped after {} min, and nothing written since is backed up. {notice}",
+            (mono - at) / 60_000_000_000
+        );
+        self.archive_remind_at = mono.saturating_add(ARCHIVE_REMIND_NANOS);
+        eprintln!("charpente archive: {line}");
+        self.archive_notice = Some(line);
+    }
+
+    /// The two lines that say whether the backup is current: `behind` when a
+    /// write has waited 60 s, again every 10 minutes, and `caught up` once one got
+    /// there sooner or none is left, the first time and after every
+    /// `behind`. A manifest that is missing is `behind` from the first look,
+    /// whatever has or hasn't been written since. A backup that works in
+    /// silence looks the same as one that never started.
+    fn note_archive_lag(&mut self, mono: u64, last: Option<u64>, through: Option<u64>) {
+        let (Some(last), Some((archive, _))) = (last, &self.archive) else {
+            return;
+        };
+        let (seq, since) = *self.archive_unshipped.get_or_insert((last, mono));
+        let prefix = archive.prefix();
+        let missing = archive.manifest_missing();
+        let first_look = missing.is_some() && !self.archive_said_missing;
+        self.archive_said_missing &= missing.is_some();
+        let line = match through {
+            Some(held) if held >= seq && missing.is_none() => {
+                self.archive_unshipped = (held < last).then_some((last, mono));
+                // The upload an outage held back has landed, and every
+                // write since is still missing: not caught up yet.
+                if held < last && mono - since >= ARCHIVE_BEHIND_NANOS {
+                    return;
+                }
+                self.archive_last_error = None;
+                if self.archive_said_behind == Some(false) {
+                    return;
+                }
+                self.archive_said_behind = Some(false);
+                format!(
+                    "Archive: caught up. Prefix \"{prefix}\" holds every write through seq \
+                     {held}, and restore brings them back."
+                )
+            }
+            _ => {
+                let due = missing.is_some() || mono - since >= ARCHIVE_BEHIND_NANOS;
+                let said = self.archive_said_behind == Some(true) && mono < self.archive_remind_at;
+                if !first_look && (!due || said) {
+                    return;
+                }
+                self.archive_said_behind = Some(true);
+                self.archive_said_missing = missing.is_some();
+                self.archive_remind_at = mono.saturating_add(ARCHIVE_REMIND_NANOS);
+                let held = through.map_or("no writes at all".to_string(), |held| {
+                    format!("writes through seq {held} only")
+                });
+                let cause = match &self.archive_last_error {
+                    Some(e) => format!("The store's last error: {e}"),
+                    None => "No operation has failed, so the store is slow or has stopped \
+                             answering"
+                        .to_string(),
+                };
+                if let Some(notice) = missing {
+                    format!(
+                        "Archive: behind, and nothing written since is backed up. {notice}. \
+                         Requests are not affected."
+                    )
+                } else {
+                    format!(
+                        "Archive: behind for {} s. Prefix \"{prefix}\" holds {held}, and this node \
+                     has committed through seq {last}, so losing this machine now loses the \
+                     difference. {cause}. Requests are not affected and the upload is retried; a \
+                     line follows when it has caught up. Fix: check that the store is reachable, \
+                     writable and not full.",
+                        (mono - since) / 1_000_000_000
+                    )
+                }
+            }
+        };
+        eprintln!("charpente archive: {line}");
+        self.archive_notice = Some(line);
+    }
+
     /// How many outbound calls are in flight.
     #[doc(hidden)]
     pub fn outbound_in_flight_for_tests(&self) -> usize {
         self.dispatcher.in_flight_len()
     }
 
-    /// The last notice the archive arm raised (a gap, or a permanent
-    /// ownership refusal), taken. `None` forever on a kernel with no
-    /// archive, and `None` between notices. Mirrors
-    /// `Repl::take_witness_notice`.
+    /// The last notice the archive arm raised, taken: a gap, a permanent
+    /// refusal, or one of the two lag lines (`behind`, once the oldest
+    /// unarchived write is 60 s old, and `caught up`). Each is printed to
+    /// stderr as well. `None` forever on a kernel with no archive, and
+    /// `None` between notices. Mirrors `Repl::take_witness_notice`.
     pub fn take_archive_notice(&mut self) -> Option<String> {
         self.archive_notice.take()
     }

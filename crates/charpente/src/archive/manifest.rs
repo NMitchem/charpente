@@ -45,12 +45,13 @@ use charpente_core::crc::crc32;
 /// The arithmetic, worst case, against `Manifest`'s encoding:
 ///
 /// - fixed fields — generation 8, applied_seq 8, next_job_id 8, two u32
-///   counts 8, `closed` 1, trailing CRC 4 = **37 bytes**
+///   counts 8, `closed` 1, `format` 4, `checksum` 4, `snapshot_objects` 8,
+///   trailing CRC 4 = **53 bytes**
 /// - writer — 4 + a generous 1,024-byte identity = **1,028 bytes**
 /// - tables — 4,096 tables x (4 + a 255-byte name) = **1,060,864 bytes**
-/// - segments — the rest, at 16 bytes per `SegmentRef`: (16,777,216 -
-///   1,061,929) / 16 = **982,205 segments**, which at the 64 MiB production
-///   `WalConfig::segment_bytes` is a **59 TiB** single generation.
+/// - segments — the rest, at 20 bytes per `SegmentRef`: (16,777,216 -
+///   1,061,945) / 20 = **785,763 segments**, which at the 64 MiB production
+///   `WalConfig::segment_bytes` is a **47 TiB** single generation.
 ///
 /// A generation that long is far past anything one box writes between two
 /// snapshots, so 16 MiB is a bound that refuses absurd input without ever
@@ -64,15 +65,16 @@ pub(crate) const MANIFEST_MAX_BYTES: usize = 16 << 20;
 /// per-table figures as `MANIFEST_MAX_BYTES`: fixed fields (applied_seq 8 +
 /// next_job_id 8 + next_event_id 8 + frontier_crc 4 + table count 4 +
 /// trailing CRC 4) = 36, plus 4,096 tables x (4 + 255-byte name + 8-byte
-/// batch count) = 1,093,632, = 1,093,668 bytes. 2 MiB clears that with room
-/// to spare.
+/// batch count) = 1,093,632, = 1,093,668 bytes. The rest is 4 bytes per
+/// batch: (67,108,864 - 1,093,668) / 4 = 16,503,799 batches, which at 1,000
+/// rows each is a database of sixteen billion rows.
 ///
 /// The `<table>/<n>` batch objects get no such constant on purpose: their
 /// size is a property of the rows in them, not of the schema, so no honest
 /// worst case can be written down. `expect_count` bounds their decode
 /// against the bytes actually present, which is the bound that matters for
 /// an untrusted allocation.
-pub(crate) const SNAPSHOT_META_MAX_BYTES: usize = 2 << 20;
+pub(crate) const SNAPSHOT_META_MAX_BYTES: usize = 64 << 20;
 
 /// One sealed WAL segment's span within a generation's chain, inclusive on
 /// both ends. Segments are sealed by byte size (`WalConfig::segment_bytes`,
@@ -85,20 +87,33 @@ pub(crate) const SNAPSHOT_META_MAX_BYTES: usize = 2 << 20;
 pub struct SegmentRef {
     pub base_seq: u64,
     pub end_seq: u64,
+    /// The generation's checksum up to and including this object, which is
+    /// part of its key (`segment_key`). `None` exactly where
+    /// `Manifest::checksum` is.
+    pub checksum: Option<u32>,
 }
 
-/// The manifest layout this release reads and writes: a bucket written by
-/// another release is refused by name, never migrated (DECISIONS §15). It
-/// moves when a release changes what an archive holds: 0.5 writes 5 (the
-/// timed enqueue), and 0.7 writes 6, because its archives carry the platform
-/// table `charpente.intents`, which a 0.6 restore's schema does not register.
-pub const MANIFEST_FORMAT: u32 = 6;
+/// The manifest layout this release writes: a bucket written by another
+/// release is refused by name, never migrated (DECISIONS §15). It moves when
+/// a release changes what an archive holds: 0.5 writes 5 (the timed enqueue),
+/// and 0.7 writes 6, because its archives carry the platform table
+/// `charpente.intents`, which a 0.6 restore's schema does not register. 7 puts
+/// a checksum in every object's key, and in the documents that name it, and
+/// adds `Manifest::snapshot_objects`. What the objects hold is the same, so 6
+/// can still be read (`FORMAT_WITHOUT_CHECKSUM`).
+pub const MANIFEST_FORMAT: u32 = 7;
+
+/// The one older layout this release reads: 0.7's and 0.8's, with no checksum
+/// in a key or anywhere else. `restore` reads it, and an archive never
+/// extends it.
+pub const FORMAT_WITHOUT_CHECKSUM: u32 = 6;
 
 /// The archive's generation pointer (spec §2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
     /// Always `MANIFEST_FORMAT` for a manifest this release wrote; `decode`
-    /// refuses any other value, and an absent field (a 0.2 manifest) as `none`.
+    /// also takes `FORMAT_WITHOUT_CHECKSUM`, and refuses any other value, and
+    /// an absent field (a 0.2 manifest) as `none`.
     pub format: u32,
     pub generation: u64,
     /// Node identity of the writer that produced this generation (spec
@@ -117,6 +132,48 @@ pub struct Manifest {
     /// successful contact opens a fresh generation rather than extending
     /// this one.
     pub closed: bool,
+    /// The checksum of the generation's snapshot, its meta included, which is
+    /// part of the meta's key (`snapshot_meta_key`). Each span's carries on
+    /// from it. Two nodes that write to one prefix, as an old machine and its
+    /// replacement can, go on from the same generation and derive the same
+    /// numbers. From the first record that differs, every key of theirs does
+    /// too, so neither can overwrite what the other's manifest names. `None`
+    /// only in a manifest of `FORMAT_WITHOUT_CHECKSUM`.
+    pub checksum: Option<u32>,
+    /// How many objects the snapshot is, its meta included. An archive that
+    /// takes this generation up again measures its chain against it. 0 where
+    /// `checksum` is `None`.
+    pub snapshot_objects: u64,
+}
+
+/// Carries a generation's checksum over one more snapshot object: every
+/// batch in the order its `snapshot/meta` lists them, then the meta. Starts
+/// at 0. An object's own trailing CRC stands for its bytes, and is verified
+/// first, so a damaged object is reported as that.
+pub fn checksum_object(sum: u32, kind: &str, bytes: &[u8]) -> io::Result<u32> {
+    check_crc(kind, bytes)?;
+    let crc = bytes[bytes.len() - 4..].try_into().expect("4 bytes");
+    Ok(checksum_with(sum, u32::from_le_bytes(crc)))
+}
+
+/// The same over one segment object, by the checksum each of its frames
+/// carries. The frames must be known to be whole: this archive just framed
+/// them, or `restore` has verified them.
+pub fn checksum_segment(mut sum: u32, bytes: &[u8]) -> u32 {
+    let mut at = 0;
+    while let Some(header) = bytes.get(at..at + 16) {
+        let word = |i: usize| u32::from_le_bytes(header[i..i + 4].try_into().expect("4 bytes"));
+        sum = checksum_with(sum, word(12));
+        at += 16 + word(8) as usize;
+    }
+    sum
+}
+
+fn checksum_with(sum: u32, crc: u32) -> u32 {
+    let mut both = [0u8; 8];
+    both[..4].copy_from_slice(&sum.to_le_bytes());
+    both[4..].copy_from_slice(&crc.to_le_bytes());
+    crc32(&both)
 }
 
 fn put_field(buf: &mut Vec<u8>, bytes: &[u8]) {
@@ -144,6 +201,15 @@ fn write_body(m: &Manifest) -> Vec<u8> {
     }
     buf.push(m.closed as u8);
     buf.extend_from_slice(&m.format.to_le_bytes());
+    // After `format`, so an older release reaches its refusal of the number
+    // before it meets a field it doesn't know (DESIGN).
+    if let Some(checksum) = m.checksum {
+        buf.extend_from_slice(&checksum.to_le_bytes());
+        buf.extend_from_slice(&m.snapshot_objects.to_le_bytes());
+        for checksum in m.segments.iter().filter_map(|s| s.checksum) {
+            buf.extend_from_slice(&checksum.to_le_bytes());
+        }
+    }
     buf
 }
 
@@ -482,6 +548,17 @@ impl Manifest {
     /// Asserts the segment chain is contiguous (negative space, hard rule
     /// 4): a holed manifest must never be constructed, let alone shipped.
     pub fn encode(&self) -> Vec<u8> {
+        let checksums = self.format == MANIFEST_FORMAT;
+        assert!(
+            self.checksum.is_some() == checksums
+                && self
+                    .segments
+                    .iter()
+                    .all(|s| s.checksum.is_some() == checksums),
+            "Manifest::encode: format {} carries its checksums exactly when it is \
+             {MANIFEST_FORMAT}, and `decode` would refuse this manifest otherwise",
+            self.format
+        );
         assert_contiguous(&self.segments, self.generation);
         let mut buf = write_body(self);
         buf.extend_from_slice(&crc32(&buf).to_le_bytes());
@@ -529,7 +606,11 @@ impl Manifest {
         for _ in 0..segment_count {
             let base_seq = r.u64()?;
             let end_seq = r.u64()?;
-            segments.push(SegmentRef { base_seq, end_seq });
+            segments.push(SegmentRef {
+                base_seq,
+                end_seq,
+                checksum: None,
+            });
         }
         let closed_byte = r.byte()?;
         let closed = match closed_byte {
@@ -542,8 +623,15 @@ impl Manifest {
         } else {
             r.u32()?
         };
-        if format != MANIFEST_FORMAT {
-            return Err(stale_format_error(Some(format)));
+        let (checksum, snapshot_objects) = match format {
+            MANIFEST_FORMAT => (Some(r.u32()?), r.u64()?),
+            FORMAT_WITHOUT_CHECKSUM => (None, 0),
+            other => return Err(stale_format_error(Some(other))),
+        };
+        if checksum.is_some() {
+            for s in &mut segments {
+                s.checksum = Some(r.u32()?);
+            }
         }
         r.finish()?;
 
@@ -558,6 +646,8 @@ impl Manifest {
             tables,
             segments,
             closed,
+            checksum,
+            snapshot_objects,
         })
     }
 }
@@ -571,6 +661,10 @@ impl Manifest {
 pub struct TableBatches {
     pub name: String,
     pub batches: u64,
+    /// For each batch, the generation's checksum up to and including it,
+    /// which is part of its key (`snapshot_batch_key`). Empty in
+    /// `FORMAT_WITHOUT_CHECKSUM`.
+    pub checksums: Vec<u32>,
 }
 
 /// `<gen>/snapshot/meta` (spec §2) — the last object of a generation's
@@ -636,8 +730,18 @@ impl SnapshotMeta {
                  Row::TABLE",
                 t.name
             );
+            assert!(
+                t.checksums.is_empty() || t.checksums.len() as u64 == t.batches,
+                "SnapshotMeta::encode: {} checksums for the {} batches of table {:?}",
+                t.checksums.len(),
+                t.batches,
+                t.name
+            );
             put_field(&mut buf, t.name.as_bytes());
             buf.extend_from_slice(&t.batches.to_le_bytes());
+            for checksum in &t.checksums {
+                buf.extend_from_slice(&checksum.to_le_bytes());
+            }
         }
         buf.extend_from_slice(&crc32(&buf).to_le_bytes());
         // F7: same rule as `Manifest::encode` — never produce what this
@@ -653,7 +757,8 @@ impl SnapshotMeta {
         buf
     }
 
-    pub fn decode(bytes: &[u8]) -> io::Result<SnapshotMeta> {
+    /// `format` is the manifest's: the meta doesn't say which it is.
+    pub fn decode(bytes: &[u8], format: u32) -> io::Result<SnapshotMeta> {
         if bytes.len() > SNAPSHOT_META_MAX_BYTES {
             return Err(snapshot_meta_too_large_error(bytes.len()));
         }
@@ -679,7 +784,20 @@ impl SnapshotMeta {
                     ),
                 ));
             }
-            tables.push(TableBatches { name, batches });
+            let mut checksums = Vec::new();
+            if format != FORMAT_WITHOUT_CHECKSUM {
+                let claimed = usize::try_from(batches).unwrap_or(usize::MAX);
+                let count = expect_count_given(&r, claimed, 4, "batches")?;
+                checksums.reserve_exact(count);
+                for _ in 0..count {
+                    checksums.push(r.u32()?);
+                }
+            }
+            tables.push(TableBatches {
+                name,
+                batches,
+                checksums,
+            });
         }
         r.finish()?;
         Ok(SnapshotMeta {
@@ -839,19 +957,33 @@ pub fn manifest_key(prefix: &str) -> String {
     format!("{prefix}/manifest")
 }
 
-/// `"<prefix>/<gen:020>/segments/<base_seq:020>.log"`. Zero-padded so
-/// lexicographic `List` order equals numeric order.
-pub fn segment_key(prefix: &str, generation: u64, base_seq: u64) -> String {
-    format!("{prefix}/{generation:020}/segments/{base_seq:020}.log")
+/// The end of an object's name: the generation's checksum up to and including
+/// it. Nothing in a bucket of `FORMAT_WITHOUT_CHECKSUM` has one.
+fn suffix(checksum: Option<u32>) -> String {
+    checksum.map_or_else(String::new, |sum| format!("-{sum:08x}"))
 }
 
-/// `"<prefix>/<gen:020>/snapshot/meta"`.
-pub fn snapshot_meta_key(prefix: &str, generation: u64) -> String {
-    format!("{prefix}/{generation:020}/snapshot/meta")
+/// `"<prefix>/<gen:020>/segments/<base_seq:020>-<checksum:08x>.log"`.
+/// Zero-padded so lexicographic `List` order equals numeric order.
+pub fn segment_key(prefix: &str, generation: u64, base_seq: u64, checksum: Option<u32>) -> String {
+    let end = suffix(checksum);
+    format!("{prefix}/{generation:020}/segments/{base_seq:020}{end}.log")
 }
 
-/// `"<prefix>/<gen:020>/snapshot/<table>/<n:020>"`.
-pub fn snapshot_batch_key(prefix: &str, generation: u64, table: &str, n: u64) -> String {
+/// `"<prefix>/<gen:020>/snapshot/meta-<checksum:08x>"`.
+pub fn snapshot_meta_key(prefix: &str, generation: u64, checksum: Option<u32>) -> String {
+    let end = suffix(checksum);
+    format!("{prefix}/{generation:020}/snapshot/meta{end}")
+}
+
+/// `"<prefix>/<gen:020>/snapshot/<table>/<n:020>-<checksum:08x>"`.
+pub fn snapshot_batch_key(
+    prefix: &str,
+    generation: u64,
+    table: &str,
+    n: u64,
+    checksum: Option<u32>,
+) -> String {
     // m2: negative space (hard rule 4). `#[table]` derives the name from the struct ident
     // (charpente-macros/src/table.rs), so no sanctioned path produces a `/` or an empty
     // name — but `Row::TABLE` is a public trait const an app can implement by hand, and
@@ -863,7 +995,8 @@ pub fn snapshot_batch_key(prefix: &str, generation: u64, table: &str, n: u64) ->
          restore parses <gen>/snapshot/<table>/<n> back into components, and this name would \
          make that parse ambiguous; this is a caller bug in a hand-implemented Row::TABLE"
     );
-    format!("{prefix}/{generation:020}/snapshot/{table}/{n:020}")
+    let end = suffix(checksum);
+    format!("{prefix}/{generation:020}/snapshot/{table}/{n:020}{end}")
 }
 
 #[cfg(test)]
@@ -886,11 +1019,13 @@ mod tests {
             SegmentRef {
                 base_seq: 0,
                 end_seq: 4095,
+                checksum: Some(0xC0DE),
             },
             // Hole: the chain expects base_seq 4096 here, not 16384.
             SegmentRef {
                 base_seq: 16384,
                 end_seq: 20479,
+                checksum: Some(0xC0DE),
             },
         ];
         let mut buf = write_body(&holed);
@@ -985,6 +1120,8 @@ mod tests {
             tables: vec![],
             segments,
             closed: false,
+            checksum: Some(0),
+            snapshot_objects: 1,
         }
     }
 
@@ -1000,10 +1137,12 @@ mod tests {
             SegmentRef {
                 base_seq: 0,
                 end_seq: 4095,
+                checksum: Some(0xC0DE),
             },
             SegmentRef {
                 base_seq: 16384,
                 end_seq: 20479,
+                checksum: Some(0xC0DE),
             },
         ]);
         let _ = m.encode();
@@ -1015,6 +1154,7 @@ mod tests {
         let m = one_segment_manifest(vec![SegmentRef {
             base_seq: 99,
             end_seq: 4,
+            checksum: Some(0xC0DE),
         }]);
         let _ = m.encode();
     }
@@ -1032,13 +1172,17 @@ mod tests {
                 SegmentRef {
                     base_seq: 0,
                     end_seq: 4095,
+                    checksum: Some(0xC0DE),
                 },
                 SegmentRef {
                     base_seq: 4096,
                     end_seq: 8191,
+                    checksum: Some(0xC0DE),
                 },
             ],
             closed: false,
+            checksum: Some(0xC0FF_EE00),
+            snapshot_objects: 1,
         };
         assert_eq!(Manifest::decode(&m.encode()).unwrap(), m);
     }
@@ -1060,10 +1204,72 @@ mod tests {
             segments: vec![SegmentRef {
                 base_seq: 0,
                 end_seq: 4095,
+                checksum: Some(0xC0DE),
             }],
             closed: true,
+            checksum: Some(1),
+            snapshot_objects: 1,
         };
         assert_eq!(Manifest::decode(&m.encode()).unwrap(), m);
+    }
+
+    /// 0.8.0 reads every field up to `format`, and refuses a number it doesn't know there. So a
+    /// format 7 manifest must be a format 6 one up to and including that field.
+    #[test]
+    fn a_format_6_reader_meets_the_new_number_before_the_new_fields() {
+        let new = Manifest {
+            closed: true,
+            ..one_segment_manifest(vec![SegmentRef {
+                base_seq: 1,
+                end_seq: 9,
+                checksum: Some(0xC0DE),
+            }])
+        };
+        let segments = new.segments.iter();
+        let old = Manifest {
+            format: FORMAT_WITHOUT_CHECKSUM,
+            segments: segments
+                .map(|s| SegmentRef {
+                    checksum: None,
+                    ..*s
+                })
+                .collect(),
+            checksum: None,
+            snapshot_objects: 0,
+            ..new.clone()
+        };
+        let (new_bytes, old_bytes) = (new.encode(), old.encode());
+        let format_at = old_bytes.len() - 8;
+        assert_eq!(new_bytes[..format_at], old_bytes[..format_at]);
+        assert_eq!(new_bytes[format_at..format_at + 4], 7u32.to_le_bytes());
+        assert_eq!(new_bytes.len(), old_bytes.len() + 12 + 4);
+        // And this release reads both.
+        assert_eq!(Manifest::decode(&new_bytes).unwrap(), new);
+        assert_eq!(Manifest::decode(&old_bytes).unwrap(), old);
+    }
+
+    /// The checksum is over content and order, so two objects under one key never pass for each
+    /// other.
+    #[test]
+    fn the_checksum_tells_two_segments_with_the_same_span_apart() {
+        let segment = |payloads: &[&[u8]]| {
+            let mut bytes = Vec::new();
+            for (seq, p) in payloads.iter().enumerate() {
+                bytes.extend_from_slice(&(seq as u64).to_le_bytes());
+                bytes.extend_from_slice(&(p.len() as u32).to_le_bytes());
+                let crc = charpente_core::log::frame_crc(seq as u64, p);
+                bytes.extend_from_slice(&crc.to_le_bytes());
+                bytes.extend_from_slice(p);
+            }
+            bytes
+        };
+        let a = checksum_segment(7, &segment(&[b"one", b"two"]));
+        assert_eq!(a, checksum_segment(7, &segment(&[b"one", b"two"])));
+        let others: [&[&[u8]]; 4] = [&[b"one", b"twO"], &[b"two", b"one"], &[b"one"], &[]];
+        for other in others {
+            assert_ne!(a, checksum_segment(7, &segment(other)), "{other:?}");
+        }
+        assert_ne!(a, checksum_segment(8, &segment(&[b"one", b"two"])));
     }
 
     #[test]
@@ -1077,6 +1283,8 @@ mod tests {
             tables: vec![],
             segments: vec![],
             closed: false,
+            checksum: Some(0xC0FF_EE00),
+            snapshot_objects: 1,
         };
         let mut bytes = m.encode();
         let last = bytes.len() - 1;
@@ -1100,6 +1308,8 @@ mod tests {
             tables: vec![],
             segments: vec![],
             closed: false,
+            checksum: Some(0xC0FF_EE00),
+            snapshot_objects: 1,
         };
         // encode() asserts contiguity, so the hole is hand-built from `m`
         // (see `hand_built_with_hole`'s doc); decode of it must still
@@ -1125,10 +1335,12 @@ mod tests {
             SegmentRef {
                 base_seq: 0,
                 end_seq: u64::MAX,
+                checksum: Some(0xC0DE),
             },
             SegmentRef {
                 base_seq: 0,
                 end_seq: 5,
+                checksum: Some(0xC0DE),
             },
         ]);
         // encode() would itself panic on this input (see the should_panic test below), so
@@ -1152,10 +1364,12 @@ mod tests {
             SegmentRef {
                 base_seq: 0,
                 end_seq: u64::MAX,
+                checksum: Some(0xC0DE),
             },
             SegmentRef {
                 base_seq: 0,
                 end_seq: 5,
+                checksum: Some(0xC0DE),
             },
         ]);
         let _ = m.encode();
@@ -1169,6 +1383,7 @@ mod tests {
         let m = one_segment_manifest(vec![SegmentRef {
             base_seq: 99,
             end_seq: 4,
+            checksum: Some(0xC0DE),
         }]);
         // encode() asserts base_seq <= end_seq (assert_contiguous's span check), so
         // hand-build the bytes the same way hand_built_with_hole does, to exercise
@@ -1189,7 +1404,11 @@ mod tests {
     // `a_chain_of_one_record_segments_archives_and_restores` ships such a chain).
     #[test]
     fn a_one_record_segment_roundtrips_alone_and_mid_chain() {
-        let span = |base_seq, end_seq| SegmentRef { base_seq, end_seq };
+        let span = |base_seq, end_seq| SegmentRef {
+            base_seq,
+            end_seq,
+            checksum: Some(0xC0DE),
+        };
         for segments in [
             vec![span(4096, 4096)],
             vec![span(0, 4095), span(4096, 4096), span(4097, 8191)],
@@ -1202,16 +1421,30 @@ mod tests {
     #[test]
     fn keys_are_stable_and_zero_padded() {
         assert_eq!(manifest_key("bk"), "bk/manifest");
+        let sum = Some(0xBEE);
         assert_eq!(
-            segment_key("bk", 2, 4096),
+            segment_key("bk", 2, 4096, sum),
+            "bk/00000000000000000002/segments/00000000000000004096-00000bee.log"
+        );
+        assert_eq!(
+            snapshot_meta_key("bk", 2, sum),
+            "bk/00000000000000000002/snapshot/meta-00000bee"
+        );
+        assert_eq!(
+            snapshot_batch_key("bk", 2, "invoice", 0, sum),
+            "bk/00000000000000000002/snapshot/invoice/00000000000000000000-00000bee"
+        );
+        // What 0.7 and 0.8 wrote, which `restore` still has to find.
+        assert_eq!(
+            segment_key("bk", 2, 4096, None),
             "bk/00000000000000000002/segments/00000000000000004096.log"
         );
         assert_eq!(
-            snapshot_meta_key("bk", 2),
+            snapshot_meta_key("bk", 2, None),
             "bk/00000000000000000002/snapshot/meta"
         );
         assert_eq!(
-            snapshot_batch_key("bk", 2, "invoice", 0),
+            snapshot_batch_key("bk", 2, "invoice", 0, None),
             "bk/00000000000000000002/snapshot/invoice/00000000000000000000"
         );
     }
@@ -1276,8 +1509,9 @@ mod tests {
     fn a_closed_byte_that_is_neither_0_nor_1_is_refused_not_guessed() {
         let m = one_segment_manifest(vec![]);
         let mut buf = write_body(&m);
-        let last = buf.len() - 5; // the closed byte, just before the 4-byte format
-        buf[last] = 7;
+        // The closed byte is the last one before `format`, the checksum and the count.
+        let closed = buf.len() - (4 + 4 + 8) - 1;
+        buf[closed] = 7;
         buf.extend_from_slice(&crc32(&buf).to_le_bytes());
         let e = Manifest::decode(&buf).unwrap_err();
         let t = e.to_string();
@@ -1344,13 +1578,13 @@ mod tests {
     #[test]
     #[should_panic(expected = "must be non-empty and contain no '/'")]
     fn snapshot_batch_key_refuses_a_table_name_containing_a_slash() {
-        let _ = snapshot_batch_key("bk", 1, "a/b", 0);
+        let _ = snapshot_batch_key("bk", 1, "a/b", 0, None);
     }
 
     #[test]
     #[should_panic(expected = "must be non-empty and contain no '/'")]
     fn snapshot_batch_key_refuses_an_empty_table_name() {
-        let _ = snapshot_batch_key("bk", 1, "", 0);
+        let _ = snapshot_batch_key("bk", 1, "", 0, None);
     }
 
     // ------------------------------------------------ Task 6: the size cap
@@ -1392,11 +1626,13 @@ mod tests {
                 TableBatches {
                     name: "Rec".to_string(),
                     batches: 5,
+                    checksums: vec![1, 2, 3, 4, 5],
                 },
                 // Empty tables are carried, not omitted.
                 TableBatches {
                     name: "charpente.jobs".to_string(),
                     batches: 0,
+                    checksums: Vec::new(),
                 },
             ],
         }
@@ -1404,15 +1640,34 @@ mod tests {
 
     #[test]
     fn snapshot_meta_roundtrips() {
-        let m = meta();
-        assert_eq!(SnapshotMeta::decode(&m.encode()).unwrap(), m);
+        let mut m = meta();
+        assert_eq!(
+            SnapshotMeta::decode(&m.encode(), MANIFEST_FORMAT).unwrap(),
+            m
+        );
+        m.tables[0].checksums.clear();
+        let old = SnapshotMeta::decode(&m.encode(), FORMAT_WITHOUT_CHECKSUM);
+        assert_eq!(old.unwrap(), m);
+    }
+
+    /// The count is a `u64` from the bucket, and a checksum for each batch has to follow it.
+    #[test]
+    fn a_snapshot_meta_that_claims_more_batches_than_it_lists_is_refused() {
+        for claimed in [2, u64::MAX] {
+            let mut m = meta();
+            m.tables.truncate(1);
+            m.tables[0].batches = claimed;
+            m.tables[0].checksums.clear();
+            let e = SnapshotMeta::decode(&m.encode(), MANIFEST_FORMAT).unwrap_err();
+            assert!(e.to_string().contains(" batches but only 0 bytes"), "{e}");
+        }
     }
 
     #[test]
     fn a_corrupt_snapshot_meta_is_refused_by_name() {
         let mut bytes = meta().encode();
         bytes[0] ^= 0xFF;
-        let e = SnapshotMeta::decode(&bytes).unwrap_err();
+        let e = SnapshotMeta::decode(&bytes, MANIFEST_FORMAT).unwrap_err();
         let t = e.to_string();
         assert!(t.contains("snapshot meta"), "must name the object: {t}");
         assert!(t.contains("CRC"), "must name what failed: {t}");
@@ -1421,7 +1676,8 @@ mod tests {
 
     #[test]
     fn a_snapshot_meta_object_past_the_size_cap_is_refused_before_it_is_decoded() {
-        let e = SnapshotMeta::decode(&vec![0u8; SNAPSHOT_META_MAX_BYTES + 1]).unwrap_err();
+        let e = SnapshotMeta::decode(&vec![0u8; SNAPSHOT_META_MAX_BYTES + 1], MANIFEST_FORMAT)
+            .unwrap_err();
         let t = e.to_string();
         assert!(
             t.contains("exceeds the archive's snapshot meta size cap"),
@@ -1440,7 +1696,7 @@ mod tests {
         m.tables[0].name.push_str(&"r".repeat(pad));
         let bytes = m.encode();
         assert_eq!(bytes.len(), SNAPSHOT_META_MAX_BYTES, "padded to the cap");
-        assert_eq!(SnapshotMeta::decode(&bytes).unwrap(), m);
+        assert_eq!(SnapshotMeta::decode(&bytes, MANIFEST_FORMAT).unwrap(), m);
     }
 
     // The key-parse precondition `snapshot_batch_key` asserts on the producer
@@ -1464,7 +1720,7 @@ mod tests {
         buf.extend_from_slice(&1u64.to_le_bytes()); // batches
         buf.extend_from_slice(&crc32(&buf).to_le_bytes());
 
-        let e = SnapshotMeta::decode(&buf).unwrap_err();
+        let e = SnapshotMeta::decode(&buf, MANIFEST_FORMAT).unwrap_err();
         let t = e.to_string();
         assert!(t.contains("a/b"), "must name the offending table: {t}");
         assert!(t.contains("cannot be parsed back"), "must say why: {t}");
@@ -1486,6 +1742,7 @@ mod tests {
                 // Zero rows: the case that never builds a batch key, and so
                 // the case that would otherwise ship unchecked.
                 batches: 0,
+                checksums: Vec::new(),
             }],
         }
         .encode();
@@ -1502,6 +1759,7 @@ mod tests {
             tables: vec![TableBatches {
                 name: String::new(),
                 batches: 0,
+                checksums: Vec::new(),
             }],
         }
         .encode();

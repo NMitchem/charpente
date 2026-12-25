@@ -2439,12 +2439,241 @@ mod tests {
 
     // ------------------------------------------------- a bucket whose disk goes away
 
+    use crate::archive::manifest::{
+        Manifest, SnapshotMeta, manifest_key, segment_key, snapshot_batch_key, snapshot_meta_key,
+    };
+    use crate::archive::restore::{RestoreOpts, restore};
+    use crate::archive::{Archive, ArchiveConfig};
+    use std::cell::Cell;
+    use std::collections::BTreeSet;
+    use std::ops::Range;
+
     /// The file by which a running store knows its bucket again. Spelled out, because an operator
     /// and every later release go by this name.
     const MARK: &str = "charpente-bucket.mark";
+    const ARCHIVE: &str = "node-a";
 
     fn mark_path() -> PathBuf {
         Path::new(ROOT).join(MARK)
+    }
+
+    /// `FsObjectStore` over a disk that is mounted at the bucket root itself, and is away for the
+    /// operations in `away`, counted from 1. What is written meanwhile goes to the directory
+    /// underneath and is hidden again when the disk is back.
+    struct OnAMount {
+        fs: CrashFs,
+        store: FsObjectStore,
+        ops: Cell<usize>,
+        away: Range<usize>,
+        mounted: Cell<bool>,
+    }
+
+    impl OnAMount {
+        fn new(fs: &CrashFs, away: Range<usize>) -> OnAMount {
+            fs.create_dir(Path::new("/underneath")).unwrap();
+            OnAMount {
+                fs: fs.clone(),
+                store: store(fs),
+                ops: Cell::new(0),
+                away,
+                mounted: Cell::new(true),
+            }
+        }
+
+        fn mount(&self, there: bool) {
+            if self.mounted.replace(there) == there {
+                return;
+            }
+            let (leaves, comes) = if there {
+                ("/underneath", "/disk")
+            } else {
+                ("/disk", "/underneath")
+            };
+            self.fs.rename(Path::new(ROOT), Path::new(leaves)).unwrap();
+            self.fs.rename(Path::new(comes), Path::new(ROOT)).unwrap();
+        }
+
+        /// Whether every object that the manifest on the disk names is on the disk, which is what
+        /// a restore after losing the machine right now would need.
+        fn backup_is_whole(&self) -> Result<Manifest, String> {
+            let root = if self.mounted.get() { ROOT } else { "/disk" };
+            let disk = FsObjectStore::with_fs(root, Box::new(self.fs.clone()));
+            let text = |e: io::Error| e.to_string();
+            let m = Manifest::decode(&disk.get(&manifest_key(ARCHIVE)).map_err(text)?);
+            let m = m.map_err(text)?;
+            let meta_key = snapshot_meta_key(ARCHIVE, m.generation, m.checksum);
+            let meta = disk.get(&meta_key).map_err(text)?;
+            let meta = SnapshotMeta::decode(&meta, m.format).map_err(text)?;
+            let there: BTreeSet<String> = disk.list("").map_err(text)?.into_iter().collect();
+            let generation = m.generation;
+            let batches = meta.tables.iter().flat_map(move |t| {
+                (0u64..).zip(&t.checksums).map(move |(n, sum)| {
+                    snapshot_batch_key(ARCHIVE, generation, &t.name, n, Some(*sum))
+                })
+            });
+            let segments = m.segments.iter();
+            let segments =
+                segments.map(|s| segment_key(ARCHIVE, generation, s.base_seq, s.checksum));
+            let gone = batches.chain(segments).find(|key| !there.contains(key));
+            match gone {
+                Some(key) => Err(format!("the manifest names \"{key}\", which is gone")),
+                None => Ok(m),
+            }
+        }
+    }
+
+    impl ObjectStore for OnAMount {
+        fn start(&self, op: ObjectOp) -> io::Result<()> {
+            self.ops.set(self.ops.get() + 1);
+            self.mount(!self.away.contains(&self.ops.get()));
+            self.store.start(op)
+        }
+
+        fn poll(&self) -> Option<io::Result<ObjectDone>> {
+            self.store.poll()
+        }
+    }
+
+    fn archive_of(db: &mut Db, snapshot_every: u64) -> Archive {
+        let cfg = ArchiveConfig {
+            prefix: ARCHIVE.to_string(),
+            writer: ARCHIVE.to_string(),
+            snapshot_every,
+            pin_segments: 64,
+            read_budget_bytes: 8 << 20,
+        };
+        Archive::open(cfg, db).unwrap()
+    }
+
+    /// Steps `arc` until the bucket holds everything `db` has applied, calling `after` each time.
+    /// The archive's errors are the store's, and it retries them.
+    fn settle(
+        arc: &mut Archive,
+        db: &Db,
+        store: &dyn ObjectStore,
+        mut after: impl FnMut(),
+    ) -> Result<(), String> {
+        for _ in 0..2_000 {
+            if arc.idle() && arc.archived_through() == db.last_applied() {
+                return Ok(());
+            }
+            arc.catch_up();
+            let _ = arc.step(db, store);
+            after();
+        }
+        Err(format!(
+            "the archive holds {:?} of {:?} after 2,000 steps (stopped: {})",
+            arc.archived_through(),
+            db.last_applied(),
+            arc.stopped()
+        ))
+    }
+
+    fn names(db: &Db) -> Vec<String> {
+        let rows = db.snapshot().unwrap().scan::<CronRow>().unwrap();
+        rows.into_iter().map(|row| row.name).collect()
+    }
+
+    /// A node that has archived three records and gone away: its data directory and its bucket.
+    fn archived_node() -> (CrashFs, CrashFs) {
+        let (data, bucket) = (CrashFs::provisioned(NODE), CrashFs::provisioned(ROOT));
+        let mut db = boot(&data).unwrap();
+        let mut arc = archive_of(&mut db, 0);
+        let s = store(&bucket);
+        for id in 0..3 {
+            write(&mut db, id, &format!("row {id}")).unwrap();
+            settle(&mut arc, &db, &s, || {}).unwrap();
+        }
+        (data, bucket)
+    }
+
+    /// One life of a node that has archived before. It rolls to a new generation, ships one more
+    /// record and deletes the old one, with the bucket's disk away for the operations in `away`.
+    /// Returns how many operations it took, and the first thing that went wrong.
+    fn a_life_with_the_disk_away(away: Range<usize>) -> (usize, Result<(), String>) {
+        let (data, bucket) = archived_node();
+        let mut db = boot(&data).unwrap();
+        let s = OnAMount::new(&bucket, away);
+        let mut arc = archive_of(&mut db, 4);
+        let before = s.backup_is_whole().unwrap().generation;
+        let mut whole = Ok(());
+        let mut lived = Ok(());
+        // The snapshot was taken at the first record, so the fifth is the one that rolls.
+        for ids in [3..5, 5..6] {
+            for id in ids {
+                write(&mut db, id, &format!("row {id}")).unwrap();
+            }
+            lived = lived.and_then(|()| {
+                settle(&mut arc, &db, &s, || {
+                    if whole.is_ok() {
+                        whole = s.backup_is_whole().map(drop);
+                    }
+                })
+            });
+        }
+        let ops = s.ops.get();
+        s.mount(true);
+        let done = whole.and(lived).and_then(|()| {
+            let m = s.backup_is_whole()?;
+            if m.generation == before || m.segments.is_empty() {
+                return Err(format!(
+                    "nothing rolled, or no span was shipped after it: {m:?}"
+                ));
+            }
+            let fresh = CrashFs::provisioned(NODE);
+            let disk = ProdDisk::over(PathBuf::from(NODE), Box::new(fresh.clone()));
+            let opts = RestoreOpts {
+                prefix: ARCHIVE.to_string(),
+                force: false,
+            };
+            restore(
+                &store(&bucket),
+                Box::new(disk.unwrap()),
+                DbConfig::default(),
+                Schema::new().table::<CronRow>(),
+                opts,
+                &mut |_| {},
+            )
+            .map_err(|e| e.to_string())?;
+            let (have, want) = (names(&boot(&fresh).unwrap()), names(&db));
+            if have == want {
+                Ok(())
+            } else {
+                Err(format!("restored {have:?} of {want:?}"))
+            }
+        });
+        (ops, done)
+    }
+
+    /// A bucket's disk drops and returns while the archive runs, and the directory underneath takes
+    /// writes meanwhile. Wherever in a node's life it drops, and wherever it returns, the backup on
+    /// the disk stays whole after every step, and the archive carries on by itself.
+    ///
+    /// Without a guard three places cost the backup: a snapshot object or a log span written
+    /// underneath and then named by a manifest on the disk, and a manifest written underneath while
+    /// the deletes that follow it reach the disk.
+    #[test]
+    fn a_disk_that_drops_and_returns_never_costs_the_backup() {
+        let (ops, undisturbed) = a_life_with_the_disk_away(0..0);
+        assert_eq!(undisturbed, Ok(()));
+        assert!(
+            ops > 12,
+            "only {ops} operations: the sweep has nothing to cut"
+        );
+        let mut lost = Vec::new();
+        for from in 1..=ops {
+            for to in from + 1..=ops + 1 {
+                if let (_, Err(why)) = a_life_with_the_disk_away(from..to) {
+                    lost.push(format!("away for operations {from} to {}: {why}", to - 1));
+                }
+            }
+        }
+        assert!(
+            lost.is_empty(),
+            "{} outages of a life of {ops} operations went wrong:\n{}",
+            lost.len(),
+            lost.join("\n")
+        );
     }
 
     /// On a real filesystem, with the directory moved away and an empty one in its place, and then
@@ -2523,6 +2752,30 @@ mod tests {
         fs.remove_file(&mark_path()).unwrap();
         put(&store(&fs), "k", b"x").unwrap(); // a restart
         assert!(fs.open(&mark_path()).is_ok(), "it was not put back");
+    }
+
+    /// A bucket from an earlier release has no mark. The first upload makes one, so a bucket that
+    /// the archive refuses never gets one.
+    #[test]
+    fn a_bucket_without_a_mark_gets_one_only_from_an_archive_that_accepts_it() {
+        let (data, bucket) = archived_node();
+        bucket.remove_file(&mark_path()).unwrap();
+        let s = store(&bucket);
+
+        let replacement = CrashFs::provisioned(NODE);
+        let mut db = boot(&replacement).unwrap();
+        let mut arc = archive_of(&mut db, 0);
+        let _ = settle(&mut arc, &db, &s, || {});
+        write(&mut db, 0, "somebody else's").unwrap();
+        settle(&mut arc, &db, &s, || {}).unwrap_err();
+        assert!(arc.stopped());
+        assert!(bucket.open(&mark_path()).is_err(), "it marked the bucket");
+
+        let mut db = boot(&data).unwrap();
+        let mut arc = archive_of(&mut db, 0);
+        write(&mut db, 3, "row 3").unwrap();
+        settle(&mut arc, &db, &store(&bucket), || {}).unwrap();
+        assert!(bucket.open(&mark_path()).is_ok(), "it made no mark");
     }
 
     #[test]

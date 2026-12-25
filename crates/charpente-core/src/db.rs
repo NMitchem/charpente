@@ -4874,6 +4874,15 @@ impl Db {
         Ok(())
     }
 
+    /// The disk this database is on and its store file's path there, for the
+    /// one file another crate keeps beside the store: the archive's receipt
+    /// (`charpente::archive`), which has to share the fate of the log it is
+    /// about.
+    #[doc(hidden)]
+    pub fn beside_the_store(&self) -> (&dyn Disk, &str) {
+        (self.engine.wal().disk(), &self.cfg.store_path)
+    }
+
     /// Verified read-back of committed records for the shipper; `up_to` is
     /// capped at `last_applied`, so the unsynced tail never travels.
     pub fn read_log(&self, from_seq: u64, max_bytes: usize) -> io::Result<Vec<(u64, Vec<u8>)>> {

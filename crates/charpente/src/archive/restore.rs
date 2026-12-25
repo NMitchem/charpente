@@ -13,8 +13,11 @@
 //! ## The order, and why each step is where it is
 //!
 //! 1. GET the manifest and the generation's snapshot meta; cross-check them.
+//!    Read the snapshot's version records, which say what this binary will
+//!    have to do with its rows, or that it can't read them.
 //! 2. Read the DESTINATION's own frontier, frame by frame, off `Disk`.
-//! 3. Download and CRC-verify EVERY segment object, holding none.
+//! 3. Download and CRC-verify EVERY segment object, holding none, and follow
+//!    the migrations in it: where they end is what this binary has to accept.
 //! 4. Decide divergence, and refuse — or, under `--force`, say what is about
 //!    to be destroyed BEFORE destroying it.
 //! 5. Only now `Seeder::new`, which discards the destination's timeline.
@@ -48,18 +51,21 @@
 //! already holds. Those frames are dropped by arithmetic (`seq >
 //! last_applied`), never by search, exactly as §2 says.
 
+use std::collections::BTreeSet;
 use std::io;
 
-use charpente_core::db::{Db, DbConfig, Schema, Seeder};
+use charpente_core::db::{BackupCheck, Db, DbConfig, Schema, Seeder};
 use charpente_core::io::{Disk, ObjectDone, ObjectOp, ObjectStore};
 use charpente_core::job::{JobRow, JobStatus};
 use charpente_core::log::{MAX_RECORD_BYTES, frame_crc};
-use charpente_core::table::View;
+use charpente_core::migration::SchemaVersion;
+use charpente_core::table::{Row, View};
 
 use super::manifest::{
-    Manifest, SegmentRef, SnapshotMeta, decode_snapshot_batch, manifest_key, segment_key,
-    snapshot_batch_key, snapshot_meta_key,
+    Manifest, SegmentRef, SnapshotMeta, TableBatches, checksum_object, checksum_segment,
+    decode_snapshot_batch, manifest_key, segment_key, snapshot_batch_key, snapshot_meta_key,
 };
+use super::receipt;
 
 /// Rows per page while counting the restored job queue. Same bound and the
 /// same reason as the archive's own `SNAPSHOT_BATCH_ROWS`: a restored queue
@@ -138,7 +144,7 @@ pub fn restore(
     // its sites). `Seeder::new` is INSIDE `rebuild` on purpose: it discards
     // the store file before it discards `wal/`, so a failure part-way
     // through it has already touched the destination.
-    let plan = prepare(store, &*disk, &cfg, &opts, notice).map_err(untouched)?;
+    let plan = prepare(store, &*disk, &cfg, &schema, &opts, notice).map_err(untouched)?;
     rebuild(store, disk, cfg, schema, &plan, &opts.prefix, notice).map_err(discarded)
 }
 
@@ -147,6 +153,9 @@ pub fn restore(
 struct Plan {
     m: Manifest,
     meta: SnapshotMeta,
+    /// The tables whose rows in the snapshot are older than this binary's
+    /// version of them: a deploy has changed them since it was taken.
+    older: BTreeSet<String>,
 }
 
 /// Everything restore does BEFORE the destination is touched: read the
@@ -156,6 +165,7 @@ fn prepare(
     store: &dyn ObjectStore,
     disk: &dyn Disk,
     cfg: &DbConfig,
+    schema: &Schema,
     opts: &RestoreOpts,
     notice: &mut dyn FnMut(&str),
 ) -> io::Result<Plan> {
@@ -196,9 +206,9 @@ fn prepare(
             ),
         )
     })?;
-    let meta_key = snapshot_meta_key(prefix, m.generation);
+    let meta_key = snapshot_meta_key(prefix, m.generation, m.checksum);
     let meta_bytes = get(store, &meta_key, prefix)?;
-    let meta = SnapshotMeta::decode(&meta_bytes).map_err(|e| {
+    let meta = SnapshotMeta::decode(&meta_bytes, m.format).map_err(|e| {
         io::Error::new(
             e.kind(),
             format!(
@@ -209,6 +219,27 @@ fn prepare(
         )
     })?;
     check_generation(&m, &meta, &meta_key)?;
+    let last = meta.tables.iter().rev().find_map(|t| t.checksums.last());
+    let found = checksum_object(last.copied().unwrap_or(0), "snapshot meta", &meta_bytes)?;
+    check_checksum(&meta_key, found, m.checksum)?;
+
+    // ---- 1b. whether this binary can read it: its tables, at which version.
+    let mut check = BackupCheck::new(schema.clone());
+    let versions = |t: &&TableBatches| t.name == SchemaVersion::TABLE;
+    for t in meta.tables.iter().filter(versions) {
+        for n in 0..t.batches {
+            for (_, _, row) in snapshot_batch(store, prefix, &m, t, n, false, None)? {
+                check.version(&row).map_err(unreadable)?;
+            }
+        }
+    }
+    let mut older = BTreeSet::new();
+    for t in meta.tables.iter().filter(|t| t.batches > 0) {
+        check.table_scoped(&t.name).map_err(unreadable)?;
+        if check.is_older(&t.name) {
+            older.insert(t.name.clone());
+        }
+    }
 
     // ---- 2. the destination's own frontier, read frame by frame.
     //
@@ -226,7 +257,23 @@ fn prepare(
         .as_ref()
         .zip(chain.as_ref())
         .map(|(l, c)| l.seq.min(c.end));
-    let archive_crc = verify_chain(store, prefix, &m, compare_at)?;
+    // The snapshot too, when the destination holds something: a generation
+    // with a damaged object, or one from before a table had tenants, must not
+    // cost the operator a directory that is still good. An empty one has
+    // nothing to lose, so `rebuild` checks the same objects as it imports
+    // them, and a machine being recovered doesn't download its snapshot
+    // twice.
+    if local.is_some() {
+        let mut sum = 0;
+        for t in &meta.tables {
+            for n in 0..t.batches {
+                let scoped = check.table_scoped(&t.name)?;
+                snapshot_batch(store, prefix, &m, t, n, scoped, Some(&mut sum))?;
+            }
+        }
+    }
+    let archive_crc = verify_chain(store, prefix, &m, compare_at, &mut check)?;
+    check.finish().map_err(unreadable)?;
 
     // ---- 4. divergence, decided from frames both sides actually hold.
     let verdict = judge(local.as_ref(), chain.as_ref(), compare_at, archive_crc);
@@ -247,7 +294,7 @@ fn prepare(
              irreversible and nothing here is archived; it happens before any restore write."
         ));
     }
-    Ok(Plan { m, meta })
+    Ok(Plan { m, meta, older })
 }
 
 /// Everything restore does once the destination is being replaced.
@@ -264,20 +311,23 @@ fn rebuild(
     prefix: &str,
     notice: &mut dyn FnMut(&str),
 ) -> io::Result<RestoreReport> {
-    let Plan { m, meta } = plan;
+    let Plan { m, meta, older } = plan;
+    let mut sum = 0;
+    // The old receipt goes before anything it is about does, and the new one
+    // is written after everything it vouches for. In between the directory
+    // owns no archive, so one that a crash left half restored can't pass for
+    // the node that wrote this backup.
+    receipt::remove(&*disk, &cfg.store_path)?;
     let mut seeder = Seeder::new(disk, cfg, schema)?;
     for t in &meta.tables {
         for n in 0..t.batches {
-            let key = snapshot_batch_key(prefix, m.generation, &t.name, n);
-            let bytes = get(store, &key, prefix)?;
-            let rows = decode_snapshot_batch(&t.name, seeder.table_scoped(&t.name)?, &bytes)
-                .map_err(|e| {
-                    io::Error::new(
-                        e.kind(),
-                        format!("restore: snapshot batch \"{key}\" will not decode ({e})"),
-                    )
-                })?;
-            seeder.rows(&t.name, &rows)?;
+            let scoped = seeder.table_scoped(&t.name)?;
+            let rows = snapshot_batch(store, prefix, m, t, n, scoped, Some(&mut sum))?;
+            if older.contains(&t.name) {
+                seeder.older_rows(&t.name, &rows)?;
+            } else {
+                seeder.rows(&t.name, &rows)?;
+            }
         }
     }
     let mut db = seeder.finish(
@@ -288,10 +338,13 @@ fn rebuild(
     )?;
 
     // The chain, applied through the follower's own path.
+    let mut sum = m.checksum.unwrap_or(0);
     for s in &m.segments {
-        let key = segment_key(prefix, m.generation, s.base_seq);
+        let key = segment_key(prefix, m.generation, s.base_seq, s.checksum);
         let bytes = get(store, &key, prefix)?;
         let frames = verify_segment(&bytes, s, &key, m.generation, Stage::AfterImport)?;
+        sum = checksum_segment(sum, &bytes);
+        check_checksum(&key, sum, s.checksum)?;
         let from = db.last_applied().map_or(0, |l| l + 1);
         let frames: Vec<(u64, Vec<u8>)> =
             frames.into_iter().filter(|(seq, _)| *seq >= from).collect();
@@ -309,6 +362,11 @@ fn rebuild(
              re-fire exactly-once-observable"
         ));
     }
+    // So that the next start has nothing to replay: a newer version of the
+    // app refuses to replay an older one's records. Before the receipt, which
+    // says that this directory is whole.
+    db.checkpoint()?;
+    receipt::claim(&db, prefix, m)?;
     Ok(RestoreReport {
         generation: m.generation,
         applied_seq,
@@ -423,6 +481,25 @@ fn get(store: &dyn ObjectStore, key: &str, prefix: &str) -> io::Result<Vec<u8>> 
             format!("restore: reading \"{key}\" from prefix \"{prefix}\" failed: {e}"),
         )),
     }
+}
+
+/// The backup is whole, and this binary is the wrong one for it.
+fn unreadable(e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("restore: {e}"))
+}
+
+fn snapshot_rows(
+    table: &str,
+    scoped: bool,
+    bytes: &[u8],
+    key: &str,
+) -> io::Result<Vec<(u64, u64, Vec<u8>)>> {
+    decode_snapshot_batch(table, scoped, bytes).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("restore: snapshot batch \"{key}\" will not decode ({e})"),
+        )
+    })
 }
 
 /// The two objects that describe a generation must describe the SAME one.
@@ -645,25 +722,73 @@ fn verify_segment(
     }
 }
 
+/// Refuses an object that is whole, and is not the one that was written there.
+fn check_checksum(key: &str, found: u32, wrote: Option<u32>) -> io::Result<()> {
+    match wrote {
+        Some(wrote) if wrote != found => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "restore: \"{key}\" is whole, but it is not the object this generation was \
+                 written with (checksum {found:08x}, and {wrote:08x} is the one it was named \
+                 for). An archive never replaces an object with another, so something else wrote \
+                 this one. Refusing: no database ever held the result. Fix: recover the object \
+                 from the bucket's own versioning, or restore another copy of the bucket"
+            ),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// GETs one snapshot object and decodes its rows. `sum` is the generation's
+/// checksum before it, and is carried on over it.
+fn snapshot_batch(
+    store: &dyn ObjectStore,
+    prefix: &str,
+    m: &Manifest,
+    t: &TableBatches,
+    n: u64,
+    scoped: bool,
+    sum: Option<&mut u32>,
+) -> io::Result<Vec<(u64, u64, Vec<u8>)>> {
+    let wrote = t.checksums.get(n as usize).copied();
+    let key = snapshot_batch_key(prefix, m.generation, &t.name, n, wrote);
+    let bytes = get(store, &key, prefix)?;
+    let rows = snapshot_rows(&t.name, scoped, &bytes, &key)?;
+    if let Some(sum) = sum {
+        *sum = checksum_object(*sum, "snapshot batch", &bytes)?;
+        check_checksum(&key, *sum, wrote)?;
+    }
+    Ok(rows)
+}
+
 /// GETs and verifies every segment the manifest names, holding none of them,
-/// and returns the checksum the archive's own frame at `compare_at` carries.
+/// shows each record to `check`, and returns the checksum the archive's own
+/// frame at `compare_at` carries.
 fn verify_chain(
     store: &dyn ObjectStore,
     prefix: &str,
     m: &Manifest,
     compare_at: Option<u64>,
+    check: &mut BackupCheck,
 ) -> io::Result<Option<u32>> {
     let mut archive_crc = None;
+    let mut sum = m.checksum.unwrap_or(0);
     for s in &m.segments {
-        let key = segment_key(prefix, m.generation, s.base_seq);
+        let key = segment_key(prefix, m.generation, s.base_seq, s.checksum);
         let bytes = get(store, &key, prefix)?;
-        let (walk, _frames) = walk_frames(&bytes, s.base_seq, compare_at);
+        let (walk, frames) = walk_frames(&bytes, s.base_seq, compare_at);
         if !walk.clean || walk.last.is_none_or(|l| l.seq != s.end_seq) {
             // Re-run the shared refusal so the two paths cannot drift.
             verify_segment(&bytes, s, &key, m.generation, Stage::BeforeAnyWrite)?;
         }
+        sum = checksum_segment(sum, &bytes);
+        check_checksum(&key, sum, s.checksum)?;
         if let Some(crc) = walk.wanted {
             archive_crc = Some(crc);
+        }
+        // The snapshot already holds the ones below its frontier.
+        for (_, record) in frames.iter().filter(|(seq, _)| *seq > m.applied_seq) {
+            check.record(record).map_err(unreadable)?;
         }
     }
     Ok(archive_crc)
