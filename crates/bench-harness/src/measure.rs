@@ -101,6 +101,53 @@ pub fn load_average() -> Option<f64> {
     (n == 1).then_some(out[0])
 }
 
+/// Wait for the machine to go quiet before each one-shot run, and why one is
+/// needed at all: **a measured build poisons the next observation's contention
+/// record.** The load average is a one-minute exponential average, so the
+/// 44 seconds of compiler CPU this harness itself spends on a clean build is
+/// still inside the window when the next observation samples `load_before`.
+/// The first reading refused three clean builds for contention that the
+/// harness had substantially manufactured.
+///
+/// Polling for the condition rather than sleeping a fixed span keeps a
+/// genuinely idle machine fast and a busy one honest: if the load never falls,
+/// the wait expires and the observation is taken anyway, so
+/// `compile_accounting`'s `Invalid::Contended` still gets to refuse it. This
+/// is a driver concern, not an accounting one — the gate is untouched.
+const QUIESCE_TARGET_PER_CORE: f64 = 0.4;
+const QUIESCE_POLL: Duration = Duration::from_secs(10);
+const QUIESCE_MAX: Duration = Duration::from_secs(300);
+
+/// Blocks until the load average falls under [`QUIESCE_TARGET_PER_CORE`], or
+/// until [`QUIESCE_MAX`] elapses. Reports either way.
+pub fn quiesce(cores: usize) {
+    let target = QUIESCE_TARGET_PER_CORE * cores as f64;
+    let start = Instant::now();
+    loop {
+        let Some(load) = load_average() else {
+            eprintln!("  quiesce: no load average available, not waiting");
+            return;
+        };
+        if load <= target {
+            eprintln!(
+                "  quiesce: load {load:.2} <= {target:.2} after {:?}",
+                start.elapsed()
+            );
+            return;
+        }
+        if start.elapsed() >= QUIESCE_MAX {
+            eprintln!(
+                "  quiesce: gave up after {:?} at load {load:.2} (target {target:.2}) — \
+                 taking the observation anyway and letting the contention gate judge it",
+                start.elapsed()
+            );
+            return;
+        }
+        eprintln!("  quiesce: load {load:.2} > {target:.2}, waiting");
+        std::thread::sleep(QUIESCE_POLL);
+    }
+}
+
 fn rusage_cpu(who: i32) -> Duration {
     let mut ru = Rusage {
         ru_utime: Timeval {

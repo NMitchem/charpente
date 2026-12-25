@@ -1,4 +1,5 @@
-//! The bench binary (spec §1): device/core/kernel/wire/all/smoke subcommands.
+//! The bench binary (spec §1): device/core/kernel/wire/all/smoke subcommands, and `restore`,
+//! which takes only --dir and prints text.
 //! Human render → stderr (always); pinned JSON → stdout (with --json).
 //! Exit 0 = valid run; 1 = INVALID (or a layer error); 2 = usage, which also
 //! covers a subcommand that is not implemented yet (T4 review, M-7) and a
@@ -12,13 +13,17 @@ use bench_harness::measure;
 use bench_harness::measure::Heartbeat;
 use bench_harness::phase_accounting;
 use bench_harness::report::{Report, invalid_reasons, render_human, render_json};
+use bench_harness::restore_bench;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: bench <device|core|kernel|wire|all|smoke> \
+const USAGE: &str = "usage: bench <device|core|kernel|wire|all|smoke|restore> \
 [--json] [--duration SECS] [--warmup SECS] [--requests N] \
 [--target bench-app|invoicing] [--connections N,N,...] [--dir PATH] [--trace-overhead] \
 [--overhead-ns-per-op N [--overhead-resolvable]]";
+
+/// How often `bench restore` restores each case.
+const RESTORES: usize = 5;
 
 #[derive(Debug)]
 struct Args {
@@ -75,7 +80,11 @@ fn parse(argv: &[String]) -> Result<Args, String> {
         overhead_ns_per_op: None,
         overhead_resolvable: false,
     };
-    if !["device", "core", "kernel", "wire", "all", "smoke"].contains(&args.cmd.as_str()) {
+    if ![
+        "device", "core", "kernel", "wire", "all", "smoke", "restore",
+    ]
+    .contains(&args.cmd.as_str())
+    {
         return Err(format!("unknown subcommand {:?}\n{USAGE}", args.cmd));
     }
     let mut it = argv[1..].iter();
@@ -613,6 +622,33 @@ fn overhead_gate_refusals(
         .collect()
 }
 
+/// `bench restore`: its own mode like `--trace-overhead`, because a restore is timed once and has
+/// no rate for a `Report`. `report` carries what `main` has found out about the machine.
+fn run_restore(dir: &str, report: &Report) -> std::io::Result<ExitCode> {
+    println!(
+        "{}; {}; {}; {} cores; {}; {}",
+        report.hardware,
+        report.os,
+        report.filesystem,
+        report.cores,
+        report.sync_semantics,
+        report.build_profile
+    );
+    let mut invalid = report.invalid.clone();
+    let bin = bench_harness::wire::build_bin("bench-harness", "bench-app")?;
+    for case in restore_bench::CASES {
+        let settle = || measure::quiesce(report.cores);
+        let dir = std::path::Path::new(dir);
+        if let Err(why) = restore_bench::measure(&bin, dir, case, RESTORES, settle)? {
+            invalid.push(format!("INVALID: {}: {why}", case.name));
+        }
+    }
+    for reason in &invalid {
+        eprintln!("{reason}");
+    }
+    Ok(ExitCode::from(u8::from(!invalid.is_empty())))
+}
+
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let args = match parse(&argv) {
@@ -657,6 +693,17 @@ fn main() -> ExitCode {
     }
     if let Some(reason) = unknown_filesystem_reason(&dir, &report.filesystem) {
         report.invalid.push(reason);
+    }
+    if args.cmd == "restore" {
+        let result = run_restore(&dir, &report);
+        let _ = std::fs::remove_dir_all(&dir);
+        return match result {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("bench: restore failed: {e}");
+                ExitCode::from(1)
+            }
+        };
     }
     let implemented = match run_layers(&args, &dir, &mut report) {
         Ok(implemented) => implemented,

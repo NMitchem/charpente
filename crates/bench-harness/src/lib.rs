@@ -25,6 +25,8 @@ pub mod kernel_bench;
 pub mod measure;
 pub mod phase_accounting;
 pub mod report;
+pub mod restore_accounting;
+pub mod restore_bench;
 pub mod tracing_disk;
 pub mod wire;
 pub mod wire_accounting;

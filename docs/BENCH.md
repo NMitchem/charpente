@@ -1824,3 +1824,70 @@ an explanation found after its refusal.
 - **The clean-build cost of the outbound dependencies is unmeasured.** The
   2026-09-09 reading above predates them, and the rest of outbound effects, and
   describes only the commit it was taken at.
+
+---
+
+## Restoring from an archive (not measured yet)
+
+**No run has been accepted yet, so this section has no figures.** Reproduce with `cargo run
+--release -p bench-harness --bin bench -- restore`, with `--dir PATH` to measure another disk.
+
+### What it measures
+
+How long a person waits once a machine is lost, from an empty data directory to the first
+answered request. The instrument fills a database, archives it into a directory beside it with
+the settings of `--archive-to` (GUIDE §15), and restores that into an empty directory. Then it
+starts a new process there and asks it for the row that was written last. A wrong answer fails the
+run. Each case is restored five times, and the run with the median total is published whole, so its
+parts add up:
+
+| part | what it is |
+|---|---|
+| download | the time inside the object store, all GETs together |
+| check | reading what the backup holds and checking its log, before anything is written |
+| rows | storing the snapshot's rows and opening the database on them |
+| replay | replaying the log since the snapshot, up to the last checkpoint |
+| start | starting the app on the restored directory, up to its first answer |
+
+| case | rows in the snapshot | log since the snapshot |
+|---|---|---|
+| 1M rows | 1,000,000 | none |
+| 100k rows, longest log | 100,000 | as many objects as the defaults allow, 1,000 writes in each |
+| 1M rows, 3 indexes | 1,000,000 | none |
+| 100k rows | 100,000 | none |
+
+A row is about 230 bytes, and a write is a commit that replaces one row.
+
+**Building an index is no part of its own.** `restore` writes a row's index entries together with
+the row, so what three indexes cost is the difference between the first case and the third.
+
+**How long the longest log is.** With the defaults, the archive takes its next snapshot when the
+log holds 1,024 objects more than the snapshot does. The instrument fills the log to within one
+object of that, and fails if a little more doesn't bring the next snapshot. The archive ships
+about once a second, so this is a little under twenty minutes of an app that takes 1,000 writes a
+second. **The limit counts objects, not bytes.** An app that writes more has more in each object,
+up to a whole log segment of 64 MiB, and replays that much more.
+
+### What it can't show
+
+- **The network.** The object store is a directory on the same disk, and its files were written
+  shortly before, so they may still be in memory. The output gives the number of GETs and their
+  bytes instead. `restore` asks for one object at a time, so a store on a network adds about one
+  round trip for each GET, and the time that the bytes take on your connection. The log is read
+  twice, once to check it and once to replay it, and both are counted.
+- **What `FsObjectStore` adds.** It syncs an object and the directories above it before it hands
+  the object over, and that is in `download`. Another store has other costs.
+- **Anything before the restore:** noticing, finding a machine, and building or copying the app.
+- **A restore with a newer version of the app.** Migrations run when it starts, and no case has
+  one.
+
+### What refuses a run
+
+The rules of the compile-latency instrument (above): a machine that was busy before the run or
+slept during it, fewer than three accepted runs, or runs that lie more than 30% apart.
+
+**These were settled before the first number.** The cases run in the order of the table, the most
+telling first, and each prints its result when its fifth run is over. So an invocation that is cut
+off keeps the cases it has finished, and a case without all five runs has no figure, however many
+it had. A case that has a figure isn't measured again to get a better one. A refused case may be
+measured again, whole, and then this section says how often it was refused.

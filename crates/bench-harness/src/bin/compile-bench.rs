@@ -8,17 +8,14 @@
 //! the working cache and let an unrelated `cargo` run perturb the measurement.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
-use std::path::Path;
-use std::time::Duration;
-
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use bench_harness::compile::{Edit, clean, measure_build};
 use bench_harness::compile_accounting::{
     Cache, Invalid, Observation, Phase, PhaseVerdict, Reading, classify_phase, exit_code,
     settle_verdict, summarize, target_dir_inside_repo, verdict,
 };
-use bench_harness::measure::load_average;
+use bench_harness::measure::quiesce;
 
 /// The handler-body edit: one statement added inside a route body. No
 /// signature changes, so nothing downstream of it can need re-typechecking —
@@ -33,53 +30,6 @@ const SCHEMA_FIND: &str = "    /// App-relative day this invoice is due, in `App
 const SCHEMA_REPLACE: &str = "    /// App-relative day this invoice is due, in `AppClock` units — not a\n    /// wall-clock timestamp (see module doc).\n    #[index]\n    pub due_day: u64,";
 
 const OBSERVATIONS: usize = 3;
-
-/// Wait for the machine to go quiet before each measured build, and why one is
-/// needed at all: **a measured build poisons the next observation's contention
-/// record.** The load average is a one-minute exponential average, so the
-/// 44 seconds of compiler CPU this harness itself spends on a clean build is
-/// still inside the window when the next observation samples `load_before`.
-/// The first reading refused three clean builds for contention that the
-/// harness had substantially manufactured.
-///
-/// Polling for the condition rather than sleeping a fixed span keeps a
-/// genuinely idle machine fast and a busy one honest: if the load never falls,
-/// the wait expires and the observation is taken anyway, so
-/// [`Invalid::Contended`] still gets to refuse it. This is a driver concern,
-/// not an accounting one — the gate is untouched.
-const QUIESCE_TARGET_PER_CORE: f64 = 0.4;
-const QUIESCE_POLL: Duration = Duration::from_secs(10);
-const QUIESCE_MAX: Duration = Duration::from_secs(300);
-
-/// Blocks until the load average falls under [`QUIESCE_TARGET_PER_CORE`], or
-/// until [`QUIESCE_MAX`] elapses. Reports either way.
-fn quiesce(cores: usize) {
-    let target = QUIESCE_TARGET_PER_CORE * cores as f64;
-    let start = std::time::Instant::now();
-    loop {
-        let Some(load) = load_average() else {
-            eprintln!("  quiesce: no load average available, not waiting");
-            return;
-        };
-        if load <= target {
-            eprintln!(
-                "  quiesce: load {load:.2} <= {target:.2} after {:?}",
-                start.elapsed()
-            );
-            return;
-        }
-        if start.elapsed() >= QUIESCE_MAX {
-            eprintln!(
-                "  quiesce: gave up after {:?} at load {load:.2} (target {target:.2}) — \
-                 taking the observation anyway and letting the contention gate judge it",
-                start.elapsed()
-            );
-            return;
-        }
-        eprintln!("  quiesce: load {load:.2} > {target:.2}, waiting");
-        std::thread::sleep(QUIESCE_POLL);
-    }
-}
 
 /// Absolute, symlink-resolved, and tolerant of a path that does not exist yet
 /// — cargo creates the target directory, so the check that it is outside the

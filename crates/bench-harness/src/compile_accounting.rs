@@ -137,7 +137,7 @@ pub enum Invalid {
     BelowFloor {
         child_cpu_millis: u128,
     },
-    /// The machine was already busy before the build began.
+    /// The machine was already busy before the run began.
     Contended {
         load_before: f64,
         cores: usize,
@@ -184,14 +184,14 @@ impl std::fmt::Display for Invalid {
             ),
             Invalid::Contended { load_before, cores } => write!(
                 f,
-                "load average was {load_before:.2} across {cores} cores before the build \
+                "load average was {load_before:.2} across {cores} cores before the run \
                  started, over the {CONTENTION_CEILING_PER_CORE:.2}/core ceiling — the machine \
                  was already busy, and BENCH.md has been burned once by an unrecorded \
                  contention factor"
             ),
             Invalid::TooFewObservations { got } => write!(
                 f,
-                "{got} observation(s): a compile is one-shot rather than a rate, so repetition \
+                "{got} observation(s): this is one-shot rather than a rate, so repetition \
                  is the only thing standing in for a window. {MIN_OBSERVATIONS} are required"
             ),
             Invalid::Unstable { spread_percent } => write!(
@@ -298,14 +298,8 @@ pub fn verdict(o: &Observation) -> Result<Reading, Invalid> {
             child_cpu_millis: o.child_cpu.as_millis(),
         });
     }
-    if let Some(load) = o.load_before {
-        let cores = o.cores.max(1);
-        if load / cores as f64 > CONTENTION_CEILING_PER_CORE {
-            return Err(Invalid::Contended {
-                load_before: load,
-                cores,
-            });
-        }
+    if let Some(busy) = contended(o.load_before, o.cores) {
+        return Err(busy);
     }
     Ok(Reading {
         phase: o.phase,
@@ -314,6 +308,14 @@ pub fn verdict(o: &Observation) -> Result<Reading, Invalid> {
         cpu: o.child_cpu,
         parallelism: o.child_cpu.as_secs_f64() / o.wall.as_secs_f64(),
     })
+}
+
+/// The contention rule, for any one-shot run: whether the machine was busy before it began.
+pub fn contended(load_before: Option<f64>, cores: usize) -> Option<Invalid> {
+    let load_before = load_before?;
+    let cores = cores.max(1);
+    (load_before / cores as f64 > CONTENTION_CEILING_PER_CORE)
+        .then_some(Invalid::Contended { load_before, cores })
 }
 
 /// The verdict for a **settle** build — the rebuild the driver runs between
@@ -349,20 +351,14 @@ pub struct Summary {
     pub spread_percent: u64,
 }
 
-/// Combines readings of one phase into the figure BENCH may quote. Refuses
+/// How far the slowest of a set of sorted one-shot times is from the fastest, in percent. Refuses
 /// too few, and refuses a set too spread out to have a median worth stating.
-pub fn summarize(phase: Phase, readings: &[Reading]) -> Result<Summary, Invalid> {
-    if readings.len() < MIN_OBSERVATIONS {
-        return Err(Invalid::TooFewObservations {
-            got: readings.len(),
-        });
+pub fn spread(sorted: &[Duration]) -> Result<u64, Invalid> {
+    if sorted.len() < MIN_OBSERVATIONS {
+        return Err(Invalid::TooFewObservations { got: sorted.len() });
     }
-    let mut walls: Vec<Duration> = readings.iter().map(|r| r.wall).collect();
-    let mut cpus: Vec<Duration> = readings.iter().map(|r| r.cpu).collect();
-    walls.sort_unstable();
-    cpus.sort_unstable();
-    let fastest = walls[0];
-    let slowest = walls[walls.len() - 1];
+    let fastest = sorted[0];
+    let slowest = sorted[sorted.len() - 1];
     // Spread against the FASTEST, not the median: it is the reading least
     // likely to contain someone else's work, so it is the one a slow outlier
     // has to be explained against.
@@ -371,12 +367,22 @@ pub fn summarize(phase: Phase, readings: &[Reading]) -> Result<Summary, Invalid>
     if spread_percent > MAX_SPREAD_PERCENT {
         return Err(Invalid::Unstable { spread_percent });
     }
+    Ok(spread_percent)
+}
+
+/// Combines readings of one phase into the figure BENCH may quote, if `spread` lets it.
+pub fn summarize(phase: Phase, readings: &[Reading]) -> Result<Summary, Invalid> {
+    let mut walls: Vec<Duration> = readings.iter().map(|r| r.wall).collect();
+    let mut cpus: Vec<Duration> = readings.iter().map(|r| r.cpu).collect();
+    walls.sort_unstable();
+    cpus.sort_unstable();
+    let spread_percent = spread(&walls)?;
     Ok(Summary {
         phase,
         n: readings.len(),
         median_wall: walls[walls.len() / 2],
-        fastest_wall: fastest,
-        slowest_wall: slowest,
+        fastest_wall: walls[0],
+        slowest_wall: walls[walls.len() - 1],
         median_cpu: cpus[cpus.len() / 2],
         spread_percent,
     })

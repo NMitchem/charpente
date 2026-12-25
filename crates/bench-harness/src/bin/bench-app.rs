@@ -13,20 +13,22 @@ fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut addr = None;
     let mut dir = None;
+    let mut build: fn(_, _) -> _ = bench_harness::build;
     let mut it = argv.iter();
     while let Some(flag) = it.next() {
         match flag.as_str() {
             "--addr" => addr = it.next().cloned(),
             "--data-dir" => dir = it.next().cloned(),
+            "--restored" => build = bench_harness::restore_bench::build,
             other => {
                 eprintln!("bench-app: unknown flag {other:?}");
-                eprintln!("usage: bench-app --addr HOST:PORT --data-dir DIR");
+                eprintln!("usage: bench-app --addr HOST:PORT --data-dir DIR [--restored]");
                 return ExitCode::from(2);
             }
         }
     }
     let (Some(addr), Some(dir)) = (addr, dir) else {
-        eprintln!("usage: bench-app --addr HOST:PORT --data-dir DIR");
+        eprintln!("usage: bench-app --addr HOST:PORT --data-dir DIR [--restored]");
         return ExitCode::from(2);
     };
     let serve = || -> std::io::Result<i32> {
@@ -44,7 +46,7 @@ fn main() -> ExitCode {
         );
         let _ = bench_harness::SYNC_COUNTER.set(syncs);
         let entropy = ProdEntropy::new()?;
-        let app = bench_harness::build(Box::new(disk), Box::new(entropy))?;
+        let app = build(Box::new(disk), Box::new(entropy))?;
         // A stopped kernel ends the process with its code (spec §5), rather
         // than parking behind an edge that would only ever answer 500.
         Ok(charpente::serve::serve(&addr, app)?.wait())
