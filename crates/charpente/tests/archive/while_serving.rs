@@ -1666,6 +1666,8 @@ const REFUSES: u64 = 1;
 const SYNC_FAILS: u64 = 2;
 /// A read fails, with an error that a disk may use for anything it can't do.
 const UNSUPPORTED: u64 = 3;
+/// The next write lands, and those after it are refused.
+const ONE_MORE: u64 = 4;
 
 struct NoReceiptFile {
     inner: Box<dyn File>,
@@ -1706,7 +1708,11 @@ impl File for NoReceiptFile {
         if self.fault.load(Ordering::Relaxed) == REFUSES {
             return Err(io::Error::other("the receipt can't be written"));
         }
-        self.inner.write_at(offset, data)
+        self.inner.write_at(offset, data)?;
+        if self.fault.load(Ordering::Relaxed) == ONE_MORE {
+            self.fault.store(REFUSES, Ordering::Relaxed);
+        }
+        Ok(())
     }
     fn set_len(&self, len: u64) -> io::Result<()> {
         self.inner.set_len(len)
@@ -2044,6 +2050,63 @@ fn a_receipt_from_a_later_release_stops_the_archive_and_is_left_as_it_is() {
     let mut arc = Archive::open(cfg, &mut db).unwrap();
     settle(&mut arc, &db, &bucket);
     assert!(!arc.stopped() && arc.archived_through() == db.last_applied());
+}
+
+/// The store is silent when the first backup asks for the manifest the last time, and the log drops
+/// the snapshot's last record meanwhile. Then the answer comes. The receipt must not name that record,
+/// not even for the moment until it could name a later one, because the process can die right there.
+#[test]
+fn a_first_receipt_never_names_a_record_that_the_log_has_dropped() {
+    let (sim, bucket) = (world(), Bucket::default());
+    let (mut db, fault) = db_without_receipt(&sim);
+    let mut arc = Archive::open(archive_config_bounded(0, 8 << 20, 2), &mut db).unwrap();
+    write_records_at(&mut db, 0, 1);
+    let asks_last =
+        |s: &BucketState| matches!(s.in_flight, Some(ObjectOp::Get { .. })) && s.puts.len() >= 2;
+    for _ in 0..100 {
+        if asks_last(&bucket.state()) {
+            break;
+        }
+        arc.catch_up();
+        arc.step(&db, &bucket).unwrap();
+    }
+    assert!(asks_last(&bucket.state()), "it never asked");
+    bucket.state().dead = true;
+    for _ in 0..4 {
+        seals(&mut db, 100);
+        db.checkpoint().unwrap();
+        arc.step(&db, &bucket).unwrap();
+    }
+    assert!(db.log_base() > 0, "the log dropped nothing");
+    bucket.state().dead = false;
+    fault.store(ONE_MORE, Ordering::Relaxed);
+    let _ = arc.step(&db, &bucket);
+    assert!(bucket.state().in_flight.is_none(), "it wasn't answered");
+    drop((arc, db));
+    assert_goes_on(&sim, &bucket, "died as the answer came");
+}
+
+/// The receipt can't be read for so long that the archive lets go of the log. Then it can, and the log
+/// still has the record. The app writes a checkpoint and dies before the archive takes another step.
+/// So the step that finds the record must also keep one.
+#[test]
+fn a_check_that_passes_late_keeps_a_record_in_the_same_step() {
+    let (sim, bucket) = node(30);
+    sim.restart_process();
+    let (mut db, fault) = db_without_receipt(&sim);
+    fault.store(UNSUPPORTED, Ordering::Relaxed);
+    let mut arc = Archive::open(archive_config_bounded(0, 8 << 20, 2), &mut db).unwrap();
+    assert!(seals(&mut db, 200) > 3);
+    for _ in 0..3 {
+        assert!(arc.step(&db, &bucket).is_err() && !arc.stopped());
+    }
+    assert!(arc.gapped(), "it still holds the log");
+    fault.store(WRITES, Ordering::Relaxed);
+    arc.step(&db, &bucket).unwrap();
+    db.checkpoint().unwrap();
+    assert!(db.log_base() > 29, "the checkpoint dropped nothing");
+    drop((arc, db));
+    assert_goes_on(&sim, &bucket, "died right after the check");
 }
 
 /// Only the receipt itself says that a later release wrote it. A disk that can't read it for a while,
