@@ -1299,6 +1299,48 @@ fn an_archive_that_was_off_until_its_log_moved_on_needs_a_new_prefix() {
     assert_eq!(logical_rows(&copy), logical_rows(&db));
 }
 
+/// The power goes at the first manifest, so nobody has heard that there is a backup. The receipt was
+/// written first and names it. The next start goes on by itself, whether the manifest arrived or not.
+/// After a time without the archive that is long enough, it stops like any other, and leaves what is
+/// there alone. If nothing is, that is one new prefix too many, but only the bucket could tell.
+#[test]
+fn a_first_backup_whose_answer_never_came_counts_like_any_other() {
+    for (arrived, off) in [(false, false), (true, false), (false, true), (true, true)] {
+        let case = format!("the manifest arrived: {arrived}, then off: {off}");
+        let sim = world();
+        let bucket = Bucket::default();
+        bucket.state().power = Some(PowerCut {
+            skip: 0,
+            after: arrived,
+        });
+        let mut db = small_db(&sim);
+        let mut arc = Archive::open(cadence(0), &mut db).unwrap();
+        write_records_at(&mut db, 0, 1);
+        for _ in 0..100 {
+            if bucket.state().power_out.is_some() {
+                break;
+            }
+            arc.catch_up();
+            arc.step(&db, &bucket).unwrap();
+        }
+        assert!(bucket.state().power_out.is_some(), "{case}: no manifest");
+        assert_eq!(arc.archived_through(), None, "{case}");
+        sim.crash_disk_now();
+        drop((arc, db));
+        sim.restart();
+
+        let bucket = bucket.revive();
+        assert_eq!(manifest(&bucket).is_some(), arrived, "{case}");
+        if !off {
+            assert_goes_on(&sim, &bucket, &case);
+            continue;
+        }
+        outgrow(&mut reopen(&sim), 0);
+        let text = refusal(&mut reopen(&sim), &bucket);
+        assert!(text.contains("without the archive"), "{case}: {text}");
+    }
+}
+
 /// The other side of the three above. With its archive on, a node's log never drops the record that
 /// the next start compares, so no restart needs a person: not after a busy hour, not in the middle
 /// of a snapshot, and not after an outage that the log couldn't wait for.
@@ -3524,8 +3566,9 @@ fn serving_universe(sim: &mut Sim) -> Result<(), String> {
     let checkpoint_every = [4_096, 25][below(2) as usize];
     let mut acked: BTreeMap<u64, u64> = BTreeMap::new();
     let mut held: Option<u64> = None;
-    // A life without the archive has dropped the last record the bucket holds, so the next one
-    // may stop. Then the bucket stays as it was at that moment.
+    // A life without the archive has dropped the last record the bucket holds, or one that an
+    // archive announced and then died, so the next life may stop. Then the bucket stays as it was
+    // at that moment.
     let mut outgrown = false;
     let mut left_alone: Option<BTreeMap<String, Vec<u8>>> = None;
     let mut sent = 0u64;
@@ -3641,9 +3684,16 @@ fn serving_universe(sim: &mut Sim) -> Result<(), String> {
                 acked.insert(first + i as u64, seq);
             }
         }
-        if !archived && held.is_some_and(|h| h < kernel.app().db().log_base()) {
-            sim.cover("serving:outgrew_the_backup_while_off");
-            outgrown = true;
+        if !archived {
+            // What the bucket holds, and not what an archive has heard of: the power can go before
+            // the answer. With no manifest there, a receipt may still name any record.
+            let ends =
+                manifest(&bucket).map(|m| m.segments.last().map_or(m.applied_seq, |s| s.end_seq));
+            let base = kernel.app().db().log_base();
+            if ends.is_some_and(|end| end < base) {
+                sim.cover("serving:outgrew_the_backup_while_off");
+            }
+            outgrown |= ends.map_or(base > 0, |end| end < base);
         }
         if let Some(before) = &left_alone {
             if bucket.contents() != *before {
