@@ -232,11 +232,15 @@ impl ObjectStore for Bucket {
 
 /// 2 KiB segments, so a few dozen commits seal one.
 fn small_db(sim: &Sim) -> Db {
+    small_db_on(Box::new(sim.disk()))
+}
+
+fn small_db_on(disk: Box<dyn Disk>) -> Db {
     let mut cfg = DbConfig::default();
     cfg.wal.segment_bytes = 2 << 10;
     // The log keeps everything, so a test decides what a node's history is by what it wrote.
     cfg.checkpoint_every = 0;
-    Db::open(Box::new(sim.disk()), cfg, restore_schema()).unwrap()
+    Db::open(disk, cfg, restore_schema()).unwrap()
 }
 
 fn world() -> Sim {
@@ -876,6 +880,13 @@ fn refusal(db: &mut Db, bucket: &Bucket) -> String {
 /// The archive's record, in the data directory, of what it has written.
 const RECEIPT: &str = "tables.redb.archive";
 
+/// One of its two halves, with the checksum it ends in.
+const RECEIPT_HALF: usize = 76;
+
+fn receipt_turn(half: &[u8]) -> u64 {
+    u64::from_le_bytes(half[3..11].try_into().unwrap())
+}
+
 /// Puts one directory's receipt in another: what a disk that lost part of the log leaves, or
 /// somebody who copied an older log over a newer one.
 fn give_receipt(from: &Sim, to: &Sim) {
@@ -1465,6 +1476,357 @@ fn bursts_between_the_first_steps_leave_the_log_comparable() {
         settle(&mut arc, &db, &bucket);
         assert_restores_everything(&bucket, &db);
     }
+}
+
+/// A disk that keeps the log, and from some moment on not the receipt.
+struct NoReceiptDisk {
+    inner: SimDisk,
+    fault: Arc<AtomicU64>,
+}
+
+const WRITES: u64 = 0;
+const REFUSES: u64 = 1;
+/// What was written is on the disk, and its sync fails all the same.
+const SYNC_FAILS: u64 = 2;
+
+struct NoReceiptFile {
+    inner: Box<dyn File>,
+    fault: Arc<AtomicU64>,
+}
+
+impl Disk for NoReceiptDisk {
+    fn open(&self, path: &str) -> io::Result<Box<dyn File>> {
+        let inner = self.inner.open(path)?;
+        if path != RECEIPT {
+            return Ok(inner);
+        }
+        let fault = Arc::clone(&self.fault);
+        Ok(Box::new(NoReceiptFile { inner, fault }))
+    }
+    fn remove(&self, path: &str) -> io::Result<()> {
+        self.inner.remove(path)
+    }
+    fn list(&self, prefix: &str) -> io::Result<Vec<String>> {
+        self.inner.list(prefix)
+    }
+    fn sync_dir(&self, prefix: &str) -> io::Result<()> {
+        self.inner.sync_dir(prefix)
+    }
+}
+
+impl File for NoReceiptFile {
+    fn len(&self) -> io::Result<u64> {
+        self.inner.len()
+    }
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+        self.inner.read_at(offset, out)
+    }
+    fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        if self.fault.load(Ordering::Relaxed) == REFUSES {
+            return Err(io::Error::other("the receipt can't be written"));
+        }
+        self.inner.write_at(offset, data)
+    }
+    fn set_len(&self, len: u64) -> io::Result<()> {
+        self.inner.set_len(len)
+    }
+    fn sync(&self) -> io::Result<()> {
+        self.inner.sync()?;
+        if self.fault.load(Ordering::Relaxed) == SYNC_FAILS {
+            return Err(io::Error::other("the receipt can't be synced"));
+        }
+        Ok(())
+    }
+}
+
+/// A database whose disk does with the receipt what the number says.
+fn db_without_receipt(sim: &Sim) -> (Db, Arc<AtomicU64>) {
+    let fault = Arc::new(AtomicU64::new(WRITES));
+    let disk = NoReceiptDisk {
+        inner: sim.disk(),
+        fault: Arc::clone(&fault),
+    };
+    (small_db_on(Box::new(disk)), fault)
+}
+
+/// The next start goes on from the backup, and completes it.
+#[track_caller]
+fn assert_goes_on(sim: &Sim, bucket: &Bucket, case: &str) {
+    bucket.state().in_flight = None;
+    let mut db = reopen(sim);
+    let mut arc = Archive::open(cadence(0), &mut db).unwrap();
+    for _ in 0..40 {
+        arc.catch_up();
+        let said = arc.step(&db, bucket);
+        assert!(!arc.stopped(), "{case}: stopped: {said:?}");
+    }
+    settle(&mut arc, &db, bucket);
+    assert_restores_everything(bucket, &db);
+}
+
+/// The log of a directory restored from a snapshot alone begins right after it. The snapshot's last
+/// record is in no log then, and only the store knows its checksum. So the first backup there has to
+/// land before anything is committed, and the start after it has to know its log. It is what a small
+/// app brings along from 0.8.
+#[test]
+fn a_restored_snapshot_is_backed_up_before_the_first_commit() {
+    for (from_0_8, prefix) in [(false, "fresh"), (true, "fresh"), (true, PREFIX)] {
+        let case = format!("from 0.8: {from_0_8}, prefix {prefix}");
+        let (_, bucket) = node(1);
+        assert!(manifest(&bucket).unwrap().segments.is_empty(), "{case}");
+        if from_0_8 {
+            as_0_8_0_wrote_it(&bucket, false);
+        }
+        let sim = fresh_sim();
+        run_restore(&bucket, &sim, restore_opts()).unwrap();
+        let cfg = || ArchiveConfig {
+            prefix: prefix.to_string(),
+            ..cadence(0)
+        };
+        let opts = || RestoreOpts {
+            prefix: prefix.to_string(),
+            ..restore_opts()
+        };
+        let open = || Db::open(Box::new(sim.disk()), restore_cfg(), restore_schema()).unwrap();
+
+        let mut db = open();
+        let mut arc = Archive::open(cfg(), &mut db).unwrap();
+        for _ in 0..200 {
+            arc.catch_up();
+            arc.step(&db, &bucket).unwrap();
+        }
+        let asked = bucket.state().ops;
+        assert!(arc.idle(), "{case}: still at it after {asked} operations");
+        let landed = bucket.contents()[&manifest_key(prefix)].clone();
+        let landed = Manifest::decode(&landed).unwrap();
+        assert!(landed.checksum.is_some(), "{case}: 0.8 wrote the last one");
+        assert_eq!(landed.applied_seq, 0, "{case}");
+        let dst = fresh_sim();
+        let report = run_restore(&bucket.revive(), &dst, opts()).unwrap();
+        assert_eq!(report.applied_seq, 0, "{case}");
+        drop((arc, db));
+
+        sim.restart_process();
+        let mut db = open();
+        let mut arc = Archive::open(cfg(), &mut db).unwrap();
+        write_records_at(&mut db, 1, 5);
+        settle(&mut arc, &db, &bucket);
+        assert!(!arc.stopped(), "{case}");
+        let dst = fresh_sim();
+        let report = run_restore(&bucket.revive(), &dst, opts()).unwrap();
+        assert_eq!(report.applied_seq, 5, "{case}");
+    }
+}
+
+/// The log keeps the record that the receipt names until the receipt names a later one. With a
+/// receipt that can't be written that would be for ever, and a full disk stops the app. So it is
+/// held for one segment more than the bound, and then let go. Once the receipt can be written
+/// again, the archive goes on by itself, and so does the next start.
+#[test]
+fn a_receipt_that_cannot_be_written_does_not_hold_the_log() {
+    for broken in [REFUSES, SYNC_FAILS] {
+        let sim = world();
+        let bucket = Bucket::default();
+        let (mut db, fault) = db_without_receipt(&sim);
+        let mut arc = Archive::open(archive_config_bounded(0, 8 << 20, 2), &mut db).unwrap();
+        for (from, n) in [(0, 1), (1, 5)] {
+            write_records_at(&mut db, from, n);
+            settle(&mut arc, &db, &bucket);
+        }
+        fault.store(broken, Ordering::Relaxed);
+        let mut longest = 0;
+        for i in 0..1_000 {
+            write_records_at(&mut db, 6 + i, 1);
+            if i % 40 == 0 {
+                db.checkpoint().unwrap();
+            }
+            arc.catch_up();
+            let _ = arc.step(&db, &bucket);
+            longest = longest.max(sealed_segment_count(&db));
+        }
+        assert!(!arc.stopped());
+        assert!(
+            longest <= 6,
+            "fault {broken}: {longest} sealed segments with a bound of 2"
+        );
+        assert_eq!(restored(&bucket).0.applied_seq, 5, "nothing was announced");
+
+        fault.store(WRITES, Ordering::Relaxed);
+        settle(&mut arc, &db, &bucket);
+        assert_restores_everything(&bucket, &db);
+        db.checkpoint().unwrap();
+        drop((arc, db));
+        assert_goes_on(&sim, &bucket, &format!("fault {broken}, mended"));
+    }
+}
+
+/// Before the first backup there is nothing to compare, so nothing is kept for it. The store hangs
+/// until the bound lets the log go, answers, and the receipt is written, but its sync fails. It can
+/// be on the disk all the same, and then the next start compares the record it names.
+#[test]
+fn a_first_receipt_whose_sync_fails_still_finds_its_record() {
+    for power_loss in [false, true] {
+        let sim = world();
+        let bucket = Bucket::default();
+        let (mut db, fault) = db_without_receipt(&sim);
+        let mut arc = Archive::open(archive_config_bounded(0, 8 << 20, 2), &mut db).unwrap();
+        write_records_at(&mut db, 0, 1);
+        // The look before the manifest: a GET, once the snapshot is up.
+        let looks = |b: &Bucket| {
+            let s = b.state();
+            !s.puts.is_empty() && matches!(s.in_flight, Some(ObjectOp::Get { .. }))
+        };
+        for _ in 0..100 {
+            if looks(&bucket) {
+                break;
+            }
+            arc.catch_up();
+            arc.step(&db, &bucket).unwrap();
+        }
+        assert!(looks(&bucket), "it never got to the manifest");
+        bucket.state().dead = true;
+        let mut at = 1;
+        while sealed_segment_count(&db) < 3 {
+            write_records_at(&mut db, at, 1);
+            at += 1;
+            arc.step(&db, &bucket).unwrap();
+        }
+        bucket.state().dead = false;
+        fault.store(SYNC_FAILS, Ordering::Relaxed);
+        let refused = arc.step(&db, &bucket).unwrap_err().to_string();
+        assert!(refused.contains("can't be synced"), "{refused}");
+        assert!(manifest(&bucket).is_none() && has_receipt(&sim));
+        // The gap, which holds nothing. Then the log drops what it may, and the process dies.
+        arc.step(&db, &bucket).unwrap_err();
+        assert!(arc.gapped());
+        db.checkpoint().unwrap();
+        drop((arc, db));
+        if power_loss {
+            sim.disk().sync_dir(RECEIPT).unwrap();
+            sim.crash_disk_now();
+            sim.restart();
+        }
+        assert_goes_on(&sim, &bucket, &format!("power loss: {power_loss}"));
+    }
+}
+
+/// Two stops can be repaired: a manifest that doesn't decode, and this node under another name. What
+/// it takes is a restart, and that needs the record it compares. A stopped archive takes no more
+/// steps, so the log itself has to keep that record, and to stop keeping it before the disk fills.
+#[test]
+fn a_stop_can_be_repaired_until_the_log_has_grown_past_the_bound() {
+    for (renamed, late) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("renamed {renamed}, late {late}");
+        let (sim, bucket) = node(30);
+        let good = bucket.contents();
+        if !renamed {
+            let mut s = bucket.state();
+            s.objects.get_mut(&manifest_key(PREFIX)).unwrap()[0] ^= 0xff;
+        }
+        let mut db = reopen(&sim);
+        let mut cfg = archive_config_bounded(0, 8 << 20, 2);
+        if renamed {
+            cfg.writer = "node-renamed".to_string();
+        }
+        let mut arc = Archive::open(cfg, &mut db).unwrap();
+        let mut notices = Vec::new();
+        // Two newer segments are enough for a log to let go of a record that nothing holds. In time is
+        // before a fourth one is sealed, counted from the record's own.
+        let mut ends = std::collections::BTreeSet::new();
+        for i in 0..1_000 {
+            if !late && ends.len() == 3 {
+                break;
+            }
+            write_records_at(&mut db, 30 + i, 1);
+            if i % 10 == 9 {
+                db.checkpoint().unwrap();
+            }
+            arc.catch_up();
+            if let Err(e) = arc.step(&db, &bucket) {
+                notices.push(e.to_string());
+            }
+            let sealed = db.sealed_segments().unwrap();
+            ends.extend(sealed.last().map(|s| s.layout_end));
+            assert!(sealed.len() <= 5, "{case}: held after a stop: {sealed:?}");
+        }
+        db.checkpoint().unwrap();
+        assert!(arc.stopped() && notices.len() == 1, "{case}: {notices:?}");
+        let until = "before the log has grown by 3 more segments";
+        assert!(notices[0].contains(until), "{case}: {}", notices[0]);
+        assert_eq!(db.log_base() > 29, late, "{case}: {}", db.log_base());
+        drop((arc, db));
+
+        bucket.state().objects = good.clone();
+        if !late {
+            assert_goes_on(&sim, &bucket, &case);
+            assert_eq!(manifest(&bucket).unwrap().generation, 0, "{case}");
+            continue;
+        }
+        let arc = run_on(&mut reopen(&sim), &bucket, 400);
+        assert!(arc.stopped() && bucket.contents() == good, "{case}");
+    }
+}
+
+/// Overwrites the older half of the receipt as a later release would lay it out: the version, the
+/// length, the turn and the prefix where they are now, a rest that nobody here can read, and the
+/// checksum at the end. `whole` is false for one that a crash tore.
+fn a_later_release_wrote(sim: &Sim, whole: bool) {
+    let file = sim.disk().open(RECEIPT).unwrap();
+    let halves = [0, 1].map(|slot| {
+        let mut half = [0u8; RECEIPT_HALF];
+        file.read_at(slot * 4096, &mut half).unwrap();
+        (receipt_turn(&half), half)
+    });
+    let older = if halves[0].0 < halves[1].0 { 0 } else { 1 };
+    let (turn, newest) = halves[1 - older];
+    let mut later = vec![newest[0] + 1];
+    later.extend_from_slice(&200u16.to_le_bytes());
+    later.extend_from_slice(&(turn + 1).to_le_bytes());
+    later.extend_from_slice(&newest[11..15]);
+    later.resize(196, 0xab);
+    later.extend_from_slice(&crc32(&later).to_le_bytes());
+    if !whole {
+        later[100] ^= 1;
+    }
+    file.write_at(older as u64 * 4096, &later).unwrap();
+    file.sync().unwrap();
+}
+
+/// A later release has written the receipt, and this one is started again. It can't tell what the
+/// directory has archived, and says so in words of its own, because nothing here is damaged. The
+/// receipt stays, so the later release can go on. So does the way out: a new prefix.
+#[test]
+fn a_receipt_from_a_later_release_stops_the_archive_and_is_left_as_it_is() {
+    let (sim, bucket) = node(30);
+    a_later_release_wrote(&sim, true);
+    let receipt = files(&sim).remove(RECEIPT);
+    for _ in 0..2 {
+        let text = refusal(&mut reopen(&sim), &bucket);
+        for needle in ["a newer version", RECEIPT, "NO backup", NEW_PREFIX] {
+            assert!(text.contains(needle), "no {needle:?} in: {text}");
+        }
+        assert!(!text.contains("damaged"), "{text}");
+        assert!(files(&sim).remove(RECEIPT) == receipt, "it was changed");
+    }
+
+    let mut db = reopen(&sim);
+    let cfg = ArchiveConfig {
+        prefix: "node-a-2".to_string(),
+        ..cadence(0)
+    };
+    let mut arc = Archive::open(cfg, &mut db).unwrap();
+    settle(&mut arc, &db, &bucket);
+    assert!(!arc.stopped() && arc.archived_through() == db.last_applied());
+}
+
+/// The later release died in its first write, so its half is torn. It writes the receipt before the
+/// manifest, so the bucket still holds what the other half names.
+#[test]
+fn half_a_receipt_from_a_later_release_does_not_hide_the_whole_one() {
+    let (sim, bucket) = node(30);
+    a_later_release_wrote(&sim, false);
+    assert_goes_on(&sim, &bucket, "the later release's half is torn");
+    assert_eq!(manifest(&bucket).unwrap().generation, 0);
 }
 
 /// Two copies restored from one backup, both started with the prefix it came from. They commit at
@@ -2314,9 +2676,9 @@ fn a_0_8_0_meta_that_claims_more_batches_than_it_can_have_is_not_enumerated() {
 fn damage_the_receipt(sim: &Sim, which: &[usize]) {
     let file = sim.disk().open(RECEIPT).unwrap();
     let turn = |slot: u64| {
-        let mut b = [0u8; 8];
-        file.read_at(slot * 4096, &mut b).unwrap();
-        u64::from_le_bytes(b)
+        let mut half = [0u8; RECEIPT_HALF];
+        file.read_at(slot * 4096, &mut half).unwrap();
+        receipt_turn(&half)
     };
     let newest = if turn(1) > turn(0) { 1 } else { 0 };
     for &w in which {
@@ -2400,9 +2762,10 @@ fn a_receipt_from_before_the_log_was_replaced_counts_as_none() {
 fn has_receipt(sim: &Sim) -> bool {
     let file = sim.disk().open(RECEIPT).unwrap();
     (0..2).any(|slot| {
-        let mut copy = [0u8; 73];
-        let read = file.read_at(slot * 4096, &mut copy);
-        read.is_ok() && crc32(&copy[..69]).to_le_bytes() == copy[69..]
+        let mut half = [0u8; RECEIPT_HALF];
+        let read = file.read_at(slot * 4096, &mut half);
+        let (body, crc) = half.split_at(RECEIPT_HALF - 4);
+        read.is_ok() && crc32(body).to_le_bytes() == crc
     })
 }
 

@@ -4037,7 +4037,7 @@ fn declared_outbound(host: Option<&str>) -> String {
 pub struct Db {
     engine: Engine<TableMachine>,
     cfg: DbConfig,
-    retention_pins: Vec<Box<dyn Fn() -> u64 + Send>>,
+    retention_pins: Vec<Box<dyn Fn(&[u64]) -> u64 + Send>>,
     records_since_checkpoint: u64,
     /// `WriteGate::Allowed` (the default) permits commits; `NotPrimary`
     /// (`forbid_writes`) and `Verifying` (`verify_writes`) both refuse every
@@ -4560,8 +4560,7 @@ impl Db {
         if let Some(applied) = applied {
             write_horizon_breadcrumb(self.engine.wal().disk(), &self.cfg.store_path, applied)?;
         }
-        let mut keep_from = applied.map_or(0, |s| s + 1);
-        keep_from = keep_from.min(self.retention_floor());
+        let keep_from = applied.map_or(0, |s| s + 1);
         // Event retention GC runs ONLY here, at the cadence-driven
         // checkpoint — never inside `transact`/`Store::apply`, because GC is
         // not a log record. That is the determinism argument: a primary and
@@ -4586,9 +4585,11 @@ impl Db {
             store.gc_events(floor)?;
         }
         self.records_since_checkpoint = 0;
-        self.engine
-            .wal_mut()
-            .gc(keep_from, self.cfg.retain_segments)
+        let pins = &self.retention_pins;
+        self.engine.wal_mut().gc_over(
+            |bases| pins.iter().map(|p| p(bases)).fold(keep_from, u64::min),
+            self.cfg.retain_segments,
+        )
     }
 
     /// The spec §2 "the store checkpoints at open" step (persist-store-at-
@@ -4641,15 +4642,25 @@ impl Db {
     /// floors independently, and an override would have let whichever
     /// registered last silently delete the other's records.
     pub fn add_retention_pin(&mut self, pin: Box<dyn Fn() -> u64 + Send>) {
+        self.add_retention_pin_over(Box::new(move |_: &[u64]| pin()));
+    }
+
+    /// `add_retention_pin`, for a pin that has a limit. Every `checkpoint`
+    /// gives it the first seq of each segment of the log, oldest first, and the
+    /// open one is the last. So it can see how much it holds, and let go of it
+    /// even if whoever registered it does nothing any more.
+    #[doc(hidden)]
+    pub fn add_retention_pin_over(&mut self, pin: Box<dyn Fn(&[u64]) -> u64 + Send>) {
         self.retention_pins.push(pin);
     }
 
     /// The effective retention floor: the min over registered pins, or
-    /// `u64::MAX` when none holds.
+    /// `u64::MAX` when none holds. A pin with a limit answers as if it were
+    /// within it.
     pub fn retention_floor(&self) -> u64 {
         self.retention_pins
             .iter()
-            .map(|p| p())
+            .map(|p| p(&[]))
             .min()
             .unwrap_or(u64::MAX)
     }

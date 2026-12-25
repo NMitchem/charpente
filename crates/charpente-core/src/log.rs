@@ -515,6 +515,16 @@ impl Wal {
     /// replays as no-ops through the store's skip_through gate, once
     /// `Db::open` seeds recovery from `base_seq` — T3).
     pub fn gc(&mut self, keep_from: u64, retain_segments: usize) -> io::Result<()> {
+        self.gc_over(|_| keep_from, retain_segments)
+    }
+
+    /// `gc`, with a `keep_from` that depends on the segments there are: it is
+    /// given the first seq of each, oldest first, and the open one is the last.
+    pub(crate) fn gc_over(
+        &mut self,
+        keep_from: impl FnOnce(&[u64]) -> u64,
+        retain_segments: usize,
+    ) -> io::Result<()> {
         self.check_poison()?;
         let prefix = format!("{}/", self.cfg.dir);
         let names = self.guard(self.disk.list(&prefix))?;
@@ -522,6 +532,7 @@ impl Wal {
         for name in &names {
             bases.push(parse_segment_name(&self.cfg.dir, name)?);
         }
+        let keep_from = keep_from(&bases);
         let deletable = names.len().saturating_sub(retain_segments.max(1));
         for i in 0..deletable {
             // names[i]'s frames end where names[i + 1] begins.

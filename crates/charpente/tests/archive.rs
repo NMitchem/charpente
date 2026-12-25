@@ -3982,10 +3982,14 @@ fn a_manifest_that_becomes_unreadable_mid_run_stops_this_writer_too() {
         corrupt,
         "the archive swapped a manifest it could not read"
     );
+    // Until 2026-12-25 it held nothing. But this stop is repaired by putting the manifest back and
+    // restarting, and the restart compares the last archived record with the receipt. So the log
+    // keeps that one record, for as long as `a_stop_can_be_repaired_until_the_log_has_grown_past_
+    // the_bound` says, and none of what the archive still had to ship.
     assert_eq!(
-        db.retention_floor(),
-        u64::MAX,
-        "a stopped archive is still holding the WAL against gc (spec §5)"
+        Some(db.retention_floor()),
+        arc.archived_through(),
+        "a stopped archive holds the last record it archived and nothing after it (spec §5)"
     );
     assert!(arc.stopped(), "the archive did not reach a verdict");
 }

@@ -195,8 +195,10 @@
 //! **One record more, always.** The next start compares the log with the
 //! receipt at the last record that was archived, and that one is just below
 //! what this archive still needs. So the pin keeps it as well, in both states
-//! (`Pin::judged_by`). It costs one segment at most, because the receipt moves
-//! on to a later record whenever the log moves on without the archive.
+//! (`Pin::judged_by`). It costs one segment, because the receipt moves on to a
+//! later record whenever the log moves on without the archive. Where it can't,
+//! because it can't be written or the archive has stopped, the pin itself lets
+//! go of the record after `pin_segments` + 1 segments (`Pin::floor_over`).
 //!
 //! **The release is a STATE, not a VALUE** (ruling 49). `Db::retention_floor`
 //! is a *min* over pin closures and `db.rs` documents `u64::MAX` as what "a
@@ -547,8 +549,10 @@ pub struct ArchiveConfig {
     /// on disk: the snapshot's own frontier is where its chain starts, so
     /// what sealed before it was taken is released rather than held.)
     ///
-    /// The log keeps one segment more than this for the record that the next
-    /// start compares with the receipt (`check_history`).
+    /// The log also keeps the record that the next start compares with the
+    /// receipt (`check_history`). That is one segment more. After a stop that
+    /// can be repaired, or while the receipt can't be written, the log grows by
+    /// `pin_segments` + 1 segments for it, and then lets go of it.
     ///
     /// Must be at least 1; `open` asserts it. Zero would yield at the first
     /// un-archived segment and make every generation one segment long.
@@ -730,9 +734,34 @@ struct Pin {
     holding: bool,
     /// The seq of the record the next start judges this log by, which the
     /// closure reports whether or not the archive holds `floor`. `None` until
-    /// this start has judged the log, where there is no receipt, and once the
-    /// archive has stopped.
+    /// this start has judged the log, where there is no receipt, where the log
+    /// hasn't got that record, and after a stop that no restart can end.
     judged_by: Option<u64>,
+    /// The last one that the log was allowed to drop (`floor_over`).
+    let_go: Option<u64>,
+}
+
+impl Pin {
+    /// What the closure reports for a log whose segments begin at `bases`, and
+    /// the record it has let go of now, if it has.
+    ///
+    /// The limit is here, and not in `Archive::step`, because a stopped archive
+    /// takes no more steps. `most` is how many sealed segments the log keeps for
+    /// `judged_by` alone.
+    fn floor_over(&mut self, bases: &[u64], most: usize) -> (u64, Option<u64>) {
+        let floor = if self.holding { self.floor } else { u64::MAX };
+        let Some(seq) = self.judged_by else {
+            return (floor, None);
+        };
+        // A sealed segment ends where the next one begins.
+        let ends = bases.iter().skip(1);
+        if ends.filter(|&&end| end > seq && end <= floor).count() <= most {
+            return (seq.min(floor), None);
+        }
+        self.judged_by = None;
+        self.let_go = Some(seq);
+        (floor, Some(seq))
+    }
 }
 
 /// A manifest on its way into the bucket.
@@ -1169,21 +1198,36 @@ impl Archive {
             floor: db.log_base(),
             holding: true,
             judged_by: None,
+            let_go: None,
         }));
+        let receipt_file = receipt::path(db.beside_the_store().1);
         let opening_tail = db
             .sealed_segments()?
             .last()
             .map_or_else(|| db.log_base(), |s| s.layout_end + 1);
-        db.add_retention_pin(Box::new({
+        db.add_retention_pin_over(Box::new({
             let pin = Arc::clone(&pin);
+            let most = cfg.pin_segments.saturating_add(1);
+            let (file, prefix) = (receipt_file.clone(), cfg.prefix.clone());
             // RULING 49: the release lives HERE, in what the closure
             // reports, and never in `floor`. `Db::retention_floor` is a min
             // and `db.rs` documents `u64::MAX` as "a pin that is not
             // holding" — its identity element.
-            move || {
-                let pin = pin.lock().expect("uncontended");
-                let floor = if pin.holding { pin.floor } else { u64::MAX };
-                pin.judged_by.map_or(floor, |seq| seq.min(floor))
+            move |bases: &[u64]| {
+                let (floor, let_go) = pin.lock().expect("uncontended").floor_over(bases, most);
+                if let Some(seq) = let_go {
+                    // Said here, because a stopped archive has no step to say it in.
+                    eprintln!(
+                        "charpente archive: Archive: the log no longer keeps seq {seq}, the \
+                         record that the next start compares with the receipt \"{file}\". It has \
+                         been kept for more than {most} log segments, because the archive has \
+                         stopped or can't write that file. A restart from here stops the archive, \
+                         and leaves the backup at prefix \"{prefix}\" as it is. Fix: if the file \
+                         can't be written, check the data directory's disk: an archive that still \
+                         runs then goes on by itself. Otherwise {NEW_PREFIX}."
+                    );
+                }
+                floor
             }
         }));
         Ok(Archive {
@@ -1204,7 +1248,7 @@ impl Archive {
             opened_at: db.last_applied(),
             history_checked: false,
             receipt: Receipt::default(),
-            receipt_file: receipt::path(db.beside_the_store().1),
+            receipt_file,
             missing: false,
             gave_up_an_object: false,
             position: None,
@@ -1664,9 +1708,46 @@ impl Archive {
         {
             self.receipt.note_seen(db, tail, crc)?;
         }
-        let judged_by = self.receipt.judged_by().map(|(seq, _)| seq);
-        self.pin.lock().expect("uncontended").judged_by = judged_by;
+        // Where the receipt names nothing, the file may: see `announce`.
+        if let Some((seq, _)) = self.receipt.judged_by() {
+            self.keep_record(db, seq);
+        }
         Ok(())
+    }
+
+    /// Has the log keep its record at `seq` for the next start, instead of the
+    /// one it kept. Nothing changes if it has no such record: a store that was
+    /// built at `seq` answers for that one itself (`frontier_crc`), and one that
+    /// is gone doesn't come back.
+    fn keep_record(&self, db: &Db, seq: u64) {
+        let mut pin = self.pin.lock().expect("uncontended");
+        if seq >= db.log_base() && pin.let_go != Some(seq) {
+            pin.judged_by = Some(seq);
+        }
+    }
+
+    /// Announces in the receipt that `next` is about to replace `current`.
+    ///
+    /// `false` if the log has let go of the chain while the store was asked
+    /// (`overran`). The receipt must not name a record that nothing can answer
+    /// for, or the next start couldn't compare. So the archive looks at the
+    /// bucket again and begins from there, and `yield_or_bound` finds the gap.
+    fn announce(&mut self, db: &Db, current: Option<Named>, next: Named) -> io::Result<bool> {
+        let gone = db.log_base() > next.end;
+        if gone && db.seed_frontier()?.is_none_or(|(seq, _)| seq != next.end) {
+            self.state = State::Opening { started: false };
+            return Ok(false);
+        }
+        // The first receipt's record is kept from before it is written. If only
+        // the sync fails, the file can name `next` and this process doesn't know.
+        // Later ones don't need it: the record before is kept, and lies below.
+        let first = self.pin.lock().expect("uncontended").judged_by.is_none();
+        if first {
+            self.keep_record(db, next.end);
+        }
+        self.receipt.swap(db, current, next)?;
+        self.keep_comparable(db)?;
+        Ok(true)
     }
 
     /// Gives up the generation being built, and every sealed segment held
@@ -1759,10 +1840,13 @@ impl Archive {
     /// prevent. RULING 49: the release is `Pin::holding`, never a
     /// `u64::MAX` written into the floor, so the floor stays the real,
     /// monotonic seq `pin_floor()`'s doc promises.
+    ///
+    /// The record that the next start compares stays pinned, because some stops
+    /// end with a repair and a restart. That one has a limit of its own, which
+    /// needs no more steps (`Pin::floor_over`).
     fn stop(&mut self, notice: io::Error) -> io::Error {
         let floor = self.pin_floor();
         self.yield_pin(floor);
-        self.pin.lock().expect("uncontended").judged_by = None;
         self.state = State::Stopped;
         self.idle = true;
         notice
@@ -1838,16 +1922,18 @@ impl Archive {
              generation {}. Two nodes archiving to one prefix both write that single key, and a \
              generation interleaved into it leaves a bucket neither node can restore from (spec \
              §2, §4), so this archive stops rather than advancing a manifest it does not own. It \
-             has released its WAL retention pin so Wal::gc proceeds, and the Db is untouched. \
+             no longer holds the log for what it hasn't shipped, so Wal::gc proceeds, and the Db \
+             is untouched. \
              {left_behind} Fix: if \"{theirs}\" has replaced this node, shut this one down. If \
              this is the same node under a new name, give it its old ArchiveConfig::writer. If \
-             both are to run, {NEW_PREFIX}. Restart here is \
+             both are to run, {NEW_PREFIX}. {}Restart here is \
              the whole PROCESS: the archive is an arm of this Db, there is no in-process re-open, \
              and recovering a stopped archive therefore costs a database restart.",
             self.cfg.prefix,
             manifest_key(&self.cfg.prefix),
             self.cfg.writer,
-            self.generation
+            self.generation,
+            self.repair_soon()
         ))
     }
 
@@ -1902,17 +1988,33 @@ impl Archive {
              and which generation is live (spec §2, §4), so an archive that cannot read it \
              cannot tell whether the objects here are its own or another writer's; opening a \
              fresh generation over them would be exactly the interleave spec §4 forbids, on no \
-             evidence at all. This archive stops rather than guessing: {left_behind}, its \
-             retention pin is released so Wal::gc proceeds, and the Db is untouched. The refusal \
+             evidence at all. This archive stops rather than guessing: {left_behind}, it \
+             no longer holds the log for what it hasn't shipped, so Wal::gc proceeds, and the Db is \
+             untouched. The refusal \
              does not lapse on its own — a re-fetch may well succeed, since a CRC mismatch \
              cannot distinguish a corrupt object from a corrupted read, but retrying it silently \
              and forever is how an archive stops shipping without ever saying so. Fix: re-fetch \
-             or restore that manifest object and restart this node, or {NEW_PREFIX}. Restart here \
+             or restore that manifest object and restart this node, or {NEW_PREFIX}. {}Restart here \
              is the whole PROCESS: the archive is an arm of this Db, there is no in-process \
              re-open, and recovering a stopped archive therefore costs a database restart.",
             self.cfg.prefix,
-            manifest_key(&self.cfg.prefix)
+            manifest_key(&self.cfg.prefix),
+            self.repair_soon()
         ))
+    }
+
+    /// For the stops that a repair and a restart end: how long they do. Nothing
+    /// where the restart has nothing to compare anyway.
+    fn repair_soon(&self) -> String {
+        if self.pin.lock().expect("uncontended").judged_by.is_none() {
+            return String::new();
+        }
+        format!(
+            "Do either before the log has grown by {} more segments: until then it keeps the \
+             record that a restart compares with the receipt, and after that only a new prefix \
+             helps. ",
+            self.cfg.pin_segments.saturating_add(1)
+        )
     }
 
     /// HARD RULE 5, and this task's entire operator surface: a gap is the
@@ -2045,7 +2147,10 @@ impl Archive {
     /// starting: a read that fails here is tried again.
     fn check_history(&mut self, db: &Db) -> io::Result<()> {
         self.state = State::Opening { started: false };
-        self.receipt = Receipt::load(db, &self.cfg.prefix)?;
+        self.receipt = match Receipt::load(db, &self.cfg.prefix) {
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => return Err(self.stop(e)),
+            read => read?,
+        };
         let Some((seq, expected)) = self.receipt.judged_by() else {
             self.history_checked = true;
             return Ok(());
@@ -2176,6 +2281,8 @@ impl Archive {
         } else if let Some(named) = self.receipt.find(&m) {
             return Ok(Some(Some((m, named))));
         } else {
+            // A restart doesn't end this one, so the log keeps nothing for it.
+            self.pin.lock().expect("uncontended").judged_by = None;
             self.not_ours_notice(&m, snapshot_awaiting_swap)
         };
         Err(self.stop(notice))
@@ -2964,18 +3071,10 @@ impl Archive {
         // is non-empty by then.
         let opens = swap.commits.is_some();
         let looked = match self.look(store, &mut started, opens) {
-            // The log has let go of this chain while the store was asked
-            // (`overran`). The receipt must not name a record that is gone,
-            // or the next start couldn't compare. The next step finds the gap.
-            Ok(Some(_)) if db.log_base() > swap.next.end => Ok(None),
-            // And one that isn't gone yet is held from here on, before
-            // anything else is committed.
             Ok(Some(found)) => {
                 let current = found.as_ref().map(|(_, named)| *named);
-                let announced = self.receipt.swap(db, current, swap.next);
-                announced
-                    .and_then(|()| self.keep_comparable(db))
-                    .map(|()| Some(found))
+                let announced = self.announce(db, current, swap.next);
+                announced.map(|announced| announced.then_some(found))
             }
             other => other,
         };

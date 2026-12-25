@@ -140,6 +140,8 @@ keeps the checksum of the newest record the manifest holds.
 | empty or rolled-back directory | it names none, or an older one: stops at every start |
 | two copies restored from one backup | both name the same manifest; the first to write changes it, and the other stops |
 | a second node on the prefix | the same |
+| stopped, repaired and restarted | the log keeps the record for `pin_segments` + 1 more segments: goes on until then |
+| a receipt from a newer release | it can't be read here: stops, and is left as it is |
 | interrupted restore | `restore` removes the old receipt first and writes the new one last |
 | re-seeded from a replication peer | the receipt records the store's seed frontier, and one from another timeline counts as none |
 
@@ -172,15 +174,46 @@ because the pin used to hold only what still had to be shipped: once a segment h
 shipped, a checkpoint could drop it, and the last record in it is the one to compare. An
 ordinary restart of a busy app, a crash during a snapshot and an outage longer than
 `pin_segments` all end there. So there is a second half: **while its archive runs, a log never
-drops the record it is judged by.** The pin holds that record as well, which costs at most one
-more segment. When the log has to go on without the archive, in an outage, the receipt first
-moves on to a later record of the same log, once per segment. The same when a snapshot begins
-while the archive is behind. The process that writes it down has compared the log at its start,
-so a log that holds the later record also held the earlier one.
+drops the record it is judged by.** The pin holds that record as well, which costs one more
+segment. When the log has to go on without the archive, in an outage, the receipt first moves
+on to a later record of the same log, once per segment. The same when a snapshot begins while
+the archive is behind. The process that writes it down has compared the log at its start, so a
+log that holds the later record also held the earlier one.
+
+**The limit.** Two things keep the receipt from moving on: it can't be written, or the archive
+has stopped. Then the log would be held at that record until the disk is full and the app
+stops. So after `pin_segments` + 1 sealed segments that are held for it alone, the pin lets go
+of it and says so. The next start then stops, which is the safe side. While the process runs,
+nothing is lost: once the receipt can be written again, it names a later record. A stopped
+archive takes no more steps, so the limit can't be checked in one. It sits in the pin, which
+every checkpoint asks, and which is given the segments the checkpoint has listed anyway.
+
+**Stops that end with a repair** keep the record under the same limit: a manifest that doesn't
+decode, one from another release, and another `writer`. Without that, the restart after the
+repair would have nothing to compare as soon as the log had two newer segments. The stop over a
+manifest that isn't this directory's keeps nothing, because no restart ends it.
+
+**The first receipt.** Before the first backup nothing is kept, because there is nothing to
+compare. If the receipt's first write reaches the disk and only its sync fails, the file names
+a record that this process doesn't hold for it. So that record is pinned before the write.
+Later writes don't need it: the record before stays pinned until the new receipt is durable,
+and lies below.
+
+**A record that is in no log.** A restore from a snapshot alone starts the log right after the
+snapshot's last record, and the store keeps that record's checksum (`Db::seed_frontier`).
+Whether a record can be compared is therefore asked of both. Asking only whether the log begins
+above it made the first backup of such a node wait for ever, which a review found before this
+was released.
+
+**The receipt has a version.** Every copy begins with it, its length, its turn and its prefix,
+and ends with a checksum over all of that, and these places are fixed for good. So a release
+that meets a newer one's receipt knows that it isn't damaged, says so, and writes nothing. If
+the newest whole copy is one it can read, that one counts: a torn copy of a newer release has
+announced a PUT that never began.
 
 What it costs: an app that ran without its archive until the log had dropped that record needs
 a new prefix. With the defaults that takes a checkpoint (4,096 records) and two newer log
-segments of 64 MiB.
+segments, which is 64 to 128 MiB of log.
 
 *Two other ways were considered.*
 
@@ -191,13 +224,20 @@ segments of 64 MiB.
   is another node's, with this receipt copied in, as somebody might do who reads "has no
   receipt" in the notice. Each ends in step 3, so the stop is needed anyway. With it, this
   check would add one case: the app runs on without its archive after the loss, and commits, at
-  exactly the seq that is compared, a record that is the same byte for byte. It is left out,
-  and named here, because it takes a disk that lost synced records, a start without the archive
-  right after it, and that coincidence.
+  exactly the seq that is compared, a record that is the same byte for byte. The same
+  coincidence can also hide the loss from a start with the archive on, if the app commits past
+  that seq and the process dies before the receipt has been given up. It is left out, and named
+  here, because it takes a disk that lost synced records, one of these two orders right after
+  it, and that coincidence.
 - **A new generation that keeps the old one.** `restore` finds a backup through the one
   manifest under its prefix. Once that is overwritten, nothing names the old generation's
   objects, and they are as lost as deleted ones. Keeping it would take a second manifest key
   and a way to restore from it. A new prefix is that already.
+
+**What stays open: a log copied into the directory of a running app.** The log is compared once
+per start, so that one would be taken for the one that was, and the receipt would move on to
+one of its records. Comparing before every write of the receipt would find only some of these.
+GUIDE §15 forbids it.
 
 **Why not one fixed identity** in the directory and in the manifest. It settles an empty
 directory. But a directory that was rolled back or copied keeps its identity, so it doesn't settle

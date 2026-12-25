@@ -11191,6 +11191,10 @@ its archive stops rather than replace the backup ("A data directory the bucket i
 below). Keep the prefix only if the old machine is gone for good. If it might come back, give
 the new one its own prefix: of two nodes on one prefix only one can go on.
 
+From the first start with `--archive-to` on, always give it. An app that runs without it for
+long, 64 to 128 MiB of log with the defaults, needs a new prefix afterwards ("Switching the
+archive off", below).
+
 A mount that is missing at start looks like an empty directory. Create the bucket's parent
 directory on the mounted disk (`/mnt/backup/myapp` above, with `--archive-to
 /mnt/backup/myapp/bucket`), and a start without the mount is refused by name instead of
@@ -11271,14 +11275,15 @@ behave in ways worth reading before you pick a value.
 `pin_segments` is the archive's retention-pin bound, in sealed WAL segments. While the archive
 is behind, it holds the log above the segment it still needs; past this many, it releases and
 lets `Wal::gc` proceed. (One segment more stays for the record that the next start compares,
-below.) That is the direction the trade always runs — **on an object-store outage the archive
-yields, never the primary** — and it is why the number is not a correctness knob: too small
-costs wasted uploads and gap churn, too large costs held WAL on disk. Size it for the longer of
-the two waits it covers: an object-store outage you want to ride out, and the time one full
-snapshot takes to upload, during which nothing else ships at all. `read_budget_bytes` bounds
-the payload one segment-shipping step reads (8 MiB against the 64 MiB production segment size
-is eight steps per segment), and how much of the log one step walks to find its place after a
-restart; it exists so one kernel step is never a 64 MiB read.
+and up to `pin_segments` + 1 after a stop you can repair, below.) That is the direction the
+trade always runs — **on an object-store outage the archive yields, never the primary** — and
+it is why the number is not a correctness knob: too small costs wasted uploads and gap churn,
+too large costs held WAL on disk. Size it for the longer of the two waits it covers: an
+object-store outage you want to ride out, and the time one full snapshot takes to upload,
+during which nothing else ships at all. `read_budget_bytes` bounds the payload one
+segment-shipping step reads (8 MiB against the 64 MiB production segment size is eight steps
+per segment), and how much of the log one step walks to find its place after a restart; it
+exists so one kernel step is never a 64 MiB read.
 
 Two things to know before you deploy this:
 
@@ -11367,9 +11372,10 @@ on a copy of your own bucket before you rely on a number.
 The archive keeps a **receipt** in the data directory, `tables.redb.archive`: the last two
 manifests this directory put in the bucket, and the checksum of the newest record in each. It
 goes on only from one of those, and only if the log still holds the newer one's last record. As
-long as the archive runs, the log keeps that record. If the bucket has any other manifest, the
-log can't show the record, or there is no receipt, the archive **stops without touching the
-bucket**:
+long as the archive runs, the log keeps that record. Only an outage longer than `pin_segments`
+can't be waited for: then the log drops it, and the receipt names a later one first. If the
+bucket has any other manifest, the log can't show the record, or there is no receipt, the
+archive **stops without touching the bucket**:
 
 ```text
 charpente archive: Archive: the manifest at prefix "node-a" (generation 7, through seq 41203)
@@ -11413,17 +11419,45 @@ What each directory gets:
 | ran with its archive on until it stopped or died, also during an outage | goes on by itself, however long it was off |
 | ran without its archive for a while, and its log still holds the last record the receipt names | goes on by itself |
 | ran without its archive until its log had dropped that record | stops, at this start and at every later one, and needs a new prefix: nothing shows any more whether that log lost records first |
+| was stopped by a manifest that couldn't be read, or by another `writer`, and that is repaired | goes on, if its log hasn't dropped that record since |
 | is empty, or was rolled back, even by one manifest | stops, at this start and at every later one |
 | kept its receipt, but its log ends below that record or has another one there | the same |
 | was restored from this bucket, by one `restore` | goes on with the same prefix |
 | is one of two copies restored from it | the first to upload goes on; the other finds a manifest it didn't write, and stops |
 | was half restored when the machine died | stops, because `restore` writes the receipt last |
 | has no receipt (last archived by 0.8), or a damaged one | stops, whatever its log holds |
+| has a receipt from a newer release | stops, says so, and leaves the receipt as it is, so the newer release can go on |
 
-**Don't run the app without its archive for long** and then expect to go on with the old
-prefix. A checkpoint may drop the last archived record once the log has two newer segments (64
-MiB each by default), and from then on the old backup stays as it is and a new one needs a new
-prefix.
+**Switching the archive off for a while can cost you the prefix.** A checkpoint may drop the
+last archived record once the log has two newer segments. With the defaults that is after 64 to
+128 MiB of log: 11 to 22 minutes for an app that commits 100 KB a second, and days for a quiet
+one. It only counts while the app runs. From then on the old backup stays as it is, and a new
+one needs a new prefix.
+
+**A stop that you can repair has a limit as well.** Two stops end with a repair and a restart:
+a manifest that couldn't be read, once it is put back, and a node that was given another
+`writer`. The restart compares that same record, so the log keeps it until it has grown by
+`pin_segments` + 1 more segments. With the defaults that is 576 to 640 MiB, more than an hour
+and a half at 100 KB a second. Then this prints, and only a new prefix helps:
+
+```text
+charpente archive: Archive: the log no longer keeps seq 41203, the record that the next start
+compares with the receipt "tables.redb.archive". It has been kept for more than 9 log segments,
+because the archive has stopped or can't write that file. A restart from here stops the
+archive, and leaves the backup at prefix "node-a" as it is. Fix: if the file can't be written,
+check the data directory's disk: an archive that still runs then goes on by itself. Otherwise
+restart with a prefix nothing has used (ArchiveConfig::prefix, or --archive-prefix).
+```
+
+**Never copy files into the directory of a running app, and no log or receipt into another
+directory.** The archive compares its log once, when it starts. It would take a log that was
+put there later for its own, and replace the backup of the real one. Move whole directories,
+with the app stopped, or use `restore`.
+
+**After a downgrade**, a release that can't read the newer one's receipt stops its archive,
+says that `a newer version of charpente has written this data directory's receipt`, and changes
+nothing. Start the newer release again before the log has dropped that record, or give this one
+a new prefix.
 
 The receipt costs one small write and sync per manifest, at most about one a second, one per
 log segment during an outage, and an app that doesn't archive has none. Copying a data
@@ -11525,22 +11559,22 @@ the log reclaims while the pin is released is in no archived generation at all, 
 successful contact opens a fresh generation with a full snapshot rather than resuming the old
 one. Recoverable, and the archive recovers on its own.
 
-**A foreign manifest, or one that will not decode.** Either way the archive releases its pin
+**A foreign manifest, or one that will not decode.** Either way the archive no longer holds the
+log for what it hasn't shipped (only the one record a restart compares, for a while, above),
 and **stops permanently**, and says so again every 10 minutes like the refusal above —
-`stopped()` is terminal, and because the archive is an arm of the
-same single process, recovering it costs a *database* restart; there is no in-process
-re-open. A foreign manifest is one naming a different `writer`, and the notice gives both
-identities and both generations. An unreadable one wraps the decode failure — a CRC mismatch,
-a truncated object and a malformed body call for different operator actions, and only the
-decoder can tell them apart — and refuses rather than opening a fresh generation over objects
-it cannot prove are its own. Both name the manifest key, the prefix and the fix, and both say
-what is in the bucket conditionally on which check site raised them: at open this archive has
-uploaded nothing and the generation the manifest names is the live, untouched one, while at a
-swap its own objects are already there. Don't delete the manifest to get going again: a
-directory that has archived there before waits for it to come back. Start with a new prefix.
-Neither retries — two writers on one prefix is a configuration fact no amount of
-retrying reaches, and a silent forever-retry is how an archive stops shipping without ever
-saying so.
+`stopped()` is terminal, and because the archive is an arm of the same single process,
+recovering it costs a *database* restart; there is no in-process re-open. A foreign manifest is
+one naming a different `writer`, and the notice gives both identities and both generations. An
+unreadable one wraps the decode failure — a CRC mismatch, a truncated object and a malformed
+body call for different operator actions, and only the decoder can tell them apart — and
+refuses rather than opening a fresh generation over objects it cannot prove are its own. Both
+name the manifest key, the prefix and the fix, and both say what is in the bucket conditionally
+on which check site raised them: at open this archive has uploaded nothing and the generation
+the manifest names is the live, untouched one, while at a swap its own objects are already
+there. Don't delete the manifest to get going again: a directory that has archived there before
+waits for it to come back. Start with a new prefix. Neither retries — two writers on one prefix
+is a configuration fact no amount of retrying reaches, and a silent forever-retry is how an
+archive stops shipping without ever saying so.
 
 **Reclamation refusing a retired generation's snapshot.** A superseded generation's
 `snapshot/meta` claimed more batch objects than the archive will enumerate out of one

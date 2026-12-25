@@ -34,9 +34,19 @@ use charpente_core::db::Db;
 use charpente_core::io::Disk;
 
 use super::manifest::Manifest;
-use super::{end_of, frontier_crc};
+use super::{NEW_PREFIX, end_of, frontier_crc};
 
-const COPY_BYTES: usize = 73;
+/// Which layout a copy has. Count it up with every change after a release, and
+/// go on reading the ones before.
+///
+/// The first `HEAD_BYTES` keep their place in every version: this byte, the
+/// copy's length with its checksum, the turn and the prefix. So does the
+/// checksum over all of it, at the end. That is enough to tell a newer
+/// release's receipt from a damaged one, and whose it is.
+const VERSION: u8 = 1;
+const HEAD_BYTES: usize = 15;
+const COPY_BYTES: usize = 76;
+/// How far apart the two copies are, and as long as any version may get.
 const COPY_STRIDE: u64 = 4096;
 
 pub(super) fn path(store_path: &str) -> String {
@@ -91,7 +101,8 @@ pub(super) struct Receipt {
 
 impl Receipt {
     /// This directory's receipt for `prefix`. One that is about another
-    /// prefix or another timeline, or that can't be read, says nothing.
+    /// prefix or another timeline, or that is damaged, says nothing. One that a
+    /// newer release has written is `Unsupported`.
     pub(super) fn load(db: &Db, prefix: &str) -> io::Result<Receipt> {
         let (disk, store_path) = db.beside_the_store();
         let found = read_newest(disk, store_path)?;
@@ -101,11 +112,22 @@ impl Receipt {
             landed: false,
             named: [None, None],
             seen: None,
-            turn: found.as_ref().map_or(0, |r| r.turn),
+            turn: found.as_ref().map_or(0, |c| c.turn),
             entry_synced: false,
         };
+        let Some(found) = found.filter(|c| c.prefix == none.prefix) else {
+            return Ok(none);
+        };
+        if found.version > VERSION {
+            return Err(newer_release_notice(
+                &path(store_path),
+                found.version,
+                prefix,
+            ));
+        }
         Ok(found
-            .filter(|r| (r.prefix, r.timeline) == (none.prefix, none.timeline))
+            .receipt
+            .filter(|r| r.timeline == none.timeline)
             .unwrap_or(none))
     }
 
@@ -217,6 +239,8 @@ impl Receipt {
             | bit(self.seen.is_some(), 4);
         let (seed_seq, seed_crc) = self.timeline.unwrap_or_default();
         let mut out = Vec::with_capacity(COPY_BYTES);
+        out.push(VERSION);
+        out.extend_from_slice(&(COPY_BYTES as u16).to_le_bytes());
         out.extend_from_slice(&self.turn.to_le_bytes());
         out.extend_from_slice(&self.prefix.to_le_bytes());
         out.push(flags);
@@ -234,13 +258,11 @@ impl Receipt {
         out.try_into().expect("the fields add up to COPY_BYTES")
     }
 
-    fn decode(bytes: &[u8; COPY_BYTES]) -> Option<Receipt> {
+    /// Of a whole copy at `VERSION`.
+    fn decode(bytes: &[u8; COPY_BYTES]) -> Receipt {
         let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4"));
         let u64_at = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8"));
-        if crc32(&bytes[..COPY_BYTES - 4]) != u32_at(COPY_BYTES - 4) {
-            return None;
-        }
-        let on = |at: u8| bytes[12] & (1 << at) != 0;
+        let on = |at: u8| bytes[HEAD_BYTES] & (1 << at) != 0;
         let named = |at: usize, present: u8| {
             on(present).then(|| Named {
                 crc: u32_at(at),
@@ -248,37 +270,83 @@ impl Receipt {
                 end_crc: u32_at(at + 12),
             })
         };
-        Some(Receipt {
-            prefix: u32_at(8),
-            timeline: on(0).then(|| (u64_at(13), u32_at(21))),
+        Receipt {
+            prefix: u32_at(11),
+            timeline: on(0).then(|| (u64_at(16), u32_at(24))),
             landed: on(1),
-            named: [named(25, 2), named(41, 3)],
-            seen: on(4).then(|| (u64_at(57), u32_at(65))),
-            turn: u64_at(0),
+            named: [named(28, 2), named(44, 3)],
+            seen: on(4).then(|| (u64_at(60), u32_at(68))),
+            turn: u64_at(3),
             entry_synced: false,
+        }
+    }
+}
+
+/// A whole copy of any version.
+struct AnyCopy {
+    version: u8,
+    turn: u64,
+    prefix: u32,
+    /// What it says, if this release can read it.
+    receipt: Option<Receipt>,
+}
+
+impl AnyCopy {
+    /// `None` for a damaged one, a torn one, and where none was written.
+    fn read(bytes: &[u8]) -> Option<AnyCopy> {
+        let head = bytes.get(..HEAD_BYTES)?;
+        let len = u16::from_le_bytes(head[1..3].try_into().expect("2"));
+        let copy = bytes.get(..usize::from(len))?;
+        let (body, crc) = copy.split_last_chunk::<4>()?;
+        if body.len() < HEAD_BYTES || crc32(body).to_le_bytes() != *crc {
+            return None;
+        }
+        let known: Option<&[u8; COPY_BYTES]> = copy.try_into().ok().filter(|_| head[0] == VERSION);
+        Some(AnyCopy {
+            version: head[0],
+            turn: u64::from_le_bytes(head[3..11].try_into().expect("8")),
+            prefix: u32::from_le_bytes(head[11..15].try_into().expect("4")),
+            receipt: known.map(Receipt::decode),
         })
     }
 }
 
 /// The newest whole copy. One that a crash tore is not missed: the PUT it
 /// would have announced never started, so the other one names what the bucket
-/// holds. One that rotted leaves a receipt that names an older manifest than
-/// the bucket's, and the archive stops.
-fn read_newest(disk: &dyn Disk, store_path: &str) -> io::Result<Option<Receipt>> {
+/// holds. That is so whichever release tore it. One that rotted leaves a
+/// receipt that names an older manifest than the bucket's, and the archive
+/// stops.
+fn read_newest(disk: &dyn Disk, store_path: &str) -> io::Result<Option<AnyCopy>> {
     let file = disk.open(&path(store_path))?;
     let len = file.len()?;
-    let mut newest: Option<Receipt> = None;
+    let mut newest: Option<AnyCopy> = None;
     for at in [0, COPY_STRIDE] {
-        let mut bytes = [0u8; COPY_BYTES];
-        if len >= at + COPY_BYTES as u64 {
-            file.read_at(at, &mut bytes)?;
+        let there = len.saturating_sub(at).min(COPY_STRIDE);
+        if there < HEAD_BYTES as u64 {
+            continue;
         }
+        let mut bytes = vec![0; there as usize];
+        file.read_at(at, &mut bytes)?;
         newest = newest
             .into_iter()
-            .chain(Receipt::decode(&bytes))
-            .max_by_key(|r| r.turn);
+            .chain(AnyCopy::read(&bytes))
+            .max_by_key(|c| c.turn);
     }
     Ok(newest)
+}
+
+/// Not "damaged", and nothing is written: the newer release can still go on.
+fn newer_release_notice(file: &str, version: u8, prefix: &str) -> io::Error {
+    let notice = format!(
+        "Archive: a newer version of charpente has written this data directory's receipt, \
+         \"{file}\" (receipt version {version}, this release reads up to {VERSION}). So this \
+         release can't tell what the directory has archived to prefix \"{prefix}\". The archive \
+         has stopped, and has left the receipt and the bucket as they are. The database goes on \
+         serving with NO backup. Fix: start the newer version again, and soon: once the log has \
+         dropped the last record that was archived, that one stops as well. To stay with this \
+         release, {NEW_PREFIX}, which starts a new backup and leaves the old one alone."
+    );
+    io::Error::new(io::ErrorKind::Unsupported, notice)
 }
 
 /// Removes the receipt of a directory that is about to be replaced, before
