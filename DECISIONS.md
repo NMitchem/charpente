@@ -575,14 +575,14 @@ checkpoints soon drop the only record that could be compared. For the same reaso
 has dropped the last record the receipt names stops the archive, receipt or not. While its
 archive runs and can write the receipt, a log never drops it, so mostly an app that ran without
 its archive gets there, and it needs a new prefix. Where the receipt can't be written, or the
-archive has stopped, the log is held for that record for `pin_segments` + 1 segments and no
-longer, because a backup must not fill the disk of the app. A fixed identity for the directory
-can't either, since a directory that was rolled back or copied keeps it. The alternative was to
-open a new generation, which is what a gap does. It was refused because a new generation
-deletes the one it supersedes: a replacement machine started on an empty directory, before
-anyone has run `restore`, would snapshot the empty database and delete the only backup. The
-cost is that such a node runs with no backup until an operator acts, and says so on stderr
-every 10 minutes.
+archive has stopped, the log is held for that record for 2 × (`pin_segments` + 1) segments and
+no longer, because a backup must not fill the disk of the app. A fixed identity for the
+directory can't either, since a directory that was rolled back or copied keeps it. The
+alternative was to open a new generation, which is what a gap does. It was refused because a
+new generation deletes the one it supersedes: a replacement machine started on an empty
+directory, before anyone has run `restore`, would snapshot the empty database and delete the
+only backup. The cost is that such a node runs with no backup until an operator acts, and says
+so on stderr every 10 minutes.
 
 Every object's key ends in a checksum of the generation up to there (`MANIFEST_FORMAT` 7), so
 two nodes on one prefix can't replace each other's objects. What an unclean stop leaves behind is

@@ -11277,9 +11277,9 @@ behave in ways worth reading before you pick a value.
 `pin_segments` is the archive's retention-pin bound, in sealed WAL segments. While the archive
 is behind, it holds the log above the segment it still needs; past this many, it releases and
 lets `Wal::gc` proceed. (One segment more stays for the record that the next start compares,
-and up to `pin_segments` + 1 after a stop you can repair, below. Between two steps of the
+and up to 2 × (`pin_segments` + 1) after a stop you can repair, below. Between two steps of the
 archive, a second at most while it is behind, the app may not seal more than that either, or a
-crash right then can stop the next start. With the defaults that is over 576 MiB of log in a
+crash right then can stop the next start. With the defaults that is over 1.1 GiB of log in a
 second, so it only matters if you make the segments much smaller.) That is the direction the
 trade always runs — **on an object-store outage the archive yields, never the primary** — and
 it is why the number is not a correctness knob: too small costs wasted uploads and gap churn,
@@ -11441,15 +11441,17 @@ one needs a new prefix.
 
 **A stop that you can repair has a limit as well.** Two stops end with a repair and a restart:
 a manifest that couldn't be read, once it is put back, and a node that was given another
-`writer`. The restart compares that same record, so the log keeps it until it has grown by
-`pin_segments` + 1 more segments. With the defaults that is 576 to 640 MiB, more than an hour
-and a half at 100 KB a second. Then this prints, and only a new prefix helps:
+`writer`. The restart compares that same record, so the log keeps it until more than 2 ×
+(`pin_segments` + 1) segments are sealed from that record on. With the defaults that is a
+little over 1.1 GiB of log after the last upload, more than three hours at 100 KB a second. An
+archive that was behind when it stopped has used up a part of that, so the notice says how many
+segments are left. Then this prints, and only a new prefix helps:
 
 ```text
 charpente archive: Archive: the log no longer keeps seq 41203, the record that the next start
 compares with the receipt "tables.redb.archive". The log has kept it while it grew by more than
-9 segments, because the archive has stopped or can't write that file. A restart from here stops
-the archive, and leaves the backup at prefix "node-a" as it is. Fix: if the file can't be
+18 segments, because the archive has stopped or can't write that file. A restart from here
+stops the archive, and leaves the backup at prefix "node-a" as it is. Fix: if the file can't be
 written, check the data directory's disk: an archive that still runs then goes on by itself.
 Otherwise restart with a prefix nothing has used (ArchiveConfig::prefix, or --archive-prefix).
 ```

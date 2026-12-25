@@ -198,7 +198,7 @@
 //! (`Pin::judged_by`). It costs one segment, because the receipt moves on to a
 //! later record whenever the log moves on without the archive. Where it can't,
 //! because it can't be written or the archive has stopped, the pin itself lets
-//! go of the record after `pin_segments` + 1 segments (`Pin::floor_over`).
+//! go of the record after a number of segments (`kept_for_the_next_start`).
 //!
 //! **The release is a STATE, not a VALUE** (ruling 49). `Db::retention_floor`
 //! is a *min* over pin closures and `db.rs` documents `u64::MAX` as what "a
@@ -551,10 +551,10 @@ pub struct ArchiveConfig {
     ///
     /// The log also keeps the record that the next start compares with the
     /// receipt (`check_history`). That is one segment more. After a stop that
-    /// can be repaired, or while the receipt can't be written, the log grows by
-    /// `pin_segments` + 1 segments for it, on top of what the archive held until
-    /// then, and lets go of it. If the app seals more than that between two steps
-    /// of an archive that is behind, a crash right then can stop the next start.
+    /// can be repaired, or while the receipt can't be written, the log lets go of
+    /// it once more than 2 × (`pin_segments` + 1) segments are sealed from it on.
+    /// If the app seals that many between two steps of an archive that is behind,
+    /// a crash right then can stop the next start.
     ///
     /// Must be at least 1; `open` asserts it. Zero would yield at the first
     /// un-archived segment and make every generation one segment long.
@@ -739,10 +739,6 @@ struct Pin {
     /// this start has judged the log, where there is no receipt, where the log
     /// hasn't got that record, and after a stop that no restart can end.
     judged_by: Option<u64>,
-    /// Where the open segment began at the first checkpoint since the archive
-    /// last held `floor`. What the log keeps for `judged_by` alone counts from
-    /// here (`floor_over`).
-    alone_from: Option<u64>,
     /// The last one that the log was allowed to drop (`floor_over`).
     let_go: Option<u64>,
 }
@@ -753,26 +749,32 @@ impl Pin {
     ///
     /// The limit is here, and not in `Archive::step`, because a stopped archive
     /// takes no more steps. `most` is how many sealed segments the log keeps for
-    /// `judged_by` alone. They count from when the archive let go of the log, and
-    /// not from the record: at a gap, more than the bound lie above it already.
+    /// `judged_by` alone (`kept_for_the_next_start`).
     fn floor_over(&mut self, bases: &[u64], most: usize) -> (u64, Option<u64>) {
         let floor = if self.holding { self.floor } else { u64::MAX };
-        if !self.holding && self.alone_from.is_none() {
-            self.alone_from = bases.last().copied();
-        }
         let Some(seq) = self.judged_by else {
             return (floor, None);
         };
         // A sealed segment ends where the next one begins.
-        let from = seq.max(self.alone_from.unwrap_or(0));
         let ends = bases.iter().skip(1);
-        if ends.filter(|&&end| end > from && end <= floor).count() <= most {
+        if ends.filter(|&&end| end > seq && end <= floor).count() <= most {
             return (seq.min(floor), None);
         }
         self.judged_by = None;
         self.let_go = Some(seq);
         (floor, Some(seq))
     }
+}
+
+/// How many sealed segments the log keeps for the one record that the next
+/// start compares, counted from the segment that holds it.
+///
+/// Counted from the record, because that and the segments are on disk: a count
+/// that began with the process would begin again with every restart, and an app
+/// that restarts often enough would keep its whole log. Twice the bound and one,
+/// because at a gap the bound and one lie above the record already.
+fn kept_for_the_next_start(pin_segments: usize) -> usize {
+    pin_segments.saturating_add(1).saturating_mul(2)
 }
 
 /// A manifest on its way into the bucket.
@@ -1209,7 +1211,6 @@ impl Archive {
             floor: db.log_base(),
             holding: true,
             judged_by: None,
-            alone_from: None,
             let_go: None,
         }));
         let receipt_file = receipt::path(db.beside_the_store().1);
@@ -1219,7 +1220,7 @@ impl Archive {
             .map_or_else(|| db.log_base(), |s| s.layout_end + 1);
         db.add_retention_pin_over(Box::new({
             let pin = Arc::clone(&pin);
-            let most = cfg.pin_segments.saturating_add(1);
+            let most = kept_for_the_next_start(cfg.pin_segments);
             let (file, prefix) = (receipt_file.clone(), cfg.prefix.clone());
             // RULING 49: the release lives HERE, in what the closure
             // reports, and never in `floor`. `Db::retention_floor` is a min
@@ -1478,9 +1479,6 @@ impl Archive {
         );
         pin.floor = floor;
         pin.holding = holding;
-        if holding {
-            pin.alone_from = None;
-        }
     }
 
     fn holding(&self) -> bool {
@@ -1922,6 +1920,7 @@ impl Archive {
     /// no manifest will ever name once this archive stops.
     fn foreign_writer_notice(
         &self,
+        db: &Db,
         theirs: &str,
         their_generation: u64,
         snapshot_awaiting_swap: bool,
@@ -1957,7 +1956,7 @@ impl Archive {
             manifest_key(&self.cfg.prefix),
             self.cfg.writer,
             self.generation,
-            self.repair_soon()
+            self.repair_soon(db)
         ))
     }
 
@@ -1994,6 +1993,7 @@ impl Archive {
     /// one for a mount that went away, and waits for it.
     fn unreadable_manifest_notice(
         &self,
+        db: &Db,
         source: &io::Error,
         snapshot_awaiting_swap: bool,
     ) -> io::Error {
@@ -2023,21 +2023,23 @@ impl Archive {
              re-open, and recovering a stopped archive therefore costs a database restart.",
             self.cfg.prefix,
             manifest_key(&self.cfg.prefix),
-            self.repair_soon()
+            self.repair_soon(db)
         ))
     }
 
     /// For the stops that a repair and a restart end: how long they do. Nothing
     /// where the restart has nothing to compare anyway.
-    fn repair_soon(&self) -> String {
-        if self.pin.lock().expect("uncontended").judged_by.is_none() {
+    fn repair_soon(&self, db: &Db) -> String {
+        let judged_by = self.pin.lock().expect("uncontended").judged_by;
+        let (Some(seq), Ok(sealed)) = (judged_by, db.sealed_segments()) else {
             return String::new();
-        }
+        };
+        let since = sealed.iter().filter(|s| s.layout_end >= seq).count();
         format!(
             "Putting the manifest or the old writer name back helps only until the log has grown by \
              {} more segments. Until then it keeps the record that a restart compares with the \
              receipt, and after that only a new prefix helps. ",
-            self.cfg.pin_segments.saturating_add(1)
+            kept_for_the_next_start(self.cfg.pin_segments).saturating_sub(since)
         )
     }
 
@@ -2144,7 +2146,7 @@ impl Archive {
         store: &dyn ObjectStore,
         mut started: bool,
     ) -> io::Result<()> {
-        match self.look(store, &mut started, false) {
+        match self.look(db, store, &mut started, false) {
             Ok(Some(found)) => self.adopt(db, found),
             // `self.state` is the placeholder `Idle` on entry (`step`'s
             // `mem::replace`), and an archive that fell back to it would
@@ -2250,6 +2252,7 @@ impl Archive {
     /// directory's.
     fn look(
         &mut self,
+        db: &Db,
         store: &dyn ObjectStore,
         started: &mut bool,
         snapshot_awaiting_swap: bool,
@@ -2296,12 +2299,12 @@ impl Archive {
             // See `unreadable_manifest_notice` for why this is terminal
             // rather than a bounded retry.
             Err(e) => {
-                let notice = self.unreadable_manifest_notice(&e, snapshot_awaiting_swap);
+                let notice = self.unreadable_manifest_notice(db, &e, snapshot_awaiting_swap);
                 return Err(self.stop(notice));
             }
         };
         let notice = if m.writer != self.cfg.writer {
-            self.foreign_writer_notice(&m.writer, m.generation, snapshot_awaiting_swap)
+            self.foreign_writer_notice(db, &m.writer, m.generation, snapshot_awaiting_swap)
         } else if let Some(named) = self.receipt.find(&m) {
             return Ok(Some(Some((m, named))));
         } else {
@@ -3094,7 +3097,7 @@ impl Archive {
         // `None`. A `commits: None` swap is a segment's, and `self.segments`
         // is non-empty by then.
         let opens = swap.commits.is_some();
-        let looked = match self.look(store, &mut started, opens) {
+        let looked = match self.look(db, store, &mut started, opens) {
             Ok(Some(found)) => {
                 let current = found.as_ref().map(|(_, named)| *named);
                 let announced = self.announce(db, current, swap.next);

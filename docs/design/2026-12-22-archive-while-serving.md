@@ -140,7 +140,7 @@ keeps the checksum of the newest record the manifest holds.
 | empty or rolled-back directory | it names none, or an older one: stops at every start |
 | two copies restored from one backup | both name the same manifest; the first to write changes it, and the other stops |
 | a second node on the prefix | the same |
-| stopped, repaired and restarted | the log keeps the record for `pin_segments` + 1 more segments: goes on until then |
+| stopped, repaired and restarted | the log keeps the record for up to 2 × (`pin_segments` + 1) segments: goes on until then |
 | a receipt from a newer release | it can't be read here: stops, and is left as it is |
 | interrupted restore | `restore` removes the old receipt first and writes the new one last |
 | re-seeded from a replication peer | the receipt records the store's seed frontier, and one from another timeline counts as none |
@@ -184,16 +184,16 @@ also held the earlier one.
 
 **The limit.** Two things keep the receipt from moving on: it can't be written, or the archive
 has stopped. Then the log would be held at that record until the disk is full and the app
-stops. So after `pin_segments` + 1 sealed segments that are held for it alone, the pin lets go
-of it and says so. They count from when the archive let go of the log and not from the record,
-because at a gap more than `pin_segments` lie above the record already, and a limit counted
-from there would be used up in the moment it is needed. So the log holds about 2 ×
-(`pin_segments` + 1) sealed segments at most, and what the notices say, "more segments", is
-right for an archive that stopped while it was behind. The next start then stops, which is the
-safe side. While the process runs, nothing is lost: once the receipt can be written again, it
-names a later record. A stopped archive takes no more steps, so the limit can't be checked in
-one. It sits in the pin, which every checkpoint asks, and which is given the segments the
-checkpoint has listed anyway.
+stops. So once more than 2 × (`pin_segments` + 1) segments are sealed from that record on, the
+pin lets go of it and says so. Twice, because at a gap `pin_segments` + 1 lie above it already,
+and as many are left for the time after. Counted from the record and not from the moment the
+archive let go of the log, because the record and the segments are on disk: a count in memory
+begins again with every restart, and an app that restarts often enough would keep its whole
+log. The notices of the stops say how many segments are left. The next start then stops, which
+is the safe side. While the process runs, nothing is lost: once the receipt can be written
+again, it names a later record. A stopped archive takes no more steps, so the limit can't be
+checked in one. It sits in the pin, which every checkpoint asks, and which is given the
+segments the checkpoint has listed anyway.
 
 **Stops that end with a repair** keep the record under the same limit: a manifest that doesn't
 decode, one from another release, and another `writer`. Without that, the restart after the

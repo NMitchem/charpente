@@ -1444,8 +1444,8 @@ fn a_snapshot_taken_late_frees_the_log_and_leaves_it_comparable() {
 /// the answer. What the receipt then names must still be there.
 ///
 /// A frame is 48 bytes, so a segment of 2 KiB holds 42 records and a burst of 100 seals two or three.
-/// With a bound of 2 the log keeps the record for three, so one burst between two steps is never too
-/// long, and four of them without an answer are always a gap.
+/// With a bound of 2 the log keeps the record for six, so one burst between two steps is never too long,
+/// and four of them without an answer are always a gap.
 #[test]
 fn a_first_backup_that_the_log_outran_leaves_it_comparable() {
     let mut hung = 0;
@@ -1511,7 +1511,8 @@ fn a_first_backup_that_the_log_outran_leaves_it_comparable() {
 /// whichever step this one dies after.
 ///
 /// 42 records to a segment, as above, so a burst of 200 seals four or five. With a bound of 4 the log
-/// keeps the record for five. Two bursts are more than the bound, and the second step declares a gap.
+/// keeps the record for ten. Two bursts are more than the bound, and the second step declares a gap. A
+/// third one makes it 630 records and 14 sealed segments, so that step has to name a later record.
 #[test]
 fn bursts_between_the_first_steps_leave_the_log_comparable() {
     let mut gaps = 0;
@@ -1558,15 +1559,16 @@ fn a_node_that_dies_right_after_a_gap_goes_on() {
             settle(&mut arc, &db, &bucket);
         }
         bucket.state().down_until = Some((sim.clock(), u64::MAX));
-        // The outage: 42 records to a segment, and more than the three it keeps.
+        // The outage. 42 records to a segment make it seven, and with a bound of 2 the log keeps the
+        // record for six.
         let mut sealed = 0;
         while !arc.gapped() {
             assert!(sealed < 20, "no gap after {sealed} segments");
-            sealed += seals(&mut db, if sealed == 0 { 200 } else { 1 });
+            sealed += seals(&mut db, if sealed == 0 { 300 } else { 1 });
             arc.catch_up();
             let _ = arc.step(&db, &bucket);
         }
-        assert!(sealed > 3, "only {sealed} segments lie above the record");
+        assert!(sealed > 6, "only {sealed} segments lie above the record");
         db.checkpoint().unwrap();
         assert!(db.log_base() > 5, "the log dropped nothing");
         drop((arc, db));
@@ -1580,8 +1582,11 @@ fn a_node_that_dies_right_after_a_gap_goes_on() {
 }
 
 /// A gap is declared when more segments than the bound lie above the last record archived, and it is
-/// the step that has to name a later one in the receipt. That can fail as well. The log keeps the old
-/// record then, for as many segments as if nothing lay above it yet, and the notice says both.
+/// the step that has to name a later one in the receipt. That can fail as well. The log goes on
+/// keeping the old record then, for as many segments again, and the notice says both.
+///
+/// With a bound of 2 that is six in all. The 256 records here fill six segments and begin a seventh:
+/// three are sealed at the gap, and three after it.
 #[test]
 fn a_gap_that_cannot_move_the_receipt_on_still_keeps_the_record() {
     let sim = world();
@@ -1592,7 +1597,7 @@ fn a_gap_that_cannot_move_the_receipt_on_still_keeps_the_record() {
         write_records_at(&mut db, from, n);
         settle(&mut arc, &db, &bucket);
     }
-    assert!(seals(&mut db, 200) > 3, "that is not a gap");
+    assert!(seals(&mut db, 150) > 2, "that is not a gap");
     fault.store(REFUSES, Ordering::Relaxed);
     let said = arc.step(&db, &bucket).unwrap_err().to_string();
     assert!(arc.gapped());
@@ -1758,10 +1763,9 @@ fn a_restored_snapshot_is_backed_up_before_the_first_commit() {
 /// happens by itself are never reached (815 was the most in 2,000 of them), so their logs are never cut.
 ///
 /// The log keeps the record that the receipt names until the receipt names a later one. With a
-/// receipt that can't be written that would be for ever, and a full disk stops the app. So once the
-/// archive holds nothing for itself any more, the log keeps it for one segment more than the bound,
-/// and then lets go. Once the receipt can be written
-/// again, the archive goes on by itself, and so does the next start.
+/// receipt that can't be written that would be for ever, and a full disk stops the app. So it is held
+/// for twice the bound and one, counted in segments from its own, and then let go. Once the receipt can
+/// be written again, the archive goes on by itself, and so does the next start.
 #[test]
 fn a_receipt_that_cannot_be_written_does_not_hold_the_log() {
     for broken in [REFUSES, SYNC_FAILS] {
@@ -1785,10 +1789,10 @@ fn a_receipt_that_cannot_be_written_does_not_hold_the_log() {
             longest = longest.max(sealed_segment_count(&db));
         }
         assert!(!arc.stopped());
-        // Three until the gap, one that is open then, three for the record alone, and up to two until
-        // the next checkpoint. Without a limit it would be 23.
+        // Six for the record, and the one that is too many: 40 records, from one checkpoint to the next,
+        // never seal two. Without a limit it would be 23.
         assert!(
-            longest <= 9,
+            longest <= 7,
             "fault {broken}: {longest} sealed segments with a bound of 2"
         );
         assert_eq!(restored(&bucket).0.applied_seq, 5, "nothing was announced");
@@ -1873,10 +1877,10 @@ fn a_stop_can_be_repaired_until_the_log_has_grown_past_the_bound() {
         let mut arc = Archive::open(cfg, &mut db).unwrap();
         let mut notices = Vec::new();
         // Two newer segments are enough for a log to let go of a record that nothing holds. In time is
-        // before a fourth one is sealed, counted from the record's own.
+        // up to six, counted from the record's own, with a bound of 2.
         let mut ends = std::collections::BTreeSet::new();
         for i in 0..1_000 {
-            if !late && ends.len() == 3 {
+            if !late && ends.len() == 6 {
                 break;
             }
             write_records_at(&mut db, 30 + i, 1);
@@ -1889,11 +1893,11 @@ fn a_stop_can_be_repaired_until_the_log_has_grown_past_the_bound() {
             }
             let sealed = db.sealed_segments().unwrap();
             ends.extend(sealed.last().map(|s| s.layout_end));
-            assert!(sealed.len() <= 5, "{case}: held after a stop: {sealed:?}");
+            assert!(sealed.len() <= 7, "{case}: held after a stop: {sealed:?}");
         }
         db.checkpoint().unwrap();
         assert!(arc.stopped() && notices.len() == 1, "{case}: {notices:?}");
-        let until = "only until the log has grown by 3 more segments";
+        let until = "only until the log has grown by 6 more segments";
         assert!(notices[0].contains(until), "{case}: {}", notices[0]);
         assert_eq!(db.log_base() > 29, late, "{case}: {}", db.log_base());
         drop((arc, db));
@@ -1907,6 +1911,33 @@ fn a_stop_can_be_repaired_until_the_log_has_grown_past_the_bound() {
         let arc = run_on(&mut reopen(&sim), &bucket, 400);
         assert!(arc.stopped() && bucket.contents() == good, "{case}");
     }
+}
+
+/// A stopped archive, and an app that is started again and again, each time for less than the limit. The
+/// log lets go of the record all the same, because it counts from the record and not from the start.
+#[test]
+fn short_lives_after_a_stop_do_not_keep_the_log_forever() {
+    let (sim, bucket) = node(30);
+    {
+        let mut s = bucket.state();
+        s.objects.get_mut(&manifest_key(PREFIX)).unwrap()[0] ^= 0xff;
+    }
+    let mut longest = 0;
+    for _ in 0..20 {
+        let mut db = reopen(&sim);
+        let mut arc = Archive::open(archive_config_bounded(0, 8 << 20, 2), &mut db).unwrap();
+        for _ in 0..10 {
+            let _ = arc.step(&db, &bucket);
+        }
+        assert!(arc.stopped());
+        // One segment or two, and 42 records to each.
+        seals(&mut db, 60);
+        longest = longest.max(sealed_segment_count(&db));
+        db.checkpoint().unwrap();
+        bucket.state().in_flight = None;
+    }
+    // Six for the record, and at most two more until the checkpoint that finds them too many.
+    assert!(longest <= 8, "{longest} sealed segments with a bound of 2");
 }
 
 /// Overwrites the older half of the receipt as a later release would lay it out: the version, the
