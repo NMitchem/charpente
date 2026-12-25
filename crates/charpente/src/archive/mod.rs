@@ -430,8 +430,7 @@ const RECLAIM_MAX_BATCH_OBJECTS: u64 = (MANIFEST_MAX_BYTES / 16) as u64;
 /// generation rolls. A tail span is an object of its own, so without a bound a trickle of
 /// commits grows the chain, and with it every restore and every manifest PUT, for as long as
 /// the generation lives. Counted against the snapshot, because what a roll costs is a snapshot:
-/// a restore reads at most about twice as many objects as the snapshot alone, whatever the
-/// database's size.
+/// a restore reads at most twice the snapshot's objects plus this many.
 const CHAIN_OBJECTS_PAST_SNAPSHOT: u64 = 1_024;
 
 /// The chain's hard bound, whatever `snapshot/meta` claims (its counts are `u64`s with the

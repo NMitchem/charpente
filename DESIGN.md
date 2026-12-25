@@ -2703,19 +2703,25 @@ hand-rolled, and it lives in `charpente`, never inside the deterministic `charpe
    Reopening it on inner-loop grounds needs the decomposition that reading does not have:
    split the 436 ms into macro expansion, typecheck, codegen and link, and show link
    dominant.
-6. **Why a backup ends on a fresh snapshot more often** than in 0.8.1, seen in the
-   simulator on 2026-12-25 and not explained. Over 24 bases, in the 2,420 universes whose
-   source has no disk faults, 36 backups no longer have a log after their last snapshot
-   and 14 newly have one (sign test, p = 0.003). All of them restore and verify as before.
-   With disk faults it evens out, 539 against 549, so the rate of `archive:chained` holds.
-   The archive doesn't take more snapshots: over four of the bases, 1,171 in both
-   versions, and 1,326 against 1,331 with a scoped table. Giving a snapshot up when the
-   log runs over `pin_segments` was the first suspect, and is at work in 1 of the 35
-   looked at. Two leads are untested. `Archive::check_history` takes a step before the
-   first look at the bucket, and a replaced generation's objects are deleted one manifest
-   swap later. Undoing each and counting the same universes again would tell. Also not
-   explained: opening the source again takes between 1.3% fewer and 0.8% more store writes
-   than in 0.8.1.
+6. **Why a backup ends on a fresh snapshot more often** than in 0.8.1, seen in the simulator
+   on 2026-12-25 and not explained. Over 24 bases, in the 2,420 universes whose source has
+   no disk faults, 36 backups no longer have a log after their last snapshot and 14 newly
+   have one (sign test, p = 0.003). All of them restore and verify as before. With disk
+   faults it evens out, 539 against 549, so the rate of `archive:chained` holds. The archive
+   doesn't take more snapshots: over four of the bases, 1,171 in both versions, and 1,326
+   against 1,331 with a scoped table. Giving a snapshot up when the log runs over
+   `pin_segments` was the first suspect, and is at work in 1 of the 35 looked at. There are
+   slightly more gaps: over the four bases 1,966 where 0.8.1 has 1,904, and 3,057 against
+   3,022 with a scoped table. Among the 835 universes that never restart it is 2,382 against
+   2,345, more in 52 and fewer in 37, which may be chance. In 18 of the 37 universes looked
+   at whose backup lost its log, the last snapshot followed a gap. Three leads are untested.
+   `Archive::check_history` takes a step before the first look at the bucket. A replaced
+   generation's objects are deleted one manifest swap later. And after a failed PUT of a
+   manifest the archive reads the bucket's manifest again before it repeats the PUT, where
+   0.8.1 repeated it at once (`step_uploading_manifest`, and `step_closing_generation` for
+   the one that closes a generation). Undoing each and counting the same universes again
+   would tell. Also not explained: opening the source again takes between 1.3% fewer and
+   0.8% more store writes than in 0.8.1.
 7. **A restore from a folder may not need its syncs.** `FsObjectStore::get` syncs the object
    and every directory above it, six or seven full syncs for each object. That is for an
    archive, which must not act on a manifest that a power loss can still take back. A

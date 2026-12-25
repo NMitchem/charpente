@@ -11264,9 +11264,9 @@ behave in ways worth reading before you pick a value.
   rolls: this many records after its snapshot, the next one opens with a fresh snapshot. It
   does not delay the first, which is taken at the first commit. `0` means "no cadence
   configured". A generation also rolls, at any setting, once its chain holds more objects than
-  its snapshot plus 1,024, so a restore never reads many more objects than twice the
-  snapshot's. `0` leaves it to that, and is the right value unless you want restores to replay
-  fewer records.
+  its snapshot plus 1,024, so a restore reads at most twice the snapshot's objects plus 1,024.
+  For a small database that is mostly the 1,024. `0` leaves it to that, and is the right value
+  unless you want restores to replay fewer records.
 
 `pin_segments` is the archive's retention-pin bound, in sealed WAL segments. While the archive
 is behind, it holds the log above the segment it still needs; past this many, it releases and
@@ -11357,9 +11357,10 @@ when it has caught up. Fix: check that the store is reachable, writable and not 
 `<how far>` is `writes through seq N only` or `no writes at all`, and `<cause>` is the store's
 last error, or that nothing has failed and the store is slow or not answering.
 
-The upload is retried once a second for as long as it takes. How long a restore takes is
-**not measured yet**: docs/BENCH.md has no archive figures, so rehearse one on a copy of your
-own bucket before you rely on a number.
+The upload is retried once a second for as long as it takes. How long a restore takes depends
+on your database, your disk and your connection. docs/BENCH.md ("Restoring from an archive")
+says how it is measured, what has been measured so far, and what that can't show. Rehearse one
+on a copy of your own bucket before you rely on a number.
 
 ### A data directory the bucket is ahead of
 

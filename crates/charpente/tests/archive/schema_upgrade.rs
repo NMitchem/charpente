@@ -592,6 +592,69 @@ fn a_restore_cut_off_after_its_receipt_leaves_a_directory_that_starts() {
     panic!("a restore of more than 5,000 disk operations");
 }
 
+/// The other side of that: a newer version restores and is killed before it has written the
+/// receipt. What it leaves is not the backup, and its archive must not take it for that: whichever
+/// version of the app starts there, the archive stops with the bucket as it was. The same restore,
+/// run again, completes. Once the snapshot is in, the directory holds the backup's records through
+/// some seq and nothing else. Before that it has no last seq, and can open with a part of the rows,
+/// as the guide says.
+#[test]
+fn a_restore_killed_before_its_receipt_is_never_taken_for_the_backup() {
+    let (sim, bucket) = (fresh_sim(), Bucket::default());
+    // What the first `n` commits hold.
+    let mut models = vec![Model::new()];
+    let mut db = open(&sim, 1);
+    let mut arc = Archive::open(cadence(0), &mut db).unwrap();
+    for n in 0..3 {
+        let mut model = models[n as usize].clone();
+        commit::<1>(&mut db, &mut model, n);
+        models.push(model);
+        settle(&mut arc, &db, &bucket);
+    }
+    let before = bucket.contents();
+    for then in [1, 2] {
+        // Directories that were past the snapshot's import, and those that could be started.
+        let (mut finished, mut started) = (0, 0);
+        for op in 0.. {
+            assert!(op < 5_000, "a restore of more than 5,000 disk operations");
+            let dst = fresh_sim();
+            dst.crash_disk_after(op);
+            let _ = restore_as(&bucket, &dst, schema(2), false);
+            if !dst.disk_crashed() {
+                break;
+            }
+            dst.restart();
+            if has_receipt(&dst) {
+                continue;
+            }
+            let case = format!("cut at {op}, started by version {then}");
+            let opened = Db::open(Box::new(dst.disk()), restore_cfg(), schema(then));
+            let applied = opened.ok().map(|db| db.last_applied());
+            if let Some(Some(seq)) = applied {
+                finished += 1;
+                assert_holds(&dst, then, &models[seq as usize + 1], &case);
+            }
+            if applied.is_some() {
+                started += 1;
+                let mut db = open(&dst, then);
+                let mut arc = Archive::open(cadence(0), &mut db).unwrap();
+                for _ in 0..40 {
+                    arc.catch_up();
+                    let _ = arc.step(&db, &bucket);
+                }
+                assert!(arc.stopped() && bucket.contents() == before, "{case}");
+            }
+            dst.restart_process();
+            restore_as(&bucket, &dst, schema(2), true).unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_holds(&dst, then, &models[3], &case);
+        }
+        assert!(
+            finished > 0 && started > finished,
+            "version {then}: {started} started, {finished} of them past the import"
+        );
+    }
+}
+
 /// The same replay without a bucket: a node whose store file is lost, or damaged so that it is
 /// thrown away, rebuilds it from the log.
 #[test]

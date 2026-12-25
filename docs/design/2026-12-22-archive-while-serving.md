@@ -82,12 +82,14 @@ walk the open segment once, at most `read_budget_bytes` of it per kernel step (6
 `snapshot_every`, so a new app is in the bucket from its first commit.
 `snapshot_every` then means only "roll after this many records".
 
-**Bounded chains.** One span a second is 86,400 objects a day. `restore` reads each one
-twice, and every manifest PUT rewrites the whole list. So a generation also rolls when its
-chain holds more objects than its snapshot plus 1,024. A restore therefore reads at most
-about twice as many objects as the snapshot alone, and snapshots at most about double the
-number of uploads. This applies at `snapshot_every: 0` too, which is what `launch` uses:
-the roll then follows the size of the database, and nobody has to pick a number.
+**Bounded chains.** One span a second is 86,400 objects a day. `restore` reads each one twice,
+and every manifest PUT rewrites the whole list. So a generation also rolls when its chain holds
+more objects than its snapshot plus 1,024. A restore therefore reads at most twice the
+snapshot's objects plus 1,024, which for a small database is mostly the 1,024 (docs/BENCH.md
+has a snapshot of about 100 objects whose restore takes 2,354 GETs, each object of the log read
+twice). Snapshots at most about double the number of uploads. This applies at `snapshot_every:
+0` too, which is what `launch` uses: the roll then follows the size of the database, and nobody
+has to pick a number.
 
 **The upload thread.** `serve_archiving` and `serve::archive` run the store on a thread of
 its own and hand the kernel a small `ObjectStore` that sends an operation and collects its
