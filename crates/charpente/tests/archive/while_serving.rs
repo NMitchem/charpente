@@ -1361,7 +1361,7 @@ fn a_node_that_dies_with_its_archive_on_goes_on_by_itself() {
         let dies_and_starts = |db: Db, arc: Archive, i: u64| {
             drop((arc, db));
             bucket.state().in_flight = None;
-            if i % 2 == 0 {
+            if i.is_multiple_of(2) {
                 sim.crash_disk_now();
                 sim.restart();
             }
