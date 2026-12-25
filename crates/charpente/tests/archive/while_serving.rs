@@ -1356,6 +1356,39 @@ fn a_node_that_dies_with_its_archive_on_goes_on_by_itself() {
     }
 }
 
+/// The moment in which it used to go wrong: whole segments are shipped, a checkpoint drops them, and
+/// the process dies before it ships anything else. The last record it shipped is still there.
+#[test]
+fn a_node_that_dies_right_after_its_log_dropped_shipped_segments_goes_on() {
+    for power_loss in [false, true] {
+        let sim = world();
+        let bucket = Bucket::default();
+        let mut db = small_db(&sim);
+        let mut arc = Archive::open(cadence(0), &mut db).unwrap();
+        write_records_at(&mut db, 0, 1);
+        settle(&mut arc, &db, &bucket);
+        drop(arc);
+        // Without permission for a tail span it ships whole segments, and then waits.
+        let mut arc = Archive::open(cadence(0), &mut db).unwrap();
+        write_records_at(&mut db, 1, 200);
+        for _ in 0..2_000 {
+            arc.step(&db, &bucket).unwrap();
+        }
+        let archived = arc.archived_through().unwrap();
+        write_records_at(&mut db, 201, 200);
+        db.checkpoint().unwrap();
+        let base = db.log_base();
+        assert!(0 < base && base <= archived, "{base}, {archived} archived");
+        drop((arc, db));
+        if power_loss {
+            sim.crash_disk_now();
+            sim.restart();
+        }
+        assert_goes_on(&sim, &bucket, &format!("power loss: {power_loss}"));
+        assert_eq!(manifest(&bucket).unwrap().generation, 0, "it began again");
+    }
+}
+
 /// A snapshot holds what the chain before it never shipped. So the log lets go of that when the
 /// snapshot begins and not when it has arrived, and stays comparable all the same.
 #[test]
