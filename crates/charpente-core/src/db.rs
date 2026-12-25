@@ -4026,6 +4026,9 @@ fn declared_outbound(host: Option<&str>) -> String {
     )
 }
 
+/// The lowest seq a pin still needs, given the first seq of each segment of the log.
+type RetentionPin = Box<dyn Fn(&[u64]) -> u64 + Send>;
+
 /// The composed deterministic core: WAL + store + schema. One `Db` is the
 /// single writer; `transact` takes `&mut self`, so transactions are
 /// serializable because two cannot exist at once.
@@ -4037,7 +4040,7 @@ fn declared_outbound(host: Option<&str>) -> String {
 pub struct Db {
     engine: Engine<TableMachine>,
     cfg: DbConfig,
-    retention_pins: Vec<Box<dyn Fn(&[u64]) -> u64 + Send>>,
+    retention_pins: Vec<RetentionPin>,
     records_since_checkpoint: u64,
     /// `WriteGate::Allowed` (the default) permits commits; `NotPrimary`
     /// (`forbid_writes`) and `Verifying` (`verify_writes`) both refuse every
@@ -4650,7 +4653,7 @@ impl Db {
     /// open one is the last. So it can see how much it holds, and let go of it
     /// even if whoever registered it does nothing any more.
     #[doc(hidden)]
-    pub fn add_retention_pin_over(&mut self, pin: Box<dyn Fn(&[u64]) -> u64 + Send>) {
+    pub fn add_retention_pin_over(&mut self, pin: RetentionPin) {
         self.retention_pins.push(pin);
     }
 
