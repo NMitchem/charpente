@@ -142,6 +142,11 @@ pub enum Invalid {
         load_before: f64,
         cores: usize,
     },
+    /// The disk was still busy when the run began (`restore_accounting::disk_busy`).
+    DiskBusy {
+        first: Duration,
+        before: Duration,
+    },
     /// Too few observations to publish a one-shot quantity.
     TooFewObservations {
         got: usize,
@@ -189,6 +194,12 @@ impl std::fmt::Display for Invalid {
                  was already busy, and BENCH.md has been burned once by an unrecorded \
                  contention factor"
             ),
+            Invalid::DiskBusy { first, before } => write!(
+                f,
+                "a 4 KiB write took {before:.2?} to be durable before the run started, and \
+                 {first:.2?} before the first case — the disk was still busy with something else, \
+                 and the run would time that too"
+            ),
             Invalid::TooFewObservations { got } => write!(
                 f,
                 "{got} observation(s): this is one-shot rather than a rate, so repetition \
@@ -219,6 +230,7 @@ impl Invalid {
     pub fn is_environmental(&self) -> bool {
         match self {
             Invalid::Contended { .. }
+            | Invalid::DiskBusy { .. }
             | Invalid::Suspended(_)
             | Invalid::TooFewObservations { .. } => true,
             Invalid::BuildFailed

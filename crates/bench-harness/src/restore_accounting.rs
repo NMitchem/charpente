@@ -22,7 +22,7 @@ pub struct Get {
 /// One restore, from an empty directory to the first answered request. The parts add up to it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Run {
-    /// Inside the object store, all GETs together.
+    /// Inside the object store, all GETs together. `restore_bench` serves them from memory.
     pub download: Duration,
     /// Reading what the backup holds and checking its log, before anything is written.
     pub check: Duration,
@@ -76,6 +76,15 @@ pub fn refusal(suspension: Option<String>, load: Option<f64>, cores: usize) -> O
     suspension
         .map(Invalid::Suspended)
         .or_else(|| contended(load, cores))
+}
+
+/// How many times as long as before the first case a small write may take to be durable.
+pub const MAX_SYNC_GROWTH: u32 = 2;
+
+/// Why a run doesn't count if a small write took `first` before the first case, and takes `before`
+/// now that the run is about to begin.
+pub fn disk_busy(first: Duration, before: Duration) -> Option<Invalid> {
+    (before > first * MAX_SYNC_GROWTH).then_some(Invalid::DiskBusy { first, before })
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -197,5 +206,11 @@ mod tests {
             Some(Invalid::Suspended(_))
         ));
         assert_eq!(refusal(None, Some(0.1), 12), None);
+        assert_eq!(disk_busy(ms(4), ms(8)), None);
+        let (first, before) = (ms(4), ms(9));
+        assert_eq!(
+            disk_busy(first, before),
+            Some(Invalid::DiskBusy { first, before })
+        );
     }
 }

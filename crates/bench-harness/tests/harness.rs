@@ -821,7 +821,7 @@ fn a_restored_app_answers_with_the_last_row() {
         chain: 3,
         writes: 100,
     };
-    let summary = measure(&bin, std::path::Path::new(&dir), &case, 1, || {});
+    let summary = measure(&bin, std::path::Path::new(&dir), &case, 1, || Ok(None));
     let _ = std::fs::remove_dir_all(&dir);
     // One run is never enough to publish, on a busy machine or a quiet one.
     let refused = summary.expect("restored, started and answered");

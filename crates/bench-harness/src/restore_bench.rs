@@ -3,13 +3,15 @@
 //! numbers do and don't show.
 //!
 //! For each case it fills a database, archives it into a directory beside it with the settings of
-//! `--archive-to`, and then restores that into an empty directory again and again. Each time
-//! `bench-app` is started on the result and asked for the row that was written last.
+//! `--archive-to`, reads that archive into memory, and then restores it into an empty directory
+//! again and again. Each time `bench-app` is started on the result and asked for the row that was
+//! written last.
 //!
 //! Edge tooling outside the deterministic core (DESIGN §1).
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -276,41 +278,63 @@ fn files(dir: &Path) -> io::Result<(u64, u64)> {
     Ok(total)
 }
 
-/// The object store, with the time and the size of every GET.
-struct TimedStore {
-    inner: FsObjectStore,
+/// Every object under `dir`, by its key.
+fn read_into(bucket: &mut BTreeMap<String, Vec<u8>>, dir: &Path, prefix: &str) -> io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let key = format!("{prefix}{}", entry.file_name().to_string_lossy());
+        if entry.file_type()?.is_dir() {
+            read_into(bucket, &entry.path(), &format!("{key}/"))?;
+        } else {
+            bucket.insert(key, std::fs::read(entry.path())?);
+        }
+    }
+    Ok(())
+}
+
+/// The bucket, from memory, with the time and the size of every GET. On the disk it would share
+/// that disk with the directory being restored, and `FsObjectStore` syncs what it reads, so a GET
+/// would wait for whatever that disk has still to write.
+struct TimedStore<'a> {
+    bucket: &'a BTreeMap<String, Vec<u8>>,
     began: Instant,
     gets: RefCell<Vec<Get>>,
 }
 
-impl ObjectStore for TimedStore {
+impl ObjectStore for TimedStore<'_> {
     fn start(&self, op: ObjectOp) -> io::Result<()> {
-        if let ObjectOp::Get { key } = &op {
-            self.gets.borrow_mut().push(Get {
-                key: key.clone(),
-                bytes: 0,
-                start: self.began.elapsed(),
-                end: Duration::ZERO,
-            });
-        }
-        self.inner.start(op)
+        let ObjectOp::Get { key } = op else {
+            panic!("a restore only reads its bucket");
+        };
+        self.gets.borrow_mut().push(Get {
+            key,
+            bytes: 0,
+            start: self.began.elapsed(),
+            end: Duration::ZERO,
+        });
+        Ok(())
     }
 
     fn poll(&self) -> Option<io::Result<ObjectDone>> {
-        let done = self.inner.poll()?;
-        if let Ok(ObjectDone::Get(bytes)) = &done {
-            let mut gets = self.gets.borrow_mut();
-            let get = gets.last_mut().expect("a GET that ends was started");
-            get.bytes = bytes.len() as u64;
-            get.end = self.began.elapsed();
-        }
-        Some(done)
+        let mut gets = self.gets.borrow_mut();
+        let get = gets.last_mut().expect("a GET that ends was started");
+        let Some(bytes) = self.bucket.get(&get.key).cloned() else {
+            return Some(Err(io::ErrorKind::NotFound.into()));
+        };
+        get.bytes = bytes.len() as u64;
+        get.end = self.began.elapsed();
+        Some(Ok(ObjectDone::Get(bytes)))
     }
 }
 
 /// Restores into `to`, which doesn't exist yet, starts the app there and asks it for the last row
 /// that was written.
-fn restore_once(bin: &Path, source: &Source<'_>, to: &Path) -> io::Result<(Run, Vec<Get>)> {
+fn restore_once(
+    bin: &Path,
+    source: &Source<'_>,
+    bucket: &BTreeMap<String, Vec<u8>>,
+    to: &Path,
+) -> io::Result<(Run, Vec<Get>)> {
     let last = source.written - 1;
     let path = format!("/restored/{}", source.case.id(last));
     let expected = format!("\"{}\"", mix(last, 0));
@@ -321,7 +345,7 @@ fn restore_once(bin: &Path, source: &Source<'_>, to: &Path) -> io::Result<(Run, 
 
     let began = Instant::now();
     let store = TimedStore {
-        inner: FsObjectStore::new(&source.bucket)?,
+        bucket,
         began,
         gets: RefCell::default(),
     };
@@ -364,14 +388,15 @@ fn seconds(run: &Run) -> String {
     )
 }
 
-/// Restores `case` `runs` times under `dir`, calling `settle` before each, and prints what each
-/// took. The inner error says why the runs have no publishable summary.
+/// Restores `case` `runs` times under `dir`, and prints what each took. `settle` is called before
+/// each, and may say why that run doesn't count. The inner error says why the runs have no
+/// publishable summary.
 pub fn measure(
     bin: &Path,
     dir: &Path,
     case: &Case,
     runs: usize,
-    settle: impl Fn(),
+    settle: impl Fn() -> io::Result<Option<Invalid>>,
 ) -> io::Result<Result<Summary, Invalid>> {
     let dir = dir.join("restore");
     std::fs::create_dir(&dir)?;
@@ -391,14 +416,16 @@ pub fn measure(
         mb(log.1)
     );
 
+    let mut bucket = BTreeMap::new();
+    read_into(&mut bucket, &source.bucket, "")?;
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     let mut accepted = Vec::new();
     for n in 0..runs {
-        settle();
+        let unsettled = settle()?;
         let load = load_average();
         let heartbeat = Heartbeat::start();
-        let (run, gets) = restore_once(bin, &source, &dir.join(format!("restored-{n}")))?;
-        let refused = refusal(heartbeat.finish(), load, cores);
+        let (run, gets) = restore_once(bin, &source, &bucket, &dir.join(format!("restored-{n}")))?;
+        let refused = refusal(heartbeat.finish(), load, cores).or(unsettled);
         println!(
             "  run {n}: {}; {} GETs, {:.1} MB; load before {load:.2?}",
             seconds(&run),

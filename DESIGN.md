@@ -2716,3 +2716,10 @@ hand-rolled, and it lives in `charpente`, never inside the deterministic `charpe
    swap later. Undoing each and counting the same universes again would tell. Also not
    explained: opening the source again takes between 1.3% fewer and 0.8% more store writes
    than in 0.8.1.
+7. **A restore from a folder may not need its syncs.** `FsObjectStore::get` syncs the object
+   and every directory above it, six or seven full syncs for each object. That is for an
+   archive, which must not act on a manifest that a power loss can still take back. A
+   restore reads thousands of objects, checks each and doesn't change them, so for most of
+   them the syncs could go, and on a slow or busy disk that is a large part of the time
+   (docs/BENCH.md, "Restoring from an archive"). To settle first: the receipt that a restore
+   writes last names the manifest, so at least that one has to be durable.

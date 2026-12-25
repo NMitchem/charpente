@@ -636,9 +636,16 @@ fn run_restore(dir: &str, report: &Report) -> std::io::Result<ExitCode> {
     );
     let mut invalid = report.invalid.clone();
     let bin = bench_harness::wire::build_bin("bench-harness", "bench-app")?;
+    let dir = std::path::Path::new(dir);
+    let probe = dir.join("probe");
+    measure::quiesce(report.cores);
+    let first = measure::sync_time(&probe)?;
+    println!("disk: 4 KiB durable after {first:.2?} before the first case");
     for case in restore_bench::CASES {
-        let settle = || measure::quiesce(report.cores);
-        let dir = std::path::Path::new(dir);
+        let settle = || {
+            measure::quiesce(report.cores);
+            measure::calm_disk(&probe, first)
+        };
         if let Err(why) = restore_bench::measure(&bin, dir, case, RESTORES, settle)? {
             invalid.push(format!("INVALID: {}: {why}", case.name));
         }

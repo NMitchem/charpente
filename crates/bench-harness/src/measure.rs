@@ -4,9 +4,15 @@
 //! Edge tooling outside the deterministic core (DESIGN §1).
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
+use std::fs::File;
+use std::io::{self, Seek, Write};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
+
+use crate::compile_accounting::Invalid;
+use crate::restore_accounting::{MAX_SYNC_GROWTH, disk_busy};
 
 /// `struct timeval`'s layout differs by platform, and that difference is
 /// stated here rather than assumed. On 64-bit Linux, `suseconds_t` really is
@@ -144,6 +150,43 @@ pub fn quiesce(cores: usize) {
             return;
         }
         eprintln!("  quiesce: load {load:.2} > {target:.2}, waiting");
+        std::thread::sleep(QUIESCE_POLL);
+    }
+}
+
+/// How long 4 KiB, written to a file at `probe`, take to be durable: the median of 20 times. Longer
+/// while the disk is busy, with other writes or with work of its own.
+pub fn sync_time(probe: &Path) -> io::Result<Duration> {
+    let mut file = File::create(probe)?;
+    let mut times = Vec::new();
+    for n in 0..20 {
+        let start = Instant::now();
+        file.rewind()?;
+        file.write_all(&[n; 4096])?;
+        file.sync_all()?;
+        times.push(start.elapsed());
+    }
+    std::fs::remove_file(probe)?;
+    times.sort_unstable();
+    Ok(times[times.len() / 2])
+}
+
+/// `quiesce` for the disk: waits until `sync_time` is near the `first` one again, so that a run
+/// doesn't also wait for what the run before it has left to the disk. If it never is, the run is
+/// taken anyway, and refused for the reason returned here.
+pub fn calm_disk(probe: &Path, first: Duration) -> io::Result<Option<Invalid>> {
+    let start = Instant::now();
+    loop {
+        let now = sync_time(probe)?;
+        let busy = disk_busy(first, now);
+        if busy.is_none() || start.elapsed() >= QUIESCE_MAX {
+            println!(
+                "  disk: 4 KiB durable after {now:.2?}, limit {:.2?}, waited {:.0?}",
+                first * MAX_SYNC_GROWTH,
+                start.elapsed()
+            );
+            return Ok(busy);
+        }
         std::thread::sleep(QUIESCE_POLL);
     }
 }

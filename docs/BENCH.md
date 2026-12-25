@@ -1829,32 +1829,33 @@ an explanation found after its refusal.
 
 ## Restoring from an archive (not measured yet)
 
-**No run has been accepted yet, so this section has no figures.** Reproduce with `cargo run
---release -p bench-harness --bin bench -- restore`, with `--dir PATH` to measure another disk.
+**The method below has not been run yet, so this section has no figures from it.** Reproduce
+with `cargo run --release -p bench-harness --bin bench -- restore`, with `--dir PATH` to measure
+another disk.
 
 ### What it measures
 
 How long a person waits once a machine is lost, from an empty data directory to the first
 answered request. The instrument fills a database, archives it into a directory beside it with
-the settings of `--archive-to` (GUIDE §15), and restores that into an empty directory. Then it
-starts a new process there and asks it for the row that was written last. A wrong answer fails the
-run. Each case is restored five times, and the run with the median total is published whole, so its
-parts add up:
+the settings of `--archive-to` (GUIDE §15), and reads that archive into memory. Then the clock
+starts, and it restores the archive into an empty directory. Then it starts a new process there
+and asks it for the row that was written last. A wrong answer fails the run. Each case is
+restored five times, and the run with the median total is published whole, so its parts add up:
 
 | part | what it is |
 |---|---|
-| download | the time inside the object store, all GETs together |
+| download | handing the objects over from memory, all GETs together |
 | check | reading what the backup holds and checking its log, before anything is written |
 | rows | storing the snapshot's rows and opening the database on them |
 | replay | replaying the log since the snapshot, up to the last checkpoint |
 | start | starting the app on the restored directory, up to its first answer |
 
-| case | rows in the snapshot | log since the snapshot |
-|---|---|---|
-| 1M rows | 1,000,000 | none |
-| 100k rows, longest log | 100,000 | as many objects as the defaults allow, 1,000 writes in each |
-| 1M rows, 3 indexes | 1,000,000 | none |
-| 100k rows | 100,000 | none |
+| case | rows in the snapshot | log since the snapshot | GETs | bytes |
+|---|---|---|---|---|
+| 1M rows | 1,000,000 | none | 1,004 | 240.0 MB |
+| 100k rows, longest log | 100,000 | as many objects as the defaults allow, 1,000 writes in each | 2,354 | 611.4 MB |
+| 1M rows, 3 indexes | 1,000,000 | none | 1,004 | 240.0 MB |
+| 100k rows | 100,000 | none | 104 | 24.0 MB |
 
 A row is about 230 bytes, and a write is a commit that replaces one row.
 
@@ -1870,13 +1871,13 @@ up to a whole log segment of 64 MiB, and replays that much more.
 
 ### What it can't show
 
-- **The network.** The object store is a directory on the same disk, and its files were written
-  shortly before, so they may still be in memory. The output gives the number of GETs and their
-  bytes instead. `restore` asks for one object at a time, so a store on a network adds about one
-  round trip for each GET, and the time that the bytes take on your connection. The log is read
-  twice, once to check it and once to replay it, and both are counted.
-- **What `FsObjectStore` adds.** It syncs an object and the directories above it before it hands
-  the object over, and that is in `download`. Another store has other costs.
+- **The download.** A real one adds the time that the case's bytes take on your connection and
+  about one round trip for each of its GETs, because `restore` asks for one object at a time. The
+  log is read twice, once to check it and once to replay it, and both are counted.
+- **A folder as the bucket.** `FsObjectStore` syncs an object and the directories above it before
+  it hands the object over, six or seven syncs for a GET. What that costs depends on the disk.
+- **A busy disk.** Each run waits for a calm one. "The first method", below, shows how much longer
+  a restore can take without that.
 - **Anything before the restore:** noticing, finding a machine, and building or copying the app.
 - **A restore with a newer version of the app.** Migrations run when it starts, and no case has
   one.
@@ -1886,8 +1887,36 @@ up to a whole log segment of 64 MiB, and replays that much more.
 The rules of the compile-latency instrument (above): a machine that was busy before the run or
 slept during it, fewer than three accepted runs, or runs that lie more than 30% apart.
 
+And a busy disk. Before the first case, the instrument writes 4 KiB and syncs them, 20 times, and
+takes the median. It does that again before each run, and waits until the median is at most twice
+the first one. After five minutes it takes the run anyway and refuses it. Each run prints its
+value.
+
 **These were settled before the first number.** The cases run in the order of the table, the most
 telling first, and each prints its result when its fifth run is over. So an invocation that is cut
 off keeps the cases it has finished, and a case without all five runs has no figure, however many
 it had. A case that has a figure isn't measured again to get a better one. A refused case may be
 measured again, whole, and then this section says how often it was refused.
+
+### The first method (2026-12-25)
+
+The first run left the archive in its directory, on the disk that it restored to, and before each
+restore it waited only for the load to fall. (Apple M4 Pro, 12 cores, Darwin 27.2.0 arm64, apfs,
+F_FULLFSYNC, `release` with redb's debug assertions on.) It accepted one case and refused three:
+
+| case | total | of it download | |
+|---|---|---|---|
+| 1M rows | 2.599 s (2.571 to 2.834) | 0.179 s | accepted, spread 10% |
+| 100k rows, longest log | 25.0 to 34.9 s | 0.9 to 4.6 s | **refused**, spread 39% |
+| 1M rows, 3 indexes | 20.9 to 33.4 s | 7.1 to 18.6 s | **refused**, spread 60% |
+| 100k rows | 0.57 to 3.79 s | 0.14 to 2.79 s | **refused**, spread 565% |
+
+**Why the method changed.** Handing over the same 240 MB took 0.2 s in one case and up to 18.6 s
+in another. `FsObjectStore` syncs what it reads, and a sync waits for whatever else its disk has
+still to write, from this restore or from one before it. That is the likely reason, from reading
+the code; nothing has measured it apart. Whoever has lost a machine has the archive on another
+disk. So the objects now come from memory, and each run waits for a calm disk.
+
+**This was decided before any number from the new method existed.** All four cases are measured
+with it, the accepted one too, so that they can be compared. Its 2.599 s stays here and is not a
+figure of the new method. The refused ranges are no figures at all.
