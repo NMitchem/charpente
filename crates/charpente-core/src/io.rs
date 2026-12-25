@@ -266,6 +266,14 @@ pub enum ObjectDone {
 /// codebase re-PUTs the same key with the same bytes.
 /// Ordering between distinct keys is NOT guaranteed.
 ///
+/// **A PUT that failed, or hasn't answered, may still land later**, also after
+/// a later PUT of the same key, whose value it then replaces. A store across a
+/// network can't rule that out: the request that timed out may be on its way.
+/// An impl that can tell reports a failure only once the PUT can't land any
+/// more, as `FsObjectStore` does. To the archive a late object is harmless,
+/// because its key says what is in it. A late manifest puts an older one back
+/// (GUIDE §15).
+///
 /// **An object a `Get` or `List` returns is durable, and an acknowledged
 /// `Put` is durable.** Durable means it survives a power loss of whatever
 /// holds the bucket. Both halves bind every impl: a caller acts on what a
@@ -274,6 +282,15 @@ pub enum ObjectDone {
 /// holds — one a failed `Put` left behind, read by the next process — makes
 /// it durable before returning it, or does not return it. Nothing is owed
 /// for a `Delete`: a power loss may bring a deleted object back.
+///
+/// **A `Get` never misses an object whose `Put` was acknowledged.**
+/// `ErrorKind::NotFound` says that the key holds nothing, so a store that
+/// isn't sure returns another error, which the caller retries. A node that
+/// has never archived to a prefix takes a missing manifest for a new bucket,
+/// starts a backup of its own there and replaces the one it wasn't shown.
+/// And the archive reads the manifest before it replaces it, to find out that
+/// another machine has taken over. A cache in front of the store that
+/// remembers a miss, or an old value, breaks both.
 ///
 /// **There is no `sync_dir` analogue, and that is a statement about this
 /// trait's surface, not a discharge of the obligation.** Whole-object PUTs
