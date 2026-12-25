@@ -21,7 +21,7 @@ use hyper_util::rt::TokioIo;
 
 use charpente_core::db::Refusal;
 use charpente_core::io::{
-    Clock, Disk, Instant, ObjectStore, Outbound, OutboundCall, OutboundReply,
+    Clock, Disk, Instant, ObjectDone, ObjectOp, ObjectStore, Outbound, OutboundCall, OutboundReply,
 };
 
 use crate::archive::{Archive, ArchiveConfig};
@@ -153,6 +153,139 @@ pub fn serve_with(addr: &str, app: App, outbound: OutboundOptions) -> io::Result
     Ok(http_edge(listener, body_cap, kernel_tx, kernel))
 }
 
+/// `serve_with`, and the app backs itself up while it serves: every commit is
+/// shipped to `store` within about a second on a healthy one, so that after
+/// the machine is lost `restore` brings back everything the archive had
+/// received (GUIDE §15). `launch` does this for `--archive-to`.
+///
+/// The archive is never part of a write. A request is answered when the local
+/// log is durable, whatever the store is doing: `store` runs on a thread of
+/// its own, so it may block, and one that is slow, full or gone costs the
+/// backup's freshness and nothing else. stderr says when the backup is
+/// current and when it has fallen behind (`Kernel::take_archive_notice`).
+///
+/// `cfg.writer` is taken as given, for the reason `archive` states. `Err` as
+/// for `serve_with`, and also when the archive cannot read the local log;
+/// nothing is left running. The store is first contacted once the server is
+/// up, so an unreachable one is a line on stderr and never an `Err` here.
+pub fn serve_archiving(
+    addr: &str,
+    app: App,
+    outbound: OutboundOptions,
+    store: Box<dyn ObjectStore>,
+    cfg: ArchiveConfig,
+) -> io::Result<Server> {
+    let body_cap = app.config().body_cap;
+    let outbound = ProdOutbound::new(&app, &outbound)?;
+    let listener = bind_http(addr)?;
+    let mut app = app;
+    let archive = Archive::open(cfg, app.db_mut())?;
+    let store = StoreThread::spawn(store)?;
+    let (kernel_tx, kernel_rx) = mpsc::channel::<(Request, kernel::Reply)>();
+
+    let kernel = std::thread::spawn(move || -> i32 {
+        let clock = crate::prod::ProdClock::new();
+        let builder =
+            kernel::Kernel::builder(app, Box::new(clock.clone())).archive(archive, Box::new(store));
+        let mut kernel = match build_kernel(builder, outbound) {
+            Ok(kernel) => kernel,
+            Err(e) => {
+                eprintln!("{}", kernel_stop_line(false, &e));
+                return 1;
+            }
+        };
+        let mut source = ProdSource {
+            rx: kernel_rx,
+            stash: None,
+            clock,
+        };
+        match kernel.run(&mut source) {
+            Ok(()) => {
+                eprintln!("{EDGE_GONE_STOP_LINE}");
+                1
+            }
+            Err(e) => {
+                eprintln!("{}", kernel_stop_line(true, &e));
+                1
+            }
+        }
+    });
+
+    Ok(http_edge(listener, body_cap, kernel_tx, kernel))
+}
+
+/// An `ObjectStore` on a thread of its own, for the kernel to `poll` without
+/// waiting: a store may do its whole operation inside `poll`, as
+/// `FsObjectStore` does with its fsyncs, and that must never be the thread
+/// that answers requests. The thread takes one operation at a time, like any
+/// `ObjectStore`, and ends when this is dropped and its operation is done.
+struct StoreThread {
+    ops: mpsc::Sender<ObjectOp>,
+    done: mpsc::Receiver<io::Result<ObjectDone>>,
+}
+
+impl StoreThread {
+    /// How long the thread sleeps between polls of a store that really is
+    /// asynchronous.
+    const POLL: Duration = Duration::from_millis(1);
+
+    fn spawn(store: Box<dyn ObjectStore>) -> io::Result<StoreThread> {
+        let (ops, rx) = mpsc::channel::<ObjectOp>();
+        let (tx, done) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("charpente-archive".into())
+            .spawn(move || {
+                for op in rx {
+                    let result = store.start(op).and_then(|()| {
+                        loop {
+                            match store.poll() {
+                                Some(result) => break result,
+                                None => std::thread::sleep(Self::POLL),
+                            }
+                        }
+                    });
+                    if tx.send(result).is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!(
+                        "archive: the object store's thread could not be spawned: {e} — raise the \
+                         process's thread limit, then restart"
+                    ),
+                )
+            })?;
+        Ok(StoreThread { ops, done })
+    }
+
+    /// The thread ends only by a panic in the store while this is alive, and
+    /// nothing restarts it. An error and not a hang, so that the archive
+    /// reports itself behind and says why.
+    fn gone() -> io::Error {
+        io::Error::other(
+            "the object store panicked (its own message is above) and its thread has ended, so \
+             nothing more is archived — fix the ObjectStore and restart the process",
+        )
+    }
+}
+
+impl ObjectStore for StoreThread {
+    fn start(&self, op: ObjectOp) -> io::Result<()> {
+        self.ops.send(op).map_err(|_| Self::gone())
+    }
+
+    fn poll(&self) -> Option<io::Result<ObjectDone>> {
+        match self.done.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(Self::gone())),
+        }
+    }
+}
+
 /// A replicated node: the same HTTP edge, but the kernel thread opens a `Repl`
 /// (over `repl_disk` for the durable role, `ProdNet` for the wire) and builds
 /// a replicating kernel. A follower serves reads and answers writes with
@@ -260,6 +393,8 @@ pub fn backup(app: App, repl_disk: Box<dyn Disk>, repl_cfg: repl::ReplConfig) ->
 /// the retention pin on the `Db`, which must happen before `Kernel` consumes
 /// the `App`.
 ///
+/// `serve_archiving` is this with the HTTP edge.
+///
 /// NOT a sidecar. There is no `Repl` here, so `Db::writes_allowed()` is true
 /// and this node is a primary in every respect but its edges: it runs the
 /// app's JOBS and CRON while it archives, and it will accept writes from
@@ -273,8 +408,8 @@ pub fn backup(app: App, repl_disk: Box<dyn Disk>, repl_cfg: repl::ReplConfig) ->
 /// container id, a PID — turns an ordinary redeployment into a PERMANENT
 /// refusal on a bucket this node genuinely owns. The archive latches
 /// `stopped()` at `adopt`, before uploading anything, for the life of the
-/// process; the only recovery is the operator action `foreign_writer_notice`
-/// names, which abandons the live generation's objects. A helpful-looking
+/// process; the only recovery is a restart with a prefix nothing has used,
+/// which begins with a full snapshot. A helpful-looking
 /// default here would convert an availability event into that, and the
 /// failure would appear only on the second deployment.
 ///
@@ -294,6 +429,7 @@ pub fn archive(app: App, store: Box<dyn ObjectStore>, cfg: ArchiveConfig) -> io:
     let clock = crate::prod::ProdClock::new();
     let mut app = app;
     let archive = Archive::open(cfg, app.db_mut())?;
+    let store = Box::new(StoreThread::spawn(store)?);
     let builder = kernel::Kernel::builder(app, Box::new(clock.clone())).archive(archive, store);
     let mut kernel = build_kernel(builder, outbound)?;
     let mut source = EmptySource { clock };
@@ -578,14 +714,11 @@ impl hyper::body::Body for SseBody {
 /// `archive` both run against it. No request ever arrives, so `poll` is
 /// always `None` and `wait_until` just sleeps to the deadline.
 ///
-/// Under `backup` the repl park tick guarantees `Kernel::step` always hands
-/// back a `Some(deadline)`, so it wakes every `REPL_TICK_NANOS` to pump
-/// replication IO. Under `archive` there is no park tick and no
-/// timer-carrying source at all — the archive arm is deliberately clock-free
-/// (spec §8: "the archive arm never reads wall-clock time, directly or
-/// transitively"), so `None` is its ORDINARY deadline rather than an
-/// impossible one, and the 5 ms floor below is load-bearing: it is the park
-/// that paces the kernel's archive retry after a failed store operation.
+/// `Kernel::step` always hands back a `Some(deadline)`: the repl park tick
+/// under `backup`, and under `archive` the earliest of the next job, cron
+/// run and daily intent sweep, and the archive's own, which is what paces
+/// its uploads and their retries. The 5 ms wait only keeps a source without
+/// a deadline from spinning.
 struct EmptySource {
     clock: crate::prod::ProdClock,
 }
@@ -603,9 +736,6 @@ impl kernel::RequestSource for EmptySource {
                     self.clock.sleep(deadline.duration_since(now));
                 }
             }
-            // The ordinary case for `archive` and the impossible one for
-            // `backup` (the park tick); either way this is what keeps a
-            // request-less node from busy-spinning.
             None => self.clock.sleep(Duration::from_millis(5)),
         }
         kernel::Wake::Deadline
@@ -3532,24 +3662,137 @@ mod tests {
         assert_eq!(err.to_string(), refusal);
         let err = backup(app(), repl_disk(), repl_cfg()).unwrap_err();
         assert_eq!(err.to_string(), refusal);
+        let bucket = || {
+            let mut suffix = [0u8; 8];
+            ProdEntropy::new().unwrap().fill(&mut suffix);
+            Box::new(
+                crate::prod::FsObjectStore::new(std::env::temp_dir().join(format!(
+                    "charpente-serve-refuse-bucket-{:016x}",
+                    u64::from_le_bytes(suffix)
+                )))
+                .unwrap(),
+            )
+        };
+        let cfg = || ArchiveConfig {
+            prefix: "refuse".into(),
+            writer: "serve-test".into(),
+            snapshot_every: 0,
+            pin_segments: 0,
+            read_budget_bytes: 1 << 20,
+        };
+        let err = archive(app(), bucket(), cfg()).unwrap_err();
+        assert_eq!(err.to_string(), refusal);
+        let err = serve_archiving(
+            unbindable,
+            app(),
+            OutboundOptions::default(),
+            bucket(),
+            cfg(),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err.to_string(), refusal);
+    }
+
+    /// What a store does on its thread, when told to.
+    enum Deed {
+        Answer,
+        Fail,
+        Panic,
+    }
+
+    /// Blocks inside `poll` until the test names a deed, as `FsObjectStore`
+    /// blocks in an fsync.
+    struct Blocking(mpsc::Receiver<Deed>);
+
+    impl ObjectStore for Blocking {
+        fn start(&self, _op: ObjectOp) -> io::Result<()> {
+            Ok(())
+        }
+        fn poll(&self) -> Option<io::Result<ObjectDone>> {
+            match self.0.recv().expect("the test holds the sender") {
+                Deed::Answer => Some(Ok(ObjectDone::Put)),
+                Deed::Fail => Some(Err(io::Error::other("disk full"))),
+                Deed::Panic => panic!("a deliberate panic in a test's ObjectStore"),
+            }
+        }
+    }
+
+    fn put() -> ObjectOp {
+        ObjectOp::Put {
+            key: "k".into(),
+            data: vec![1],
+        }
+    }
+
+    fn poll_until_done(store: &StoreThread) -> io::Result<ObjectDone> {
+        for _ in 0..5_000 {
+            if let Some(done) = store.poll() {
+                return done;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("the store's thread never answered");
+    }
+
+    #[test]
+    fn a_blocking_store_never_blocks_the_caller_and_its_panic_is_an_error() {
+        let (deeds, rx) = mpsc::channel();
+        let store = StoreThread::spawn(Box::new(Blocking(rx))).unwrap();
+        store.start(put()).unwrap();
+        for _ in 0..3 {
+            assert!(store.poll().is_none(), "answered before the store did");
+        }
+        deeds.send(Deed::Answer).unwrap();
+        assert!(matches!(poll_until_done(&store), Ok(ObjectDone::Put)));
+
+        store.start(put()).unwrap();
+        deeds.send(Deed::Fail).unwrap();
+        assert_eq!(
+            poll_until_done(&store).unwrap_err().to_string(),
+            "disk full"
+        );
+
+        store.start(put()).unwrap();
+        deeds.send(Deed::Panic).unwrap();
+        for _ in 0..2 {
+            let text = poll_until_done(&store).unwrap_err().to_string();
+            assert!(
+                text.contains("panicked") && text.contains("restart"),
+                "{text}"
+            );
+        }
+        // The thread is gone for good, and every later attempt says so.
+        assert!(
+            store
+                .start(put())
+                .unwrap_err()
+                .to_string()
+                .contains("panicked")
+        );
+    }
+
+    /// The bytes that arrive are the bytes that were sent, through the real
+    /// filesystem store, in order.
+    #[test]
+    fn the_store_thread_hands_back_what_the_store_did() {
         let mut suffix = [0u8; 8];
         ProdEntropy::new().unwrap().fill(&mut suffix);
-        let bucket = std::env::temp_dir().join(format!(
-            "charpente-serve-refuse-bucket-{:016x}",
+        let root = std::env::temp_dir().join(format!(
+            "charpente-store-thread-{:016x}",
             u64::from_le_bytes(suffix)
         ));
-        let err = archive(
-            app(),
-            Box::new(crate::prod::FsObjectStore::new(&bucket).unwrap()),
-            ArchiveConfig {
-                prefix: "refuse".into(),
-                writer: "serve-test".into(),
-                snapshot_every: 0,
-                pin_segments: 0,
-                read_budget_bytes: 1 << 20,
-            },
-        )
-        .unwrap_err();
-        assert_eq!(err.to_string(), refusal);
+        let store = StoreThread::spawn(Box::new(crate::prod::FsObjectStore::new(&root).unwrap()));
+        let store = store.unwrap();
+        store.start(put()).unwrap();
+        assert!(matches!(poll_until_done(&store), Ok(ObjectDone::Put)));
+        store.start(ObjectOp::Get { key: "k".into() }).unwrap();
+        assert!(matches!(poll_until_done(&store), Ok(ObjectDone::Get(v)) if v == [1]));
+        store.start(ObjectOp::Get { key: "none".into() }).unwrap();
+        assert_eq!(
+            poll_until_done(&store).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
