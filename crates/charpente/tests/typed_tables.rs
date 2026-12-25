@@ -10,7 +10,7 @@ use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use charpente::table;
+use charpente::{Db, DbConfig, Schema, table};
 use charpente_core::engine::{Engine, StateMachine};
 use charpente_core::io::{Disk, Entropy, File};
 use charpente_core::job::JobRow;
@@ -1468,4 +1468,50 @@ fn apply_batch_of_nothing_is_a_no_op() {
         "an empty batch must not touch disk at all — no read txn to check applied_seq, \
          no write txn, no commit"
     );
+}
+
+// ---------------------------------------------------- an index comes later
+
+/// One table in two builds of an app: the second has put `#[index]` on a field.
+mod before {
+    use super::*;
+
+    #[table(global)]
+    pub struct Note {
+        pub id: Id<Note>,
+        pub author: u64,
+    }
+}
+
+mod after {
+    use super::*;
+
+    #[table(global)]
+    pub struct Note {
+        pub id: Id<Note>,
+        #[index]
+        pub author: u64,
+    }
+}
+
+/// `#[index]` on a field that has been there all along changes neither the table's version nor
+/// its fingerprint, so nothing asks for a migration.
+#[test]
+fn an_index_added_to_a_field_finds_the_rows_that_were_there() {
+    let sim = Sim::with_faults(0x1DE_0001, FaultConfig::none());
+    let open = |schema| Db::open(Box::new(sim.disk()), DbConfig::default(), schema).unwrap();
+    let mut db = open(Schema::new().table::<before::Note>());
+    db.transact(|tx| -> Result<(), ()> {
+        tx.put(&before::Note {
+            id: Id::from_raw(1),
+            author: 7,
+        });
+        Ok(())
+    })
+    .unwrap();
+    db.checkpoint().unwrap();
+    drop(db);
+    let db = open(Schema::new().table::<after::Note>());
+    let notes = after::Note::by_author(&db.snapshot().unwrap(), &7).unwrap();
+    assert_eq!(notes.iter().map(|n| n.id.raw()).collect::<Vec<_>>(), [1]);
 }

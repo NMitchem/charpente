@@ -68,7 +68,7 @@ rows marked "In 1.0" are 1.0 work.
 - One test file: `cargo test -p charpente --test kernel` — suites live in each workspace
   member's `tests/` (charpente: archive/auth/clock/describe/group_commit/http/intents/kernel/outbound/realtime/
   replication/tenant/transactions/typed_tables/wire; charpente-core: describe_tables/engine/
-  group_commit/materialize/migrate_apply/migration_gate/migrations/store_latch;
+  group_commit/indexes/materialize/migrate_apply/migration_gate/migrations/store_latch;
   charpente-sim: crash_recovery/determinism/drive/events/net_partition/wal; charpente-cli: cli/ctl/
   demo/describe/genclient/new/repro_meta/restore/verdict; charpente-tsgen: revive/routes/types;
   charpente-macros: trybuild; edge-harness: acked_durable/clock_restart/failover/hunts/outbound/
@@ -224,7 +224,7 @@ rows marked "In 1.0" are 1.0 work.
   reply charged twice, and from 0.7.0 `Drive`'s re-send carries its first copy's
   `Idempotency-Key` and is answered from the record. It is OUTSIDE the workspace
   (its own empty `[workspace]`) because it is what a stranger copies: it depends on
-  `charpente = "=0.8.0"` from crates.io, which resolves nowhere before the publish. Build and
+  `charpente = "=0.8.1"` from crates.io, which resolves nowhere before the publish. Build and
   test it only through `crates/charpente-cli/tests/demo.rs`'s patched copy, which pins it
   green under master seed 0x434841524745 and README's 0.6.0 repro seed (0x82eac71fbdeda9de)
   passing.

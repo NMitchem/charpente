@@ -107,7 +107,7 @@ const EXEMPT: &[(&str, &str)] = &[
          not a measurement",
     ),
     (
-        "0.8.0",
+        "0.8.1",
         "the release README's example names: the one examples/double-charge pins, which prints \
          the green run README quotes (demo.rs's readme tests pin both); a version, not a \
          measurement",

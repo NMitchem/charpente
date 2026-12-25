@@ -6,10 +6,10 @@ rust-version = "1.99"
 publish = false
 
 [dependencies]
-charpente = "=0.8.0"
+charpente = "=0.8.1"
 
 [dev-dependencies]
-charpente-sim = "=0.8.0"
+charpente-sim = "=0.8.1"
 
 [[test]]
 name = "sim"
