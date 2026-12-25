@@ -704,6 +704,16 @@ impl Schema {
     }
 }
 
+/// The jobs, events, schema-versions and intents tables are platform-owned; an
+/// app registering any itself hits the duplicate-registration assert.
+fn with_platform_tables(schema: Schema) -> Schema {
+    schema
+        .table::<JobRow>()
+        .table::<EventRow>()
+        .table::<crate::migration::SchemaVersion>()
+        .table::<IntentRow>()
+}
+
 /// The pure fold behind `Db::schema_digest` (kept free so unit tests can
 /// build a `Schema` directly without a `Db`/`Disk`): one aggregate over
 /// every versioned table's `(name, version, fingerprint)`, sorted by name
@@ -3546,6 +3556,26 @@ pub fn gate_status(
     GateStatus::Migrate { from: row.version }
 }
 
+/// Why the schema can't bring `table` from version `from` to its own, or
+/// `None` if it registers every step between them.
+fn missing_step(schema: &Schema, table: &str, from: u32) -> Option<String> {
+    let (compiled, _) = schema.table_meta(table)?;
+    let mut cursor = from;
+    while cursor != compiled {
+        let steps = schema.migrations_for(table);
+        let Some(step) = steps.iter().find(|s| s.from_version == cursor) else {
+            return Some(format!(
+                "table \"{table}\" has no registered migration from version {cursor} — persisted \
+                 version is {from}, compiled version is {compiled}; register \
+                 Schema::migration::<Step>(\"{table}\") for the version-{cursor} step, or this \
+                 data cannot be opened by this binary"
+            ));
+        };
+        cursor = step.to_version;
+    }
+    None
+}
+
 fn upgrade_barrier_msg(table: &str, persisted: u32, compiled: u32) -> String {
     format!(
         "table \"{table}\" has unrecovered writes from the previous binary (persisted version \
@@ -3735,6 +3765,115 @@ fn check_replay_version(
         ))));
     }
     Ok(())
+}
+
+/// Whether a schema can take in a backup, asked before anything is written:
+/// the snapshot's version records go in first, then every record of the log
+/// after it. Replay refuses what this refuses, but only when it gets there.
+pub struct BackupCheck {
+    schema: Schema,
+    versions: BTreeMap<String, crate::migration::SchemaVersion>,
+    /// The tables it holds rows of. One with neither a row nor a version
+    /// record is new to the app, and needs no migration.
+    tables: BTreeSet<String>,
+}
+
+impl BackupCheck {
+    /// `schema` as `Seeder::new` takes it.
+    pub fn new(schema: Schema) -> BackupCheck {
+        BackupCheck {
+            schema: with_platform_tables(schema),
+            versions: BTreeMap::new(),
+            tables: BTreeSet::new(),
+        }
+    }
+
+    /// One row of `charpente.schema_versions`.
+    pub fn version(&mut self, row: &[u8]) -> io::Result<()> {
+        let row = crate::migration::SchemaVersion::decode_row(row)?;
+        self.versions.insert(row.table.clone(), row);
+        Ok(())
+    }
+
+    /// Whether `table`, which the backup holds rows of, is tenant-scoped.
+    /// Refuses one the schema doesn't have.
+    pub fn table_scoped(&mut self, table: &str) -> io::Result<bool> {
+        let ops = self.schema.tables.get(table).ok_or_else(|| {
+            io::Error::other(Refusal(format!(
+                "the backup holds writes to table \"{table}\", which this binary does not \
+                 register, so it has nowhere to put them. Fix: register the table's row type \
+                 again, as it was, and run restore with that build. The build without it can \
+                 start on the restored directory"
+            )))
+        })?;
+        self.tables.insert(table.to_string());
+        Ok(ops.scoped)
+    }
+
+    /// Whether `table`'s rows are at an older version than the schema's, as
+    /// far as the version records have said. Rows with no record are at
+    /// version 1, as in `gate_status`.
+    pub fn is_older(&self, table: &str) -> bool {
+        let Some((compiled, Some(_))) = self.schema.table_meta(table) else {
+            return false; // FINGERPRINT: None — not a versioned table.
+        };
+        self.versions.get(table).map_or(1, |row| row.version) < compiled
+    }
+
+    /// One record of the log.
+    pub fn record(&mut self, payload: &[u8]) -> io::Result<()> {
+        for effect in decode_record(payload)? {
+            let (table, scope) = match &effect {
+                Effect::Put { table, scope, row } => {
+                    if table == crate::migration::SchemaVersion::TABLE {
+                        self.version(row)?;
+                    }
+                    (table, scope)
+                }
+                Effect::Delete { table, scope, .. } | Effect::MigratePut { table, scope, .. } => {
+                    (table, scope)
+                }
+                Effect::Enqueue { .. } | Effect::Emit { .. } => continue,
+            };
+            if self.table_scoped(table)? != scope.is_some() {
+                let (scoped, unscoped) = match scope {
+                    Some(_) => ("the backup", "this binary"),
+                    None => ("this binary", "the backup"),
+                };
+                return Err(io::Error::other(Refusal(format!(
+                    "table \"{table}\" is tenant-scoped in {scoped} and not in {unscoped}. Fix: \
+                     run restore with the binary that last archived to this prefix"
+                ))));
+            }
+        }
+        Ok(())
+    }
+
+    /// The gate, over what the last record leaves behind.
+    pub fn finish(&self) -> io::Result<()> {
+        for table in self.schema.table_names() {
+            let Some((version, Some(fingerprint))) = self.schema.table_meta(table) else {
+                continue; // FINGERPRINT: None — not a versioned table.
+            };
+            let status = gate_status(
+                table,
+                (version, fingerprint),
+                self.versions.get(table),
+                self.tables.contains(table),
+            );
+            let refusal = match status {
+                GateStatus::Refuse(why) => Some(why),
+                GateStatus::Migrate { from } => missing_step(&self.schema, table, from),
+                GateStatus::Current | GateStatus::Adopt => None,
+            };
+            if let Some(why) = refusal {
+                return Err(io::Error::other(Refusal(format!(
+                    "{why}. Fix: run restore with the binary that last archived to this prefix"
+                ))));
+            }
+        }
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------- horizon breadcrumb
@@ -3965,14 +4104,16 @@ impl Db {
     /// checkpointed store replays from the horizon, so there a breadcrumb
     /// past the store refuses too.
     pub fn open(disk: Box<dyn Disk>, cfg: DbConfig, schema: Schema) -> io::Result<Db> {
-        // The jobs, events, schema-versions and intents tables are
-        // platform-owned; an app registering any itself hits the existing
-        // duplicate-registration assert.
-        let schema = schema
-            .table::<JobRow>()
-            .table::<EventRow>()
-            .table::<crate::migration::SchemaVersion>()
-            .table::<IntentRow>();
+        Db::open_gated(disk, cfg, schema, true)
+    }
+
+    fn open_gated(
+        disk: Box<dyn Disk>,
+        cfg: DbConfig,
+        schema: Schema,
+        gated: bool,
+    ) -> io::Result<Db> {
+        let schema = with_platform_tables(schema);
         let store = match Store::open(&*disk, &cfg.store_path) {
             Ok(store) => store,
             Err(e) => {
@@ -4226,7 +4367,7 @@ impl Db {
         // store (a drifted/downgraded table with a CLEAN tail still refuses;
         // a bump with a clean tail is fine here — the executor runs later, on
         // a writable node, via migrate_schema).
-        let behind = db.check_schema_gate()?;
+        let behind = db.check_schema_gate(gated)?;
         db.reload_adopted()?;
         // Persist-store-at-open-after-replay (spec §2): makes "boot the
         // previous binary once" the complete barrier remedy. Conditional on
@@ -4940,7 +5081,8 @@ impl Db {
 
     /// The pure post-replay gate walk: returns the first named refusal, or
     /// the tables that `migrate_schema` still has to bring to this version.
-    fn check_schema_gate(&self) -> io::Result<BTreeSet<&'static str>> {
+    /// If not `gated`, the refused ones are among those (`Seeder::finish`).
+    fn check_schema_gate(&self, gated: bool) -> io::Result<BTreeSet<&'static str>> {
         let mut behind = BTreeSet::new();
         let snap = self.snapshot()?;
         let schema = &self.engine.machine().schema;
@@ -4965,6 +5107,9 @@ impl Db {
                 persisted.as_ref(),
                 rows_exist,
             ) {
+                GateStatus::Refuse(_) if !gated => {
+                    behind.insert(table);
+                }
                 GateStatus::Refuse(msg) => return Err(io::Error::other(Refusal(msg))),
                 // The upgrade barrier fires POST-replay for a full rebuild,
                 // discriminated by saw_below (spec §2). A table that needs
@@ -5077,20 +5222,11 @@ impl Db {
                 GateStatus::Migrate { from } => from,
             };
             // Chain existence, before touching anything.
-            let steps: Vec<crate::migration::MigrationStep> =
-                self.engine.machine().schema.migrations_for(table).to_vec();
-            let mut cursor = from;
-            while cursor != compiled_version {
-                let Some(step) = steps.iter().find(|s| s.from_version == cursor) else {
-                    return Err(io::Error::other(Refusal(format!(
-                        "table \"{table}\" has no registered migration from version {cursor} — \
-                         persisted version is {from}, compiled version is {compiled_version}; \
-                         register Schema::migration::<Step>(\"{table}\") for the \
-                         version-{cursor} step, or this data cannot be opened by this binary"
-                    ))));
-                };
-                cursor = step.to_version;
+            let schema = &self.engine.machine().schema;
+            if let Some(why) = missing_step(schema, table, from) {
+                return Err(io::Error::other(Refusal(why)));
             }
+            let steps: Vec<crate::migration::MigrationStep> = schema.migrations_for(table).to_vec();
             // `migrate_table` closes out on its first empty batch, and a batch
             // of 0 rows is always empty, so a size of 0 would bump the version
             // over rows it never rewrote.
@@ -5819,6 +5955,8 @@ pub struct Seeder {
     schema: Schema,        // the caller's schema, passed to Db::open at finish
     import_schema: Schema, // schema + the four platform tables, used to decode/import rows
     store: Store,
+    /// Whether `older_rows` was called.
+    older: bool,
 }
 
 impl Seeder {
@@ -5846,18 +5984,14 @@ impl Seeder {
         }
         disk.sync_dir(&wal_prefix)?;
         let store = Store::open(&*disk, &cfg.store_path)?;
-        let import_schema = schema
-            .clone()
-            .table::<JobRow>()
-            .table::<EventRow>()
-            .table::<crate::migration::SchemaVersion>()
-            .table::<IntentRow>();
+        let import_schema = with_platform_tables(schema.clone());
         Ok(Seeder {
             disk,
             cfg,
             schema,
             import_schema,
             store,
+            older: false,
         })
     }
 
@@ -5894,6 +6028,21 @@ impl Seeder {
         })
     }
 
+    /// `rows`, for a table whose rows are at an older version than this
+    /// schema's (`BackupCheck::is_older`). They are stored undecoded and
+    /// unindexed, as replay stores such a record: the migration, in the log
+    /// after the snapshot or at the next start, rewrites and indexes them.
+    pub fn older_rows(&mut self, table: &str, rows: &[(u64, u64, Vec<u8>)]) -> io::Result<()> {
+        self.older = true;
+        let scoped = self.table_scoped(table)?;
+        self.store.import(|w| {
+            for (scope, id, bytes) in rows {
+                w.put_raw(table, scoped.then_some(*scope), *id, bytes)?;
+            }
+            Ok(())
+        })
+    }
+
     /// Pins the metadata, checkpoints, and lays the empty seed segment at
     /// `applied_seq + 1`, then hands the result through the normal
     /// `Db::open` — the same path every other startup goes through, so
@@ -5914,10 +6063,11 @@ impl Seeder {
             schema,
             import_schema,
             store,
+            older,
         } = self;
-        // `rows` wrote every row's index entries, into a store that had none.
-        // `save` leaves out those of rows that it misread: the gate hasn't been
-        // asked yet, and an archive can be of an older version or another shape.
+        // `rows` wrote every row's index entries, into a store that had none,
+        // and `older_rows` none. `save` leaves out those of rows that aren't at
+        // this binary's version and shape: the gate hasn't been asked yet.
         let mut unindexed = Unindexed {
             tables: BTreeMap::new(),
             saved: false,
@@ -5949,7 +6099,10 @@ impl Seeder {
         let name = segment_name(&cfg.wal.dir, applied_seq + 1);
         disk.open(&name)?;
         disk.sync_dir(&format!("{}/", cfg.wal.dir))?;
-        Db::open(disk, cfg, schema)
+        // With older rows this is a state in the middle of a history, and the
+        // log to come may finish a migration that the gate would refuse here.
+        // `BackupCheck::finish` has judged where that history ends.
+        Db::open_gated(disk, cfg, schema, !older)
     }
 }
 
