@@ -1408,7 +1408,8 @@ impl Archive {
     /// could not decode it at all, or found one this directory didn't put
     /// there, or a log here that has lost what it archived, so it refused
     /// rather than interleaving its generations into, or deleting, a history
-    /// that is not its own. It has released its retention pin and will do nothing further; only a restart
+    /// that is not its own. The log keeps at most the one record for it that a
+    /// restart compares, and it will do nothing further; only a restart
     /// re-reads the bucket.
     ///
     /// Distinct from `gapped()`, which is recoverable — the next successful
@@ -2169,9 +2170,9 @@ impl Archive {
     /// starting: a read that fails here is tried again.
     fn check_history(&mut self, db: &Db) -> io::Result<()> {
         self.state = State::Opening { started: false };
-        self.receipt = match Receipt::load(db, &self.cfg.prefix) {
-            Err(e) if e.kind() == io::ErrorKind::Unsupported => return Err(self.stop(e)),
-            read => read?,
+        self.receipt = match Receipt::load(db, &self.cfg.prefix)? {
+            Ok(receipt) => receipt,
+            Err(newer_release) => return Err(self.stop(newer_release)),
         };
         let Some((seq, expected)) = self.receipt.judged_by() else {
             self.history_checked = true;

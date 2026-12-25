@@ -101,9 +101,12 @@ pub(super) struct Receipt {
 
 impl Receipt {
     /// This directory's receipt for `prefix`. One that is about another
-    /// prefix or another timeline, or that is damaged, says nothing. One that a
-    /// newer release has written is `Unsupported`.
-    pub(super) fn load(db: &Db, prefix: &str) -> io::Result<Receipt> {
+    /// prefix or another timeline, or that is damaged, says nothing.
+    ///
+    /// The inner error is the notice about one that a newer release has written.
+    /// It stops the archive for good, so it is kept apart from every error that
+    /// the disk can return, whatever its kind.
+    pub(super) fn load(db: &Db, prefix: &str) -> io::Result<Result<Receipt, io::Error>> {
         let (disk, store_path) = db.beside_the_store();
         let found = read_newest(disk, store_path)?;
         let none = Receipt {
@@ -116,19 +119,16 @@ impl Receipt {
             entry_synced: false,
         };
         let Some(found) = found.filter(|c| c.prefix == none.prefix) else {
-            return Ok(none);
+            return Ok(Ok(none));
         };
         if found.version > VERSION {
-            return Err(newer_release_notice(
-                &path(store_path),
-                found.version,
-                prefix,
-            ));
+            let notice = newer_release_notice(&path(store_path), found.version, prefix);
+            return Ok(Err(notice));
         }
-        Ok(found
+        Ok(Ok(found
             .receipt
             .filter(|r| r.timeline == none.timeline)
-            .unwrap_or(none))
+            .unwrap_or(none)))
     }
 
     /// The entry that names `m`, if there is one.
@@ -337,7 +337,7 @@ fn read_newest(disk: &dyn Disk, store_path: &str) -> io::Result<Option<AnyCopy>>
 
 /// Not "damaged", and nothing is written: the newer release can still go on.
 fn newer_release_notice(file: &str, version: u8, prefix: &str) -> io::Error {
-    let notice = format!(
+    io::Error::other(format!(
         "Archive: a newer version of charpente has written this data directory's receipt, \
          \"{file}\" (receipt version {version}, this release reads up to {VERSION}). So this \
          release can't tell what the directory has archived to prefix \"{prefix}\". The archive \
@@ -345,8 +345,7 @@ fn newer_release_notice(file: &str, version: u8, prefix: &str) -> io::Error {
          serving with NO backup. Fix: start the newer version again, and soon: once the log has \
          dropped the last record that was archived, that one stops as well. To stay with this \
          release, {NEW_PREFIX}, which starts a new backup and leaves the old one alone."
-    );
-    io::Error::new(io::ErrorKind::Unsupported, notice)
+    ))
 }
 
 /// Removes the receipt of a directory that is about to be replaced, before
@@ -365,7 +364,7 @@ pub(super) fn remove(disk: &dyn Disk, store_path: &str) -> io::Result<()> {
 pub(super) fn claim(db: &Db, prefix: &str, m: &Manifest) -> io::Result<()> {
     let end_crc = frontier_crc(db, end_of(m), u64::MAX, &mut None)?
         .expect("a walk with no bound ends at the record or with an error");
-    let mut receipt = Receipt::load(db, prefix)?;
+    let mut receipt = Receipt::load(db, prefix)??;
     let claimed = Receipt {
         named: [None, Some(Named::of(m, end_crc))],
         seen: None,

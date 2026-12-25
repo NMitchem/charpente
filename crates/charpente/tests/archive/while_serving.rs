@@ -1304,15 +1304,29 @@ fn an_archive_that_was_off_until_its_log_moved_on_needs_a_new_prefix() {
 /// of a snapshot, and not after an outage that the log couldn't wait for.
 ///
 /// The app commits and checkpoints all the time, and the process dies every `life` steps. A third of
-/// the way in the store goes away, failing or silent, for long enough to break the chain.
+/// the way in the store goes away, failing or silent, for long enough to break the chain. `late` is a
+/// death right after a checkpoint, before the archive has taken another step.
 #[test]
 fn a_node_that_dies_with_its_archive_on_goes_on_by_itself() {
-    for (life, silent) in (5..230).step_by(19).flat_map(|n| [(n, false), (n, true)]) {
+    let ends = [(false, false), (false, true), (true, false), (true, true)];
+    let lives = (5..230).step_by(19);
+    for (life, (silent, late)) in lives.flat_map(|n| ends.map(|end| (n, end))) {
         let sim = world();
         let bucket = Bucket::default();
         let cfg = || archive_config_bounded(90, 8 << 20, 2);
         let mut db = small_db(&sim);
         let mut arc = Archive::open(cfg(), &mut db).unwrap();
+        let dies_and_starts = |db: Db, arc: Archive, i: u64| {
+            drop((arc, db));
+            bucket.state().in_flight = None;
+            if i % 2 == 0 {
+                sim.crash_disk_now();
+                sim.restart();
+            }
+            let mut db = reopen(&sim);
+            let arc = Archive::open(cfg(), &mut db).unwrap();
+            (db, arc)
+        };
         let mut gaps = 0;
         for i in 0..900 {
             match i {
@@ -1324,19 +1338,16 @@ fn a_node_that_dies_with_its_archive_on_goes_on_by_itself() {
                 }
                 _ => {}
             }
-            if i > 0 && i % life == 0 {
-                drop((arc, db));
-                bucket.state().in_flight = None;
-                if i % 2 == 0 {
-                    sim.crash_disk_now();
-                    sim.restart();
-                }
-                db = reopen(&sim);
-                arc = Archive::open(cfg(), &mut db).unwrap();
+            let dies = i > 0 && i % life == 0;
+            if dies && !late {
+                (db, arc) = dies_and_starts(db, arc, i);
             }
             write_records_at(&mut db, i * 2, 2);
-            if i % 4 == 0 {
+            if i % 4 == 0 || (dies && late) {
                 db.checkpoint().unwrap();
+            }
+            if dies && late {
+                (db, arc) = dies_and_starts(db, arc, i);
             }
             arc.catch_up();
             let was = arc.gapped();
@@ -1344,7 +1355,7 @@ fn a_node_that_dies_with_its_archive_on_goes_on_by_itself() {
             gaps += usize::from(arc.gapped() && !was);
             assert!(
                 !arc.stopped(),
-                "a life of {life} steps, silent {silent}: stopped at step {i}: {said:?}"
+                "a life of {life} steps, silent {silent}, late {late}: stopped at step {i}: {said:?}"
             );
         }
         // A silent store's gap is only declared once it answers, and a short life sees none.
@@ -1532,6 +1543,42 @@ fn bursts_between_the_first_steps_leave_the_log_comparable() {
     assert!(gaps > 0, "no run got to a gap");
 }
 
+/// The step that declares a gap is the last one before the process dies, and a checkpoint comes in
+/// between. More segments lie above the last archived record than the log keeps for it, so that step
+/// has to have moved on to a later one.
+#[test]
+fn a_node_that_dies_right_after_a_gap_goes_on() {
+    for power_loss in [false, true] {
+        let sim = world();
+        let bucket = Bucket::default();
+        let mut db = small_db(&sim);
+        let mut arc = Archive::open(archive_config_bounded(0, 8 << 20, 2), &mut db).unwrap();
+        for (from, n) in [(0, 1), (1, 5)] {
+            write_records_at(&mut db, from, n);
+            settle(&mut arc, &db, &bucket);
+        }
+        bucket.state().down_until = Some((sim.clock(), u64::MAX));
+        // The outage: 42 records to a segment, and more than the three it keeps.
+        let mut sealed = 0;
+        while !arc.gapped() {
+            assert!(sealed < 20, "no gap after {sealed} segments");
+            sealed += seals(&mut db, if sealed == 0 { 200 } else { 1 });
+            arc.catch_up();
+            let _ = arc.step(&db, &bucket);
+        }
+        assert!(sealed > 3, "only {sealed} segments lie above the record");
+        db.checkpoint().unwrap();
+        assert!(db.log_base() > 5, "the log dropped nothing");
+        drop((arc, db));
+        bucket.state().down_until = None;
+        if power_loss {
+            sim.crash_disk_now();
+            sim.restart();
+        }
+        assert_goes_on(&sim, &bucket, &format!("power loss: {power_loss}"));
+    }
+}
+
 /// A gap is declared when more segments than the bound lie above the last record archived, and it is
 /// the step that has to name a later one in the receipt. That can fail as well. The log keeps the old
 /// record then, for as many segments as if nothing lay above it yet, and the notice says both.
@@ -1570,6 +1617,8 @@ const WRITES: u64 = 0;
 const REFUSES: u64 = 1;
 /// What was written is on the disk, and its sync fails all the same.
 const SYNC_FAILS: u64 = 2;
+/// A read fails, with an error that a disk may use for anything it can't do.
+const UNSUPPORTED: u64 = 3;
 
 struct NoReceiptFile {
     inner: Box<dyn File>,
@@ -1601,6 +1650,9 @@ impl File for NoReceiptFile {
         self.inner.len()
     }
     fn read_at(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+        if self.fault.load(Ordering::Relaxed) == UNSUPPORTED {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
         self.inner.read_at(offset, out)
     }
     fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<()> {
@@ -1700,6 +1752,11 @@ fn a_restored_snapshot_is_backed_up_before_the_first_commit() {
     }
 }
 
+/// The limit on what the log keeps for the next start's comparison is tested here and in the four
+/// tests with `gap`, `first_receipt` and `repaired` in their names. **The convergence tests say nothing
+/// about it.** Nothing in their universes calls `checkpoint`, and the 4,096 commits after which one
+/// happens by itself are never reached (815 was the most in 2,000 of them), so their logs are never cut.
+///
 /// The log keeps the record that the receipt names until the receipt names a later one. With a
 /// receipt that can't be written that would be for ever, and a full disk stops the app. So once the
 /// archive holds nothing for itself any more, the log keeps it for one segment more than the bound,
@@ -1902,6 +1959,25 @@ fn a_receipt_from_a_later_release_stops_the_archive_and_is_left_as_it_is() {
     let mut arc = Archive::open(cfg, &mut db).unwrap();
     settle(&mut arc, &db, &bucket);
     assert!(!arc.stopped() && arc.archived_through() == db.last_applied());
+}
+
+/// Only the receipt itself says that a later release wrote it. A disk that can't read it for a while,
+/// and answers with the error that also means "not supported", is asked again.
+#[test]
+fn a_receipt_that_cannot_be_read_for_a_while_is_no_stop() {
+    let (sim, bucket) = node(30);
+    sim.restart_process();
+    let (mut db, fault) = db_without_receipt(&sim);
+    fault.store(UNSUPPORTED, Ordering::Relaxed);
+    let mut arc = Archive::open(cadence(0), &mut db).unwrap();
+    for _ in 0..20 {
+        assert!(arc.step(&db, &bucket).is_err() && !arc.stopped());
+    }
+    fault.store(WRITES, Ordering::Relaxed);
+    write_records_at(&mut db, 30, 5);
+    settle(&mut arc, &db, &bucket);
+    assert_eq!(manifest(&bucket).unwrap().generation, 0);
+    assert_restores_everything(&bucket, &db);
 }
 
 /// The later release died in its first write, so its half is torn. It writes the receipt before the
