@@ -243,6 +243,14 @@ fn small_db_on(disk: Box<dyn Disk>) -> Db {
     Db::open(disk, cfg, restore_schema()).unwrap()
 }
 
+/// Commits `n` more records, and returns how many segments that sealed.
+fn seals(db: &mut Db, n: u64) -> usize {
+    let before = sealed_segment_count(db);
+    let next = db.last_applied().unwrap() + 1;
+    write_records_at(db, next, n);
+    sealed_segment_count(db) - before
+}
+
 fn world() -> Sim {
     Sim::with_faults(0x5e27_1a6c_0000_0001, FaultConfig::none())
 }
@@ -1423,14 +1431,19 @@ fn a_snapshot_taken_late_frees_the_log_and_leaves_it_comparable() {
 /// The same at the first backup, before any receipt names a record for the log to keep. The store
 /// goes silent at one operation, the log can't wait for it, and the process dies a few steps after
 /// the answer. What the receipt then names must still be there.
+///
+/// A frame is 48 bytes, so a segment of 2 KiB holds 42 records and a burst of 100 seals two or three.
+/// With a bound of 2 the log keeps the record for three, so one burst between two steps is never too
+/// long, and four of them without an answer are always a gap.
 #[test]
 fn a_first_backup_that_the_log_outran_leaves_it_comparable() {
     let mut hung = 0;
+    let mut gaps = 0;
     for (hang_at, steps) in (1..=8).flat_map(|h| (0..8).map(move |s| (h, s))) {
         let sim = world();
         let bucket = Bucket::default();
         let mut db = small_db(&sim);
-        let mut arc = Archive::open(archive_config_bounded(0, 8 << 20, 1), &mut db).unwrap();
+        let mut arc = Archive::open(archive_config_bounded(0, 8 << 20, 2), &mut db).unwrap();
         write_records_at(&mut db, 0, 1);
         for _ in 0..100 {
             if bucket.state().ops == hang_at {
@@ -1445,8 +1458,8 @@ fn a_first_backup_that_the_log_outran_leaves_it_comparable() {
         }
         hung += 1;
         let burst = |db: &mut Db| {
-            let next = db.last_applied().unwrap() + 1;
-            write_records_at(db, next, 100);
+            let sealed = seals(db, 100);
+            assert!((2..=3).contains(&sealed), "a burst sealed {sealed}");
             db.checkpoint().unwrap();
         };
         bucket.state().dead = true;
@@ -1458,6 +1471,7 @@ fn a_first_backup_that_the_log_outran_leaves_it_comparable() {
         for _ in 0..steps {
             arc.catch_up();
             let _ = arc.step(&db, &bucket);
+            gaps += usize::from(arc.gapped());
             burst(&mut db);
         }
         drop((arc, db));
@@ -1478,20 +1492,25 @@ fn a_first_backup_that_the_log_outran_leaves_it_comparable() {
     }
     // The look at the bucket, a batch, the meta, the look before the manifest, and the manifest.
     assert!(hung >= 5 * 8, "only {hung} runs had an operation to hang");
+    assert!(gaps > 0, "no run got to a gap");
 }
 
 /// The bound on the log it holds may cost an archive its chain, but not the comparison: that comes
 /// first, however much is committed between two steps. Nor does it cost the next start its own,
 /// whichever step this one dies after.
+///
+/// 42 records to a segment, as above, so a burst of 200 seals four or five. With a bound of 4 the log
+/// keeps the record for five. Two bursts are more than the bound, and the second step declares a gap.
 #[test]
 fn bursts_between_the_first_steps_leave_the_log_comparable() {
+    let mut gaps = 0;
     for steps in 0..6 {
         let (sim, bucket) = node(30);
         let mut db = reopen(&sim);
-        let mut arc = Archive::open(archive_config_bounded(0, 8 << 20, 1), &mut db).unwrap();
+        let mut arc = Archive::open(archive_config_bounded(0, 8 << 20, 4), &mut db).unwrap();
         let burst = |db: &mut Db| {
-            let next = db.last_applied().unwrap() + 1;
-            write_records_at(db, next, 200);
+            let sealed = seals(db, 200);
+            assert!((4..=5).contains(&sealed), "a burst sealed {sealed}");
             db.checkpoint().unwrap();
         };
         for _ in 0..steps {
@@ -1499,6 +1518,7 @@ fn bursts_between_the_first_steps_leave_the_log_comparable() {
             arc.catch_up();
             let said = arc.step(&db, &bucket);
             assert!(!arc.stopped(), "{steps} steps: {said:?}");
+            gaps += usize::from(arc.gapped());
         }
         burst(&mut db);
         drop((arc, db));
@@ -1508,6 +1528,35 @@ fn bursts_between_the_first_steps_leave_the_log_comparable() {
         let mut arc = Archive::open(cadence(0), &mut db).unwrap();
         settle(&mut arc, &db, &bucket);
         assert_restores_everything(&bucket, &db);
+    }
+    assert!(gaps > 0, "no run got to a gap");
+}
+
+/// A gap is declared when more segments than the bound lie above the last record archived, and it is
+/// the step that has to name a later one in the receipt. That can fail as well. The log keeps the old
+/// record then, for as many segments as if nothing lay above it yet, and the notice says both.
+#[test]
+fn a_gap_that_cannot_move_the_receipt_on_still_keeps_the_record() {
+    let sim = world();
+    let bucket = Bucket::default();
+    let (mut db, fault) = db_without_receipt(&sim);
+    let mut arc = Archive::open(archive_config_bounded(0, 8 << 20, 2), &mut db).unwrap();
+    for (from, n) in [(0, 1), (1, 5)] {
+        write_records_at(&mut db, from, n);
+        settle(&mut arc, &db, &bucket);
+    }
+    assert!(seals(&mut db, 200) > 3, "that is not a gap");
+    fault.store(REFUSES, Ordering::Relaxed);
+    let said = arc.step(&db, &bucket).unwrap_err().to_string();
+    assert!(arc.gapped());
+    // The second that the kernel waits after an error, on a busy app.
+    let sealed = seals(&mut db, 100);
+    assert!((2..=3).contains(&sealed), "sealed {sealed}");
+    db.checkpoint().unwrap();
+    drop((arc, db));
+    assert_goes_on(&sim, &bucket, "died a second after the gap");
+    for needle in ["pin_segments = 2", "the receipt can't be written"] {
+        assert!(said.contains(needle), "no {needle:?} in: {said}");
     }
 }
 
@@ -1652,8 +1701,9 @@ fn a_restored_snapshot_is_backed_up_before_the_first_commit() {
 }
 
 /// The log keeps the record that the receipt names until the receipt names a later one. With a
-/// receipt that can't be written that would be for ever, and a full disk stops the app. So it is
-/// held for one segment more than the bound, and then let go. Once the receipt can be written
+/// receipt that can't be written that would be for ever, and a full disk stops the app. So once the
+/// archive holds nothing for itself any more, the log keeps it for one segment more than the bound,
+/// and then lets go. Once the receipt can be written
 /// again, the archive goes on by itself, and so does the next start.
 #[test]
 fn a_receipt_that_cannot_be_written_does_not_hold_the_log() {
@@ -1678,8 +1728,10 @@ fn a_receipt_that_cannot_be_written_does_not_hold_the_log() {
             longest = longest.max(sealed_segment_count(&db));
         }
         assert!(!arc.stopped());
+        // Three until the gap, one that is open then, three for the record alone, and up to two until
+        // the next checkpoint. Without a limit it would be 23.
         assert!(
-            longest <= 6,
+            longest <= 9,
             "fault {broken}: {longest} sealed segments with a bound of 2"
         );
         assert_eq!(restored(&bucket).0.applied_seq, 5, "nothing was announced");

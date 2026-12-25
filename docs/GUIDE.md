@@ -11442,11 +11442,11 @@ and a half at 100 KB a second. Then this prints, and only a new prefix helps:
 
 ```text
 charpente archive: Archive: the log no longer keeps seq 41203, the record that the next start
-compares with the receipt "tables.redb.archive". It has been kept for more than 9 log segments,
-because the archive has stopped or can't write that file. A restart from here stops the
-archive, and leaves the backup at prefix "node-a" as it is. Fix: if the file can't be written,
-check the data directory's disk: an archive that still runs then goes on by itself. Otherwise
-restart with a prefix nothing has used (ArchiveConfig::prefix, or --archive-prefix).
+compares with the receipt "tables.redb.archive". The log has kept it while it grew by more than
+9 segments, because the archive has stopped or can't write that file. A restart from here stops
+the archive, and leaves the backup at prefix "node-a" as it is. Fix: if the file can't be
+written, check the data directory's disk: an archive that still runs then goes on by itself.
+Otherwise restart with a prefix nothing has used (ArchiveConfig::prefix, or --archive-prefix).
 ```
 
 **Never copy files into the directory of a running app, and no log or receipt into another

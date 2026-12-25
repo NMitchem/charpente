@@ -552,7 +552,8 @@ pub struct ArchiveConfig {
     /// The log also keeps the record that the next start compares with the
     /// receipt (`check_history`). That is one segment more. After a stop that
     /// can be repaired, or while the receipt can't be written, the log grows by
-    /// `pin_segments` + 1 segments for it, and then lets go of it.
+    /// `pin_segments` + 1 segments for it, on top of what the archive held until
+    /// then, and lets go of it.
     ///
     /// Must be at least 1; `open` asserts it. Zero would yield at the first
     /// un-archived segment and make every generation one segment long.
@@ -737,6 +738,10 @@ struct Pin {
     /// this start has judged the log, where there is no receipt, where the log
     /// hasn't got that record, and after a stop that no restart can end.
     judged_by: Option<u64>,
+    /// Where the open segment began at the first checkpoint since the archive
+    /// last held `floor`. What the log keeps for `judged_by` alone counts from
+    /// here (`floor_over`).
+    alone_from: Option<u64>,
     /// The last one that the log was allowed to drop (`floor_over`).
     let_go: Option<u64>,
 }
@@ -747,15 +752,20 @@ impl Pin {
     ///
     /// The limit is here, and not in `Archive::step`, because a stopped archive
     /// takes no more steps. `most` is how many sealed segments the log keeps for
-    /// `judged_by` alone.
+    /// `judged_by` alone. They count from when the archive let go of the log, and
+    /// not from the record: at a gap, more than the bound lie above it already.
     fn floor_over(&mut self, bases: &[u64], most: usize) -> (u64, Option<u64>) {
         let floor = if self.holding { self.floor } else { u64::MAX };
+        if !self.holding && self.alone_from.is_none() {
+            self.alone_from = bases.last().copied();
+        }
         let Some(seq) = self.judged_by else {
             return (floor, None);
         };
         // A sealed segment ends where the next one begins.
+        let from = seq.max(self.alone_from.unwrap_or(0));
         let ends = bases.iter().skip(1);
-        if ends.filter(|&&end| end > seq && end <= floor).count() <= most {
+        if ends.filter(|&&end| end > from && end <= floor).count() <= most {
             return (seq.min(floor), None);
         }
         self.judged_by = None;
@@ -1198,6 +1208,7 @@ impl Archive {
             floor: db.log_base(),
             holding: true,
             judged_by: None,
+            alone_from: None,
             let_go: None,
         }));
         let receipt_file = receipt::path(db.beside_the_store().1);
@@ -1219,12 +1230,12 @@ impl Archive {
                     // Said here, because a stopped archive has no step to say it in.
                     eprintln!(
                         "charpente archive: Archive: the log no longer keeps seq {seq}, the \
-                         record that the next start compares with the receipt \"{file}\". It has \
-                         been kept for more than {most} log segments, because the archive has \
-                         stopped or can't write that file. A restart from here stops the archive, \
-                         and leaves the backup at prefix \"{prefix}\" as it is. Fix: if the file \
-                         can't be written, check the data directory's disk: an archive that still \
-                         runs then goes on by itself. Otherwise {NEW_PREFIX}."
+                         record that the next start compares with the receipt \"{file}\". The log \
+                         has kept it while it grew by more than {most} segments, because the \
+                         archive has stopped or can't write that file. A restart from here stops \
+                         the archive, and leaves the backup at prefix \"{prefix}\" as it is. Fix: \
+                         if the file can't be written, check the data directory's disk: an \
+                         archive that still runs then goes on by itself. Otherwise {NEW_PREFIX}."
                     );
                 }
                 floor
@@ -1465,6 +1476,9 @@ impl Archive {
         );
         pin.floor = floor;
         pin.holding = holding;
+        if holding {
+            pin.alone_from = None;
+        }
     }
 
     fn holding(&self) -> bool {
@@ -1528,8 +1542,16 @@ impl Archive {
         // an upload — and a stuck retry is exactly what an outage leaves it
         // doing, so a check that only ran from `Idle` would never run at all
         // in the case it exists for.
-        self.yield_or_bound(db)?;
-        self.keep_comparable(db)?;
+        let bound = self.yield_or_bound(db);
+        // After a gap too, and in the same step: the log is let go of here, and the
+        // next step may be a second away.
+        match (bound, self.keep_comparable(db)) {
+            (Ok(()), kept) => kept?,
+            (bound, Ok(())) => bound?,
+            (Err(gap), Err(e)) => {
+                return Err(io::Error::new(gap.kind(), format!("{gap} Besides, {e}")));
+            }
+        }
         match std::mem::replace(&mut self.state, State::Idle) {
             State::Opening { started } => self.step_opening(db, store, started),
             State::ClosingGeneration { bytes, started } => {
