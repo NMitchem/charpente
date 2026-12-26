@@ -2744,3 +2744,40 @@ hand-rolled, and it lives in `charpente`, never inside the deterministic `charpe
    off starts again from nothing. This too is read from the code and not measured. Of the 27 s
    for the longest log, about 4 are syncs, one for each of its 1,125 objects at 3 to 4 ms. What
    the rest is needs a profile first.
+10. **A full copy to a folder on the app's own disk slows every reply** (docs/BENCH.md, "What a
+   backup costs a running app": p50 +73%, over the limit set for changing the design). Nobody
+   should run a backup there, but nothing stops or warns them. The likely cause, from the code: a
+   PUT of `FsObjectStore` syncs the object and the six directories above it, 7 syncs for 1,000
+   rows, and the archive starts the next one as soon as it ends. So the disk syncs without a pause,
+   and each commit's own sync waits its turn. Two changes would help, and neither is built or
+   measured:
+   - **Sync only what is new.** Once a process has made a directory durable, a new object in it
+     changes that directory alone, so 2 syncs would do, and a restarted process would sync them all
+     once more. That is a change to `prod.rs` and its power-loss tests. The simulator has a store of
+     its own, so no seed moves. A copy would take about a third of the time. While it lasts, a
+     commit would still wait.
+   - **Pause between the uploads of a copy**, for as long as the last one took. About half of the
+     wait would go, and the copy would take twice as long. Nothing else ships meanwhile, so a lost
+     machine would lose more. It changes when the archive steps, so every archive seed would replay
+     differently, and the floors would have to be checked again.
+   By these estimates neither gets p50 under the limit: with both, a copy would be shorter than
+   today and +73% would become about +37%. On a shared disk a copy costs something for as long as it
+   runs. So the first is worth doing because it makes that time short, and a line on stderr at the
+   start, when the bucket and the data directory are on one device, would do the most. Afterwards
+   the case is measured again with the same rule. The archive's receipt, one sync a second on the
+   thread that answers requests, is not worth moving: it showed no stall.
+11. **What a backup costs under a steady load isn't settled**, on either kind of bucket and also
+   during a copy to a bucket elsewhere. p99 was 13 to 27% longer in the median, and five rounds
+   contradict each other. The run to settle it, before a release: 15 more rounds of the two steady
+   cases with `bench archive`, on a quiet machine, about 40 minutes. They are added to the five of
+   2026-12-25, and none is dropped. A value is worse if it is in at least 15 of the 20 rounds
+   (one-sided sign test, p = 0.02), and then the limits of docs/BENCH.md say by how much. Otherwise
+   this run can't show a cost. The 15 new rounds are also reported alone, because the first five are
+   why the question is asked. This finds a cost that shows in four of five rounds with a
+   probability of 0.8. One that shows in three of five it mostly misses.
+12. **The list of log segments could be kept in memory.** `Db::sealed_segments` lists the log each
+   time, and `ProdDisk::list` walks the whole data folder for it. The archive does that at most
+   twice for each commit while it has nothing to ship, and once more at each look at a running
+   upload, every 5 ms. The cost is in what docs/BENCH.md measured, and hasn't been told apart. `Wal`
+   could keep the first seq of each segment instead. A listing in the simulator moves its clock and
+   its crash countdown, so every archive seed would replay differently.

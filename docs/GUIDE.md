@@ -11173,7 +11173,8 @@ decisions are not made on a background thread — hard rule 1 forbids the core s
 and an upload schedule off a thread would not replay. `Archive::step` is a kernel arm doing
 one unit of work per call (start one upload, poll one in flight, roll one generation), so
 archive work is interleaved with requests, jobs and cron in the one kernel loop. Only the
-store's own reads and writes run on a thread, so a slow store holds up no request.
+store's own reads and writes run on a thread, so a slow store holds up no request. One on the app's
+own disk does ("What it costs the app", below).
 
 ### Turning it on
 
@@ -11205,6 +11206,15 @@ A mount that is missing at start looks like an empty directory. Create the bucke
 directory on the mounted disk (`/mnt/backup/myapp` above, with `--archive-to
 /mnt/backup/myapp/bucket`), and a start without the mount is refused by name instead of
 backing up to the local disk.
+
+**What it costs the app.** Put the bucket on another disk or another machine. On the app's own disk it
+is lost together with the app, and its syncs hold up the app's commits. In docs/BENCH.md ("What a
+backup costs a running app") the median reply there took 12 ms instead of 7 while a full copy was
+made, and under full load the app took 8% fewer requests. With a stand-in for a bucket on another
+machine, full load showed no measurable cost. Under a steady load the runs disagreed too much to say,
+so measure your own app if a few milliseconds matter. A full copy is made at the first commit, and
+again after 17 minutes of steady writing at the earliest, or once the bucket is back after an outage
+that left a gap (below).
 
 **What the bucket needs.** Room for two generations, because the old one goes only after the new
 one is complete. A generation is a snapshot of every table and the log since. That log is limited

@@ -1948,9 +1948,75 @@ figure of the new method. The refused ranges are no figures at all.
 
 ## What a backup costs a running app
 
-**Not measured yet.** What follows was written before the first number. Reproduce with
-`cargo run --release -p bench-harness --bin bench -- archive`, with `--dir PATH` to measure another
-disk.
+**On the app's own disk, a backup slows the app while a full copy of the database is made: the median
+reply took 12.0 ms instead of 6.9. By the limits below, that is a reason to change the design.** Under
+full load the app took 8% fewer requests there. With the bucket elsewhere, full load showed no
+measurable cost. Under a steady load the rounds contradict each other too much to say, for either.
+
+Reproduce with `cargo run --release -p bench-harness --bin bench -- archive`, with `--dir PATH` to
+measure another disk.
+
+Taken on 2026-12-25, 19:30 to 19:50, on 9ba43248 (Apple M4 Pro, 12 cores, Darwin 27.2.0 arm64, apfs,
+F_FULLFSYNC, `release` with redb's debug assertions on), in one invocation. No run was refused. The
+medians of five rounds, times in ms:
+
+| case | backup | requests a second | p50 | p99 | p99.9 | slowest |
+|---|---|---|---|---|---|---|
+| steady, during the first backup | off | 856 | 6.9 | 19.4 | 44.0 | 47.0 |
+| | **same-disk** | 856 | **12.0** | 39.1 | 54.6 | 64.8 |
+| | elsewhere | 856 | 7.2 | 23.6 | 43.9 | 50.4 |
+| as many requests as it takes | off | 4,278 | 13.4 | 68.4 | 88.3 | 108.4 |
+| | **same-disk** | **4,042** | 13.7 | 67.2 | 90.2 | 90.6 |
+| | elsewhere | 4,829 | 11.1 | 64.0 | 79.5 | 94.2 |
+| steady | off | 856 | 6.9 | 22.4 | 43.3 | 48.4 |
+| | same-disk | 856 | 7.2 | 27.5 | 50.1 | 57.9 |
+| | elsewhere | 856 | 8.2 | 29.3 | 53.4 | 59.5 |
+
+How much worse than without a backup, round by round: the median change, and the least and the most.
+A minus is better. What decides is this table and not the difference between two medians above.
+
+| case | backup | requests a second | p50 | p99 | p99.9, in syncs | slowest, in syncs | in all |
+|---|---|---|---|---|---|---|---|
+| steady, during the first backup | same-disk | 0% | **+73% (+26 to +86)** | +102% (-99 to +124) | +2.4 (-707 to +5.0) | +3.0 (-708 to +5.6) | **a reason to change the design** |
+| | elsewhere | 0% | +7% (-22 to +21) | +17% (-99 to +90) | +0.4 (-710 to +5.9) | +1.1 (-711 to +8.0) | unresolved |
+| as many requests as it takes | same-disk | **+7.7% (+4.6 to +12.8)** | +6.0% (+2.7 to +11.7) | -1% (-8 to +7) | +0.6 (-6.4 to +3.1) | -0.7 (-9.9 to +2.0) | **noticeable** |
+| | elsewhere | +1.1% (-14.0 to +4.5) | -2.7% (-17.0 to +3.3) | -5% (-14 to -2) | 0.0 (-9.6 to +0.8) | -0.6 (-10.5 to +1.0) | no measurable cost |
+| steady | same-disk | 0% | +5.1% (-12.6 to +11.5) | +27% (-3 to +69) | +0.8 (-0.2 to +8.7) | +2.4 (-0.3 to +10.7) | unresolved |
+| | elsewhere | 0% | +2.2% (-23.5 to +24.1) | +13% (-15 to +74) | +2.5 (-0.5 to +21.9) | +2.8 (0.0 to +24.6) | unresolved |
+
+A sync was 4.01 ms.
+
+- **Unresolved doesn't mean free.** Under the steady load, p99 was longer in four of five rounds with
+  the bucket on the same disk, and in three of five with it elsewhere. DESIGN §9 item 11 has the run
+  that would settle it.
+- **One run without a backup stood still for about 2.8 s.** It was the first run of the case with the
+  first backup, right after its database had been filled, and nothing here says why. No rule refuses
+  it, so it counts, and all the changes near -99% and -700 syncs come from it. It hides a cost. In
+  the other four rounds p50 and p99 were longer in each: with the bucket on the same disk by 64 to
+  86% and by 73 to 124%, and with it elsewhere by 4 to 21% and by 9 to 90%.
+- **The archive's receipt is not what costs.** It was written once a second and took 2.4 to 4.5 ms,
+  while the app answers nobody. That doesn't show as a stall every second. Moments with replies slower
+  than the p99.9 of the run without a backup came 0.00 to 0.35 times a second with one, and 0.10 to
+  0.25 times without.
+- **What probably costs is the bucket's syncs on the disk that the log needs.** `FsObjectStore` makes
+  seven for each object of a full copy, one after the other, and a commit waits for the one that is
+  running. In between it makes 14 a second. This is read from the code, and it fits that the same
+  copy to a bucket elsewhere cost much less. DESIGN §9 item 10 has what could be changed.
+
+**What else was running.** Spotlight indexed from about 19:34 to 19:36, with up to 290% of a core. To
+go by the length of the runs, that was during the case with as many requests as it takes, where three
+of the five rounds took fewer requests in all three kinds of run. Docker was up with four idle
+databases. Nothing was measured again.
+
+### What it can't show
+
+- **A real network.** `elsewhere` answers from memory after 30 ms. A client for a cloud store also
+  needs CPU, for encryption above all, and shares the machine's connection with the app's users.
+- **Another app.** This one writes in every request, one small row at a time. Reads wait for the same
+  thread, and an app that mostly reads commits less.
+- **Another disk.** With a slower sync than 4 ms, a backup on the same disk costs more.
+
+Everything below was written before the first number.
 
 ### What it measures
 
