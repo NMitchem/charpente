@@ -42,7 +42,7 @@ const STEADY_PART: f64 = 5.0;
 /// How long an operation of the bucket that stands in for another machine's takes.
 const FAR: Duration = Duration::from_millis(30);
 
-/// Rounds that may be run again because one of their runs was refused.
+/// Of every five rounds, so many may be run again because one of their runs was refused.
 const SPARE_ROUNDS: usize = 2;
 
 pub struct Settings {
@@ -63,6 +63,16 @@ pub const SETTINGS: Settings = Settings {
     rows: 6_000_000,
     rest: Duration::from_secs(60),
 };
+
+/// Which cases to run. With a number, at that many requests a second.
+#[derive(Debug, Clone, Copy)]
+pub enum Part {
+    All,
+    /// The first backup, on this disk alone: as it is, and as it was with every path synced.
+    FirstBackup(f64),
+    /// The two steady cases, for the long run.
+    Steady(f64),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Backup {
@@ -488,7 +498,7 @@ fn measure(
 ) -> io::Result<Option<f64>> {
     println!("{}", case.name);
     let mut rounds: Vec<[Reading; 3]> = Vec::new();
-    for n in 0..settings.rounds + SPARE_ROUNDS {
+    for n in 0..settings.rounds + (settings.rounds * SPARE_ROUNDS).div_ceil(5) {
         if rounds.len() == settings.rounds {
             break;
         }
@@ -549,8 +559,13 @@ fn measure(
         for measure in Measure::ALL {
             let c = change(measure, &pairs, sync);
             println!(
-                "    {measure:?}: worse by {:.2} ({:.2} to {:.2}): {:?}",
-                c.median, c.least, c.most, c.cost
+                "    {measure:?}: worse by {:.2} ({:.2} to {:.2}), in {} of {}: {:?}",
+                c.median,
+                c.least,
+                c.most,
+                c.pairs,
+                pairs.len(),
+                c.cost
             );
             worst = worst.max(c.cost);
         }
@@ -578,14 +593,13 @@ fn fill(dir: &Path, rows: u64) -> io::Result<()> {
     db.checkpoint()
 }
 
-/// Every case under `dir`, and why any of them has no figure. `sync` is what a small write takes
-/// on this disk while it is quiet. With `steady`, only the first backup, at that many requests a
-/// second and on this disk alone: as it is, and as it was with every path synced.
+/// The cases of `part` under `dir`, and why any of them has no figure. `sync` is what a small write
+/// takes on this disk while it is quiet.
 pub fn run(
     bin: &Path,
     dir: &Path,
     settings: &Settings,
-    steady: Option<f64>,
+    part: Part,
     sync: Duration,
     settle: impl Fn() -> io::Result<Option<Invalid>>,
 ) -> io::Result<Vec<String>> {
@@ -598,9 +612,9 @@ pub fn run(
         Ok(got)
     };
     let usual = [Backup::Off, Backup::SameDisk, Backup::Elsewhere];
-    let (pace, backups) = match steady {
-        Some(pace) => (pace, [Backup::Off, Backup::SameDisk, Backup::EveryPath]),
-        None => {
+    let pace = match part {
+        Part::FirstBackup(pace) | Part::Steady(pace) => pace,
+        Part::All => {
             let most = run(Case {
                 name: "as many requests as it takes",
                 pace: None,
@@ -610,15 +624,20 @@ pub fn run(
             let Some(most) = most else {
                 return Ok(refused);
             };
-            let pace = (most / STEADY_PART).round();
             println!("steady is {} requests/s", most / STEADY_PART);
+            (most / STEADY_PART).round()
+        }
+    };
+    let backups = match part {
+        Part::FirstBackup(_) => [Backup::Off, Backup::SameDisk, Backup::EveryPath],
+        Part::All | Part::Steady(_) => {
             run(Case {
                 name: "steady",
                 pace: Some(pace),
                 filled: None,
                 backups: usual,
             })?;
-            (pace, usual)
+            usual
         }
     };
     let filled = dir.join("filled");

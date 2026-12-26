@@ -112,9 +112,15 @@ impl Measure {
     }
 }
 
+/// How many rounds the long run has, and in how many of them a value has to be worse. Chance alone
+/// does that in 2 of 100 such runs.
+pub const LONG: (usize, usize) = (20, 15);
+
 /// How much worse the runs with a backup were than the ones without it, pair by pair.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Change {
+    /// In how many pairs it was worse at all.
+    pub pairs: usize,
     pub median: f64,
     pub least: f64,
     pub most: f64,
@@ -129,8 +135,12 @@ pub fn change(measure: Measure, pairs: &[(Reading, Reading)], sync: Duration) ->
     worse.sort_by(f64::total_cmp);
     let (median, least, most) = (worse[worse.len() / 2], worse[0], worse[worse.len() - 1]);
     let [none, small, design] = measure.limits();
-    // One pair that says otherwise is enough for a doubt.
-    let agree = least > 0.0;
+    let pairs = worse.iter().filter(|w| **w > 0.0).count();
+    // One pair of a few that says otherwise is enough for a doubt.
+    let agree = match worse.len() >= LONG.0 {
+        true => pairs >= LONG.1,
+        false => pairs == worse.len(),
+    };
     let cost = if median < none || (!agree && median <= small) {
         Cost::None
     } else if !agree {
@@ -143,6 +153,7 @@ pub fn change(measure: Measure, pairs: &[(Reading, Reading)], sync: Duration) ->
         Cost::Design
     };
     Change {
+        pairs,
         median,
         least,
         most,
@@ -226,5 +237,22 @@ mod tests {
         assert_eq!(cost([-1.0, 6.0, 7.0, 8.0, 9.0]), Cost::Unresolved);
         assert_eq!(cost([1.0, 6.0, 11.0, 12.0, 13.0]), Cost::Design);
         assert_eq!(cost([-1.0, 6.0, 11.0, 12.0, 13.0]), Cost::Unresolved);
+    }
+
+    #[test]
+    fn the_long_run_needs_fifteen_of_twenty_rounds() {
+        let long = |worse: usize| {
+            let pairs: Vec<_> = (0..20)
+                .map(|n| if n < worse { 910.0 } else { 1_010.0 })
+                .map(|with| (flat(1_000.0, ms(1)), flat(with, ms(1))))
+                .collect();
+            let change = change(Measure::PerSecond, &pairs, SYNC);
+            assert_eq!(change.pairs, worse);
+            change.cost
+        };
+        assert_eq!(long(20), Cost::Noticeable);
+        assert_eq!(long(15), Cost::Noticeable);
+        assert_eq!(long(14), Cost::Unresolved);
+        assert_eq!(long(9), Cost::None);
     }
 }

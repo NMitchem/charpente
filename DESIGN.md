@@ -2776,13 +2776,10 @@ hand-rolled, and it lives in `charpente`, never inside the deterministic `charpe
    one sync a second on the thread that answers requests, is not worth moving: it showed no stall.
 11. **What a backup costs under a steady load isn't settled**, on either kind of bucket and also
    during a copy to a bucket elsewhere. p99 was 13 to 27% longer in the median, and five rounds
-   contradict each other. The run to settle it, before a release: 15 more rounds of the two steady
-   cases with `bench archive`, on a quiet machine, about 40 minutes. They are added to the five of
-   2026-12-25, and none is dropped. A value is worse if it is in at least 15 of the 20 rounds
-   (one-sided sign test, p = 0.02), and then the limits of docs/BENCH.md say by how much. Otherwise
-   this run can't show a cost. The 15 new rounds are also reported alone, because the first five are
-   why the question is asked. This finds a cost that shows in four of five rounds with a
-   probability of 0.8. One that shows in three of five it mostly misses.
+   contradict each other. The run to settle it has 20 rounds of the two steady cases, `bench archive
+   --steady 856 --long`, on a quiet machine and for about an hour. docs/BENCH.md has its rule. It was
+   planned as 15 rounds beside the five of 2026-12-25, but those were taken before `FsObjectStore`
+   went down to two syncs.
 12. **The list of log segments could be kept in memory.** `Db::sealed_segments` lists the log each
    time, and `ProdDisk::list` walks the whole data folder for it. The archive does that at most
    twice for each commit while it has nothing to ship, and once more at each look at a running

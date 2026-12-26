@@ -834,7 +834,7 @@ fn a_restored_app_answers_with_the_last_row() {
 #[test]
 #[ignore]
 fn a_backup_is_measured_in_every_state() {
-    use bench_harness::archive_bench::{Settings, run};
+    use bench_harness::archive_bench::{Part, Settings, run};
     use std::time::Duration;
     let bin = bench_harness::wire::build_bin("bench-harness", "bench-app").expect("bin builds");
     let dir = scratch("archive");
@@ -846,19 +846,19 @@ fn a_backup_is_measured_in_every_state() {
         rest: Duration::ZERO,
     };
     let sync = Duration::from_millis(4);
-    for steady in [None, Some(200.0)] {
+    for part in [Part::All, Part::FirstBackup(200.0), Part::Steady(200.0)] {
         let refused = run(
             &bin,
             std::path::Path::new(&dir),
             &settings,
-            steady,
+            part,
             sync,
             || Ok(None),
         );
         assert_eq!(
             refused.expect("every request was answered"),
             Vec::<String>::new(),
-            "{steady:?}"
+            "{part:?}"
         );
     }
     let _ = std::fs::remove_dir_all(&dir);

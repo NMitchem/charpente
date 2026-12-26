@@ -2102,3 +2102,23 @@ ones above. What differs:
 
 `same-disk` and `every-path` are each judged against the run without a backup. The estimate in DESIGN
 is that the copy takes about a third of the time, and that p50 stays over the limit while it lasts.
+
+### The longer steady run
+
+**Written on 2026-12-26, before its first number.** Under the steady load the five rounds above
+contradict each other too much to say what a backup costs. DESIGN §9 item 11 planned 15 more to be
+added to them. Since then `FsObjectStore` makes two syncs where it made seven, so those five were
+taken on other code, and this run has 20 rounds of its own: `bench -- archive --steady 856 --long`.
+
+- **Both steady cases**, each with the three runs of the first measurement: off, same-disk and
+  elsewhere. The app of the second case holds 6,000,000 rows, and the disk rests for 60 s after it has
+  been filled.
+- **A value is worse if it is worse in at least 15 of the 20 rounds**, and then its median says by how
+  much, by the limits above. With fewer, there is no measurable cost as long as the median isn't above
+  small. If it is, the value is unresolved.
+- Chance alone makes one value worse in 15 of 20 rounds in 2 of 100 runs. There are 20 values here,
+  five for each backup in each case, so one of them alone, with nothing like it beside it, is weak
+  evidence.
+- A cost that shows in four of five rounds is found with a probability of 0.8. One that shows in three
+  of five is mostly missed.
+- What refuses a run is the same. At most eight rounds of a case are run again for that.
