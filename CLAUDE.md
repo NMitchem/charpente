@@ -122,7 +122,10 @@ rows marked "In 1.0" are 1.0 work.
   or a baseline that was not green.
   `--jobs > 1` (flag or `CARGO_MUTANTS_JOBS`) is refused under an inherited
   `CARGO_TARGET_DIR`: cargo's artifact hash does not vary by mutation content, so parallel
-  jobs sharing one target dir report results that measured nothing. Read the verb's output,
+  jobs sharing one target dir report results that measured nothing. Every mutant must
+  prove its build: cargo's `Compiling` or `Fresh` line for the mutated crate is read from
+  its log (`builds::built`), and one that was `Fresh`, or whose log doesn't say, ends the
+  run with exit 2. Read the verb's output,
   never cargo-mutants' own exit code: the raw tool exits **0** when a filter matches nothing
   and writes no `outcomes.json` at all, and a failed baseline leaves every counter reading
   zero. The verb consults that exit code in exactly one place — when there is no
@@ -146,7 +149,8 @@ rows marked "In 1.0" are 1.0 work.
   `verdict.toml` argues them). It refuses a path package the app builds that its
   workspace does not hold, a sim batch weaker than the full count on the seed it drew (a
   forced machine `[env]` can make one), `--jobs` above 1 when a config sets
-  `build.target-dir`, and a run whose hashed inputs moved while it ran. Its own
+  `build.target-dir`, a mutation run in which cargo did not compile the mutated crate for
+  every mutant, and a run whose hashed inputs moved while it ran. Its own
   builds go to a target directory of its own under cargo's, and it never runs
   `cargo clean`. It writes one record to `--out`, default
   `<cargo's target directory>/charpente/verdict.json`, deleting only an earlier record
