@@ -167,7 +167,7 @@ fn fixture_app() -> App {
 }
 
 const GOLDEN: &str = r#"{
-  "charpente_version": "0.8.1",
+  "charpente_version": "0.8.2",
   "tables": [
     {
       "name": "ApiKey",
