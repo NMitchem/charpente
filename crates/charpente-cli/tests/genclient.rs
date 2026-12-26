@@ -11,8 +11,12 @@
 //! file instead — `check-client` compares the committed bytes against freshly
 //! generated ones, so the oracle under test is exercised identically.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output};
+
+use scratch::Scratch;
+
+mod scratch;
 
 // Process spawning is edge tooling here, outside the deterministic core
 // (DESIGN.md §1) — this test drives the built `charpente` binary as a real
@@ -36,10 +40,8 @@ fn zero_bin_dir() -> String {
 
 /// One `--out` path per test, so tests that run in parallel cannot read each
 /// other's file.
-fn out_path(tag: &str) -> PathBuf {
-    let mut p = std::env::temp_dir();
-    p.push(format!("charpente-t10-{tag}-{}.ts", std::process::id()));
-    p
+fn out_path(tag: &str) -> Scratch {
+    Scratch::new(&format!("t10-{tag}")).at("client.ts")
 }
 
 // The generated file is what these tests are about — reading and writing it
@@ -53,11 +55,6 @@ fn read(p: &Path) -> String {
 #[allow(clippy::disallowed_methods)]
 fn write(p: &Path, s: &str) {
     std::fs::write(p, s).unwrap_or_else(|e| panic!("writing {}: {e}", p.display()));
-}
-
-#[allow(clippy::disallowed_methods)]
-fn remove(p: &Path) {
-    let _ = std::fs::remove_file(p);
 }
 
 fn run(args: &[&str]) -> Output {
@@ -132,7 +129,6 @@ fn assert_floor(ts: &str, what: &str) {
 #[test]
 fn gen_client_writes_a_client_for_the_app_at_dir() {
     let out = out_path("writes");
-    remove(&out);
     let result = run_ok(&[
         "gen-client",
         "--dir",
@@ -245,7 +241,6 @@ fn check_client_fails_on_a_stale_file_and_names_the_fix() {
 #[test]
 fn check_client_on_a_missing_file_exits_one_and_names_the_fix() {
     let out = out_path("missing");
-    remove(&out);
     let result = run(&[
         "check-client",
         "--dir",

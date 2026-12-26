@@ -5,6 +5,10 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use scratch::Scratch;
+
+mod scratch;
+
 // Process spawning and scratch directories are edge tooling here, outside
 // the deterministic core (DESIGN.md §1): this file drives the built binary
 // as a real subprocess, exactly as a user would.
@@ -27,16 +31,9 @@ fn charpente() -> Command {
     command
 }
 
-/// A fresh, empty scratch directory named for the test, under the OS temp
-/// dir, removed first if a previous run left it behind.
-// A scratch directory under the OS temp dir is edge tooling (DESIGN.md
-// §1): the test harness's own bookkeeping, not code under test.
-#[allow(clippy::disallowed_methods)]
-fn scratch(test: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("charpente-new-{test}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+/// A fresh, empty scratch directory named for the test.
+fn scratch(test: &str) -> Scratch {
+    Scratch::new(&format!("new-{test}"))
 }
 
 // Reading back what the verb wrote is edge tooling (DESIGN.md §1): the
@@ -466,11 +463,11 @@ fn pin_to_workspace_lock(ws: &Path, app: &Path) {
 // Rewriting the scaffold's manifest is edge tooling (DESIGN.md §1): the rig
 // setting up the build, not code the sim exercises.
 #[allow(clippy::disallowed_methods)]
-fn patched_scaffold(name: &str) -> PathBuf {
+fn patched_scaffold(name: &str) -> Scratch {
     let dir = scratch(name);
     let (code, _, err) = run_in(&dir, &["new", name]);
     assert_eq!(code, 0, "stderr: {err}");
-    let app = dir.join(name);
+    let app = dir.at(name);
     let ws = std::fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
     let mut manifest = read(&app.join("Cargo.toml"));
     manifest.push_str(&format!(
@@ -582,7 +579,7 @@ fn a_scaffolds_seed_is_one_run_in_dev_and_in_an_optimised_release_build() {
 
 /// A patched scaffold with `delete` (whole lines of `src/lib.rs`) removed,
 /// and the sim run over the batch `--master-seed 0x1`.
-fn sim_with_line_deleted(name: &str, delete: &str) -> (PathBuf, std::process::Output) {
+fn sim_with_line_deleted(name: &str, delete: &str) -> (Scratch, std::process::Output) {
     sim_with_line_replaced(name, delete, "")
 }
 
@@ -591,7 +588,7 @@ fn sim_with_line_deleted(name: &str, delete: &str) -> (PathBuf, std::process::Ou
 // Rewriting the scaffold's src/lib.rs is edge tooling (DESIGN.md §1): the
 // rig making README's edit, not code the sim exercises.
 #[allow(clippy::disallowed_methods)]
-fn sim_with_line_replaced(name: &str, from: &str, to: &str) -> (PathBuf, std::process::Output) {
+fn sim_with_line_replaced(name: &str, from: &str, to: &str) -> (Scratch, std::process::Output) {
     let app = patched_scaffold(name);
     let lib = read(&app.join("src/lib.rs"));
     assert_eq!(
@@ -1614,7 +1611,4 @@ fn the_quick_pass_matches_a_single_full_pass_mutant_by_mutant() {
             .collect()
     };
     assert_eq!(verdicts(&quick), verdicts(&full), "mutant by mutant");
-    // The scaffold's own target dir holds a full build; the test passed, so
-    // nothing in it is evidence.
-    let _ = std::fs::remove_dir_all(app.parent().expect("the scaffold's scratch dir"));
 }

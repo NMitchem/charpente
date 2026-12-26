@@ -59,4 +59,5 @@ fn the_core_arm_attributes_a_real_run() {
         phases.wal_sync_io > 0,
         "a run that commits must have paid at least one WAL fsync"
     );
+    let _ = std::fs::remove_dir_all(&dir);
 }

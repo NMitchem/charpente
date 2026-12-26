@@ -14,6 +14,9 @@ mod genclient;
 mod mutants;
 mod new;
 mod restore;
+#[cfg(test)]
+#[path = "../tests/scratch/mod.rs"]
+mod scratch;
 mod sim;
 mod verdict;
 

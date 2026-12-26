@@ -633,6 +633,7 @@ pub fn check(app: &App, scratch: &Path) -> Result<(Vec<Hole>, Clippy, Sources), 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::Scratch;
     use crate::verdict::app::{App, Package, resolve};
     use crate::verdict::identity::tests::scratch_package;
 
@@ -736,10 +737,7 @@ mod tests {
     #[test]
     #[allow(clippy::disallowed_methods)] // test scaffolding writes a scratch artifact
     fn dep_info_is_found_beside_its_artifact_or_refused_with_the_fix() {
-        let dir =
-            std::env::temp_dir().join(format!("charpente-verdict-depinfo-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = Scratch::new("verdict-depinfo");
         std::fs::write(dir.join("libapp-1.rmeta"), "").unwrap();
         std::fs::write(dir.join("app-1.d"), "").unwrap();
         assert_eq!(
@@ -778,19 +776,16 @@ Cargo.toml:
 
     // Test scaffolding writes a scratch tree of cargo configs (DESIGN.md §1 edge tooling).
     #[allow(clippy::disallowed_methods)]
-    fn scratch_configs(test: &str, files: &[(&str, &str)]) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "charpente-verdict-config-{test}-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn scratch_configs(test: &str, files: &[(&str, &str)]) -> Scratch {
+        let dir = Scratch::new(&format!("verdict-config-{test}"));
         for (file, text) in files {
             let path = dir.join(file);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, text).unwrap();
         }
         std::fs::create_dir_all(dir.join("repo/ws/app")).unwrap();
-        std::fs::canonicalize(&dir).unwrap()
+        let canonical = std::fs::canonicalize(&dir).unwrap();
+        dir.at(canonical)
     }
 
     /// The app at `<dir>/repo/ws/app` in the workspace `<dir>/repo/ws`, whose

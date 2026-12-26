@@ -59,6 +59,18 @@ fn start(name: &str) -> (Scenario, ChildNode, Http) {
     (scenario, node, Http::new(addr))
 }
 
+/// Stops the node and removes its artifacts, once the test has passed. The dump comes first:
+/// a scenario that has one writes nothing more when it drops.
+fn clean_up(mut scenario: Scenario, node: ChildNode) {
+    drop(node);
+    scenario.dump().expect("scenario dump");
+    let root = scenario
+        .dir()
+        .parent()
+        .expect("start made the scenario in its own root");
+    let _ = std::fs::remove_dir_all(root);
+}
+
 fn ticks(http: &mut Http, dir: &str) -> u64 {
     let resp = http
         .get("/ticks")
@@ -90,6 +102,7 @@ fn a_schedule_ticks_within_an_interval_after_a_restart() {
         after > base,
         "the 1 s schedule did not tick within 2.5 s of a restart: {base} at restart, {after} after (artifacts: {dir})"
     );
+    clean_up(scenario, node);
 }
 
 fn reminded(http: &mut Http, dir: &str) -> u64 {
@@ -141,6 +154,7 @@ fn a_timed_job_runs_after_a_restart_not_before_and_once() {
         later, 1,
         "the job ran again within two seconds of its run (artifacts: {dir})"
     );
+    clean_up(scenario, node);
 }
 
 #[test]
@@ -168,12 +182,13 @@ fn a_session_past_its_ttl_is_refused_after_a_restart() {
         "a 2 s session, 3 s after a restart: {} {body:?} (artifacts: {dir})",
         me.status
     );
+    clean_up(scenario, node);
 }
 
 #[test]
 #[ignore = "builds release binaries and drives real processes; run via scripts/edge-harness.sh"]
 fn an_oidc_token_is_judged_on_unix_time() {
-    let (scenario, _node, mut http) = start("clock-oidc");
+    let (scenario, node, mut http) = start("clock-oidc");
     let dir = scenario.dir().display().to_string();
     let now = unix_secs();
 
@@ -194,4 +209,5 @@ fn an_oidc_token_is_judged_on_unix_time() {
         expired.status,
         ok.status
     );
+    clean_up(scenario, node);
 }
