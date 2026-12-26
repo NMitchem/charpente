@@ -712,76 +712,6 @@ fn usage_errors_exit_two_and_name_the_flag() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("--univeres"));
 }
 
-/// `--jobs > 1` with an inherited `CARGO_TARGET_DIR` makes every cargo-mutants
-/// scratch tree build into ONE directory, and cargo's artifact hash does not
-/// vary by mutation content — so a mutant's tests can judge another mutant's
-/// build. Observed 2026-09-10 (one rlib hash in 21 of 36 mutants' logs; a
-/// MISSED that flipped to CAUGHT with only `--jobs` changed). The verb must
-/// refuse BEFORE spawning anything, exit 2, and name the contract, the site
-/// and both fixes (hard rule 5).
-#[test]
-fn mutants_refuses_parallel_jobs_under_a_shared_target_dir() {
-    let out = charpente()
-        .args([
-            "test",
-            "--mutants",
-            "--jobs",
-            "2",
-            "--re",
-            "no-such-mutant-anywhere",
-        ])
-        .env(
-            "CARGO_TARGET_DIR",
-            "/tmp/charpente-shared-target-dir-for-this-test",
-        )
-        .output()
-        .expect("charpente binary runs");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(
-        out.status.code(),
-        Some(2),
-        "the refusal is a usage error (exit 2); stderr:\n{stderr}"
-    );
-    assert!(
-        stderr.contains("--jobs 2 with CARGO_TARGET_DIR set")
-            && stderr.contains("run with --jobs 1, or unset CARGO_TARGET_DIR"),
-        "the refusal must name the combination and both fixes; got:\n{stderr}"
-    );
-    // The negative space — `--jobs 1`, no `--jobs`, no variable, an
-    // unparseable `--jobs` — is pinned on the pure function in mutants.rs's
-    // unit tests. Spawning the non-refused shape here would run cargo-mutants
-    // for real against this crate's cwd and leave a stray
-    // `crates/charpente-cli/target/` behind (`.gitignore` is `/target`,
-    // root-only).
-}
-
-#[test]
-fn mutants_refuses_env_sourced_parallel_jobs_under_a_shared_target_dir() {
-    let out = charpente()
-        .args(["test", "--mutants", "--re", "no-such-mutant-anywhere"])
-        .env("CARGO_MUTANTS_JOBS", "2")
-        .env(
-            "CARGO_TARGET_DIR",
-            "/tmp/charpente-shared-target-dir-for-this-test",
-        )
-        .output()
-        .expect("charpente binary runs");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(
-        out.status.code(),
-        Some(2),
-        "the refusal is a usage error (exit 2); stderr:\n{stderr}"
-    );
-    assert!(
-        stderr.contains("CARGO_MUTANTS_JOBS=2 with CARGO_TARGET_DIR set")
-            && stderr.contains("run with --jobs 1, or unset CARGO_TARGET_DIR"),
-        "the refusal must name the env-sourced job count and both fixes; got:\n{stderr}"
-    );
-    // cargo-mutants reads `--jobs` from CARGO_MUTANTS_JOBS too (`cargo mutants
-    // --help`: `[env: CARGO_MUTANTS_JOBS=]`), so an operator with it exported
-    // reaches the shared-target-dir collision with no flag on the command line.
-}
-
 /// A `cargo` placed first on PATH so the verb's `Command::new("cargo")`
 /// resolves to it. It records every invocation's arguments, one line each,
 /// in call order, each followed by four indented lines with the
@@ -1175,6 +1105,45 @@ fn mutants_tells_every_build_where_to_go_in_both_variables() {
     assert_eq!(copies, "target and target", "each copy builds in its own");
 }
 
+/// Several jobs run under an inherited `CARGO_TARGET_DIR`, whether the flag or
+/// cargo-mutants' own variable asks for them, since each builds in its copy's
+/// own `target/` all the same. The by-hand test `a_mutation_runs_jobs_each_…`
+/// holds the outcomes to one job's.
+#[cfg(unix)]
+#[test]
+fn mutants_runs_several_jobs_under_an_inherited_target_dir() {
+    let path = std::path::Path::new;
+    let inherited = (
+        "CARGO_TARGET_DIR",
+        path("/tmp/charpente-another-trees-builds"),
+    );
+    for (extra, envs) in [
+        (&["--timeout", "60", "--jobs", "4"][..], &[inherited][..]),
+        (
+            &["--timeout", "60"],
+            &[inherited, ("CARGO_MUTANTS_JOBS", path("4"))],
+        ),
+    ] {
+        let args = [&["--test-package", "pkg-a"], extra].concat();
+        let (out, recorded) = run_mutants_with_cargo_shim_in("0", "0", "0", &args, false, envs);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let pass = recorded
+            .iter()
+            .position(|l| l.starts_with("cargo mutants --output"))
+            .unwrap_or_else(|| panic!("{envs:?}: no pass ran; stderr:\n{stderr}"));
+        assert_eq!(
+            recorded[pass].ends_with(" --jobs 4"),
+            extra.contains(&"--jobs"),
+            "{envs:?}: {}",
+            recorded[pass]
+        );
+        assert!(
+            recorded[pass..].contains(&"  builds in target and target".to_string()),
+            "{envs:?}: {recorded:?}"
+        );
+    }
+}
+
 /// A machine without cargo-mutants learns that before the timing run, which
 /// can take minutes, not after it (review M5).
 #[cfg(unix)]
@@ -1441,6 +1410,60 @@ fn mutants_gives_no_verdict_when_cargo_used_a_build_it_found() {
             found_in == "second",
             "{found_in}: pass 2 runs only after a pass 1 that counts: {recorded:?}"
         );
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A run whose `--re` matched nothing, but which tested a mutant cargo-mutants
+/// applies no `--re` to, is refused like any that measured nothing: exit 2,
+/// before a second pass, and no result on stdout.
+#[cfg(unix)]
+#[allow(clippy::disallowed_methods)] // scratch records are edge tooling (DESIGN.md §1)
+#[test]
+fn mutants_gives_no_result_when_it_tested_nothing_that_re_asked_for() {
+    let base = std::env::temp_dir().join(format!("charpente-mutants-asked-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    for (summary, counts) in [
+        ("CaughtMutant", [1, 1, 0, 0, 0]),
+        ("MissedMutant", [1, 0, 1, 0, 0]),
+    ] {
+        let record = pass_record(&base, summary, counts, &[("7:5: delete field a", summary)]);
+        let outcomes = record.join("outcomes.json");
+        let text = std::fs::read_to_string(&outcomes).expect("outcomes");
+        std::fs::write(
+            &outcomes,
+            text.replace("\"package\"", "\"genre\":\"StructField\",\"package\""),
+        )
+        .expect("outcomes");
+        for (package, extra) in [("pkg-a", None), ("app", None), ("app", Some("field a"))] {
+            let mut args = vec!["--file", "app/src/lib.rs", "--test-package", package];
+            args.extend(extra.iter().flat_map(|re| ["--re", re]));
+            let (out, recorded) = run_mutants_with_cargo_shim_in(
+                "0",
+                "0",
+                "0",
+                &args,
+                false,
+                &[
+                    ("SHIM_OUTCOMES", &record),
+                    ("SHIM_OUTCOMES_ITERATE", &record),
+                ],
+            );
+            let (stdout, stderr) = (
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+            let refused = stderr.contains("NOTHING --re ASKED FOR");
+            assert_eq!(refused, extra.is_none(), "{args:?}: {stdout}{stderr}");
+            if refused {
+                assert_eq!(out.status.code(), Some(2), "{args:?}: {stderr}");
+                assert!(!stdout.contains(" total — "), "{args:?}: {stdout}");
+                assert!(
+                    !recorded.iter().any(|l| l.contains(" --iterate")),
+                    "{args:?}: {recorded:?}"
+                );
+            }
+        }
     }
     let _ = std::fs::remove_dir_all(&base);
 }

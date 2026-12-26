@@ -6770,7 +6770,9 @@ was compiled and before its tests start, which no log shows. A mutant in a crate
 that no test package builds has no build to mix up, and the report names the
 crate, since no test runs a mutant there. If your `.cargo/mutants.toml` sets
 `test_tool = "nextest"`, cargo's lines name only what it compiled, so such a
-mutant ends the run as well.
+mutant ends the run as well. The error names the three ways out: leave the
+crate's files out of `--file`, name a `--test-package` that depends on it, or
+take that line out of `.cargo/mutants.toml`.
 
 The same mutant, judged by the honest sibling, is **CAUGHT**:
 
@@ -7000,7 +7002,13 @@ the verdict's: remove that one too.
 **It is not part of `cargo test`.** Every mutant is a rebuild plus a test run,
 so this is an on-demand instrument like the edge harness below, not something
 your inner loop pays for. Scope it at a file or a function (`--file`, `--re`)
-rather than turning it loose on a whole workspace. It needs the pinned tool:
+rather than turning it loose on a whole workspace. One kind of mutant gets past
+`--re`: cargo-mutants 27.1.0 deletes each field of a struct literal that ends in
+a `..base`, in every file it reads, whatever `--re` says. The report names those
+beside the ones you asked for, and they count like any other. If they are all
+the run tested, it measured nothing you asked for and exits 2. To ask for one,
+give its name or a part of it word for word, such as `--re 'delete field a'`: the
+verb can't tell whether a pattern matches it. It needs the pinned tool:
 `cargo install cargo-mutants --version 27.1.0 --locked`. The verb checks for it
 (`cargo mutants --version`) before its own test runs, so a machine without it
 exits 2 with that install line rather than after them.
@@ -7183,12 +7191,9 @@ default is built, judged and hashed like any other. The run, in order:
    rewrites and which lists a build script's files too). The mutants are judged by every test of the judged
    packages, with `--no-config`, so an app's `.cargo/mutants.toml` hides
    nothing. The two passes, the derived timeout and the refusals are the ones
-   above, but for one: the fixed environment (below) never passes
-   `CARGO_TARGET_DIR`, so `--jobs N` is not refused for an inherited one. Each
-   job builds in its own copy's `target/`, whatever a cargo config says.
-   `--jobs` above 1 is refused all the same when any cargo config the build
-   reads sets `build.target-dir`, argued or not, naming the file. `--jobs N`
-   (from the flag alone) and `--timeout SECS` are passed on. Its run directory,
+   above. `--jobs N` (from the flag alone) and `--timeout SECS` are passed on,
+   and each job builds in its own copy's `target/`, whatever a cargo config
+   says. Its run directory,
    with each surviving mutant's diff, is
    `<cargo's target directory>/charpente/<package>/mutants/mutants.out/`. Every
    mutant cargo-mutants listed there (`mutants.json`) must have an outcome: a

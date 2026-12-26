@@ -160,8 +160,8 @@ pub const USAGE: &str = "usage: charpente test --mutants [--file PATH]… [--re 
 default is the oracle-bearing set; outside it, --file is required)\n\
        --re REGEX   only mutants whose description matches\n\
        --dir PATH   the workspace directory to run in (default: .)\n\
-       --jobs N     cargo-mutants' parallelism (also CARGO_MUTANTS_JOBS); refused above 1 when \
-CARGO_TARGET_DIR is inherited\n\
+       --jobs N     cargo-mutants' parallelism (also CARGO_MUTANTS_JOBS); each job \
+builds in its own copy's target/\n\
        --test-package NAME  whose tests judge the mutants (repeatable). Required outside \
 charpente's own workspace. Inside it, the default is charpente-core and charpente-sim's tests \
 — the default target set's oracles — so a --file in any other crate must name its own package \
@@ -246,6 +246,9 @@ pub(crate) struct Mutant {
     package: Option<String>,
     pub(crate) file: String,
     pub(crate) name: String,
+    /// The kind of change, which says whether `--re` applied (`asked_for`).
+    #[serde(default)]
+    genre: String,
     pub(crate) function: Option<Function>,
 }
 
@@ -268,42 +271,6 @@ pub(crate) struct Span {
 pub(crate) struct LineCol {
     pub(crate) line: u32,
     pub(crate) column: u32,
-}
-
-/// `Some(refusal)` when the effective `--jobs` (flag or `CARGO_MUTANTS_JOBS`,
-/// cargo-mutants' own env alias) is `> 1` combined with an inherited
-/// `CARGO_TARGET_DIR`. cargo-mutants isolates parallel jobs by building each
-/// scratch tree into its own `target/`; an inherited `CARGO_TARGET_DIR`
-/// points every job at ONE directory, and cargo's artifact filename hash does
-/// not vary by mutation content — so a mutant's tests can run against a
-/// different mutant's (or the baseline's) build and report a MISSED or a
-/// CAUGHT that measured nothing. Observed 2026-09-10: one rlib hash shared by
-/// 21 of 36 mutants' logs including the baseline's, and a MISSED that flipped
-/// to CAUGHT with only `--jobs` changed. The combination is reachable by
-/// following this repo's own advice (a dedicated `CARGO_TARGET_DIR` per
-/// worktree), so the verb refuses it by name rather than trusting the operator
-/// to know. Pure so the message is unit-testable; `run` supplies the env.
-/// `jobs` is `(how it was set, value)` — `("--jobs ", "4")` or
-/// `("CARGO_MUTANTS_JOBS=", "4")` — so the message names its source.
-fn shared_target_dir_refusal(
-    jobs: Option<(&str, &str)>,
-    target_dir: Option<&std::ffi::OsStr>,
-) -> Option<String> {
-    let (how, val) = jobs?;
-    let n: u64 = val.parse().ok()?;
-    if n <= 1 {
-        return None;
-    }
-    let dir = target_dir?.to_string_lossy().into_owned();
-    Some(format!(
-        "error: {how}{n} with CARGO_TARGET_DIR set ({dir}) — cargo-mutants builds each \
-         job's scratch tree into a target dir of its own, and an inherited CARGO_TARGET_DIR \
-         points every job at ONE directory; cargo's artifact hash does not vary by mutation \
-         content, so a mutant's tests can run against a different mutant's build and report \
-         a MISSED (or a CAUGHT) that measured nothing (observed 2026-09-10: one rlib hash \
-         shared by 21 of 36 mutants' logs). Fix: run with --jobs 1, or unset CARGO_TARGET_DIR \
-         (and CARGO_MUTANTS_JOBS) for this invocation."
-    ))
 }
 
 /// `cargo mutants --version` in `dir`, or how it failed (`exited 101`, `could
@@ -710,6 +677,7 @@ pub fn run(args: &[String]) -> i32 {
         first_runs: done.first_runs,
         full_count: done.full_count,
         property: opts.property.as_deref(),
+        res: &opts.res,
         where_: done.where_,
     };
     report(
@@ -750,26 +718,6 @@ pub(crate) struct Executed {
 /// run is then not run, and the full-count timeout is derived from that time,
 /// unless `--timeout` was given, which still wins.
 pub(crate) fn execute(opts: &Opts, args: &[String]) -> Result<Executed, i32> {
-    // cargo-mutants' own precedence (clap): an explicit --jobs flag overrides
-    // CARGO_MUTANTS_JOBS.
-    let env_jobs = std::env::var("CARGO_MUTANTS_JOBS").ok();
-    let jobs = opts
-        .jobs
-        .as_deref()
-        .map(|j| ("--jobs ", j))
-        .or(env_jobs.as_deref().map(|j| ("CARGO_MUTANTS_JOBS=", j)));
-    // With `opts.target_dir` set, no cargo-mutants job inherits a target
-    // directory (`mutants_pass`), so no two share one.
-    if let Some(refusal) = shared_target_dir_refusal(
-        jobs,
-        std::env::var_os("CARGO_TARGET_DIR")
-            .as_deref()
-            .filter(|_| opts.target_dir.is_none()),
-    ) {
-        eprintln!("{refusal}");
-        return Err(2);
-    }
-
     let meta = workspace_metadata(&opts.dir, opts.spawn);
     let opts = &Opts {
         target_dir: opts
@@ -854,6 +802,10 @@ pub(crate) fn execute(opts: &Opts, args: &[String]) -> Result<Executed, i32> {
         let code = mutants_pass(opts, &argv, &[], timeout.as_deref(), master_seed, None)?;
         let bound = PassTimeout::of(opts, timeout.as_deref());
         let only = read_pass(&outcomes, code, before.as_deref(), bound, &mut stderr)?;
+        if let Some(refusal) = nothing_asked_for(&only, &opts.res) {
+            eprintln!("{refusal}");
+            return Err(2);
+        }
         return Ok(Executed {
             first: only,
             second: None,
@@ -930,6 +882,10 @@ pub(crate) fn execute(opts: &Opts, args: &[String]) -> Result<Executed, i32> {
     )?;
     let bound = PassTimeout::of(opts, quick_timeout.as_deref());
     let first = read_pass(&outcomes, code, before.as_deref(), bound, &mut stderr)?;
+    if let Some(refusal) = nothing_asked_for(&first, &opts.res) {
+        eprintln!("{refusal}");
+        return Err(2);
+    }
     let left = first.missed + first.timeout;
     let second = if left == 0 {
         println!("mutants: pass 1 caught every viable mutant, so pass 2 has none to judge");
@@ -1575,6 +1531,44 @@ fn read_pass(
     }
 }
 
+/// The mutants a record lists, each with its outcome.
+fn mutants_in(o: &Outcomes) -> impl Iterator<Item = (&Outcome, &Mutant)> + Clone {
+    o.outcomes.iter().filter_map(|x| match &x.scenario {
+        Scenario::Mutant(m) => Some((x, m)),
+        Scenario::Baseline => None,
+    })
+}
+
+/// Whether the run's `--re`s, `res`, asked for `m`, as far as the verb can
+/// tell. cargo-mutants 27.1.0 holds every mutant to them but one that deletes a
+/// field from a struct literal with a `..base` (genre `StructField`, in its
+/// `visit_expr_struct`), and tests that one whatever they say. Such a mutant
+/// was asked for if its name holds one of them word for word. Whether one
+/// matches it as a pattern the verb can't tell, having no regex engine, and
+/// then takes it for not asked for.
+fn asked_for(m: &Mutant, res: &[String]) -> bool {
+    res.is_empty() || m.genre != "StructField" || res.iter().any(|re| m.name.contains(re))
+}
+
+/// The refusal of a run given `--re` whose record is `o` when it tested no
+/// mutant that was asked for, only others: cargo-mutants alone would call that
+/// a success. One that did not compile was not tested.
+fn nothing_asked_for(o: &Outcomes, res: &[String]) -> Option<String> {
+    let (asked, others): (Vec<_>, Vec<_>) = mutants_in(o).partition(|(_, m)| asked_for(m, res));
+    if others.is_empty() || asked.iter().any(|(x, _)| x.summary != "Unviable") {
+        return None;
+    }
+    let others: Vec<&str> = others.iter().map(|(_, m)| m.name.as_str()).collect();
+    Some(format!(
+        "error: as far as the verb can tell, this run tested NOTHING --re ASKED FOR: no other \
+         mutant matched, or none that did compiled. cargo-mutants 27.1.0 tests every mutant that \
+         deletes a field from a struct literal with a `..base`, whatever --re says, and those are \
+         all it tested:\n    {}\n  Check that --re names a real function. To ask for one of these, \
+         give its name, or a part of it, word for word and not as a pattern.",
+        others.join("\n    ")
+    ))
+}
+
 /// Holds a pass, whose record is `o` in the directory `dir`, to its logs: each
 /// mutant's crate was compiled for it, and each of those crates for the
 /// unmutated baseline (`builds::built`). Else its tests ran another tree's
@@ -1586,10 +1580,7 @@ fn read_pass(
 // Reads cargo-mutants' own run record, edge tooling as `read_pass` is.
 #[allow(clippy::disallowed_methods)]
 fn prove_builds(o: &Outcomes, dir: &std::path::Path) -> Result<Vec<String>, String> {
-    let mutants = o.outcomes.iter().filter_map(|x| match &x.scenario {
-        Scenario::Mutant(m) => Some((x, m)),
-        Scenario::Baseline => None,
-    });
+    let mutants = mutants_in(o);
     let listed = mutants.clone().count();
     let baselines = o.outcomes.len() - listed;
     if listed as u64 != o.total_mutants || (listed > 0 && baselines == 0) {
@@ -1664,17 +1655,32 @@ fn prove_builds(o: &Outcomes, dir: &std::path::Path) -> Result<Vec<String>, Stri
     let mut unknown = all
         .iter()
         .filter_map(|(built, what, package, x)| match built {
-            Built::Unknown(why) => Some((why, what, package, x)),
+            Built::Unknown(why) => Some((
+                *why,
+                "the verb goes by the `Compiling` and `Fresh` lines of `cargo test --verbose` in \
+                 cargo-mutants 27.1.0's logs, so look for what silences or changes them: a \
+                 `cargo` wrapper on PATH, or another version of either tool.",
+                what,
+                package,
+                x,
+            )),
+            Built::ByNextest => Some((
+                "nextest built the tests, and under it cargo names only the crates it compiles, \
+                 not this one, so either no --test-package builds it or cargo used a build it found",
+                "three ways out: leave its files out of --file; name a --test-package that depends \
+                 on it; or take `test_tool = \"nextest\"` out of `.cargo/mutants.toml`, since \
+                 `cargo test` names every crate.",
+                what,
+                package,
+                x,
+            )),
             _ => None,
         });
-    if let Some((why, what, package, x)) = unknown.next() {
+    if let Some((why, fix, what, package, x)) = unknown.next() {
         return Err(format!(
             "error: can't tell whether cargo compiled {package} for `{what}`: {why}. That goes for \
              {} of this pass's {of} builds — NO RESULT OF THIS RUN CAN BE TRUSTED, since a mutant \
-             judged on another build can read as caught. Its log: {}\n  the verb goes by the \
-             `Compiling` and `Fresh` lines of `cargo test --verbose` in cargo-mutants 27.1.0's \
-             logs, so look for what silences or changes them: a `cargo` wrapper on PATH, or \
-             another version of either tool.",
+             judged on another build can read as caught. Its log: {}\n  {fix}",
             unknown.count() + 1,
             log(x)
         ));
@@ -1700,6 +1706,8 @@ struct Run<'a> {
     /// count in every pass.
     full_count: Vec<String>,
     property: Option<&'a str>,
+    /// The run's `--re`s.
+    res: &'a [String],
     /// Where the record is, for `verdict`'s text.
     where_: String,
 }
@@ -1754,6 +1762,18 @@ fn report(
             "  no test package builds {}, so no test runs a mutant there: name a --test-package \
              that depends on it",
             o.unbuilt.join(", ")
+        ));
+    }
+    let others: Vec<&str> = mutants_in(&o)
+        .filter(|(_, m)| !asked_for(m, run.res))
+        .map(|(_, m)| m.name.as_str())
+        .collect();
+    if !others.is_empty() {
+        lines.push(format!(
+            "  {} may not be among those --re asks for: cargo-mutants 27.1.0 tests every mutant \
+             that deletes a field from a struct literal with a `..base`, whatever --re says:\n    {}",
+            count(others.len() as u64, "mutant"),
+            others.join("\n    ")
         ));
     }
     let seed = run.master_seed;
@@ -2054,9 +2074,7 @@ pub(crate) struct Opts {
     /// (`output_dir`). No flag sets it.
     pub(crate) out_dir: Option<PathBuf>,
     /// Where the verb's own `cargo test` runs build, when the caller keeps a
-    /// directory for that and runs cargo under a fixed environment that names
-    /// none (`spawn`), so with no `--jobs` refusal. `None` for `own_target`. No
-    /// flag sets it.
+    /// directory for that. `None` for `own_target`. No flag sets it.
     pub(crate) target_dir: Option<PathBuf>,
     /// How each process the verb starts is made. No flag sets it.
     pub(crate) spawn: Spawn,
@@ -2179,6 +2197,7 @@ mod tests {
             first_runs,
             full_count: full_count.iter().map(|s| (*s).to_string()).collect(),
             property: None,
+            res: &[],
             where_: "out".to_string(),
         }
     }
@@ -2991,49 +3010,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn parallel_jobs_under_a_shared_target_dir_are_refused_by_name() {
-        let dir = std::ffi::OsStr::new("/tmp/shared");
-        let msg = shared_target_dir_refusal(Some(("--jobs ", "4")), Some(dir)).expect("refused");
-        assert!(msg.starts_with("error: --jobs 4 with CARGO_TARGET_DIR set (/tmp/shared)"));
-        assert!(msg.contains("observed 2026-09-10"));
-        assert!(msg.ends_with(
-            "run with --jobs 1, or unset CARGO_TARGET_DIR (and CARGO_MUTANTS_JOBS) for this invocation."
-        ));
-
-        let env_msg = shared_target_dir_refusal(Some(("CARGO_MUTANTS_JOBS=", "4")), Some(dir))
-            .expect("refused");
-        assert!(
-            env_msg
-                .starts_with("error: CARGO_MUTANTS_JOBS=4 with CARGO_TARGET_DIR set (/tmp/shared)")
-        );
-    }
-
-    #[test]
-    fn the_refusal_needs_both_halves() {
-        let dir = std::ffi::OsStr::new("/tmp/shared");
-        assert!(
-            shared_target_dir_refusal(Some(("--jobs ", "1")), Some(dir)).is_none(),
-            "one job cannot collide"
-        );
-        assert!(
-            shared_target_dir_refusal(None, Some(dir)).is_none(),
-            "no --jobs and no CARGO_MUTANTS_JOBS is the tool's default of 1"
-        );
-        assert!(
-            shared_target_dir_refusal(Some(("--jobs ", "4")), None).is_none(),
-            "no shared dir, no collision"
-        );
-        assert!(
-            shared_target_dir_refusal(Some(("--jobs ", "many")), Some(dir)).is_none(),
-            "an unparseable --jobs is cargo-mutants' to refuse, not ours"
-        );
-        assert!(
-            shared_target_dir_refusal(Some(("CARGO_MUTANTS_JOBS=", "1")), Some(dir)).is_none(),
-            "one env-sourced job cannot collide either"
-        );
-    }
-
     /// The multiplier and rounding are cargo-mutants' own, read off its logs:
     /// a 13.5 s baseline became 68 s and a 32.4 s one 162 s.
     #[test]
@@ -3251,6 +3227,48 @@ mod tests {
         );
     }
 
+    /// Under nextest the refusal names it and the three ways out, since nothing
+    /// is wrong with the tools, and under `cargo test` it names neither.
+    #[test]
+    fn a_crate_that_nextest_does_not_name_ends_the_run_with_the_ways_out() {
+        let by_nextest = |lines: &[(&str, &str)]| {
+            log_of(lines, "Success")
+                .replace("cargo test --no-run", "cargo nextest run --no-run")
+                .replace("       Fresh serde v1.0.230\n", "")
+        };
+        let both = by_nextest(&[("Compiling", "model"), ("Compiling", "app")]);
+        let (app, none) = (by_nextest(&[("Compiling", "app")]), by_nextest(&[]));
+        let ways_out = [
+            "nextest",
+            "leave its files out of --file",
+            "a --test-package that depends on it",
+            "`test_tool = \"nextest\"` out of `.cargo/mutants.toml`",
+        ];
+        for (tag, logs, what) in [
+            (
+                "nextest-baseline",
+                [&app, &app, &none],
+                "the unmutated baseline",
+            ),
+            (
+                "nextest-mutant",
+                [&both, &app, &none],
+                "src/lib.rs:1:1: replace model",
+            ),
+        ] {
+            let (code, out, err) = pass_with_logs(tag, logs.map(String::as_str));
+            assert_eq!((code, out.as_str()), (2, ""), "{tag}: {err}");
+            let first = format!("can't tell whether cargo compiled model for `{what}`");
+            assert!(err.contains(&first), "{tag}: {err}");
+            for way in ways_out {
+                assert!(err.contains(way), "{tag}: {way}: {err}");
+            }
+        }
+        let quiet = log_of(&[], "Success").replace("       Fresh serde v1.0.230\n", "");
+        let (code, _, err) = pass_with_logs("by-cargo", [&quiet; 3]);
+        assert!(code == 2 && !err.contains("nextest"), "{err}");
+    }
+
     /// A crate that no test package builds has no build to mix up: its mutants
     /// are judged as they were, and the report says why nothing notices them.
     #[test]
@@ -3294,6 +3312,103 @@ mod tests {
             &outcomes(&format!(r#"{{{counts},"outcomes":[{one}]}}"#)),
             "counts 1 mutant and lists 1, with 0 unmutated baselines",
         );
+    }
+
+    /// `named`'s mutant, as the one kind cargo-mutants applies no `--re` to.
+    fn field(line: u32, field: &str, summary: &str) -> String {
+        named(line, "make", summary)
+            .replace(
+                "replace make with ()",
+                &format!("delete field {field} from struct Conf expression in make"),
+            )
+            .replace("\"package\"", "\"genre\":\"StructField\",\"package\"")
+    }
+
+    /// A run given `--re` answers for what `--re` asked for. cargo-mutants
+    /// tests a deleted field whatever `--re` says, so a run that tested no
+    /// other mutant measured nothing that was asked for.
+    #[test]
+    fn a_run_that_tested_nothing_re_asked_for_is_refused() {
+        let res = |res: &[&str]| res.iter().map(|re| (*re).to_string()).collect::<Vec<_>>();
+        let of = |mutants: &[String]| {
+            let n = mutants.len() as u64;
+            outcomes(&record([n, n, 0, 0, 0], mutants))
+        };
+        let fields = [field(3, "a", "CaughtMutant"), field(4, "b", "Unviable")];
+        let refused = nothing_asked_for(&of(&fields), &res(&["no_such.*"])).expect("a refusal");
+        for words in [
+            "NOTHING --re ASKED FOR",
+            "\n    src/lib.rs:3:5: delete field a from struct Conf expression in make\n    \
+             src/lib.rs:4:5: delete field b from struct Conf expression in make\n",
+            "word for word",
+        ] {
+            assert!(refused.contains(words), "{words}: {refused}");
+        }
+        let unviable = [&fields[..], &[named(9, "asked", "Unviable")]].concat();
+        assert!(
+            nothing_asked_for(&of(&unviable), &res(&["asked"])).is_some(),
+            "one that did not compile was not tested"
+        );
+
+        let with =
+            |mutants: &[String], given: &[&str]| nothing_asked_for(&of(mutants), &res(given));
+        assert_eq!(
+            with(&fields, &[]),
+            None,
+            "no --re, so everything was asked for"
+        );
+        assert_eq!(with(&fields, &["no_such", "delete field a"]), None);
+        let missed = [&fields[..], &[named(9, "asked", "MissedMutant")]].concat();
+        assert_eq!(with(&missed, &["asked"]), None);
+        assert_eq!(
+            with(&[named(9, "asked", "Unviable")], &["asked"]),
+            None,
+            "a function with no viable mutant is the report's to name"
+        );
+    }
+
+    /// Beside mutants that were asked for, the others count as they come out,
+    /// and the report says which they are.
+    #[test]
+    fn the_report_names_the_mutants_that_re_did_not_ask_for() {
+        let said = |given: &[&str], summary: &str| {
+            let given: Vec<String> = given.iter().map(|re| (*re).to_string()).collect();
+            let missed = u64::from(summary == "MissedMutant");
+            let mutants = [
+                named(9, "asked", "CaughtMutant"),
+                field(3, "a", summary),
+                field(4, "b", "CaughtMutant"),
+            ];
+            let o = outcomes(&record([3, 3 - missed, missed, 0, 0], &mutants));
+            let run = Run {
+                res: &given,
+                ..run_ctx(None, &["app"])
+            };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = report(o, None, &run, &mut out, &mut err);
+            (code, String::from_utf8(out).unwrap())
+        };
+        let (code, out) = said(&["asked"], "CaughtMutant");
+        assert_eq!(code, 0, "{out}");
+        assert!(
+            out.contains(
+                "  2 mutants may not be among those --re asks for: cargo-mutants 27.1.0 tests \
+                 every mutant that deletes a field from a struct literal with a `..base`, whatever \
+                 --re says:\n    \
+                 src/lib.rs:3:5: delete field a from struct Conf expression in make\n    \
+                 src/lib.rs:4:5: delete field b from struct Conf expression in make\n"
+            ),
+            "{out}"
+        );
+        assert_eq!(
+            said(&["asked"], "MissedMutant").0,
+            1,
+            "a missed mutant is a finding, asked for or not"
+        );
+        let (_, out) = said(&["asked", "field a from"], "CaughtMutant");
+        assert!(out.contains("  1 mutant may not be among"), "{out}");
+        let (_, out) = said(&[], "CaughtMutant");
+        assert!(!out.contains("--re"), "{out}");
     }
 
     /// Spec §4 E: pass 2's verdict replaces pass 1's for each mutant pass 2
