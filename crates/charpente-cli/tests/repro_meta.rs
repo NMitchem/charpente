@@ -10,8 +10,9 @@ use std::process::Command;
 // integration tests are separate binaries).
 // `charpente test --mutants` exports CHARPENTE_SIM_NO_SHRINK,
 // CHARPENTE_SIM_MASTER_SEED and, in its first pass, CHARPENTE_SIM_FIRST_RUNS
-// to every test it runs, these included, and `charpente verdict`'s baseline
-// adds CHARPENTE_SIM_REPORT_DIR; removed here, so the batches below shrink,
+// to every test it runs, these included, with CHARPENTE_SIM_STOP_AT_FAILURE on
+// a mutant's, and `charpente verdict`'s baseline adds
+// CHARPENTE_SIM_REPORT_DIR; removed here, so the batches below shrink,
 // draw their own seeds, run in full and write no report over the verdict's,
 // asserting the same exit codes whatever runs them.
 #[allow(clippy::disallowed_methods)]
@@ -21,6 +22,7 @@ fn charpente() -> Command {
         .env_remove("CHARPENTE_SIM_NO_SHRINK")
         .env_remove("CHARPENTE_SIM_MASTER_SEED")
         .env_remove("CHARPENTE_SIM_FIRST_RUNS")
+        .env_remove("CHARPENTE_SIM_STOP_AT_FAILURE")
         .env_remove("CHARPENTE_SIM_REPORT_DIR");
     command
 }

@@ -61,6 +61,7 @@ fn charpente() -> Command {
         .env_remove("CHARPENTE_SIM_NO_SHRINK")
         .env_remove("CHARPENTE_SIM_MASTER_SEED")
         .env_remove("CHARPENTE_SIM_FIRST_RUNS")
+        .env_remove("CHARPENTE_SIM_STOP_AT_FAILURE")
         .env_remove("CHARPENTE_SIM_REPORT_DIR");
     command
 }

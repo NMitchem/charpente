@@ -2,7 +2,9 @@
 //! write-ahead log. Own implementation: nothing inside the deterministic
 //! boundary may drift across platforms or crate versions.
 
-const TABLE: [u32; 256] = {
+/// A `static`, not a `const`: a build that is not optimised copies a `const`
+/// table whole at each use, which here is once for every byte.
+static TABLE: [u32; 256] = {
     let mut table = [0u32; 256];
     let mut i = 0;
     while i < 256 {

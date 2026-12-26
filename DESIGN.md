@@ -2367,12 +2367,17 @@ Charpente treats the coding agent as the primary developer persona:
   the verdict (GUIDE §8 "Reading a batch"). Under `CHARPENTE_SIM_NO_SHRINK`, which
   `charpente test --mutants` sets because a mutant needs only red or green, the blocks are
   unshrunk, each `shrunk:` line says it was skipped and why, and the rerun command starts by
-  setting the variable. Under `CHARPENTE_SIM_FIRST_RUNS=N`, with N below `--runs`, the batch
+  setting the variable. Under `CHARPENTE_SIM_STOP_AT_FAILURE`, which the verb sets on mutants
+  alone because one failed run catches one, the batch stops at its first failed run in a fixed
+  order, each check's first run in turn and then each check's second. It runs every run before
+  that one to its end and waits for none after it, so where it stops depends on the master seed
+  and never on `--jobs` or on a later run that hangs. A batch whose record is read (JSON, or a
+  report directory) ignores the variable. Under `CHARPENTE_SIM_FIRST_RUNS=N`, with N below `--runs`, the batch
   is a quick pass. It derives every check's seeds for the full count, runs the first N of
   each (a prefix of the full batch's, for every check), and judges failed runs only. It
   exits 1 for a failed run and for nothing else, since `require` and the untested rule
   depend on the run count. Its rerun command sets the variable, and its last line says what
-  it left to the full count. Both variables are read in `sim_tests!` beside
+  it left to the full count. All three variables are read in `sim_tests!` beside
   `CHARPENTE_SIM_NO_SHRINK`, and a `--seed` replay ignores them. A failure message is itself
   a reproduction (`--seed 0x9f3a...`), so the agent's fix-verify cycle needs no flaky-test
   triage. `--format json` is the machine-readable surface and carries every fact the human
