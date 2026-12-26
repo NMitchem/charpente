@@ -842,17 +842,26 @@ fn a_backup_is_measured_in_every_state() {
         warmup: Duration::from_secs(3),
         window: Duration::from_secs(1),
         rounds: 1,
-        rows: 400_000,
+        rows: 1_000_000,
+        rest: Duration::ZERO,
     };
     let sync = Duration::from_millis(4);
-    let refused = run(&bin, std::path::Path::new(&dir), &settings, sync, || {
-        Ok(None)
-    });
+    for steady in [None, Some(200.0)] {
+        let refused = run(
+            &bin,
+            std::path::Path::new(&dir),
+            &settings,
+            steady,
+            sync,
+            || Ok(None),
+        );
+        assert_eq!(
+            refused.expect("every request was answered"),
+            Vec::<String>::new(),
+            "{steady:?}"
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(
-        refused.expect("every request was answered"),
-        Vec::<String>::new()
-    );
 }
 
 #[test]
