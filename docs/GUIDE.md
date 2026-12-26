@@ -7183,12 +7183,9 @@ default is built, judged and hashed like any other. The run, in order:
    rewrites and which lists a build script's files too). The mutants are judged by every test of the judged
    packages, with `--no-config`, so an app's `.cargo/mutants.toml` hides
    nothing. The two passes, the derived timeout and the refusals are the ones
-   above, but for one: the fixed environment (below) never passes
-   `CARGO_TARGET_DIR`, so `--jobs N` is not refused for an inherited one. Each
-   job builds in its own copy's `target/`, whatever a cargo config says.
-   `--jobs` above 1 is refused all the same when any cargo config the build
-   reads sets `build.target-dir`, argued or not, naming the file. `--jobs N`
-   (from the flag alone) and `--timeout SECS` are passed on. Its run directory,
+   above. `--jobs N` (from the flag alone) and `--timeout SECS` are passed on,
+   and each job builds in its own copy's `target/`, whatever a cargo config
+   says. Its run directory,
    with each surviving mutant's diff, is
    `<cargo's target directory>/charpente/<package>/mutants/mutants.out/`. Every
    mutant cargo-mutants listed there (`mutants.json`) must have an outcome: a
