@@ -7,7 +7,7 @@
 
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use charpente_core::engine::{Engine, StateMachine};
 use charpente_core::io::{Disk, Entropy, File};
@@ -1771,6 +1771,163 @@ fn read_from_below_base_is_a_named_error() {
         msg.contains("snapshot"),
         "must name the snapshot path: {msg}"
     );
+}
+
+/// A reader that follows the log gets what a fresh read gets, whatever its position was left at:
+/// behind, exactly at, or past what it asks for next, in the same segment or another, including
+/// one gc has removed.
+#[test]
+fn a_resumed_read_returns_what_a_fresh_one_does() {
+    let sim = quiet_sim();
+    let mut cfg = tiny_segments();
+    cfg.segment_bytes = 128; // five 24-byte frames
+    let mut wal = Wal::open(Box::new(sim.disk()), cfg, |_, _| Ok(())).unwrap();
+    for i in 0..40u8 {
+        wal.append(&[i; 8]).unwrap();
+    }
+    wal.sync().unwrap();
+
+    let mut positions = vec![None];
+    for from in 0..40 {
+        for budget in [1, 24, usize::MAX] {
+            let mut at = None;
+            wal.read_on(from, 39.min(from + 7), budget, u64::MAX, &mut at)
+                .unwrap();
+            assert!(at.is_some(), "a read that returned frames has a position");
+            positions.push(at);
+        }
+    }
+    let agree = |wal: &Wal, from: u64, up_to: u64| {
+        for budget in [1, 24, usize::MAX] {
+            let fresh = wal.read_from(from, up_to, budget).unwrap();
+            for at in &positions {
+                let mut moved = *at;
+                let resumed = wal
+                    .read_on(from, up_to, budget, u64::MAX, &mut moved)
+                    .unwrap();
+                assert_eq!(
+                    resumed, fresh,
+                    "from {from} up to {up_to}, resuming at {at:?}"
+                );
+            }
+        }
+    };
+    for from in 0..40 {
+        for up_to in [from, 39.min(from + 6), 39] {
+            agree(&wal, from, up_to);
+        }
+    }
+    // Appended to, and with its first segments gone.
+    for i in 40..60u8 {
+        wal.append(&[i; 8]).unwrap();
+    }
+    wal.sync().unwrap();
+    wal.gc(22, 1).unwrap();
+    for from in wal.base_seq()..60 {
+        agree(&wal, from, 59);
+    }
+}
+
+/// Fails every third `read_at` once armed.
+struct ThirdReadFails {
+    inner: SimDisk,
+    reads: Arc<AtomicU64>,
+}
+
+struct ThirdReadFailsFile {
+    inner: Box<dyn File>,
+    reads: Arc<AtomicU64>,
+}
+
+/// Any count this high is a disk that is not armed yet.
+const UNARMED: u64 = u64::MAX;
+
+impl Disk for ThirdReadFails {
+    fn open(&self, path: &str) -> io::Result<Box<dyn File>> {
+        Ok(Box::new(ThirdReadFailsFile {
+            inner: self.inner.open(path)?,
+            reads: self.reads.clone(),
+        }))
+    }
+    fn remove(&self, path: &str) -> io::Result<()> {
+        self.inner.remove(path)
+    }
+    fn list(&self, prefix: &str) -> io::Result<Vec<String>> {
+        self.inner.list(prefix)
+    }
+    fn sync_dir(&self, prefix: &str) -> io::Result<()> {
+        self.inner.sync_dir(prefix)
+    }
+}
+
+impl File for ThirdReadFailsFile {
+    fn len(&self) -> io::Result<u64> {
+        self.inner.len()
+    }
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+        if self.reads.load(Ordering::SeqCst) != UNARMED
+            && self.reads.fetch_add(1, Ordering::SeqCst) % 3 == 2
+        {
+            return Err(io::Error::other("injected read failure"));
+        }
+        self.inner.read_at(offset, out)
+    }
+    fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.inner.write_at(offset, data)
+    }
+    fn set_len(&self, len: u64) -> io::Result<()> {
+        self.inner.set_len(len)
+    }
+    fn sync(&self) -> io::Result<()> {
+        self.inner.sync()
+    }
+}
+
+/// A frame is two reads, so a walk that began again after each failure would never get past the
+/// first one. Found as a fall in how often the archive's swarm reaches a large restore.
+#[test]
+fn a_failed_read_keeps_the_frames_already_walked() {
+    let sim = quiet_sim();
+    let reads = Arc::new(AtomicU64::new(UNARMED));
+    let disk = ThirdReadFails {
+        inner: sim.disk(),
+        reads: reads.clone(),
+    };
+    let mut wal = Wal::open(Box::new(disk), small_segments(), |_, _| Ok(())).unwrap();
+    for i in 0..150u8 {
+        wal.append(&[i; 8]).unwrap();
+    }
+    wal.sync().unwrap();
+    assert_eq!(sim.disk().list("wal/").unwrap().len(), 1, "one long walk");
+
+    reads.store(0, Ordering::SeqCst);
+    let mut at = None;
+    let got = (0..300).find_map(|_| wal.read_on(149, 149, usize::MAX, u64::MAX, &mut at).ok());
+    assert_eq!(got, Some(vec![(149, vec![149; 8])]));
+}
+
+/// A walk that may cover only so many bytes a call returns nothing until it arrives, then what a
+/// fresh read does, and never walks a frame twice.
+#[test]
+fn a_bounded_walk_arrives_in_steps() {
+    let sim = quiet_sim();
+    let mut wal = Wal::open(Box::new(sim.disk()), small_segments(), |_, _| Ok(())).unwrap();
+    for i in 0..150u8 {
+        wal.append(&[i; 8]).unwrap();
+    }
+    wal.sync().unwrap();
+    // A frame is 24 bytes, so ten of them a call.
+    for (from, calls) in [(0, 1), (9, 1), (10, 1), (11, 2), (100, 10), (149, 15)] {
+        let mut at = None;
+        for call in 1..=calls {
+            let got = wal.read_on(from, 149, 1, 240, &mut at).unwrap();
+            if call < calls {
+                assert!(got.is_empty(), "to {from}, call {call}");
+            } else {
+                assert_eq!(got, wal.read_from(from, 149, 1).unwrap(), "to {from}");
+            }
+        }
+    }
 }
 
 /// `parse_segment_name` guards on two separate operands — a 20-character length

@@ -10,5 +10,8 @@ publish = false
 workspace = true
 
 [dev-dependencies]
-# `mint_jwt` for tests/clock_restart.rs; the rig itself depends on nothing here.
+# `mint_jwt` for tests/clock_restart.rs, and for tests/acked_durable.rs the app whose dead log
+# and restored directory it compares; the rig itself depends on nothing here.
+charpente.workspace = true
 clock-fixture = { path = "../clock-fixture" }
+outbound-fixture = { path = "../outbound-fixture" }

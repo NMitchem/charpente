@@ -5,18 +5,19 @@
 //! `harness::run` convention: argv in, output through an injected writer,
 //! exit code out) — unit tests drive it with synthetic argv and a `Vec<u8>`
 //! sink, never spawning a real server; the serve arm (no verb) is the only
-//! one that calls `serve::serve_with`, and the loopback smoke test in
-//! serve.rs covers it.
+//! one that calls `serve::serve_with` (or `serve::serve_archiving`, for
+//! `--archive-to`), and the loopback smoke test in serve.rs covers it.
 
 use std::io;
 
 use charpente_core::db::Refusal;
 use charpente_core::io::{Disk, Entropy};
 
+use crate::archive::ArchiveConfig;
 use crate::archive::restore::{RestoreOpts, restore};
 use crate::describe::{to_human, to_json};
 use crate::http::App;
-use crate::prod::{FsObjectStore, ProdDisk, ProdEntropy};
+use crate::prod::{FsObjectStore, ProdDisk, ProdEntropy, is_flat_name};
 use crate::serve::{BindFailed, OutboundOptions};
 
 /// The permission-pin helper `tests/archive.rs` shares (D2 re-review R4).
@@ -25,7 +26,8 @@ use crate::support;
 
 pub const LAUNCH_USAGE: &str = "usage: <app> [describe [--format json|human]]\n       \
        <app> restore --from BUCKET --prefix PREFIX [--to DIR] [--force]\n       \
-       <app> [--outbound-base HOST=URL]... [--outbound-ca PATH]...  — no verb serves the app";
+       <app> [--archive-to BUCKET --archive-prefix PREFIX]\n             \
+       [--outbound-base HOST=URL]... [--outbound-ca PATH]...  — no verb serves the app";
 
 /// The standard app entry (spec §1.1): argv dispatch owned by charpente so
 /// `describe` is free for every app. `build` runs against the disk THIS
@@ -88,14 +90,25 @@ pub(crate) fn dispatch(
     err: &mut dyn io::Write,
 ) -> io::Result<i32> {
     // No verb serves, and the serve form's only arguments are its
-    // `--outbound-*` flags.
-    let Some(verb) = args.first().filter(|a| !a.starts_with("--outbound-")) else {
+    // `--archive-*` and `--outbound-*` flags.
+    let is_verb = |a: &&String| !a.starts_with("--outbound-") && !a.starts_with("--archive-");
+    let Some(verb) = args.first().filter(is_verb) else {
         // Parsed before `ProdDisk::new`, so a refused flag touches no disk.
-        let opts = match outbound_flags(args) {
-            Ok(opts) => opts,
+        let (opts, archive) = match serve_flags(args) {
+            Ok(flags) => flags,
             Err(e) => {
                 let _ = writeln!(err, "error: {e}\n\n{LAUNCH_USAGE}");
                 return Ok(2);
+            }
+        };
+        // Before the data directory for the same reason: this only checks
+        // that the bucket's parent exists, and creates nothing.
+        let archive = match archive.map(|(to, cfg)| Ok((FsObjectStore::new(to)?, cfg))) {
+            None => None,
+            Some(Ok(archive)) => Some(archive),
+            Some(Err::<_, io::Error>(e)) => {
+                let _ = writeln!(err, "charpente failed to start: {e}");
+                return Ok(1);
             }
         };
         // Same leak `build`'s own match below exists to close (GUIDE §13):
@@ -152,7 +165,13 @@ pub(crate) fn dispatch(
         // `serve_with` builds the outbound client, then binds, both before
         // any kernel exists, so its `Err` leaves nothing running behind it;
         // `serve_failure_line` names which of its three failures it was.
-        return match crate::serve::serve_with(addr, app, opts) {
+        let server = match archive {
+            None => crate::serve::serve_with(addr, app, opts),
+            Some((store, cfg)) => {
+                crate::serve::serve_archiving(addr, app, opts, Box::new(store), cfg)
+            }
+        };
+        return match server {
             Ok(server) => Ok(server.wait()),
             Err(e) => {
                 let _ = writeln!(err, "{}", serve_failure_line(addr, &e));
@@ -202,10 +221,10 @@ pub(crate) fn dispatch(
     describe(build, format, out)
 }
 
-/// What `serve_with`'s `Err` prints, by its class, each naming its own fix:
-/// the outbound setup's `Refusal`, the bind's failure (`BindFailed`), or a
-/// platform failure building the outbound client, whose text names the site
-/// and the fix itself.
+/// What `serve_with`'s or `serve_archiving`'s `Err` prints, by its class,
+/// each naming its own fix: the outbound setup's `Refusal`, the bind's
+/// failure (`BindFailed`), or a platform failure building the outbound client
+/// or opening the archive, whose text names the site.
 fn serve_failure_line(addr: &str, e: &io::Error) -> String {
     if Refusal::of(e).is_some() {
         format!("charpente refused to start: {e}")
@@ -219,14 +238,33 @@ fn serve_failure_line(addr: &str, e: &io::Error) -> String {
     }
 }
 
-/// The serve form's flags (outbound-effects spec §9), each repeatable for a
-/// different HOST or PATH. Only their shape is checked here; what a base or
-/// a CA file says is `serve_with`'s to refuse.
-fn outbound_flags(args: &[String]) -> Result<OutboundOptions, String> {
+/// `--archive-to`'s bucket directory, and the archive it asks for.
+type ArchiveFlags = (String, ArchiveConfig);
+
+/// The serve form's flags: the archive's pair (GUIDE §15), and the outbound
+/// ones (outbound-effects spec §9), each repeatable for a different HOST or
+/// PATH. Only their shape is checked here; what a base or a CA file says is
+/// `serve_with`'s to refuse, and what a bucket says is `FsObjectStore`'s.
+fn serve_flags(args: &[String]) -> Result<(OutboundOptions, Option<ArchiveFlags>), String> {
     let mut opts = OutboundOptions::default();
+    let (mut to, mut prefix) = (None, None);
     let mut args = args.iter();
     while let Some(flag) = args.next() {
         match flag.as_str() {
+            "--archive-to" | "--archive-prefix" => {
+                let (slot, what) = match flag.as_str() {
+                    "--archive-to" => (&mut to, "BUCKET"),
+                    _ => (&mut prefix, "PREFIX"),
+                };
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("{flag} needs a value, {what}"))?;
+                if slot.replace(value.clone()).is_some() {
+                    return Err(format!(
+                        "{flag} is given twice — an app archives to one bucket, under one prefix"
+                    ));
+                }
+            }
             "--outbound-base" => {
                 let value = args
                     .next()
@@ -258,7 +296,44 @@ fn outbound_flags(args: &[String]) -> Result<OutboundOptions, String> {
             other => return Err(format!("unknown flag '{other}'")),
         }
     }
-    Ok(opts)
+    let archive = match (to, prefix) {
+        (None, None) => None,
+        (Some(to), Some(prefix)) => {
+            if !is_flat_name(&prefix) {
+                return Err(format!(
+                    "--archive-prefix takes a name like node-a or myapp/node-a, with no leading \
+                     or trailing '/' — got '{prefix}'"
+                ));
+            }
+            Some((to, archive_config(prefix)))
+        }
+        (Some(_), None) => {
+            return Err(
+                "--archive-to needs --archive-prefix PREFIX too — it names this node's archive in \
+                 that bucket, and restore asks for it"
+                    .to_string(),
+            );
+        }
+        (None, Some(_)) => {
+            return Err("--archive-prefix needs --archive-to BUCKET too".to_string());
+        }
+    };
+    Ok((opts, archive))
+}
+
+/// What `--archive-to` runs with. The prefix is the writer too: it is the
+/// one name here that a redeploy doesn't move, which is what
+/// `ArchiveConfig::writer` asks for. No snapshot cadence, so a generation
+/// rolls when its chain outgrows its snapshot and there is no number for the
+/// operator to pick. The other two are the documented defaults.
+fn archive_config(prefix: String) -> ArchiveConfig {
+    ArchiveConfig {
+        writer: prefix.clone(),
+        prefix,
+        snapshot_every: 0,
+        pin_segments: 8,
+        read_budget_bytes: 8 << 20,
+    }
 }
 
 /// `restore`'s own help. Long on purpose: an operator meets `--force` here
@@ -1080,6 +1155,56 @@ mod tests {
                 2,
                 format!("error: unknown flag '--outbound-proxy'\n\n{LAUNCH_USAGE}\n")
             )
+        );
+        // The archive's flags come as a pair, once each, and the prefix is
+        // a key's shape.
+        for (args, refusal) in [
+            (&["--archive-to"][..], "--archive-to needs a value, BUCKET"),
+            (
+                &["--archive-prefix"],
+                "--archive-prefix needs a value, PREFIX",
+            ),
+            (
+                &["--archive-to", "/b"],
+                "--archive-to needs --archive-prefix PREFIX too — it names this node's archive in \
+                 that bucket, and restore asks for it",
+            ),
+            (
+                &["--archive-prefix", "a"],
+                "--archive-prefix needs --archive-to BUCKET too",
+            ),
+            (
+                &["--archive-to", "/b", "--archive-to", "/c"],
+                "--archive-to is given twice — an app archives to one bucket, under one prefix",
+            ),
+            (&["--archive-form", "/b"], "unknown flag '--archive-form'"),
+        ] {
+            assert_eq!(
+                run(args),
+                (2, format!("error: {refusal}\n\n{LAUNCH_USAGE}\n"))
+            );
+        }
+        for prefix in ["", "/a", "a/", "a//b", "../a"] {
+            let (code, err) = run(&["--archive-to", "/b", "--archive-prefix", prefix]);
+            assert_eq!(code, 2);
+            assert!(
+                err.contains("--archive-prefix takes a name")
+                    && err.contains(&format!("got '{prefix}'")),
+                "{err}"
+            );
+        }
+        // A bucket whose parent is missing is refused before the data
+        // directory is opened, by the bucket's name and not that one's.
+        let (code, err) = run(&[
+            "--archive-to",
+            "/no-such-parent/bucket",
+            "--archive-prefix",
+            "myapp/node-a",
+        ]);
+        assert_eq!(code, 1);
+        assert!(
+            err.starts_with("charpente failed to start: ") && err.contains("bucket root"),
+            "{err}"
         );
         // One host, or one CA file, named twice is refused by name ...
         assert_eq!(

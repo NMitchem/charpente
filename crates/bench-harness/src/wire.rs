@@ -212,7 +212,7 @@ pub fn free_addr() -> String {
         .to_string()
 }
 
-struct BenchChild {
+pub(crate) struct BenchChild {
     child: Child,
 }
 
@@ -223,7 +223,13 @@ impl Drop for BenchChild {
     }
 }
 
-fn spawn_target(bin: &Path, addr: &str, dir: &str) -> io::Result<BenchChild> {
+/// `more` are flags besides the address and the data directory.
+pub(crate) fn spawn_target(
+    bin: &Path,
+    addr: &str,
+    dir: &str,
+    more: &[&str],
+) -> io::Result<BenchChild> {
     // Child stdio tees to sibling files of the data dir (never inside it —
     // the data dir is charpente's), the edge-harness ChildNode::spawn
     // discipline: a spawn failure must be self-diagnosing. Stdio::null()
@@ -235,6 +241,7 @@ fn spawn_target(bin: &Path, addr: &str, dir: &str) -> io::Result<BenchChild> {
     let err = std::fs::File::create(&err_path)?;
     let child = Command::new(bin)
         .args(["--addr", addr, "--data-dir", dir])
+        .args(more)
         .stdout(Stdio::from(out))
         .stderr(Stdio::from(err))
         .spawn()?;
@@ -376,7 +383,7 @@ fn sweep_point(
     let device_before = device::device_bracket_sample(&bracket_dir)?;
 
     let addr = free_addr();
-    let node = spawn_target(bin, &addr, &dir)?;
+    let node = spawn_target(bin, &addr, &dir, &[])?;
 
     let measuring = Arc::new(AtomicBool::new(false));
     let stop = Arc::new(AtomicBool::new(false));

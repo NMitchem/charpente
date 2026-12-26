@@ -805,6 +805,56 @@ fn the_bench_binary_smokes_end_to_end() {
     );
 }
 
+/// The whole way of `bench restore` once, small: `measure` fails unless the app that starts on the
+/// restored directory answers with the row that was written last, here one from the log.
+#[test]
+#[ignore]
+fn a_restored_app_answers_with_the_last_row() {
+    use bench_harness::compile_accounting::Invalid;
+    use bench_harness::restore_bench::{Case, measure};
+    let bin = bench_harness::wire::build_bin("bench-harness", "bench-app").expect("bin builds");
+    let dir = scratch("restore");
+    let case = Case {
+        name: "smoke",
+        rows: 2_000,
+        indexed: true,
+        chain: 3,
+        writes: 100,
+    };
+    let summary = measure(&bin, std::path::Path::new(&dir), &case, 1, || Ok(None));
+    let _ = std::fs::remove_dir_all(&dir);
+    // One run is never enough to publish, on a busy machine or a quiet one.
+    let refused = summary.expect("restored, started and answered");
+    assert!(
+        matches!(refused, Err(Invalid::TooFewObservations { .. })),
+        "got: {refused:?}"
+    );
+}
+
+#[test]
+#[ignore]
+fn a_backup_is_measured_in_every_state() {
+    use bench_harness::archive_bench::{Settings, run};
+    use std::time::Duration;
+    let bin = bench_harness::wire::build_bin("bench-harness", "bench-app").expect("bin builds");
+    let dir = scratch("archive");
+    let settings = Settings {
+        warmup: Duration::from_secs(3),
+        window: Duration::from_secs(1),
+        rounds: 1,
+        rows: 400_000,
+    };
+    let sync = Duration::from_millis(4);
+    let refused = run(&bin, std::path::Path::new(&dir), &settings, sync, || {
+        Ok(None)
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        refused.expect("every request was answered"),
+        Vec::<String>::new()
+    );
+}
+
 #[test]
 #[ignore]
 fn a_bogus_subcommand_is_a_usage_error() {

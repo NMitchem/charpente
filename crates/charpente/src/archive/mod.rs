@@ -73,6 +73,27 @@
 //! the frontier. `Manifest::applied_seq` is the seq a restore replays from,
 //! which makes that head skippable by arithmetic rather than by search.
 //!
+//! **The tail ships too, when the kernel says so** (docs/design/2026-12-22-
+//! archive-while-serving.md). A segment seals at 64 MiB, so an archive that
+//! ships only sealed ones can be days behind on a quiet app. `catch_up`
+//! gives permission for one more span: everything applied past what has been
+//! archived, as an ordinary `SegmentRef`, which ends wherever `last_applied`
+//! was. So `next_needed` may sit inside a segment, and the span after it
+//! starts there. Nothing in the bucket tells a tail span from a segment.
+//!
+//! **A generation is continued or superseded only by the directory that wrote
+//! it** (`receipt`). Both are destructive in any other: continuing splices two
+//! histories, and superseding deletes the one in the bucket. So the archive
+//! goes on from no manifest but the ones its data directory says it put there
+//! (`look`), and from no log that has lost what the last of them holds, or
+//! that can't show it has it (`check_history`). While an archive runs, its log
+//! always can (`keep_comparable`). It looks again before every PUT of a
+//! manifest, because another machine may have replaced this one while it
+//! slept. That machine goes on from the same generation, and derives the same
+//! numbers. So every other object's key ends in a checksum of the generation
+//! up to there (`manifest::segment_key`), and what this one uploads before it
+//! finds out replaces nothing of the other's.
+//!
 //! **Cadence is seq-driven, and structurally so** (§3). `step` receives no
 //! clock, `Db` exposes none, and nothing in this module names one — so
 //! clock skew is a non-issue here by construction rather than by handling,
@@ -88,27 +109,28 @@
 //!
 //! `Archive::step` is a state machine, one transition per call, the same
 //! shape `Repl` already has (DESIGN §5): `Opening` GETs the manifest and
-//! decides whether to resume the generation the bucket names or open a
-//! fresh one; `ClosingGeneration` marks a gapped generation finished;
+//! decides whether to resume that generation, open a fresh one or stop;
+//! `ClosingGeneration` marks a gapped generation finished;
 //! `Idle` opens the generation's
-//! snapshot if it has none, otherwise picks the lowest sealed,
-//! un-uploaded WAL segment; `Snapshotting` pages one batch of one table out
+//! snapshot if it has none, otherwise picks the sealed WAL segment holding
+//! the next un-archived record, or the tail if none does; `Snapshotting`
+//! pages one batch of one table out
 //! of the single MVCC `Db::snapshot` view, walking `Db::table_names()` in
 //! order and finishing with `snapshot/meta` (which carries the per-table
 //! batch counts, so the generation's object set is enumerable rather than
-//! guessable); `Reading` pulls a segment through `Db::read_log` (so
+//! guessable); `Reading` pulls a span through `Db::read_log_on` (so
 //! the CRC is re-verified and nothing above `last_applied` travels) a
 //! `read_budget_bytes`-sized bite at a time, re-framed into the same
 //! `[seq][len][crc][payload]` shape the WAL itself uses (`frame_crc`) so a
 //! downloaded object is byte-identical to what `Wal::open` would recover
 //! from the original segment (spec §3: "verbatim"); `UploadingSegment`
 //! PUTs the reassembled bytes; `CheckingOwner` GETs the manifest this
-//! archive is about to replace and refuses if it names another writer
-//! (§4); `UploadingManifest` swaps the manifest to
+//! archive is about to replace and refuses if this directory didn't put it
+//! there (§4); `UploadingManifest` swaps the manifest to
 //! reference the new segment, the one mutable key and the archive's own
 //! commit point (spec §2); `ReadingRetiredMeta` and `DeletingRetired`
-//! reclaim the generation that swap superseded, if it superseded one;
-//! `Stopped` is where an ownership refusal parks,
+//! reclaim the generation before it, when a swap has replaced one;
+//! `Stopped` is where a refusal parks,
 //! permanently and holding nothing. A failed PUT retries with the identical key and
 //! bytes — never a fresh one — which is what keeps a lost-ack retry from
 //! duplicating an object (spec §9.2).
@@ -126,13 +148,15 @@
 //! Three properties, each of which can be violated without failing a test
 //! that was written before it:
 //!
-//! - **Deletion FOLLOWS the manifest swap, and structurally.** The key set
-//!   (`Retired`) is built in `step_checking_owner` out of the manifest the
-//!   swap is about to replace, rides on `State::UploadingManifest`, and is
-//!   acted on in exactly one place — the arm where that PUT has landed. No
-//!   other state carries one, so there is nowhere else a delete could be
-//!   issued from. Get this backwards and a crash between the two leaves a
-//!   manifest naming objects that are gone, which no restore recovers from.
+//! - **Deletion FOLLOWS the manifest swap, by one swap more.** The manifest a
+//!   swap replaces is kept (`Archive::superseded`), and what it names is
+//!   deleted after the next swap, whose look has to find this archive's own
+//!   manifest first. A crash in between leaves objects nothing names. The
+//!   other way round it would leave a manifest naming objects that are gone,
+//!   which no restore recovers from. A look right after the swap would not
+//!   do: a machine that was restored from the old generation goes on in it,
+//!   and its manifest can be on its way already, to land on top of this
+//!   archive's.
 //! - **Only ever a manifest THIS writer wrote.** `step_checking_owner` has
 //!   already refused a foreign manifest by the time the candidate is built,
 //!   so the ownership rule spec §8 states for writes covers the delete: an
@@ -167,6 +191,14 @@
 //! means an object-store outage grows the WAL until the disk fills and the
 //! log poisons — the archive would have acquired the power to stop the thing
 //! it derives from." On outage the archive yields, never the primary.
+//!
+//! **One record more, always.** The next start compares the log with the
+//! receipt at the last record that was archived, and that one is just below
+//! what this archive still needs. So the pin keeps it as well, in both states
+//! (`Pin::judged_by`). It costs one segment, because the receipt moves on to a
+//! later record whenever the log moves on without the archive. Where it can't,
+//! because it can't be written or the archive has stopped, the pin itself lets
+//! go of the record after a number of segments (`kept_for_the_next_start`).
 //!
 //! **The release is a STATE, not a VALUE** (ruling 49). `Db::retention_floor`
 //! is a *min* over pin closures and `db.rs` documents `u64::MAX` as what "a
@@ -276,6 +308,11 @@
 //!   the GET-to-PUT window is real — the same honest posture the promote
 //!   path takes toward its bounded-loss window.
 //!
+//!   The writer says which NODE, and two directories can run as one node: a
+//!   replacement beside the machine it replaces, or two copies of one
+//!   backup. Those are told apart by the data directory's own receipt
+//!   (`receipt`), at the same two places.
+//!
 //!   **IDENTITY ALONE, and what that costs.** The comparison carries no
 //!   generation term, so a node whose `ArchiveConfig::writer` legitimately
 //!   CHANGES — the same node redeployed on a new port — refuses permanently
@@ -321,15 +358,19 @@ use std::sync::{Arc, Mutex};
 
 use charpente_core::db::Db;
 use charpente_core::io::{ObjectDone, ObjectOp, ObjectStore};
-use charpente_core::log::frame_crc;
+use charpente_core::log::{LogPosition, frame_crc};
 use charpente_core::table::Snapshot;
 
 pub mod manifest;
+mod receipt;
 pub mod restore;
+
+use receipt::{Named, Receipt};
 
 use manifest::{
     MANIFEST_FORMAT, MANIFEST_MAX_BYTES, Manifest, SegmentRef, SnapshotMeta, TableBatches,
-    encode_snapshot_batch, manifest_key, segment_key, snapshot_batch_key, snapshot_meta_key,
+    checksum_object, checksum_segment, encode_snapshot_batch, manifest_key, segment_key,
+    snapshot_batch_key, snapshot_meta_key,
 };
 
 /// Rows per `<gen>/snapshot/<table>/<n>` object, and with it the archive's
@@ -350,8 +391,9 @@ const SNAPSHOT_BATCH_ROWS: usize = 1_000;
 /// `snapshot/meta`.
 ///
 /// `TableBatches::batches` is a `u64` read back out of the bucket, and
-/// nothing in the meta's own bytes bounds it the way `expect_count` bounds
-/// the table count — twelve bytes of meta can claim `u64::MAX` objects.
+/// in a meta of `FORMAT_WITHOUT_CHECKSUM` nothing in its own bytes bounds it
+/// the way `expect_count` bounds the table count — twelve bytes of meta can
+/// claim `u64::MAX` objects. (A newer one lists a checksum for each.)
 /// Restore trusts the same field and survives it, because restore GETs each
 /// batch and refuses on the first absent key, so it terminates and names the
 /// key. Reclamation DELETES, and deleting a key that is not there SUCCEEDS
@@ -369,11 +411,12 @@ const SNAPSHOT_BATCH_ROWS: usize = 1_000;
 /// DERIVED, not picked, and the derivation is `MANIFEST_MAX_BYTES`'s own: a
 /// retired generation cannot hold more objects than the archive wrote for
 /// it, and that constant already fixes the largest object count one
-/// generation may NAME — 16 MiB of manifest at 16 bytes per `SegmentRef`,
-/// which its doc calls "far past anything one box writes between two
-/// snapshots". Reclamation pays per OBJECT and does not care which kind, so
-/// the snapshot side takes the chain side's ceiling. At
-/// `SNAPSHOT_BATCH_ROWS` rows per object that is a billion-row generation.
+/// generation may NAME — 16 MiB of manifest at the 16 bytes a `SegmentRef`
+/// took in the format whose counts nothing else bounds, which its doc calls
+/// "far past anything one box writes between two snapshots". Reclamation pays
+/// per OBJECT and does not care which kind, so the snapshot side takes the
+/// chain side's ceiling. At `SNAPSHOT_BATCH_ROWS` rows per object that is a
+/// billion-row generation.
 ///
 /// It is checked where the count is DECODED rather than at each delete, for
 /// `expect_count`'s reason (ruling 35): a cap a caller must remember to
@@ -384,6 +427,23 @@ const SNAPSHOT_BATCH_ROWS: usize = 1_000;
 /// while over-tightening a decoder restore shares would refuse a legitimate
 /// RESTORE, which costs the database.
 const RECLAIM_MAX_BATCH_OBJECTS: u64 = (MANIFEST_MAX_BYTES / 16) as u64;
+
+/// How many objects a generation's chain may hold beyond its snapshot's own before the
+/// generation rolls. A tail span is an object of its own, so without a bound a trickle of
+/// commits grows the chain, and with it every restore and every manifest PUT, for as long as
+/// the generation lives. Counted against the snapshot, because what a roll costs is a snapshot:
+/// a restore reads at most twice the snapshot's objects plus this many.
+const CHAIN_OBJECTS_PAST_SNAPSHOT: u64 = 1_024;
+
+/// The chain's hard bound, whatever `snapshot/meta` claims (its counts are `u64`s with the
+/// bucket's word for them): two thirds of what `MANIFEST_MAX_BYTES` has room for at 20 bytes a
+/// `SegmentRef`, so `Manifest::encode`'s own assert is out of reach.
+const CHAIN_MAX_OBJECTS: u64 = (MANIFEST_MAX_BYTES / 32) as u64;
+
+/// The way out of a stopped archive that is always right. It leaves whatever
+/// is at the old prefix alone.
+const NEW_PREFIX: &str = "restart with a prefix nothing has used (ArchiveConfig::prefix, or \
+                          --archive-prefix)";
 
 /// Archive engine configuration (spec §3, §4, §5).
 #[derive(Clone, Debug)]
@@ -403,11 +463,9 @@ pub struct ArchiveConfig {
     /// state: change it on a prefix this node already owns and the archive
     /// refuses PERMANENTLY at `adopt`, before uploading anything, on a
     /// bucket that is genuinely its own — `stopped() == true` for the life
-    /// of the process, recoverable only by the operator action
-    /// `foreign_writer_notice` names (remove the manifest object and take a
-    /// fresh generation's full snapshot, abandoning the live generation's
-    /// objects — which nothing collects, since reclamation names only what a
-    /// manifest superseded and a stopped archive writes no further manifest).
+    /// of the process, recoverable only by a restart with a prefix nothing
+    /// has used, which begins with a full snapshot and leaves the old backup
+    /// for the operator to delete.
     ///
     /// That is the deliberate side of an asymmetric trade (spec §4 rule 2),
     /// not an oversight: nothing in the bucket distinguishes "I am the same
@@ -428,15 +486,15 @@ pub struct ArchiveConfig {
     /// `DbConfig::checkpoint_every` (spec §3), and seq-driven rather than
     /// time-driven so that replay never depends on a wall clock.
     ///
-    /// It gates when this generation's opening snapshot is taken: the
-    /// archive uploads nothing at all until this many records have been
-    /// committed, because a manifest with no snapshot behind it names a
-    /// generation that does not exist. `0` means "no cadence configured" —
-    /// snapshot as soon as there is a frontier to name.
+    /// `0` means "no cadence configured": a generation then rolls only when
+    /// its chain has grown past its snapshot (`CHAIN_OBJECTS_PAST_SNAPSHOT`),
+    /// which bounds a restore at any database size.
     ///
-    /// RECORDS, not seqs: `snapshot_every: N` is satisfied by the Nth
-    /// committed record, whose `Db::last_applied` seq is `N - 1`. Comparing
-    /// against the raw seq would fire one record late.
+    /// Behind a kernel the first snapshot does not wait for it
+    /// (`Archive::catch_up`). An archive that is only ever `step`ped uploads
+    /// nothing at all until this many records have been committed. RECORDS,
+    /// not seqs: `snapshot_every: N` is satisfied by the Nth committed
+    /// record, whose `Db::last_applied` seq is `N - 1`.
     ///
     /// A generation carries exactly one snapshot (module docs), so a *later*
     /// multiple does not re-snapshot in place: it opens a NEW generation
@@ -467,8 +525,8 @@ pub struct ArchiveConfig {
     /// ```
     ///
     /// Both right-hand inputs are DEPLOYMENT properties, not properties of
-    /// charpente, and the dominant one is unmeasured: `docs/BENCH.md` carries
-    /// no archive or object-store coverage at all, so no defensible constant
+    /// charpente, and the dominant one is unmeasured: `docs/BENCH.md` times a
+    /// restore, but no upload to an object store, so no defensible constant
     /// can be quoted for it today (CLAUDE.md makes BENCH.md the only source
     /// of quotable performance numbers). 8 is therefore kept as-is rather
     /// than re-picked, because raising it would look like a re-derivation
@@ -482,14 +540,21 @@ pub struct ArchiveConfig {
     /// yields, never the primary (spec ruling 3). Too small costs wasted
     /// upload bandwidth and gap churn; too large costs held WAL on disk.
     ///
-    /// Counted as sealed segments at or above `next_needed` — exactly what
-    /// this archive's pin is keeping alive. Past it the archive yields
+    /// Counted as sealed segments ending at or above `next_needed` — exactly
+    /// what this archive's pin is keeping alive. Past it the archive yields
     /// (module docs). Size it for the LONGER of the two waits it covers: an
     /// object-store outage, and the time one generation's full snapshot
     /// takes to upload, during which the archive ships no segment at all and
     /// its pin holds every segment that seals meanwhile. (Not every segment
     /// on disk: the snapshot's own frontier is where its chain starts, so
     /// what sealed before it was taken is released rather than held.)
+    ///
+    /// The log also keeps the record that the next start compares with the
+    /// receipt (`check_history`). That is one segment more. After a stop that
+    /// can be repaired, or while the receipt can't be written, the log lets go of
+    /// it once more than 2 × (`pin_segments` + 1) segments are sealed from it on.
+    /// If the app seals that many between two steps of an archive that is behind,
+    /// a crash right then can stop the next start.
     ///
     /// Must be at least 1; `open` asserts it. Zero would yield at the first
     /// un-archived segment and make every generation one segment long.
@@ -543,11 +608,14 @@ struct SnapshotWalk {
     /// full-scanning, and ids paged within one scope stay ascending across
     /// a scope boundary too.
     after: Option<(u64, u64)>,
-    /// Next batch index `n` for `tables[table]`.
-    batch: u64,
-    /// Batch counts for the tables already walked, in walk order — becomes
-    /// `SnapshotMeta::tables`.
+    /// The checksum of each batch of `tables[table]` paged so far, so as many
+    /// as the next one's index `n`.
+    checksums: Vec<u32>,
+    /// What the tables already walked were paged into, in walk order —
+    /// becomes `SnapshotMeta::tables`.
     done: Vec<TableBatches>,
+    /// The generation's checksum over every batch paged so far.
+    checksum: u32,
 }
 
 /// What a generation's manifest repeats on every write: the frontier its one
@@ -555,13 +623,24 @@ struct SnapshotWalk {
 ///
 /// Kept instead of the whole `SnapshotMeta` because the per-table BATCH
 /// COUNTS are the reader's business — restore enumerates a generation's
-/// objects from them — and never the writer's, and because `State::Opening`
-/// reconstructs this from the manifest alone when it resumes a generation
-/// (ruling 43), where the counts are not available without a second GET.
+/// objects from them. The writer needs only their sum, which is what its
+/// chain is measured against (`Manifest::snapshot_objects`).
 struct Frontier {
     applied_seq: u64,
     next_job_id: u64,
     tables: Vec<String>,
+    /// How many objects this generation's snapshot is, its meta included.
+    objects: u64,
+    /// `Manifest::checksum`.
+    checksum: u32,
+    /// `frame_crc` of the newest record the generation holds: the snapshot's
+    /// at first, then the last segment's.
+    end_crc: u32,
+}
+
+/// The newest seq a manifest's generation holds.
+fn end_of(m: &Manifest) -> u64 {
+    m.segments.last().map_or(m.applied_seq, |s| s.end_seq)
 }
 
 /// The object set of a generation the manifest no longer names (spec §3,
@@ -569,12 +648,10 @@ struct Frontier {
 ///
 /// **Where a value of this type can come from is the safety argument.** It
 /// is built in exactly one place, `step_checking_owner`, out of the manifest
-/// that swap is about to REPLACE: a document already decoded, already found
-/// to name this writer, and already found to name a generation below this
-/// archive's own. And it is acted on in exactly one place,
-/// `step_uploading_manifest`'s landed arm — so the delete cannot precede the
-/// swap, because until that PUT lands there is no state that carries this
-/// anywhere a delete could be issued from.
+/// an EARLIER swap replaced (`Archive::superseded`): a document this
+/// directory wrote, and one the manifest in the bucket has since been found
+/// to be newer than. And it is acted on in exactly one place,
+/// `step_uploading_manifest`'s landed arm.
 ///
 /// **Lazily** because `SnapshotMeta::batches` is a `u64` read back out of the
 /// bucket: materialising every key at once would make a generation's
@@ -582,9 +659,8 @@ struct Frontier {
 /// them is O(batch) by construction (spec §10). Enumerating one key per step
 /// keeps both sides of the generation to the same ceiling.
 struct Retired {
-    generation: u64,
-    /// Straight off the retired manifest, which names its own chain.
-    segments: Vec<SegmentRef>,
+    /// The retired manifest, which names its own chain and its meta.
+    m: Manifest,
     /// Off the retired generation's `snapshot/meta`, the only document that
     /// records how many objects each table was paged into — `Manifest`
     /// carries the table NAMES and no counts, so the batch keys cannot be
@@ -593,25 +669,26 @@ struct Retired {
     /// `RECLAIM_MAX_BATCH_OBJECTS` (fix round 1 / F2), which is routed to
     /// the same outcome deliberately: reclamation does not retry.
     tables: Vec<TableBatches>,
-    /// Cursor into `segments`.
+    /// Cursor into the chain.
     segment: usize,
     /// Cursor into `tables`, and into the current table's batches.
     table: usize,
     batch: u64,
-    /// Whether the `snapshot/meta` object itself has been handed out.
-    meta_done: bool,
+    /// Whether `snapshot/meta` is still to be deleted. Only once `tables` has
+    /// come out of it: while its batches stay, so does the one document that
+    /// names them.
+    meta: bool,
 }
 
 impl Retired {
     fn new(m: Manifest) -> Retired {
         Retired {
-            generation: m.generation,
-            segments: m.segments,
+            m,
             tables: Vec::new(),
             segment: 0,
             table: 0,
             batch: 0,
-            meta_done: false,
+            meta: false,
         }
     }
 
@@ -624,22 +701,23 @@ impl Retired {
     /// names: it is the only document that could re-enumerate them, so
     /// deleting it first would strand them behind a number nothing records.
     fn next_key(&mut self, prefix: &str) -> Option<String> {
-        if let Some(s) = self.segments.get(self.segment) {
+        let generation = self.m.generation;
+        if let Some(s) = self.m.segments.get(self.segment) {
             self.segment += 1;
-            return Some(segment_key(prefix, self.generation, s.base_seq));
+            return Some(segment_key(prefix, generation, s.base_seq, s.checksum));
         }
         while let Some(t) = self.tables.get(self.table) {
             if self.batch < t.batches {
-                let key = snapshot_batch_key(prefix, self.generation, &t.name, self.batch);
+                let n = self.batch;
                 self.batch += 1;
-                return Some(key);
+                let checksum = t.checksums.get(n as usize).copied();
+                return Some(snapshot_batch_key(prefix, generation, &t.name, n, checksum));
             }
             self.table += 1;
             self.batch = 0;
         }
-        if !self.meta_done {
-            self.meta_done = true;
-            return Some(snapshot_meta_key(prefix, self.generation));
+        if std::mem::take(&mut self.meta) {
+            return Some(snapshot_meta_key(prefix, generation, self.m.checksum));
         }
         None
     }
@@ -656,6 +734,66 @@ struct Pin {
     /// documents as what "a pin that is not holding returns" and which is
     /// the identity element of `Db::retention_floor`'s min.
     holding: bool,
+    /// The seq of the record the next start judges this log by, which the
+    /// closure reports whether or not the archive holds `floor`. `None` until
+    /// this start has judged the log, where there is no receipt, where the log
+    /// hasn't got that record, and after a stop that no restart can end.
+    judged_by: Option<u64>,
+    /// The last one that the log was allowed to drop (`floor_over`).
+    let_go: Option<u64>,
+}
+
+impl Pin {
+    /// What the closure reports for a log whose segments begin at `bases`, and
+    /// the record it has let go of now, if it has.
+    ///
+    /// The limit is here, and not in `Archive::step`, because a stopped archive
+    /// takes no more steps. `most` is how many sealed segments the log keeps for
+    /// `judged_by` alone (`kept_for_the_next_start`).
+    fn floor_over(&mut self, bases: &[u64], most: usize) -> (u64, Option<u64>) {
+        let floor = if self.holding { self.floor } else { u64::MAX };
+        let Some(seq) = self.judged_by else {
+            return (floor, None);
+        };
+        // A sealed segment ends where the next one begins.
+        let ends = bases.iter().skip(1);
+        if ends.filter(|&&end| end > seq && end <= floor).count() <= most {
+            return (seq.min(floor), None);
+        }
+        self.judged_by = None;
+        self.let_go = Some(seq);
+        (floor, Some(seq))
+    }
+}
+
+/// How many sealed segments the log keeps for the one record that the next
+/// start compares, counted from the segment that holds it.
+///
+/// Counted from the record, because that and the segments are on disk: a count
+/// that began with the process would begin again with every restart, and an app
+/// that restarts often enough would keep its whole log. 2 × (`pin_segments` + 1),
+/// because at a gap `pin_segments` + 1 lie above the record already.
+fn kept_for_the_next_start(pin_segments: usize) -> usize {
+    pin_segments.saturating_add(1).saturating_mul(2)
+}
+
+/// A manifest on its way into the bucket.
+struct Swap {
+    bytes: Vec<u8>,
+    /// What the receipt will call `bytes`.
+    next: Named,
+    /// `Some` when this manifest is the one that commits the generation's
+    /// opening snapshot. The archive records the snapshot as its own only
+    /// when the PUT lands, because the manifest swap is the archive's commit
+    /// point (spec §2) — not when the snapshot objects themselves landed.
+    commits: Option<Frontier>,
+    /// The manifest of the older generation this swap replaces, when it opens
+    /// a new one. It becomes `Archive::superseded` when the PUT lands. Kept
+    /// when the PUT fails: one that landed all the same is found in the bucket
+    /// by the next look, which then has nothing older to name.
+    supersedes: Option<Manifest>,
+    /// TASK 12.5. What to delete once the PUT lands (`Archive::superseded`).
+    retiring: Option<Retired>,
 }
 
 /// One transition of `Archive::step`'s state machine (module docs).
@@ -689,30 +827,38 @@ enum State {
         bytes: Vec<u8>,
         started: bool,
     },
+    /// A snapshot was given up while the PUT of one of its batches was
+    /// running (`yield_or_bound`). The PUT can't be, so its answer is waited
+    /// for.
+    GivenUp,
     /// The snapshot's LAST object. Its completion is what makes the
     /// generation's snapshot whole, and only then may the manifest name it.
     UploadingSnapshotMeta {
         meta: SnapshotMeta,
+        /// `Frontier::checksum`.
+        checksum: u32,
         bytes: Vec<u8>,
         started: bool,
     },
     Reading {
         base_seq: u64,
-        /// The completeness TARGET for this segment (`SealedSegment::
-        /// layout_end`) — never itself recorded as `end_seq`; see module
-        /// docs and ruling 29.
+        /// The completeness TARGET for this span: a sealed segment's
+        /// `layout_end`, or for a tail span the `last_applied` it was
+        /// started at. Never itself recorded as `end_seq`; see module docs
+        /// and ruling 29.
         layout_end: u64,
-        /// Next seq to request from `Db::read_log`.
+        /// Next seq to request from `Db::read_log_on`.
         next_seq: u64,
         /// Re-framed WAL bytes accumulated so far.
         buf: Vec<u8>,
     },
     UploadingSegment {
-        base_seq: u64,
-        /// The last seq ACTUALLY read and framed into `bytes` — ruling 29's
-        /// whole point: this, never `layout_end`, is what gets recorded.
-        end_seq: u64,
-        key: String,
+        /// Ends at the last seq ACTUALLY read and framed into `bytes` —
+        /// ruling 29's whole point: this, never `layout_end`, is what gets
+        /// recorded.
+        span: SegmentRef,
+        /// `frame_crc` of the record at `end_seq`.
+        end_crc: u32,
         bytes: Vec<u8>,
         /// Whether `store.start` has been called for the current attempt;
         /// `false` means the next step must (re)issue `start` before it can
@@ -728,33 +874,21 @@ enum State {
     /// honest posture the promote path takes toward its bounded-loss
     /// window.
     CheckingOwner {
-        bytes: Vec<u8>,
-        commits: Option<Frontier>,
+        swap: Swap,
         started: bool,
     },
     /// TERMINAL (`stop`). This archive found the prefix owned by another
-    /// writer, or a manifest it could not decode at all: it does nothing
+    /// writer, a manifest it could not decode at all or one this directory
+    /// didn't write, or a log that has lost what it archived: it does nothing
     /// further, having released the log on the way in — a stopped archive
     /// that went on holding the WAL would be the archive acquiring the power
     /// to halt the primary (spec §5).
     Stopped,
+    /// Goes back to `CheckingOwner` if the PUT fails: by now the manifest may
+    /// be another machine's.
     UploadingManifest {
-        bytes: Vec<u8>,
+        swap: Swap,
         started: bool,
-        /// `Some` when this manifest is the one that commits the
-        /// generation's opening snapshot. The archive records the snapshot
-        /// as its own only when this PUT lands, because the manifest swap
-        /// is the archive's commit point (spec §2) — not when the snapshot
-        /// objects themselves landed.
-        commits: Option<Frontier>,
-        /// TASK 12.5. The generation this swap RETIRES, when there is one:
-        /// the manifest `CheckingOwner` just read back, decoded, found to
-        /// name this writer, and found to sit below this archive's own
-        /// generation. It only RIDES here — nothing deletes anything until
-        /// the PUT below lands, which is what makes "deletion follows the
-        /// manifest swap" a property of the state machine rather than of a
-        /// comment.
-        retiring: Option<Retired>,
     },
     /// TASK 12.5 / spec §3. The retired generation's `snapshot/meta` GET.
     /// One attempt, never a retry: it is the only document naming that
@@ -778,44 +912,6 @@ enum State {
     },
 }
 
-/// Starts or polls ONE PUT — the single IO operation a `step` is allowed
-/// (spec §4). `Ok(true)` means the object landed; `Ok(false)` means it was
-/// just started or is still in flight; `Err` means retry, with `started`
-/// left `false` so the caller's next step re-issues `start` for the SAME key
-/// with the SAME bytes. Never a fresh key: that is what keeps a lost-ack
-/// retry from duplicating an object (spec §9.2), and it is a property of
-/// every upload arm rather than of any one of them, which is why it lives
-/// here instead of being restated four times.
-fn put_step(
-    store: &dyn ObjectStore,
-    key: &str,
-    bytes: &[u8],
-    started: &mut bool,
-) -> io::Result<bool> {
-    if !*started {
-        store.start(ObjectOp::Put {
-            key: key.to_string(),
-            data: bytes.to_vec(),
-        })?;
-        *started = true;
-        return Ok(false);
-    }
-    match store.poll() {
-        None => Ok(false),
-        Some(Ok(ObjectDone::Put)) => {
-            *started = false;
-            Ok(true)
-        }
-        Some(Ok(other)) => unreachable!(
-            "a Put was started; only ObjectDone::Put or an error can complete it, got {other:?}"
-        ),
-        Some(Err(e)) => {
-            *started = false;
-            Err(e)
-        }
-    }
-}
-
 /// `frame_crc` of the record AT `frontier` — `SnapshotMeta::frontier_crc`,
 /// and the fourth argument restore hands `Seeder::finish`.
 ///
@@ -831,9 +927,18 @@ fn put_step(
 /// refusal propagates by name rather than being papered over with a zero —
 /// a generation whose `frontier_crc` was invented is a generation whose
 /// restore would hand a replication peer a claim nothing backs.
-fn frontier_crc(db: &Db, frontier: u64) -> io::Result<u32> {
-    match db.read_log(frontier, 1) {
-        // An empty non-refusing read is unreachable in the tree as it stands
+///
+/// `None` when the walk to it has used `max_walk` up: ask again, and it goes
+/// on from there.
+fn frontier_crc(
+    db: &Db,
+    frontier: u64,
+    max_walk: u64,
+    at: &mut Option<LogPosition>,
+) -> io::Result<Option<u32>> {
+    match db.read_log_on(frontier, frontier, 1, max_walk, at) {
+        // Nothing for a frontier the `Db` HAS applied is a walk that isn't
+        // there yet. Nothing for one it hasn't is unreachable in the tree as it stands
         // (`Wal::append` rotates lazily, so the frontier's record is always
         // in the tail segment, and `Wal::gc` never takes the tail), and it
         // is returned as an ERROR rather than asserted anyway. The reason is
@@ -848,7 +953,8 @@ fn frontier_crc(db: &Db, frontier: u64) -> io::Result<u32> {
         // `begin_seeding` asserts the same invariant, correctly: it runs on
         // a path that may kill the session anyway.
         Ok(frames) => match frames.first() {
-            Some((s, p)) => Ok(frame_crc(*s, p)),
+            Some((s, p)) => Ok(Some(frame_crc(*s, p))),
+            None if db.last_applied().is_some_and(|last| frontier <= last) => Ok(None),
             None => Err(io::Error::other(format!(
                 "archive: read_log({frontier}, 1) returned no frame without refusing, so this \
                  generation's snapshot cannot record the checksum of its own frontier — the \
@@ -860,7 +966,7 @@ fn frontier_crc(db: &Db, frontier: u64) -> io::Result<u32> {
         },
         Err(e) if e.kind() == io::ErrorKind::InvalidData && frontier < db.log_base() => {
             match db.seed_frontier()? {
-                Some((seed_seq, crc)) if seed_seq == frontier => Ok(crc),
+                Some((seed_seq, crc)) if seed_seq == frontier => Ok(Some(crc)),
                 _ => Err(e),
             }
         }
@@ -958,11 +1064,12 @@ pub struct Archive {
     /// rule 4). Empty until the generation ships its first segment; a
     /// generation roll clears it while deliberately carrying `next_needed`.
     segments: Vec<SegmentRef>,
-    /// The base_seq of the next sealed segment this archive needs — the head
-    /// of the chain it is still building, and the seq its pin holds at.
-    /// Set to the generation's chain start (`chain_start`, ruling 53) when
-    /// that generation's snapshot is taken, and advanced one segment at a
-    /// time from there as each manifest lands.
+    /// The next seq this archive needs — the head of the chain it is still
+    /// building, and the seq its pin holds at. Set to the generation's chain
+    /// start (`chain_start`, ruling 53) when that generation's snapshot is
+    /// taken, and advanced one span at a time from there as each manifest
+    /// lands. A segment's base until a tail span has shipped, and any seq
+    /// inside a segment after that.
     ///
     /// Held as a field rather than derived from `segments` because it
     /// SURVIVES a generation roll as the floor the next one starts from, and
@@ -999,6 +1106,39 @@ pub struct Archive {
     /// mean. Distinct from `Pin::holding`, which is also clear while the
     /// archive simply has no generation open and so nothing to hold.
     gapped: bool,
+    /// How many sealed segments behind the archive was when it passed the
+    /// bound with an operation in flight. The pin is released from then on,
+    /// and the gap is declared, or not needed, once the store answers.
+    overran: Option<usize>,
+    /// `Archive::catch_up`'s permission, until it is spent on a tail span or
+    /// an opening snapshot.
+    catch_up: bool,
+    /// What `gave_up_an_object` answers, for the last step only.
+    gave_up_an_object: bool,
+    /// Backs `Archive::archived_through`: the newest seq held by the
+    /// generation the manifest names. Outlives a roll, because the manifest
+    /// goes on naming the old generation until the new one's lands.
+    archived: Option<u64>,
+    /// The manifest of the generation before this one, whose objects are still
+    /// in the bucket. They go once a later look has found this archive's own
+    /// manifest. Forgotten when the process ends, and then they stay.
+    superseded: Option<Manifest>,
+    /// Where this log ended when the archive opened, before this process
+    /// committed anything.
+    opened_at: Option<u64>,
+    /// What this data directory has put in the bucket. Empty until
+    /// `check_history` has read it, which comes before anything else.
+    receipt: Receipt,
+    /// Its file, for the notice of a directory that has none.
+    receipt_file: String,
+    /// This log holds what the receipt says it archived (`check_history`).
+    /// Asked once: a log isn't cut while it runs.
+    history_checked: bool,
+    /// Backs `Archive::manifest_missing`.
+    missing: bool,
+    /// Where this archive's last read of the log stopped, so that a tail
+    /// span costs its own records and not a walk of the open segment.
+    position: Option<LogPosition>,
 }
 
 /// F4. `Db::add_retention_pin` has no unregister, and the closure it holds
@@ -1035,7 +1175,15 @@ impl Drop for Archive {
     fn drop(&mut self) {
         let mut pin = self.pin.lock().unwrap_or_else(|e| e.into_inner());
         pin.holding = false;
+        pin.judged_by = None;
     }
+}
+
+/// Makes `db`'s directory the one that wrote `m`, for a test that plants a
+/// bucket by hand. `restore` does the same as its last act.
+#[doc(hidden)]
+pub fn claim_for_tests(db: &Db, prefix: &str, m: &Manifest) -> io::Result<()> {
+    receipt::claim(db, prefix, m)
 }
 
 impl Archive {
@@ -1062,20 +1210,37 @@ impl Archive {
         let pin = Arc::new(Mutex::new(Pin {
             floor: db.log_base(),
             holding: true,
+            judged_by: None,
+            let_go: None,
         }));
+        let receipt_file = receipt::path(db.beside_the_store().1);
         let opening_tail = db
             .sealed_segments()?
             .last()
             .map_or_else(|| db.log_base(), |s| s.layout_end + 1);
-        db.add_retention_pin(Box::new({
+        db.add_retention_pin_over(Box::new({
             let pin = Arc::clone(&pin);
+            let most = kept_for_the_next_start(cfg.pin_segments);
+            let (file, prefix) = (receipt_file.clone(), cfg.prefix.clone());
             // RULING 49: the release lives HERE, in what the closure
             // reports, and never in `floor`. `Db::retention_floor` is a min
             // and `db.rs` documents `u64::MAX` as "a pin that is not
             // holding" — its identity element.
-            move || {
-                let pin = pin.lock().expect("uncontended");
-                if pin.holding { pin.floor } else { u64::MAX }
+            move |bases: &[u64]| {
+                let (floor, let_go) = pin.lock().expect("uncontended").floor_over(bases, most);
+                if let Some(seq) = let_go {
+                    // Said here, because a stopped archive has no step to say it in.
+                    eprintln!(
+                        "charpente archive: Archive: the log no longer keeps seq {seq}, the \
+                         record that the next start compares with the receipt \"{file}\". The log \
+                         has kept it while it grew by more than {most} segments, because the \
+                         archive has stopped or can't write that file. A restart from here stops \
+                         the archive, and leaves the backup at prefix \"{prefix}\" as it is. Fix: \
+                         if the file can't be written, check the data directory's disk: an \
+                         archive that still runs then goes on by itself. Otherwise {NEW_PREFIX}."
+                    );
+                }
+                floor
             }
         }));
         Ok(Archive {
@@ -1089,7 +1254,62 @@ impl Archive {
             state: State::Opening { started: false },
             idle: false,
             gapped: false,
+            overran: None,
+            catch_up: false,
+            archived: None,
+            superseded: None,
+            opened_at: db.last_applied(),
+            history_checked: false,
+            receipt: Receipt::default(),
+            receipt_file,
+            missing: false,
+            gave_up_an_object: false,
+            position: None,
         })
+    }
+
+    /// Lets the archive ship what no sealed segment holds yet: one tail span
+    /// (every applied record it still needs, as an ordinary `SegmentRef`),
+    /// or a generation's opening snapshot before `snapshot_every` is
+    /// reached. One permission buys one of the two, and is kept until it is
+    /// spent, or until a new generation has replaced one.
+    ///
+    /// The kernel gives it, because how often is a question about time and
+    /// this module names no clock. An archive that is never given it ships
+    /// sealed segments only.
+    pub fn catch_up(&mut self) {
+        self.catch_up = true;
+    }
+
+    /// Whether a permission is still unspent, which is how the kernel
+    /// measures its pace from when a span started.
+    pub(crate) fn may_catch_up(&self) -> bool {
+        self.catch_up
+    }
+
+    /// The generation that waits to be deleted. It goes with the next
+    /// manifest, which the kernel therefore holds back for a while.
+    pub(crate) fn superseded_generation(&self) -> Option<u64> {
+        self.superseded.as_ref().map(|m| m.generation)
+    }
+
+    /// The newest seq a restore from this archive would bring back, as far
+    /// as this process knows: `None` until it has read or written a
+    /// manifest. It moves only when a manifest PUT is acknowledged, so the
+    /// bucket may hold more, never less.
+    pub fn archived_through(&self) -> Option<u64> {
+        self.archived
+    }
+
+    pub(crate) fn prefix(&self) -> &str {
+        &self.cfg.prefix
+    }
+
+    /// Whether the last step's error was an object of a retired generation
+    /// that it has given up on. That is never retried, so nothing is gained
+    /// by waiting after one.
+    pub(crate) fn gave_up_an_object(&self) -> bool {
+        self.gave_up_an_object
     }
 
     /// The retention floor this archive carries: the lowest seq it still
@@ -1118,11 +1338,14 @@ impl Archive {
     /// `self.idle = true` sites, so a sixth state cannot land without
     /// landing here too:
     ///
-    /// - **Caught up** — nothing is sealed past what has been archived.
+    /// - **Caught up** — nothing is sealed past what has been archived. The
+    ///   records in the open segment may still be missing: they ship when
+    ///   `catch_up` allows it. `archived_through` answers that question.
     /// - **Waiting** — the one sealed segment left is not yet fully applied.
     /// - **No generation open** — `frontier` is `None` and `open_snapshot`
-    ///   declined: `snapshot_every` has not been reached, or the `Db` has
-    ///   applied nothing to snapshot. **Sealed, un-archived segments can be
+    ///   declined: `snapshot_every` has not been reached and `catch_up` has
+    ///   not been given, or the `Db` has applied nothing to snapshot.
+    ///   **Sealed, un-archived segments can be
     ///   sitting behind this** — measured, two of them with an empty bucket
     ///   — so it is neither "caught up" nor "waiting", and nothing is wrong:
     ///   the archive opens the generation itself once the cadence arrives,
@@ -1132,7 +1355,7 @@ impl Archive {
     ///   when the gate opens, since the guard is re-read every step. A test
     ///   loop keyed on `idle` therefore exits after ONE step against a gated
     ///   archive and proves nothing; step a fixed count instead.
-    /// - **Stopped** — a permanent ownership refusal (spec §4 rule 2, §7),
+    /// - **Stopped** — a permanent refusal (spec §4 rule 2, §7; `look`),
     ///   where it is true forever. A stopped archive genuinely has nothing
     ///   it can ever do, and answering false would tell every caller to go
     ///   on driving a terminal state.
@@ -1172,11 +1395,23 @@ impl Archive {
         self.gapped
     }
 
+    /// True while the bucket has no manifest and this directory knows it had
+    /// one: a mount that went away, or a bucket somebody emptied. `Some` is
+    /// what to tell the operator. The archive writes no manifest there, so it
+    /// is behind from the first look, and it goes on by itself once the
+    /// manifest is back.
+    pub(crate) fn manifest_missing(&self) -> Option<String> {
+        self.missing
+            .then(|| self.missing_manifest_notice().to_string())
+    }
+
     /// True once this archive has STOPPED PERMANENTLY (spec §4, §7): it
     /// found `<prefix>/manifest` naming a writer that is not this node, or
-    /// could not decode it at all, so it refused rather than interleaving
-    /// its generations into a bucket another node may own. It has released
-    /// its retention pin and will do nothing further; only a restart
+    /// could not decode it at all, or found one this directory didn't put
+    /// there, or a log here that has lost what it archived, so it refused
+    /// rather than interleaving its generations into, or deleting, a history
+    /// that is not its own. The log keeps at most the one record for it that a
+    /// restart compares, and it will do nothing further; only a restart
     /// re-reads the bucket.
     ///
     /// Distinct from `gapped()`, which is recoverable — the next successful
@@ -1187,7 +1422,7 @@ impl Archive {
         matches!(self.state, State::Stopped)
     }
 
-    /// The base_seq of the next sealed segment this archive needs.
+    /// The next seq this archive needs.
     ///
     /// `next_needed` is floored at `db.log_base()` for as long as the
     /// archive holds nothing (`yield_or_bound`): **seq 0 is usually gone.**
@@ -1253,7 +1488,7 @@ impl Archive {
     /// One unit of work: start one upload, poll one in flight, or read one
     /// budget's worth of a sealed segment — never more than one IO
     /// operation per call (spec §4). Never blocks, never touches `Db`'s
-    /// write path (`Db::read_log` and `Db::sealed_segments` are both
+    /// write path (`Db::read_log_on` and `Db::sealed_segments` are both
     /// read-only). An archive IO failure is returned here and nowhere
     /// else — it never reaches `Db`, so it can never poison it (spec §7).
     pub fn step(&mut self, db: &Db, store: &dyn ObjectStore) -> io::Result<()> {
@@ -1292,28 +1527,52 @@ impl Archive {
             return Ok(());
         }
         self.idle = false;
+        self.gave_up_an_object = false;
+        // Before the bound, which may let go of the record this compares. The
+        // bound still holds for a log that can't be read, which would
+        // otherwise be kept for as long as that lasts.
+        if !self.history_checked {
+            return match self.check_history(db) {
+                Err(e) if !self.stopped() => self.yield_or_bound(db).and(Err(e)),
+                done => done,
+            };
+        }
         // Before the transition, never inside one: the bound is about how
         // far behind the archive IS, which grows while it is stuck retrying
         // an upload — and a stuck retry is exactly what an outage leaves it
         // doing, so a check that only ran from `Idle` would never run at all
         // in the case it exists for.
-        self.yield_or_bound(db)?;
+        let bound = self.yield_or_bound(db);
+        // After a gap too, and in the same step: the log is let go of here, and the
+        // next step may be a second away.
+        match (bound, self.keep_comparable(db)) {
+            (Ok(()), kept) => kept?,
+            (bound, Ok(())) => bound?,
+            (Err(gap), Err(e)) => {
+                return Err(io::Error::new(gap.kind(), format!("{gap} Besides, {e}")));
+            }
+        }
         match std::mem::replace(&mut self.state, State::Idle) {
             State::Opening { started } => self.step_opening(db, store, started),
             State::ClosingGeneration { bytes, started } => {
                 self.step_closing_generation(store, bytes, started)
             }
             State::Idle => self.step_idle(db),
-            State::CheckingOwner {
-                bytes,
-                commits,
-                started,
-            } => self.step_checking_owner(store, bytes, commits, started),
+            State::CheckingOwner { swap, started } => {
+                self.step_checking_owner(db, store, swap, started)
+            }
             State::Stopped => unreachable!(
                 "State::Stopped is terminal and `step` returns above before this transition; \
                  nothing ever puts the archive back into it"
             ),
             State::Snapshotting { walk } => self.step_snapshotting(walk),
+            State::GivenUp => match store.poll() {
+                None => {
+                    self.state = State::GivenUp;
+                    Ok(())
+                }
+                Some(done) => done.map(drop),
+            },
             State::UploadingSnapshotBatch {
                 walk,
                 key,
@@ -1322,9 +1581,10 @@ impl Archive {
             } => self.step_uploading_snapshot_batch(store, walk, key, bytes, started),
             State::UploadingSnapshotMeta {
                 meta,
+                checksum,
                 bytes,
                 started,
-            } => self.step_uploading_snapshot_meta(store, meta, bytes, started),
+            } => self.step_uploading_snapshot_meta(store, meta, checksum, bytes, started),
             State::Reading {
                 base_seq,
                 layout_end,
@@ -1332,34 +1592,39 @@ impl Archive {
                 buf,
             } => self.step_reading(db, base_seq, layout_end, next_seq, buf),
             State::UploadingSegment {
-                base_seq,
-                end_seq,
-                key,
+                span,
+                end_crc,
                 bytes,
                 started,
-            } => self.step_uploading_segment(store, base_seq, end_seq, key, bytes, started),
-            State::UploadingManifest {
-                bytes,
-                started,
-                commits,
-                retiring,
-            } => self.step_uploading_manifest(store, bytes, started, commits, retiring),
+            } => self.step_uploading_segment(store, span, end_crc, bytes, started),
+            State::UploadingManifest { swap, started } => {
+                self.step_uploading_manifest(store, swap, started)
+            }
             State::ReadingRetiredMeta { retired, started } => {
-                self.step_reading_retired_meta(store, retired, started)
+                let done = self.step_reading_retired_meta(store, retired, started);
+                self.gave_up_an_object = done.is_err();
+                done
             }
             State::DeletingRetired { retired, key } => {
-                self.step_deleting_retired(store, retired, key)
+                let done = self.step_deleting_retired(store, retired, key);
+                self.gave_up_an_object = done.is_err();
+                done
             }
         }
     }
 
-    /// The manifest bytes for the generation as it stands: its frontier, and
-    /// whatever segment chain has been built so far. Every manifest this
-    /// archive writes goes through here, so the frontier can never diverge
-    /// between the one written after the snapshot and the one written after
-    /// each segment.
-    fn manifest_bytes(&self, frontier: &Frontier) -> Vec<u8> {
-        Manifest {
+    /// Goes on to put the manifest for the generation as it stands in the
+    /// bucket: its frontier, and whatever segment chain has been built so
+    /// far. Every manifest this archive writes goes through here, so the
+    /// frontier can never diverge between the one written after the snapshot,
+    /// which `commits` it, and the one written after each segment.
+    fn swap_manifest(&mut self, commits: Option<Frontier>) {
+        let frontier = commits.as_ref().or(self.frontier.as_ref()).expect(
+            "Archive: a manifest for a generation with no snapshot — step_idle ships nothing \
+             until the opening snapshot's manifest has itself landed, so the one built here can \
+             never lack a frontier",
+        );
+        let m = Manifest {
             format: MANIFEST_FORMAT,
             generation: self.generation,
             writer: self.cfg.writer.clone(),
@@ -1368,8 +1633,19 @@ impl Archive {
             tables: frontier.tables.clone(),
             segments: self.segments.clone(),
             closed: false,
-        }
-        .encode()
+            checksum: Some(frontier.checksum),
+            snapshot_objects: frontier.objects,
+        };
+        self.state = State::CheckingOwner {
+            swap: Swap {
+                bytes: m.encode(),
+                next: Named::of(&m, frontier.end_crc),
+                commits,
+                supersedes: None,
+                retiring: None,
+            },
+            started: false,
+        };
     }
 
     /// SPEC RULING 3 / §5. Runs before every transition (`step`).
@@ -1378,6 +1654,19 @@ impl Archive {
     /// question asked in the two states: *does this archive hold the log,
     /// and may it?*
     fn yield_or_bound(&mut self, db: &Db) -> io::Result<()> {
+        if let Some(behind) = self.overran {
+            // The pin went while an operation was running. When it ends, the
+            // log may still have everything from `next_needed`: hold it
+            // again, and judge as if the pin had never gone.
+            if self.op_in_flight() {
+                return Ok(());
+            }
+            if db.log_base() > self.next_needed {
+                return Err(self.gap(db, behind)?);
+            }
+            self.overran = None;
+            self.hold(self.next_needed);
+        }
         if !self.holding() {
             // Holding nothing — either no generation is open or a gap is
             // live. Track the log's base so the floor stays a real,
@@ -1392,22 +1681,101 @@ impl Archive {
             }
             return Ok(());
         }
-        // Never abandon a started operation: `ObjectStore::start` asserts
-        // against a second one while the first is in flight (spec §1), and
-        // the gap below discards whatever the archive was doing. A retry
-        // that has FAILED leaves `started` false, which is the state an
-        // outage parks the archive in, so this costs the bound nothing.
-        if self.op_in_flight() {
-            return Ok(());
-        }
         let sealed = db.sealed_segments()?;
         // F-A: `next_needed` is only a real cursor once `adopt` has read the
         // bucket; until then the bound measures against the tail at `open`.
         let from = self.opening_baseline.unwrap_or(self.next_needed);
-        let behind = sealed.iter().filter(|s| s.base_seq >= from).count();
+        // By its END: after a tail span `from` sits inside a segment, and that
+        // segment is held like any other.
+        let behind = sealed.iter().filter(|s| s.layout_end >= from).count();
         if behind <= self.cfg.pin_segments {
             return Ok(());
         }
+        // Never abandon a started operation: `ObjectStore::start` asserts
+        // against a second one while the first is in flight (spec §1), and a
+        // gap discards whatever the archive was doing. So the gap waits for
+        // the store to answer. The LOG doesn't: a hung mount may never
+        // answer, and a pin held for it fills the disk and stops the app.
+        if self.op_in_flight() {
+            self.yield_pin(self.pin_floor());
+            self.overran = Some(behind);
+            // Nor does the store file: a snapshot's walk holds a read
+            // transaction, and while that is open every page the app frees
+            // stays in use. So the walk goes too, and `Idle` starts another.
+            if matches!(self.state, State::UploadingSnapshotBatch { .. }) {
+                self.state = State::GivenUp;
+            }
+            return Ok(());
+        }
+        Err(self.gap(db, behind)?)
+    }
+
+    /// Keeps in the log the one record that the next start will judge it by
+    /// (`check_history`). Runs before every transition (`step`) and as soon as
+    /// the receipt names another one. The pin follows the receipt, and never
+    /// goes ahead of it.
+    ///
+    /// While the archive holds nothing, the log goes on without it, and would
+    /// be held at that record for as long as an outage lasts. So the receipt
+    /// moves on as well, to the first record of the newest segment. This start
+    /// has judged the log already, and a log isn't cut while it runs, so a log
+    /// that has that record also had the one before.
+    fn keep_comparable(&mut self, db: &Db) -> io::Result<()> {
+        if !self.holding()
+            && let Some((seq, _)) = self.receipt.judged_by()
+            && let Some(tail) = db.sealed_segments()?.last().map(|s| s.layout_end + 1)
+            && seq < tail
+            && db.last_applied().is_some_and(|last| last >= tail)
+            && let Some(crc) = frontier_crc(db, tail, self.max_walk(), &mut None)?
+        {
+            self.receipt.note_seen(db, tail, crc)?;
+        }
+        // Where the receipt names nothing, the file may: see `announce`.
+        if let Some((seq, _)) = self.receipt.judged_by() {
+            self.keep_record(db, seq);
+        }
+        Ok(())
+    }
+
+    /// Has the log keep its record at `seq` for the next start, instead of the
+    /// one it kept. Nothing changes if it has no such record: a store that was
+    /// built at `seq` answers for that one itself (`frontier_crc`), and one that
+    /// is gone doesn't come back.
+    fn keep_record(&self, db: &Db, seq: u64) {
+        let mut pin = self.pin.lock().expect("uncontended");
+        if seq >= db.log_base() && pin.let_go != Some(seq) {
+            pin.judged_by = Some(seq);
+        }
+    }
+
+    /// Announces in the receipt that `next` is about to replace `current`.
+    ///
+    /// `false` if the log has let go of the chain while the store was asked
+    /// (`overran`). The receipt must not name a record that nothing can answer
+    /// for, or the next start couldn't compare. So the archive looks at the
+    /// bucket again and begins from there, and `yield_or_bound` finds the gap.
+    fn announce(&mut self, db: &Db, current: Option<Named>, next: Named) -> io::Result<bool> {
+        let gone = db.log_base() > next.end;
+        if gone && db.seed_frontier()?.is_none_or(|(seq, _)| seq != next.end) {
+            self.state = State::Opening { started: false };
+            return Ok(false);
+        }
+        // The first receipt's record is kept from before it is written. If only
+        // the sync fails, the file can name `next` and this process doesn't know.
+        // Later ones don't need it: the record before is kept, and lies below.
+        let first = self.pin.lock().expect("uncontended").judged_by.is_none();
+        if first {
+            self.keep_record(db, next.end);
+        }
+        self.receipt.swap(db, current, next)?;
+        self.keep_comparable(db)?;
+        Ok(true)
+    }
+
+    /// Gives up the generation being built, and every sealed segment held
+    /// for it. Returns the notice that says so.
+    fn gap(&mut self, db: &Db, behind: usize) -> io::Result<io::Error> {
+        let sealed = db.sealed_segments()?;
         let notice = self.gap_notice(behind);
         // The gap FORFEITS every sealed segment this archive was holding —
         // that is what yielding means, and the fresh generation's own full
@@ -1459,20 +1827,22 @@ impl Archive {
         );
         self.next_needed = forfeit_to;
         self.yield_pin(self.next_needed);
+        self.overran = None;
         self.gapped = true;
         self.roll_generation();
         self.state = State::Opening { started: false };
-        Err(notice)
+        Ok(notice)
     }
 
     /// True while an `ObjectStore` operation this archive started has not
     /// been polled to completion.
-    fn op_in_flight(&self) -> bool {
+    pub(crate) fn op_in_flight(&self) -> bool {
         matches!(
             self.state,
             State::Opening { started: true }
                 | State::CheckingOwner { started: true, .. }
                 | State::ClosingGeneration { started: true, .. }
+                | State::GivenUp
                 | State::UploadingSnapshotBatch { started: true, .. }
                 | State::UploadingSnapshotMeta { started: true, .. }
                 | State::UploadingSegment { started: true, .. }
@@ -1492,6 +1862,10 @@ impl Archive {
     /// prevent. RULING 49: the release is `Pin::holding`, never a
     /// `u64::MAX` written into the floor, so the floor stays the real,
     /// monotonic seq `pin_floor()`'s doc promises.
+    ///
+    /// The record that the next start compares stays pinned, because some stops
+    /// end with a repair and a restart. That one has a limit of its own, which
+    /// needs no more steps (`Pin::floor_over`).
     fn stop(&mut self, notice: io::Error) -> io::Error {
         let floor = self.pin_floor();
         self.yield_pin(floor);
@@ -1513,22 +1887,19 @@ impl Archive {
     /// EVERY generation's first swap, and a `&self` predicate cannot see it:
     /// `step`'s `mem::replace` leaves `self.state` as `Idle` for the whole
     /// of `step_checking_owner`, so the state machine's own record of it
-    /// (`CheckingOwner { commits: Some(_) }`) is not on `self` while the
+    /// (`Swap::commits`) is not on `self` while the
     /// notice is being built. Passing it means a site that raises a refusal
     /// must ANSWER this question — a new one cannot inherit the wrong
     /// default, because omitting the argument is a compile error.
     ///
-    /// Both refusal notices below are raised from sites whose answer here is
+    /// The refusal notices below are raised from sites whose answer here is
     /// OPPOSITE, and each of them used to state one site's answer
-    /// unconditionally — which made it false at the others. `adopt` and
-    /// `step_opening` refuse before anything is uploaded (a fresh open and a
-    /// post-gap re-open both reach them with no frontier and an empty chain,
-    /// since `roll_generation` clears both); `step_checking_owner` refuses
+    /// unconditionally — which made it false at the others. `step_opening`
+    /// refuses before anything is uploaded (a fresh open and a post-gap
+    /// re-open both reach it with no frontier and an empty chain, since
+    /// `roll_generation` clears both); `step_checking_owner` refuses
     /// part-way through a generation that already has objects under it, at
-    /// the first swap as much as at any later one. Hard rule 5's third
-    /// element is THE FIX, and the fix genuinely differs: at `adopt` the
-    /// operator can act freely, while at `CheckingOwner` "remove that
-    /// manifest" is the step that strands a partial generation for good.
+    /// the first swap as much as at any later one.
     fn uploaded_this_generation(&self, snapshot_awaiting_swap: bool) -> bool {
         self.frontier.is_some() || !self.segments.is_empty() || snapshot_awaiting_swap
     }
@@ -1540,7 +1911,7 @@ impl Archive {
     ///
     /// What it says about the BUCKET is conditional on
     /// `uploaded_this_generation`, whose `snapshot_awaiting_swap` argument
-    /// this one forwards. At `adopt` on a fresh open `self.generation` is 0,
+    /// this one forwards. At `Opening` on a fresh open `self.generation` is 0,
     /// so an unconditional "objects under generation 0 are orphaned" names
     /// the generation the manifest points at — the LIVE one, intact — and
     /// tells the operator their good data is garbage. At the opening
@@ -1549,29 +1920,23 @@ impl Archive {
     /// no manifest will ever name once this archive stops.
     fn foreign_writer_notice(
         &self,
+        db: &Db,
         theirs: &str,
         their_generation: u64,
         snapshot_awaiting_swap: bool,
     ) -> io::Error {
-        let (left_behind, strands) = if self.uploaded_this_generation(snapshot_awaiting_swap) {
-            (
-                format!(
-                    "Detection, not prevention: the objects this archive wrote under its own \
-                     generation {} are orphaned in the bucket — no manifest names them now — \
-                     and nothing in this design collects them.",
-                    self.generation
-                ),
-                " Doing that abandons this archive's own generation objects for good.",
+        let left_behind = if self.uploaded_this_generation(snapshot_awaiting_swap) {
+            format!(
+                "Detection, not prevention: the objects this archive wrote under its own \
+                 generation {} are orphaned in the bucket — no manifest names them now — and \
+                 nothing in this design collects them.",
+                self.generation
             )
         } else {
-            (
-                format!(
-                    "Detection, not prevention: this archive refused before uploading anything, \
-                     so it has left nothing of its own under this prefix; generation \
-                     {their_generation}, which that manifest names, is the live one and is \
-                     untouched."
-                ),
-                "",
+            format!(
+                "Detection, not prevention: this archive refused before uploading anything, so it \
+                 has left nothing of its own under this prefix; generation {their_generation}, \
+                 which that manifest names, is the live one and is untouched."
             )
         };
         io::Error::other(format!(
@@ -1580,17 +1945,18 @@ impl Archive {
              generation {}. Two nodes archiving to one prefix both write that single key, and a \
              generation interleaved into it leaves a bucket neither node can restore from (spec \
              §2, §4), so this archive stops rather than advancing a manifest it does not own. It \
-             has released its WAL retention pin so Wal::gc proceeds, and the Db is untouched. \
-             {left_behind} Fix: give this node its own ArchiveConfig::prefix, or — once you have \
-             confirmed \"{theirs}\" has stopped archiving here — remove that manifest object so a \
-             fresh generation can open.{strands} Either way this archive resumes only on restart, \
-             and restart here is the whole PROCESS: the archive is an arm of this Db, there is no \
-             in-process re-open, and recovering a stopped archive therefore costs a database \
-             restart.",
+             no longer holds the log for what it hasn't shipped, so Wal::gc proceeds, and the Db \
+             is untouched. \
+             {left_behind} Fix: if \"{theirs}\" has replaced this node, shut this one down. If \
+             this is the same node under a new name, give it its old ArchiveConfig::writer. If \
+             both are to run, {NEW_PREFIX}. {}Restart here is \
+             the whole PROCESS: the archive is an arm of this Db, there is no in-process re-open, \
+             and recovering a stopped archive therefore costs a database restart.",
             self.cfg.prefix,
             manifest_key(&self.cfg.prefix),
             self.cfg.writer,
-            self.generation
+            self.generation,
+            self.repair_soon(db)
         ))
     }
 
@@ -1620,26 +1986,25 @@ impl Archive {
     /// from `step_opening`, where nothing has been uploaded, AND from
     /// `step_checking_owner`, where a snapshot — and at any swap past the
     /// first, part of a chain — is already sitting under the prefix.
-    /// Telling that second operator "nothing was uploaded" and then offering
-    /// to remove the manifest is the pair of sentences that strands a whole
-    /// generation.
+    /// Telling that second operator "nothing was uploaded" is false.
+    ///
+    /// Neither this notice nor `foreign_writer_notice` offers to remove the
+    /// manifest: a directory that has archived here before takes a missing
+    /// one for a mount that went away, and waits for it.
     fn unreadable_manifest_notice(
         &self,
+        db: &Db,
         source: &io::Error,
         snapshot_awaiting_swap: bool,
     ) -> io::Error {
-        let (left_behind, strands) = if self.uploaded_this_generation(snapshot_awaiting_swap) {
-            (
-                format!(
-                    "the objects it has already written under generation {} stay in the bucket, \
-                     named by no manifest it can read",
-                    self.generation
-                ),
-                " Removing it abandons those objects too, and nothing in this design collects \
-                 them.",
+        let left_behind = if self.uploaded_this_generation(snapshot_awaiting_swap) {
+            format!(
+                "the objects it has already written under generation {} stay in the bucket, named \
+                 by no manifest it can read",
+                self.generation
             )
         } else {
-            ("nothing was uploaded".to_string(), "")
+            "nothing was uploaded".to_string()
         };
         io::Error::other(format!(
             "Archive: refusing to archive to prefix \"{}\" — the manifest at \"{}\" could not be \
@@ -1647,19 +2012,42 @@ impl Archive {
              and which generation is live (spec §2, §4), so an archive that cannot read it \
              cannot tell whether the objects here are its own or another writer's; opening a \
              fresh generation over them would be exactly the interleave spec §4 forbids, on no \
-             evidence at all. This archive stops rather than guessing: {left_behind}, its \
-             retention pin is released so Wal::gc proceeds, and the Db is untouched. The refusal \
+             evidence at all. This archive stops rather than guessing: {left_behind}, it \
+             no longer holds the log for what it hasn't shipped, so Wal::gc proceeds, and the Db is \
+             untouched. The refusal \
              does not lapse on its own — a re-fetch may well succeed, since a CRC mismatch \
              cannot distinguish a corrupt object from a corrupted read, but retrying it silently \
              and forever is how an archive stops shipping without ever saying so. Fix: re-fetch \
-             or restore that manifest object and restart this node, or — once you have confirmed \
-             no other node is archiving to this prefix — remove it so the next start opens a \
-             fresh generation.{strands} Restart here is the whole PROCESS: the archive is an arm \
-             of this Db, there is no in-process re-open, and recovering a stopped archive \
-             therefore costs a database restart.",
+             or restore that manifest object and restart this node, or {NEW_PREFIX}. {}Restart here \
+             is the whole PROCESS: the archive is an arm of this Db, there is no in-process \
+             re-open, and recovering a stopped archive therefore costs a database restart.",
             self.cfg.prefix,
-            manifest_key(&self.cfg.prefix)
+            manifest_key(&self.cfg.prefix),
+            self.repair_soon(db)
         ))
+    }
+
+    /// For the stops that a repair and a restart end: how long they do. Nothing
+    /// where the restart has nothing to compare anyway.
+    fn repair_soon(&self, db: &Db) -> String {
+        let judged_by = self.pin.lock().expect("uncontended").judged_by;
+        let (Some(seq), Ok(sealed)) = (judged_by, db.sealed_segments()) else {
+            return String::new();
+        };
+        let since = sealed.iter().filter(|s| s.layout_end >= seq).count();
+        let left = kept_for_the_next_start(self.cfg.pin_segments).saturating_sub(since);
+        if left == 0 {
+            return "Putting the manifest or the old writer name back helps only if you restart at \
+                    once: the next checkpoint may drop the record that a restart compares with the \
+                    receipt, and after that only a new prefix helps. "
+                .to_string();
+        }
+        format!(
+            "Putting the manifest or the old writer name back helps only until the log has grown by \
+             {} more segments. Until then it keeps the record that a restart compares with the \
+             receipt, and after that only a new prefix helps. ",
+            left
+        )
     }
 
     /// HARD RULE 5, and this task's entire operator surface: a gap is the
@@ -1689,7 +2077,8 @@ impl Archive {
     /// claim that exceeded it), the site (the prefix, the generation, the
     /// key) and the fix. Raised once per roll that meets it, like the gap
     /// notice, and terminal in nothing: the archive advances.
-    fn reclaim_bound_notice(&self, generation: u64, claimed: u64) -> io::Error {
+    fn reclaim_bound_notice(&self, m: &Manifest, claimed: u64) -> io::Error {
+        let generation = m.generation;
         io::Error::other(format!(
             "Archive: reclamation of generation {generation} at prefix \"{}\" left that \
              generation's snapshot alone — \"{}\" claims {claimed} batch objects, past the \
@@ -1704,7 +2093,7 @@ impl Archive {
              that nothing else can write \"{}\" (spec §4) — then remove generation \
              {generation}'s leftover objects by hand if the bucket growth matters.",
             self.cfg.prefix,
-            snapshot_meta_key(&self.cfg.prefix, generation),
+            snapshot_meta_key(&self.cfg.prefix, generation, m.checksum),
             self.cfg.prefix
         ))
     }
@@ -1729,6 +2118,15 @@ impl Archive {
         self.segments.clear();
     }
 
+    /// True when this generation's chain has outgrown its snapshot
+    /// (`CHAIN_OBJECTS_PAST_SNAPSHOT`).
+    fn chain_full(&self) -> bool {
+        self.frontier.as_ref().is_some_and(|f| {
+            let bound = f.objects.saturating_add(CHAIN_OBJECTS_PAST_SNAPSHOT);
+            self.segments.len() as u64 > bound.min(CHAIN_MAX_OBJECTS)
+        })
+    }
+
     /// True when this generation's snapshot is `snapshot_every` records old.
     ///
     /// RECORDS, not seqs (ruling 48): the frontier is the 0-based seq of the
@@ -1748,82 +2146,289 @@ impl Archive {
 
     /// RULING 43 / spec §4: reads `<prefix>/manifest` so this archive
     /// resumes the generation the bucket names or opens a fresh one, never
-    /// blindly reuses 0. A missing manifest is a fresh bucket, not an error;
-    /// every other failure is a retry, with `started` cleared so the next
-    /// step re-issues the GET.
-    fn step_opening(&mut self, db: &Db, store: &dyn ObjectStore, started: bool) -> io::Result<()> {
-        // `self.state` is the placeholder `Idle` on entry (`step`'s
-        // `mem::replace`), and unlike `step_idle` there IS something
-        // resumable to lose here: an archive that fell back to `Idle` would
-        // snapshot without ever having read the bucket. Every arm below
-        // therefore sets the state explicitly.
-        if !started {
-            let key = manifest_key(&self.cfg.prefix);
-            if let Err(e) = store.start(ObjectOp::Get { key }) {
-                self.state = State::Opening { started: false };
-                return Err(e);
-            }
-            self.state = State::Opening { started: true };
-            return Ok(());
-        }
-        match store.poll() {
-            None => {
-                self.state = State::Opening { started: true };
-                Ok(())
-            }
-            Some(Ok(ObjectDone::Get(bytes))) => match Manifest::decode(&bytes) {
-                Ok(m) => self.adopt(db, Some(m)),
-                // A bucket from another release: its own named refusal, not
-                // the "unreadable" one (that text tells the operator to
-                // re-fetch or delete the manifest, which is wrong here).
-                Err(e) if e.kind() == io::ErrorKind::Unsupported => Err(self.stop(e)),
-                Err(e) => {
-                    // F5. Untrusted bytes that will not decode: refuse, do
-                    // not retry. See `unreadable_manifest_notice` for why
-                    // this is terminal rather than a bounded retry.
-                    //
-                    // `false`: `Opening` is in front of everything, so this
-                    // generation has uploaded nothing whatsoever.
-                    let notice = self.unreadable_manifest_notice(&e, false);
-                    Err(self.stop(notice))
+    /// blindly reuses 0.
+    fn step_opening(
+        &mut self,
+        db: &Db,
+        store: &dyn ObjectStore,
+        mut started: bool,
+    ) -> io::Result<()> {
+        match self.look(db, store, &mut started, false) {
+            Ok(Some(found)) => self.adopt(db, found),
+            // `self.state` is the placeholder `Idle` on entry (`step`'s
+            // `mem::replace`), and an archive that fell back to it would
+            // snapshot without ever having read the bucket. If `look` has
+            // moved it, the archive has stopped.
+            other => {
+                if matches!(self.state, State::Idle) {
+                    self.state = State::Opening { started };
                 }
-            },
-            Some(Ok(other)) => unreachable!(
-                "a Get was started; only ObjectDone::Get or an error can complete it, got \
-                 {other:?}"
-            ),
-            // A bucket this archive has never written to. Not a failure.
-            Some(Err(e)) if e.kind() == io::ErrorKind::NotFound => self.adopt(db, None),
-            Some(Err(e)) => {
-                self.state = State::Opening { started: false };
-                Err(e)
+                other.map(drop)
             }
         }
     }
 
+    /// Reads the receipt, and compares the record it judges a log by with
+    /// what this log holds at that seq, before anything is built on it. A log
+    /// that was cut and ran on looks whole, and its archive would replace the
+    /// only copy of what it lost.
+    ///
+    /// It comes before the first look at the bucket, because the bucket has
+    /// no part in it and may not answer for days, while the log grows past
+    /// the seq. The walk to it goes in bites, one a step. And it is a step
+    /// and not a part of `open`, whose failure would keep the app from
+    /// starting: a read that fails here is tried again.
+    fn check_history(&mut self, db: &Db) -> io::Result<()> {
+        self.state = State::Opening { started: false };
+        self.receipt = match Receipt::load(db, &self.cfg.prefix)? {
+            Ok(receipt) => receipt,
+            Err(newer_release) => return Err(self.stop(newer_release)),
+        };
+        let Some((seq, expected)) = self.receipt.judged_by() else {
+            self.history_checked = true;
+            return Ok(());
+        };
+        // Where the log ended when the archive OPENED. By now it may have
+        // been taken past `seq`, with other records.
+        let lost = match self.opened_at {
+            None => "this data directory was empty when the archive opened".to_string(),
+            Some(at) if at < seq => {
+                format!("this data directory's log ended at seq {at} when the archive opened")
+            }
+            Some(_) => match frontier_crc(db, seq, self.max_walk(), &mut self.position) {
+                Ok(None) => return Ok(()),
+                Ok(Some(crc)) if crc != expected => {
+                    format!("this data directory's log holds a different record at seq {seq}")
+                }
+                // The pin learns of the record now, and not a step later,
+                // when the bound may already have let go of the log.
+                Ok(Some(_)) => {
+                    self.history_checked = true;
+                    return self.keep_comparable(db);
+                }
+                // The log has dropped it. With its archive on it never does
+                // (`keep_comparable`), so it went on without. That is all
+                // there is to see: a log that was only left alone and one
+                // that lost its end first look the same from here on. The
+                // receipt stays as it is, and says the same at every start.
+                Err(e) if e.kind() == io::ErrorKind::InvalidData && seq < db.log_base() => {
+                    let notice = self.history_refusal(format!(
+                        "Archive: {}, but this log now starts at seq {}, so nothing shows any \
+                         more that it is the same one. It went on without the archive until it \
+                         had dropped that record, or it is another node's log.",
+                        self.held_by_the_receipt(seq),
+                        db.log_base()
+                    ));
+                    return Err(self.stop(notice));
+                }
+                Err(e) => return Err(e),
+            },
+        };
+        self.receipt.disown(db)?;
+        let notice = self.history_refusal(format!(
+            "Archive: {}, but {lost}. The disk lost records, or an older log was put in this \
+             directory, or it went on without its archive after one of those.",
+            self.held_by_the_receipt(seq)
+        ));
+        Err(self.stop(notice))
+    }
+
+    fn held_by_the_receipt(&self, seq: u64) -> String {
+        format!(
+            "the receipt \"{}\" says that the log archived to prefix \"{}\" held seq {seq}",
+            self.receipt_file, self.cfg.prefix
+        )
+    }
+
+    /// SPEC §4 rule 2: reads the manifest, and answers with it only if this
+    /// directory put it there. Everything this archive builds on, replaces or
+    /// deletes comes out of one of these. DETECTION, NOT PREVENTION:
+    /// `ObjectStore` has no compare-and-swap, so the window between this GET
+    /// and the PUT that follows it is real.
+    ///
+    /// `None` while the GET runs, `Some(None)` where there is no manifest and
+    /// never was one. An error to retry leaves `self.state` alone; a refusal
+    /// or a missing manifest has set it.
+    ///
+    /// The writer is refused in its own words, but it doesn't say whose
+    /// manifest this is: a second copy of this directory has the same one,
+    /// and so does its replacement, and every node that was given this
+    /// prefix. The likeliest of these is the disaster the archive exists for,
+    /// a new machine started on an empty directory before anyone has
+    /// restored. Only the receipt tells, so without one nothing here is this
+    /// directory's.
+    fn look(
+        &mut self,
+        db: &Db,
+        store: &dyn ObjectStore,
+        started: &mut bool,
+        snapshot_awaiting_swap: bool,
+    ) -> io::Result<Option<Option<(Manifest, Named)>>> {
+        if !*started {
+            let key = manifest_key(&self.cfg.prefix);
+            store.start(ObjectOp::Get { key })?;
+            *started = true;
+            return Ok(None);
+        }
+        let Some(done) = store.poll() else {
+            return Ok(None);
+        };
+        *started = false;
+        let bytes = match done {
+            Ok(ObjectDone::Get(bytes)) => bytes,
+            Ok(other) => unreachable!(
+                "a Get was started; only ObjectDone::Get or an error can complete it, got \
+                 {other:?}"
+            ),
+            // A bucket this directory has never seen a manifest in is a new
+            // one, and not a failure. One it has is gone, and nothing is
+            // decided from that: the archive goes back to asking for it,
+            // which also drops the span or snapshot it was about to name,
+            // because that was uploaded to wherever the manifest is not.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if !self.receipt.landed {
+                    return Ok(Some(None));
+                }
+                self.missing = true;
+                self.state = State::Opening { started: false };
+                return Err(self.missing_manifest_notice());
+            }
+            Err(e) => return Err(e),
+        };
+        self.missing = false;
+        let m = match Manifest::decode(&bytes) {
+            Ok(m) => m,
+            // A bucket from another release: its own named refusal, not the
+            // "unreadable" one (that text tells the operator to re-fetch or
+            // delete the manifest, which is wrong here).
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => return Err(self.stop(e)),
+            // F5. Untrusted bytes that will not decode: refuse, do not retry.
+            // See `unreadable_manifest_notice` for why this is terminal
+            // rather than a bounded retry.
+            Err(e) => {
+                let notice = self.unreadable_manifest_notice(db, &e, snapshot_awaiting_swap);
+                return Err(self.stop(notice));
+            }
+        };
+        let notice = if m.writer != self.cfg.writer {
+            self.foreign_writer_notice(db, &m.writer, m.generation, snapshot_awaiting_swap)
+        } else if let Some(named) = self.receipt.find(&m) {
+            return Ok(Some(Some((m, named))));
+        } else {
+            // A restart doesn't end this one, so the log keeps nothing for it.
+            self.pin.lock().expect("uncontended").judged_by = None;
+            self.not_ours_notice(&m, snapshot_awaiting_swap)
+        };
+        Err(self.stop(notice))
+    }
+
+    /// Starts or polls ONE PUT — the single IO operation a `step` is allowed
+    /// (spec §4). `Ok(true)` means the object landed; `Ok(false)` means it was
+    /// just started or is still in flight; `Err` means retry, with `started`
+    /// left `false` so the caller re-issues `start` for the SAME key with the
+    /// SAME bytes. Never a fresh key: that is what keeps a lost-ack retry from
+    /// duplicating an object (spec §9.2), and it is a property of every upload
+    /// arm rather than of any one of them, which is why it lives here. The
+    /// two arms that PUT a manifest look at it again first.
+    fn put(
+        &self,
+        store: &dyn ObjectStore,
+        key: &str,
+        bytes: &[u8],
+        started: &mut bool,
+    ) -> io::Result<bool> {
+        let done = if *started {
+            store.poll()
+        } else {
+            let (key, data) = (key.to_string(), bytes.to_vec());
+            store.start(ObjectOp::Put { key, data }).err().map(Err)
+        };
+        *started = done.is_none();
+        match done {
+            None => Ok(false),
+            Some(Ok(ObjectDone::Put)) => Ok(true),
+            Some(Ok(other)) => unreachable!(
+                "a Put was started; only ObjectDone::Put or an error can complete it, got \
+                 {other:?}"
+            ),
+            Some(Err(e)) => Err(e),
+        }
+    }
+
+    /// What every refusal over history ends with: what was not done, and the
+    /// two ways on. Hard rule 5's fix, and both halves of it are needed: only
+    /// the operator knows which of the two histories to keep.
+    fn history_refusal(&self, contract: String) -> io::Error {
+        io::Error::other(format!(
+            "{contract} The archive has stopped and has left the bucket as it is: extending that \
+             generation would splice two histories, and starting another would delete it. The \
+             database goes on serving with NO backup. Fix: If another node has replaced this one, \
+             shut this one down, and do not restore here: whichever of the two uploads next would \
+             stop the other's backup. Otherwise, to go back to what the archive holds, stop this \
+             process, run `<app> restore --from <bucket> --prefix {} --to <new directory>` and \
+             start the app on that directory with the same prefix. To keep this directory's \
+             records instead, as on the machine that replaced another, after a time without the \
+             archive or after an upgrade from 0.8, {NEW_PREFIX}, which starts a new backup and \
+             leaves the old one alone.",
+            self.cfg.prefix
+        ))
+    }
+
+    /// The manifest is well-formed, names this writer, and is not one this
+    /// directory put there.
+    fn not_ours_notice(&self, m: &Manifest, snapshot_awaiting_swap: bool) -> io::Error {
+        let (prefix, writer) = (&self.cfg.prefix, &self.cfg.writer);
+        let holds = format!(
+            "the manifest at prefix \"{prefix}\" (generation {}, through seq {})",
+            m.generation,
+            end_of(m)
+        );
+        let mut contract = match self.receipt.newest() {
+            None => format!(
+                "Archive: {holds} is a backup that this data directory has no receipt for. This \
+                 machine has not been restored yet, or the directory was moved without its \
+                 receipt, the file \"{}\", or that is damaged or was given up at an earlier stop, \
+                 or charpente 0.8 or older archived it last, or another node writes to this \
+                 prefix as \"{writer}\".",
+                self.receipt_file
+            ),
+            Some(_) => format!(
+                "Archive: {holds} is not the one this data directory last wrote. Another node \
+                 writes to this prefix as \"{writer}\", perhaps the one that replaced this \
+                 machine, or this directory was rolled back to an older copy, or the newer half \
+                 of its receipt is damaged, or an upload of its own that had failed arrived after \
+                 all, or somebody put another manifest there. If this machine is the one that \
+                 replaced another, the other still runs, or an upload of its arrived late: a \
+                 restore from this prefix may now fail, or bring back that machine's records and \
+                 not this one's."
+            ),
+        };
+        if self.uploaded_this_generation(snapshot_awaiting_swap) {
+            contract.push_str(&format!(
+                " This archive had uploaded objects of its own generation {} by then. They \
+                 replaced none of the other node's, no manifest names them now, and nothing in \
+                 this design collects them.",
+                self.generation
+            ));
+        }
+        self.history_refusal(contract)
+    }
+
+    fn missing_manifest_notice(&self) -> io::Error {
+        io::Error::other(format!(
+            "Archive: the manifest \"{}\" is missing, and this data directory has archived to \
+             prefix \"{}\" before. A mount that went away looks like this, so no new backup is \
+             begun in its place. The archive looks for it every second and goes on by itself when \
+             it is back. Fix: bring the mount or the bucket back. If the bucket was emptied on \
+             purpose, {NEW_PREFIX}",
+            manifest_key(&self.cfg.prefix),
+            self.cfg.prefix
+        ))
+    }
+
     /// Decides, from what the bucket already holds, whether this archive
     /// extends that generation or opens a fresh one (ruling 43).
-    fn adopt(&mut self, db: &Db, found: Option<Manifest>) -> io::Result<()> {
-        // SPEC §4 rule 2, at the FIRST of the two places it has to be asked,
-        // and the one the pre-swap check cannot cover. An archive that opens
-        // over another writer's manifest declines to EXTEND that generation
-        // (`resume_point`) and then opens a fresh one NUMBERED ABOVE it — so
-        // by the time it reaches a swap the foreign manifest sits BELOW its
-        // own generation, and a check that asked "is the other writer AHEAD
-        // of me" would wave it through. It is still another node's manifest
-        // and advancing it is still the interleave spec §8 forbids. Refusing
-        // here is what makes "ownership is decided before anything is
-        // uploaded, not after" true: measured before this landed, an archive
-        // opening over node-b's generation 3 wrote a complete generation 4
-        // over it and swapped the manifest to name itself.
-        if let Some(m) = &found
-            && m.writer != self.cfg.writer
-        {
-            // `false`: `adopt` runs before this archive has uploaded
-            // anything at all — no snapshot is in flight to a swap here.
-            let notice = self.foreign_writer_notice(&m.writer, m.generation, false);
-            return Err(self.stop(notice));
-        }
+    fn adopt(&mut self, db: &Db, found: Option<(Manifest, Named)>) -> io::Result<()> {
         // The resume decision reads the segment layout (`chain_start`) and
         // so can fail. It is taken before anything below is mutated, and a
         // failure returns to `Opening` rather than to `Idle`: an archive
@@ -1831,7 +2436,7 @@ impl Archive {
         // the bucket, which is the very thing ruling 43 put this state in
         // front of everything for.
         let resume = match &found {
-            Some(m) => match self.resume_point(db, m) {
+            Some((m, _)) => match self.resume_point(db, m) {
                 Ok(at) => at,
                 Err(e) => {
                     self.state = State::Opening { started: false };
@@ -1844,7 +2449,10 @@ impl Archive {
         // The bucket has answered: `next_needed` becomes a real cursor below
         // and the bound measures against it from here (F-A).
         self.opening_baseline = None;
-        let Some(m) = found else {
+        // What to hold is decided afresh below, from the log as it is now.
+        self.overran = None;
+        self.archived = found.as_ref().map(|(_, named)| named.end);
+        let Some((m, named)) = found else {
             // Nothing in the bucket: generation 0 on a first open, and on a
             // gap whatever `roll_generation` already moved to — a gap spends
             // a generation whether or not the closed one ever wrote, so the
@@ -1859,6 +2467,11 @@ impl Archive {
                 applied_seq: m.applied_seq,
                 next_job_id: m.next_job_id,
                 tables: m.tables,
+                objects: m.snapshot_objects,
+                checksum: m
+                    .checksum
+                    .expect("resume_point refuses a manifest without one"),
+                end_crc: named.end_crc,
             });
             self.next_needed = resume_at;
             self.hold(resume_at);
@@ -1874,25 +2487,29 @@ impl Archive {
         self.segments.clear();
         self.frontier = None;
         self.hold_or_yield_for_generation(db);
+        if m.closed {
+            return Ok(());
+        }
         // Spec §2: a gap CLOSES the generation it broke. The manifest still
         // names it until the fresh generation's snapshot lands, which can be
         // a long time, and "stale" and "finished" are different facts to a
-        // restore. Only ever this archive's own generation — annotating
-        // another writer's is spec §4's refusal, never a repair — which the
-        // ownership check at the top of this function now guarantees
-        // outright, so the writer conjunct that used to stand here would be
-        // dead. This is also the one manifest swap that does NOT go through
+        // restore. Only ever this directory's own generation (`look`). This
+        // is also the one manifest swap that does NOT go through
         // `CheckingOwner`, and deliberately: its bytes come from a manifest
         // GET that completed in the immediately preceding step, so it is
         // already a checked swap and a second GET would only re-read what
-        // `adopt` has just decided on.
-        if !m.closed {
-            let closed = Manifest { closed: true, ..m };
-            self.state = State::ClosingGeneration {
-                bytes: closed.encode(),
-                started: false,
-            };
+        // `adopt` has just decided on. The receipt announces it like any
+        // other.
+        let closing = Manifest { closed: true, ..m };
+        let next = Named::of(&closing, named.end_crc);
+        if let Err(e) = self.receipt.swap(db, Some(named), next) {
+            self.state = State::Opening { started: false };
+            return Err(e);
         }
+        self.state = State::ClosingGeneration {
+            bytes: closing.encode(),
+            started: false,
+        };
         Ok(())
     }
 
@@ -1908,11 +2525,8 @@ impl Archive {
     /// this generation must not be extended. Every refusal below is a reason
     /// the extension would produce a chain that claims more than it covers.
     ///
-    /// A FOREIGN writer is no longer among them: Task 7's "decline to extend
-    /// somebody else's chain" was the conservative interim, and `adopt` now
-    /// refuses to archive at all before this is ever called (spec §4 rule
-    /// 2), so a branch for it here would be dead code claiming a decision it
-    /// no longer makes.
+    /// Somebody else's chain is no longer among them: `look` has refused to
+    /// archive at all before this is ever called (spec §4 rule 2).
     fn resume_point(&self, db: &Db, m: &Manifest) -> io::Result<Option<u64>> {
         if self.gapped {
             // gc has taken records this generation never shipped: extending
@@ -1920,6 +2534,10 @@ impl Archive {
             return Ok(None);
         }
         if m.closed {
+            return Ok(None);
+        }
+        // 0.8's generation: there is no checksum of its objects to carry on.
+        if m.checksum.is_none() {
             return Ok(None);
         }
         // Negative space, checked rather than asserted because these bytes
@@ -1952,8 +2570,10 @@ impl Archive {
                 chain_start(db, m.applied_seq)?
             }
         };
-        // And everything from there must still be in the local log.
-        if db.log_base() > at {
+        // And everything from there must still be in the local log, and held:
+        // a snapshot that was on its way when the manifest went missing had
+        // already released what lies below it.
+        if db.log_base() > at || self.pin_floor() > at {
             return Ok(None);
         }
         Ok(Some(at))
@@ -1966,26 +2586,22 @@ impl Archive {
         mut started: bool,
     ) -> io::Result<()> {
         let key = manifest_key(&self.cfg.prefix);
-        let done = put_step(store, &key, &bytes, &mut started);
+        let done = self.put(store, &key, &bytes, &mut started);
         self.state = match done {
             Ok(true) => State::Idle,
-            _ => State::ClosingGeneration { bytes, started },
+            Ok(false) => State::ClosingGeneration { bytes, started },
+            // The manifest may be another machine's by now. This one is
+            // closed again if it isn't.
+            Err(_) => State::Opening { started: false },
         };
         done.map(|_| ())
     }
 
-    /// Opens this generation's snapshot if the cadence admits one, and
-    /// leaves the archive idle if it does not. Returns `true` when a walk
-    /// was opened.
-    ///
-    /// Two reasons to decline, and neither may become an `unwrap_or(0)`
-    /// (Defect 4): the cadence has not been reached, or the `Db` has
-    /// applied nothing at all, in which case there is no frontier to name
-    /// and a manifest asserting `applied_seq: 0` would lie in exactly the
-    /// way the CRC cannot catch.
-    fn open_snapshot(&mut self, db: &Db) -> io::Result<bool> {
+    /// Whether the `Db` has applied anything, and the cadence admits a
+    /// snapshot of it.
+    fn snapshot_due(&self, db: &Db) -> bool {
         let Some(last_applied) = db.last_applied() else {
-            return Ok(false);
+            return false;
         };
         // `snapshot_every` is a count of committed records (spec §3), and
         // `last_applied` is the highest applied SEQ — seqs are 0-based, so
@@ -1993,18 +2609,38 @@ impl Archive {
         // take every snapshot one record later than the configured cadence
         // says, which no test of the cadence's own unit would notice.
         let applied_records = last_applied.saturating_add(1);
-        if self.cfg.snapshot_every > 0 && applied_records < self.cfg.snapshot_every {
-            return Ok(false);
+        self.cfg.snapshot_every == 0 || applied_records >= self.cfg.snapshot_every || self.catch_up
+    }
+
+    /// Opens this generation's snapshot if the cadence admits one, and
+    /// leaves the archive idle if it does not. Returns `true` when a walk
+    /// was opened, and `None` when the log hasn't been read as far as the
+    /// snapshot's frontier yet: call again.
+    ///
+    /// Two reasons to decline, and neither may become an `unwrap_or(0)`
+    /// (Defect 4): the cadence has not been reached, or the `Db` has
+    /// applied nothing at all, in which case there is no frontier to name
+    /// and a manifest asserting `applied_seq: 0` would lie in exactly the
+    /// way the CRC cannot catch.
+    fn open_snapshot(&mut self, db: &Db) -> io::Result<Option<bool>> {
+        let Some(last_applied) = db.last_applied() else {
+            return Ok(Some(false));
+        };
+        if !self.snapshot_due(db) {
+            return Ok(Some(false));
         }
         let snapshot = db.snapshot()?;
         // Read off the snapshot, not off `db`: this is the frontier the rows
         // below actually come from.
         let Some(applied_seq) = snapshot.applied_seq()? else {
-            return Ok(false);
+            return Ok(Some(false));
         };
         let next_job_id = snapshot.next_job_id()?;
         let next_event_id = snapshot.next_event_id()?;
-        let frontier_crc = frontier_crc(db, applied_seq)?;
+        let walk = self.max_walk();
+        let Some(frontier_crc) = frontier_crc(db, applied_seq, walk, &mut self.position)? else {
+            return Ok(None);
+        };
         // RULING 53 / spec §2: the chain this generation is about to build
         // CONTINUES this snapshot rather than overlapping it. Sited here,
         // before the walk is committed to `self.state`, for two reasons: the
@@ -2020,7 +2656,29 @@ impl Archive {
         // frontier. Waiting would instead keep the whole log held for the
         // length of a full snapshot upload — which is exactly the startup
         // gap this task exists to remove.
-        self.next_needed = chain_start(db, applied_seq)?;
+        //
+        // Never below `next_needed`: a tail span may have carried the last
+        // generation past that segment's base, and the pin has released what
+        // lies below. A cursor above `applied_seq + 1` would leave a hole
+        // between this snapshot and its chain, so it is refused by name.
+        let start = chain_start(db, applied_seq)?.max(self.next_needed);
+        if start > applied_seq.saturating_add(1) {
+            return Err(io::Error::other(format!(
+                "Archive: the store's snapshot is at seq {applied_seq}, below seq {} that this \
+                 archive has already shipped through, so a generation opened on it would miss \
+                 the records between (the Db has applied {last_applied})",
+                self.next_needed - 1
+            )));
+        }
+        // An archive that is behind lets go of what it never shipped here, and
+        // the record the log is judged by lies below that. So the receipt
+        // moves on first (`keep_comparable`).
+        let judged_by = self.receipt.judged_by();
+        if judged_by.is_some_and(|(seq, _)| seq.saturating_add(1) < start) {
+            self.receipt.note_seen(db, applied_seq, frontier_crc)?;
+        }
+        self.next_needed = start;
+        self.catch_up = false;
         self.state = State::Snapshotting {
             walk: SnapshotWalk {
                 snapshot,
@@ -2035,11 +2693,12 @@ impl Archive {
                     .collect::<io::Result<Vec<_>>>()?,
                 table: 0,
                 after: None,
-                batch: 0,
+                checksums: Vec::new(),
                 done: Vec::new(),
+                checksum: 0,
             },
         };
-        Ok(true)
+        Ok(Some(true))
     }
 
     /// Pages one batch out of the walk's single MVCC view, or moves to the
@@ -2063,8 +2722,10 @@ impl Archive {
             // open across the uploads that follow would pin store versions
             // for no reason.
             let bytes = meta.encode();
+            let checksum = checksum_object(walk.checksum, "snapshot meta", &bytes)?;
             self.state = State::UploadingSnapshotMeta {
                 meta,
+                checksum,
                 bytes,
                 started: false,
             };
@@ -2083,13 +2744,14 @@ impl Archive {
                 }
             };
         if rows.is_empty() {
+            let checksums = std::mem::take(&mut walk.checksums);
             walk.done.push(TableBatches {
                 name: table.to_string(),
-                batches: walk.batch,
+                batches: checksums.len() as u64,
+                checksums,
             });
             walk.table += 1;
             walk.after = None;
-            walk.batch = 0;
             self.state = State::Snapshotting { walk };
             return Ok(());
         }
@@ -2111,9 +2773,11 @@ impl Archive {
             walk.after
         );
         let bytes = encode_snapshot_batch(table_scoped, &rows);
-        let key = snapshot_batch_key(&self.cfg.prefix, self.generation, table, walk.batch);
+        walk.checksum = checksum_object(walk.checksum, "snapshot batch", &bytes)?;
+        let (n, checksum) = (walk.checksums.len() as u64, walk.checksum);
+        let key = snapshot_batch_key(&self.cfg.prefix, self.generation, table, n, Some(checksum));
+        walk.checksums.push(checksum);
         walk.after = Some((last_scope, last_id));
-        walk.batch += 1;
         self.state = State::UploadingSnapshotBatch {
             walk,
             key,
@@ -2131,7 +2795,7 @@ impl Archive {
         bytes: Vec<u8>,
         mut started: bool,
     ) -> io::Result<()> {
-        let done = put_step(store, &key, &bytes, &mut started);
+        let done = self.put(store, &key, &bytes, &mut started);
         self.state = match done {
             Ok(true) => State::Snapshotting { walk },
             _ => State::UploadingSnapshotBatch {
@@ -2148,11 +2812,12 @@ impl Archive {
         &mut self,
         store: &dyn ObjectStore,
         meta: SnapshotMeta,
+        checksum: u32,
         bytes: Vec<u8>,
         mut started: bool,
     ) -> io::Result<()> {
-        let key = snapshot_meta_key(&self.cfg.prefix, self.generation);
-        let done = put_step(store, &key, &bytes, &mut started);
+        let key = snapshot_meta_key(&self.cfg.prefix, self.generation, Some(checksum));
+        let done = self.put(store, &key, &bytes, &mut started);
         if let Ok(true) = done {
             // THE ORDERING (spec §2). Every object of this generation's
             // snapshot has landed — the batches first, this meta last — so
@@ -2164,17 +2829,19 @@ impl Archive {
                 applied_seq: meta.applied_seq,
                 next_job_id: meta.next_job_id,
                 tables: meta.tables.iter().map(|t| t.name.clone()).collect(),
+                objects: meta
+                    .tables
+                    .iter()
+                    .fold(1, |n, t| n.saturating_add(t.batches)),
+                checksum,
+                end_crc: meta.frontier_crc,
             };
-            let manifest = self.manifest_bytes(&frontier);
-            self.state = State::CheckingOwner {
-                bytes: manifest,
-                commits: Some(frontier),
-                started: false,
-            };
+            self.swap_manifest(Some(frontier));
             return Ok(());
         }
         self.state = State::UploadingSnapshotMeta {
             meta,
+            checksum,
             bytes,
             started,
         };
@@ -2185,11 +2852,15 @@ impl Archive {
     /// `mem::replace`) — safe to use `?` throughout: there is nothing
     /// resumable to lose on an early return, unlike every other arm below.
     fn step_idle(&mut self, db: &Db) -> io::Result<()> {
+        // Once per directory: from here on, no manifest means a missing one.
+        if self.archived.is_some() {
+            self.receipt.note_landed(db)?;
+        }
         // A `snapshot_every` crossing closes this generation and opens the
         // next — the same `roll_generation` a gap performs, on a different
         // trigger (module docs). Safe here and nowhere else: `Idle` is the
         // one state with nothing in flight and nothing half-written.
-        if self.cadence_due(db) {
+        if self.cadence_due(db) || self.chain_full() {
             self.roll_generation();
         }
         // The generation's snapshot comes before anything else it contains,
@@ -2197,7 +2868,11 @@ impl Archive {
         // segment shipped first would need a manifest to name it, and that
         // manifest would carry a frontier no snapshot backs.
         if self.frontier.is_none() {
-            if self.open_snapshot(db)? {
+            let Some(opened) = self.open_snapshot(db)? else {
+                // Not idle: the walk goes on next step.
+                return Ok(());
+            };
+            if opened {
                 // From here the archive is building a chain continuing
                 // from the frontier `open_snapshot` has just moved
                 // `next_needed` to (ruling 53), and it needs the log again:
@@ -2217,56 +2892,83 @@ impl Archive {
             return Ok(());
         }
         let next = self.next_base(db);
-        let Some(seg) = db
+        // CONTAINING `next`, not based at it: a tail span ends wherever the
+        // `Db` had applied to, so the segment it ended in is picked up from
+        // there once it seals.
+        let sealed = db
             .sealed_segments()?
             .into_iter()
-            .find(|s| s.base_seq == next)
-        else {
-            // Caught up: hold at the base the NEXT segment to seal will
-            // start at, never release (M1). The chain is contiguous, so
-            // `next` is exactly that base: GC still reclaims everything
-            // already archived and nothing more.
-            self.hold(next);
-            self.idle = true;
-            return Ok(());
+            .find(|s| s.base_seq <= next && next <= s.layout_end);
+        let (from, to, tail) = match sealed {
+            // Ruling 29's entry gate: the second, independent truncation
+            // source (read_log caps up_to at last_applied) handled at its
+            // source rather than discovered mid-read. Without this, picking
+            // the segment anyway is still safe (step_reading below can never
+            // produce a short SegmentRef either way — see its doc), but this
+            // avoids the futile reads.
+            Some(seg) if db.last_applied().is_none_or(|l| seg.layout_end > l) => {
+                // Holding, NOT releasing (M1): this arm has just identified
+                // the segment the archive needs; telling retention it holds
+                // nothing would invite GC to delete it.
+                self.hold(next);
+                self.idle = true;
+                return Ok(());
+            }
+            Some(seg) => (next, seg.layout_end, false),
+            None => {
+                // `next` is in the open segment. Until the chain has begun,
+                // what that segment holds up to the frontier is in the
+                // snapshot already, and a tail span skips it: it can be a
+                // whole segment's worth, once per generation.
+                let from = match &self.frontier {
+                    Some(f) if self.segments.is_empty() => {
+                        next.max(f.applied_seq.saturating_add(1))
+                    }
+                    _ => next,
+                };
+                match db.last_applied() {
+                    Some(last) if self.catch_up && last >= from => (from, last, true),
+                    // Caught up: hold at `next`, never release (M1). GC still
+                    // reclaims every segment wholly archived and no more.
+                    _ => {
+                        self.hold(next);
+                        self.idle = true;
+                        return Ok(());
+                    }
+                }
+            }
         };
-        // Ruling 29's entry gate: the second, independent truncation
-        // source (read_log caps up_to at last_applied) handled at its
-        // source rather than discovered mid-read. Without this, picking
-        // the segment anyway is still safe (step_reading below can never
-        // produce a short SegmentRef either way — see its doc), but this
-        // avoids the futile reads.
-        if db.last_applied().is_none_or(|l| seg.layout_end > l) {
-            // Holding, NOT releasing (M1): this arm has just identified
-            // the segment the archive needs; telling retention it holds
-            // nothing would invite GC to delete it.
-            self.hold(seg.base_seq);
-            self.idle = true;
-            return Ok(());
+        self.hold(next);
+        if tail {
+            self.catch_up = false;
         }
-        self.hold(seg.base_seq);
         self.state = State::Reading {
-            base_seq: seg.base_seq,
-            layout_end: seg.layout_end,
-            next_seq: seg.base_seq,
+            base_seq: from,
+            layout_end: to,
+            next_seq: from,
             buf: Vec::new(),
         };
         Ok(())
     }
 
+    /// How many bytes of log one step may walk to reach the record it wants.
+    /// The same budget as for what it reads, with a floor, because a walk
+    /// keeps nothing in memory and a tiny budget would never get there.
+    fn max_walk(&self) -> u64 {
+        const FLOOR: usize = 64 << 10;
+        self.cfg.read_budget_bytes.max(FLOOR) as u64
+    }
+
     /// Reads one `read_budget_bytes`-sized bite and re-frames it into
-    /// `buf`. **Clips at `layout_end`**: `Db::read_log`'s budget is a BYTE
-    /// bound, not a segment bound, so a generous budget (the 8 MiB
-    /// production default against a small test segment, say) can return
-    /// records belonging to the FOLLOWING segment in the same call. Without
-    /// clipping, those records would be mis-attributed into THIS
-    /// `SegmentRef` and `next_seq` could overshoot `layout_end` — and the
-    /// following `Idle` step would then find no sealed segment based
-    /// exactly at the new (orphaned) `next_base`, wedging the archive.
-    /// Clipping also makes ruling 29's guarantee airtight independent of
+    /// `buf`. **Never past `layout_end`**, which the read is given as its
+    /// bound: the budget counts BYTES, so a generous one would otherwise
+    /// return the FOLLOWING segment's records too, and this `SegmentRef`'s
+    /// object would grow past the segment that bounds what one upload holds
+    /// in memory. It also makes ruling 29's guarantee airtight independent of
     /// budget sizing: `end_seq` can only ever be recorded as exactly
-    /// `layout_end` (reached by clipped, in-range records) or a smaller
-    /// value reflecting a genuinely short read — never past the target.
+    /// `layout_end` or a smaller value reflecting a genuinely short read,
+    /// never past the target. Reads go by seq, so a tail span whose segment
+    /// seals under it reads on across the boundary.
     fn step_reading(
         &mut self,
         db: &Db,
@@ -2275,7 +2977,9 @@ impl Archive {
         next_seq: u64,
         mut buf: Vec<u8>,
     ) -> io::Result<()> {
-        let batch = match db.read_log(next_seq, self.cfg.read_budget_bytes) {
+        let budget = self.cfg.read_budget_bytes;
+        let walk = self.max_walk();
+        let batch = match db.read_log_on(next_seq, layout_end, budget, walk, &mut self.position) {
             Ok(b) => b,
             Err(e) => {
                 self.state = State::Reading {
@@ -2289,7 +2993,8 @@ impl Archive {
         };
         if batch.is_empty() {
             // The last_applied cap truncated mid-read (ruling 29's second
-            // truncation source): wait rather than upload a short segment.
+            // truncation source): wait rather than upload a short segment. Or
+            // the walk to `next_seq` isn't done, and goes on next step.
             self.state = State::Reading {
                 base_seq,
                 layout_end,
@@ -2299,23 +3004,26 @@ impl Archive {
             return Ok(());
         }
         let mut read_through = next_seq;
+        let mut end_crc = 0;
         for (seq, payload) in batch {
-            if seq > layout_end {
-                break; // belongs to the following segment; re-read it later.
-            }
+            end_crc = frame_crc(seq, &payload);
             buf.extend_from_slice(&seq.to_le_bytes());
             buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-            buf.extend_from_slice(&frame_crc(seq, &payload).to_le_bytes());
+            buf.extend_from_slice(&end_crc.to_le_bytes());
             buf.extend_from_slice(&payload);
             read_through = seq + 1;
         }
         if read_through > layout_end {
-            let end_seq = read_through - 1;
-            let key = segment_key(&self.cfg.prefix, self.generation, base_seq);
+            let snapshot = self.frontier.as_ref().map(|f| f.checksum);
+            let before = self.segments.last().map_or(snapshot, |s| s.checksum);
+            let before = before.expect("a span follows a snapshot or a span of this archive's");
             self.state = State::UploadingSegment {
-                base_seq,
-                end_seq,
-                key,
+                span: SegmentRef {
+                    base_seq,
+                    end_seq: read_through - 1,
+                    checksum: Some(checksum_segment(before, &buf)),
+                },
+                end_crc,
                 bytes: buf,
                 started: false,
             };
@@ -2333,216 +3041,136 @@ impl Archive {
     fn step_uploading_segment(
         &mut self,
         store: &dyn ObjectStore,
-        base_seq: u64,
-        end_seq: u64,
-        key: String,
+        span: SegmentRef,
+        end_crc: u32,
         bytes: Vec<u8>,
         mut started: bool,
     ) -> io::Result<()> {
+        let key = segment_key(
+            &self.cfg.prefix,
+            self.generation,
+            span.base_seq,
+            span.checksum,
+        );
         // A failed start or poll STAYS and retries the SAME key with the
-        // SAME bytes (ruling 29 / spec §9.2) — `put_step` leaves `started`
+        // SAME bytes (ruling 29 / spec §9.2) — `put` leaves `started`
         // false for exactly that, so a lost ack never duplicates an object.
-        let done = put_step(store, &key, &bytes, &mut started);
+        let done = self.put(store, &key, &bytes, &mut started);
         if let Ok(true) = done {
             // The commit point is the MANIFEST swap (spec §2), never
             // this PUT alone. The SegmentRef joins the chain HERE so
             // the manifest bytes below can name it, but the PIN does
-            // not advance past `base_seq` until that manifest PUT has
+            // not advance past its base until that manifest PUT has
             // itself landed. The chain is never READ in the window
             // between the two — `next_base()` is called only from
             // `step_idle`, unreachable while UploadingManifest — so a
             // manifest that never lands cannot make the archive skip
             // the segment it names.
-            self.segments.push(SegmentRef { base_seq, end_seq });
-            let manifest_bytes = {
-                let frontier = self.frontier.as_ref().expect(
-                    "Archive: a segment landed for a generation with no snapshot — step_idle \
-                     ships nothing until the opening snapshot's manifest has itself landed, so \
-                     the manifest built here can never lack a frontier",
-                );
-                self.manifest_bytes(frontier)
-            };
-            self.state = State::CheckingOwner {
-                bytes: manifest_bytes,
-                commits: None,
-                started: false,
-            };
+            self.segments.push(span);
+            if let Some(frontier) = &mut self.frontier {
+                frontier.end_crc = end_crc;
+            }
+            self.swap_manifest(None);
             return Ok(());
         }
         self.state = State::UploadingSegment {
-            base_seq,
-            end_seq,
-            key,
+            span,
+            end_crc,
             bytes,
             started,
         };
         done.map(|_| ())
     }
 
-    /// SPEC §4 rule 2. Reads `<prefix>/manifest` and refuses to swap it if
-    /// it names anyone but this writer.
+    /// SPEC §4 rule 2. Swaps the manifest only over one this directory put
+    /// there (`look`), and announces the swap in the receipt first.
     ///
-    /// The comparison is IDENTITY ALONE, with no generation conjunct. A
-    /// foreign manifest at a generation below this archive's is still
-    /// another node's manifest, and `a_foreign_manifest_below_this_archives_
-    /// generation_stops_it_too` is the oracle: a generation comparison
-    /// answers "who is further along", which is not the question spec §8's
-    /// invariant asks.
-    ///
-    /// A `NotFound` is a bucket with no manifest at all — nothing to
-    /// overwrite, and the ordinary first swap of a fresh generation. Every
-    /// other store failure retries with `started` cleared, exactly as the
-    /// upload arms do.
+    /// The comparison is with what the receipt names and no generation
+    /// conjunct. Another node's manifest at a generation below this archive's
+    /// is still another node's manifest, and `a_foreign_manifest_below_this_
+    /// archives_generation_stops_it_too` is the oracle: a generation
+    /// comparison answers "who is further along", which is not the question
+    /// spec §8's invariant asks.
     fn step_checking_owner(
         &mut self,
+        db: &Db,
         store: &dyn ObjectStore,
-        bytes: Vec<u8>,
-        commits: Option<Frontier>,
-        started: bool,
+        mut swap: Swap,
+        mut started: bool,
     ) -> io::Result<()> {
-        if !started {
-            let key = manifest_key(&self.cfg.prefix);
-            if let Err(e) = store.start(ObjectOp::Get { key }) {
-                self.state = State::CheckingOwner {
-                    bytes,
-                    commits,
-                    started: false,
-                };
-                return Err(e);
+        // `commits.is_some()` is the evidence `&self` does not carry: this is
+        // the swap committing the OPENING SNAPSHOT, so every one of its
+        // objects is already in the bucket while `self.frontier` is still
+        // `None`. A `commits: None` swap is a segment's, and `self.segments`
+        // is non-empty by then.
+        let opens = swap.commits.is_some();
+        let looked = match self.look(db, store, &mut started, opens) {
+            Ok(Some(found)) => {
+                let current = found.as_ref().map(|(_, named)| *named);
+                let announced = self.announce(db, current, swap.next);
+                announced.map(|announced| announced.then_some(found))
             }
-            self.state = State::CheckingOwner {
-                bytes,
-                commits,
-                started: true,
-            };
-            return Ok(());
-        }
-        match store.poll() {
-            None => {
-                self.state = State::CheckingOwner {
-                    bytes,
-                    commits,
-                    started: true,
-                };
-                Ok(())
+            other => other,
+        };
+        let found = match looked {
+            Ok(Some(found)) => found,
+            other => {
+                // If `look` has moved it, there is nothing left to swap.
+                if matches!(self.state, State::Idle) {
+                    self.state = State::CheckingOwner { swap, started };
+                }
+                return other.map(drop);
             }
-            Some(Ok(ObjectDone::Get(found))) => match Manifest::decode(&found) {
-                // `commits.is_some()` is the evidence `&self` does not
-                // carry: this is the swap committing the OPENING SNAPSHOT,
-                // so every one of its objects is already in the bucket
-                // while `self.frontier` is still `None`. A `commits: None`
-                // swap is a segment's, and `self.segments` is non-empty by
-                // then, so the predicate's other disjuncts answer it.
-                Ok(m) if m.writer != self.cfg.writer => {
-                    let notice =
-                        self.foreign_writer_notice(&m.writer, m.generation, commits.is_some());
-                    Err(self.stop(notice))
-                }
-                Ok(m) => {
-                    // TASK 12.5 / spec §3. `m` is the manifest this swap is
-                    // about to replace, and the arm above has already
-                    // refused it if it names anyone else — so a generation
-                    // BELOW this archive's own is one this archive wrote and
-                    // is about to stop referencing. That discharges spec
-                    // §8's ownership rule for the delete: the only keys
-                    // reclamation can ever name come out of a manifest this
-                    // writer wrote.
-                    //
-                    // CHECKED rather than asserted — BOTH conjuncts, for
-                    // `resume_point`'s reason: these bytes crossed the
-                    // network. A manifest at or above this generation
-                    // retires nothing, and neither does a swap that commits
-                    // no snapshot: a generation's first manifest is its
-                    // opening snapshot's, so a swap that retires a
-                    // predecessor is always one that opens a successor
-                    // (spec §2), and every within-generation segment swap is
-                    // therefore one that retires nothing.
-                    //
-                    // FIX ROUND 1 / F1. The second conjunct used to be an
-                    // ASSERT downstream, and its trigger is this decoded
-                    // manifest: an operator rolling the manifest object back
-                    // during recovery reaches it, and so does a peer sharing
-                    // `ArchiveConfig::writer` (spec §4). Production's only
-                    // `catch_unwind` wraps a JOB handler's glue and not the
-                    // archive arm, so that assert took a
-                    // serving node down out of the one kernel arm that
-                    // exists to absorb every archive error. Retiring NOTHING
-                    // is the conservative answer rather than `stop()`: the
-                    // dangerous act is the DELETE and this removes it, the
-                    // swap itself was harmless before Task 12.5, and a
-                    // permanent operator-visible halt would obstruct exactly
-                    // the recovery it matters most not to obstruct. The cost
-                    // is one generation's bucket space, which is the
-                    // residual class spec §3 already documents.
-                    let retiring = (m.generation < self.generation && commits.is_some())
-                        .then(|| Retired::new(m));
-                    self.state = State::UploadingManifest {
-                        bytes,
-                        started: false,
-                        commits,
-                        retiring,
-                    };
-                    Ok(())
-                }
-                // F5, at the second of the two sites that decode a
-                // manifest. An archive part-way through a generation that
-                // finds this unreadable is in exactly the position one at
-                // `Opening` is: it cannot tell whether the prefix is still
-                // its own, and must not resolve that by overwriting the
-                // evidence.
-                Err(e) if e.kind() == io::ErrorKind::Unsupported => Err(self.stop(e)),
-                Err(e) => {
-                    let notice = self.unreadable_manifest_notice(&e, commits.is_some());
-                    Err(self.stop(notice))
-                }
-            },
-            Some(Ok(other)) => unreachable!(
-                "a Get was started; only ObjectDone::Get or an error can complete it, got \
-                 {other:?}"
-            ),
-            // No manifest yet: this generation's first swap creates it, and
-            // it supersedes nothing.
-            Some(Err(e)) if e.kind() == io::ErrorKind::NotFound => {
-                self.state = State::UploadingManifest {
-                    bytes,
-                    started: false,
-                    commits,
-                    retiring: None,
-                };
-                Ok(())
+        };
+        // TASK 12.5 / spec §3. The bucket still has this archive's manifest, so
+        // another machine's that named the generation before hasn't landed on it
+        // since: that generation can go once this PUT lands. This discharges
+        // spec §8's ownership rule for the delete, too: the only keys
+        // reclamation can ever name come out of a manifest this directory put
+        // there.
+        //
+        // CHECKED rather than asserted, because these bytes crossed the
+        // network. An operator can roll the manifest object back to the one
+        // before, which this directory also wrote. That is the one it names
+        // then, so nothing goes. Retiring NOTHING is the conservative answer:
+        // the dangerous act is the DELETE, and the cost is one generation's
+        // bucket space.
+        if let Some((m, _)) = found {
+            let older = self.superseded.take_if(|old| old.generation < m.generation);
+            if let Some(old) = older {
+                swap.retiring = Some(Retired::new(old));
             }
-            Some(Err(e)) => {
-                self.state = State::CheckingOwner {
-                    bytes,
-                    commits,
-                    started: false,
-                };
-                Err(e)
+            if opens && m.generation < self.generation {
+                swap.supersedes = Some(m);
             }
         }
+        self.state = State::UploadingManifest {
+            swap,
+            started: false,
+        };
+        Ok(())
     }
 
     fn step_uploading_manifest(
         &mut self,
         store: &dyn ObjectStore,
-        bytes: Vec<u8>,
+        swap: Swap,
         mut started: bool,
-        commits: Option<Frontier>,
-        retiring: Option<Retired>,
     ) -> io::Result<()> {
         let key = manifest_key(&self.cfg.prefix);
-        let opened_generation = commits.is_some();
-        let done = put_step(store, &key, &bytes, &mut started);
+        let done = self.put(store, &key, &swap.bytes, &mut started);
         if let Ok(true) = done {
             // The manifest swap landed: whatever this manifest names —
             // the generation's snapshot, a segment, or both — is now
             // durably reflected off-box, so the pin may release it. The
             // NEXT `Idle` step re-holds at the floor computed here (another
             // sealed segment may already be waiting, or none is).
-            if let Some(frontier) = commits {
+            if let Some(frontier) = swap.commits {
+                self.archived = Some(frontier.applied_seq);
                 self.frontier = Some(frontier);
             }
             if let Some(last) = self.segments.last() {
+                self.archived = Some(last.end_seq);
                 self.next_needed = last.end_seq.checked_add(1).unwrap_or_else(|| {
                     panic!(
                         "Archive: the last shipped segment's end_seq is u64::MAX with more to \
@@ -2551,42 +3179,27 @@ impl Archive {
                     )
                 });
             }
+            if let Some(old) = swap.supersedes {
+                self.superseded = Some(old);
+                // Given while the snapshot went up. The next manifest deletes
+                // `old`, so when that may come is asked again from here.
+                self.catch_up = false;
+            }
             // TASK 12.5 / spec §3. THE ORDERING, and it is structural: this
-            // arm is the only place a `Retired` can be acted on, and it is
-            // inside the branch where the manifest naming the LIVE
-            // generation has landed. Until this PUT completes the retired
-            // generation is still the only complete generation in the
-            // bucket, and a restore reads it.
-            if let Some(retired) = retiring {
-                // REGRESSION GUARDS (hard rule 4), and what makes them
-                // guards rather than checks is that `step_checking_owner`
-                // has already CHECKED both against the decoded manifest
-                // before a `Retired` exists at all: the first because
-                // `self.generation` only ever rises between there and here,
-                // the second because `commits` is carried across unchanged.
-                // No bucket bytes reach either. They go red on a code change
-                // that moved the construction or the transition, which is
-                // exactly the change that would make this ordering false.
-                //
-                // FIX ROUND 1 / F1: the second one used to be the only place
-                // the `commits` condition was tested at all, which made an
-                // assertion out of a condition on content that crossed the
-                // network — and an assertion is a `?` the kernel's archive
-                // arm cannot absorb.
+            // arm is the only place a `Retired` can be acted on.
+            if let Some(retired) = swap.retiring {
+                // REGRESSION GUARD (hard rule 4): `step_checking_owner` has
+                // already CHECKED it against the decoded manifest, and
+                // `self.generation` only ever rises between there and here. No
+                // bucket bytes reach it. It goes red on a code change that
+                // moved the construction or the transition.
                 assert!(
-                    retired.generation < self.generation,
+                    retired.m.generation < self.generation,
                     "Archive: about to reclaim generation {} while this archive's own generation \
                      is {} — reclamation may only ever name a generation the manifest has \
                      stopped pointing at (spec §3)",
-                    retired.generation,
+                    retired.m.generation,
                     self.generation
-                );
-                assert!(
-                    opened_generation,
-                    "Archive: about to reclaim generation {} on a swap that commits no snapshot \
-                     — a generation's first manifest is its opening snapshot's, so a swap that \
-                     retires a predecessor is always one that opens a successor (spec §2)",
-                    retired.generation
                 );
                 self.state = State::ReadingRetiredMeta {
                     retired,
@@ -2597,11 +3210,13 @@ impl Archive {
             self.state = State::Idle;
             return Ok(());
         }
-        self.state = State::UploadingManifest {
-            bytes,
-            started,
-            commits,
-            retiring,
+        self.state = if done.is_err() {
+            State::CheckingOwner {
+                swap,
+                started: false,
+            }
+        } else {
+            State::UploadingManifest { swap, started }
         };
         done.map(|_| ())
     }
@@ -2615,7 +3230,7 @@ impl Archive {
     ///
     /// ONE attempt. A retry loop here would be a state that waits on
     /// reclamation, and reclamation is an optimisation: a generation whose
-    /// meta will not come back has its chain reclaimed and its batches left,
+    /// meta will not come back has its chain reclaimed and its snapshot left,
     /// which is the pre-Task-12.5 outcome for that one generation and
     /// nothing worse.
     ///
@@ -2631,7 +3246,7 @@ impl Archive {
         started: bool,
     ) -> io::Result<()> {
         if !started {
-            let key = snapshot_meta_key(&self.cfg.prefix, retired.generation);
+            let key = snapshot_meta_key(&self.cfg.prefix, retired.m.generation, retired.m.checksum);
             if let Err(e) = store.start(ObjectOp::Get { key }) {
                 self.state = State::DeletingRetired { retired, key: None };
                 return Err(e);
@@ -2651,7 +3266,7 @@ impl Archive {
                 Ok(())
             }
             Some(Ok(ObjectDone::Get(bytes))) => {
-                let out = match SnapshotMeta::decode(&bytes) {
+                let out = match SnapshotMeta::decode(&bytes, retired.m.format) {
                     // FIX ROUND 1 / F2. The one axis of the drain that
                     // nothing else bounds: `segments` came off a manifest
                     // whose own decoder refuses past `MANIFEST_MAX_BYTES`,
@@ -2667,9 +3282,10 @@ impl Archive {
                             .iter()
                             .fold(0u64, |n, t| n.saturating_add(t.batches));
                         if claimed > RECLAIM_MAX_BATCH_OBJECTS {
-                            Err(self.reclaim_bound_notice(retired.generation, claimed))
+                            Err(self.reclaim_bound_notice(&retired.m, claimed))
                         } else {
                             retired.tables = meta.tables;
+                            retired.meta = true;
                             Ok(())
                         }
                     }
@@ -2722,12 +3338,12 @@ impl Archive {
                 return Ok(());
             };
             // REGRESSION GUARD, not fault coverage (hard rule 4): every key
-            // above is built by this module from `retired.generation`, and
+            // above is built by this module from `retired.m.generation`, and
             // `SnapshotMeta::decode` already refuses a table name that is
             // empty or holds a '/', so no bucket bytes can steer one out of
             // this prefix. It goes red on a code change that widened the key
             // set — the mutation that would delete the live generation.
-            let under = format!("{}/{:020}/", self.cfg.prefix, retired.generation);
+            let under = format!("{}/{:020}/", self.cfg.prefix, retired.m.generation);
             assert!(
                 next.starts_with(&under),
                 "Archive: about to DELETE \"{next}\", which is not under \"{under}\" — \

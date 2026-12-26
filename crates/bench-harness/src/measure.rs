@@ -4,9 +4,15 @@
 //! Edge tooling outside the deterministic core (DESIGN §1).
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
+use std::fs::File;
+use std::io::{self, Seek, Write};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
+
+use crate::compile_accounting::Invalid;
+use crate::restore_accounting::{MAX_SYNC_GROWTH, disk_busy};
 
 /// `struct timeval`'s layout differs by platform, and that difference is
 /// stated here rather than assumed. On 64-bit Linux, `suseconds_t` really is
@@ -99,6 +105,90 @@ pub fn load_average() -> Option<f64> {
     let mut out = [0.0f64; 1];
     let n = unsafe { getloadavg(out.as_mut_ptr(), 1) };
     (n == 1).then_some(out[0])
+}
+
+/// Wait for the machine to go quiet before each one-shot run, and why one is
+/// needed at all: **a measured build poisons the next observation's contention
+/// record.** The load average is a one-minute exponential average, so the
+/// 44 seconds of compiler CPU this harness itself spends on a clean build is
+/// still inside the window when the next observation samples `load_before`.
+/// The first reading refused three clean builds for contention that the
+/// harness had substantially manufactured.
+///
+/// Polling for the condition rather than sleeping a fixed span keeps a
+/// genuinely idle machine fast and a busy one honest: if the load never falls,
+/// the wait expires and the observation is taken anyway, so
+/// `compile_accounting`'s `Invalid::Contended` still gets to refuse it. This
+/// is a driver concern, not an accounting one — the gate is untouched.
+const QUIESCE_TARGET_PER_CORE: f64 = 0.4;
+const QUIESCE_POLL: Duration = Duration::from_secs(10);
+const QUIESCE_MAX: Duration = Duration::from_secs(300);
+
+/// Blocks until the load average falls under [`QUIESCE_TARGET_PER_CORE`], or
+/// until [`QUIESCE_MAX`] elapses. Reports either way.
+pub fn quiesce(cores: usize) {
+    let target = QUIESCE_TARGET_PER_CORE * cores as f64;
+    let start = Instant::now();
+    loop {
+        let Some(load) = load_average() else {
+            eprintln!("  quiesce: no load average available, not waiting");
+            return;
+        };
+        if load <= target {
+            eprintln!(
+                "  quiesce: load {load:.2} <= {target:.2} after {:?}",
+                start.elapsed()
+            );
+            return;
+        }
+        if start.elapsed() >= QUIESCE_MAX {
+            eprintln!(
+                "  quiesce: gave up after {:?} at load {load:.2} (target {target:.2}) — \
+                 taking the observation anyway and letting the contention gate judge it",
+                start.elapsed()
+            );
+            return;
+        }
+        eprintln!("  quiesce: load {load:.2} > {target:.2}, waiting");
+        std::thread::sleep(QUIESCE_POLL);
+    }
+}
+
+/// How long 4 KiB, written to a file at `probe`, take to be durable: the median of 20 times. Longer
+/// while the disk is busy, with other writes or with work of its own.
+pub fn sync_time(probe: &Path) -> io::Result<Duration> {
+    let mut file = File::create(probe)?;
+    let mut times = Vec::new();
+    for n in 0..20 {
+        let start = Instant::now();
+        file.rewind()?;
+        file.write_all(&[n; 4096])?;
+        file.sync_all()?;
+        times.push(start.elapsed());
+    }
+    std::fs::remove_file(probe)?;
+    times.sort_unstable();
+    Ok(times[times.len() / 2])
+}
+
+/// `quiesce` for the disk: waits until `sync_time` is near the `first` one again, so that a run
+/// doesn't also wait for what the run before it has left to the disk. If it never is, the run is
+/// taken anyway, and refused for the reason returned here.
+pub fn calm_disk(probe: &Path, first: Duration) -> io::Result<Option<Invalid>> {
+    let start = Instant::now();
+    loop {
+        let now = sync_time(probe)?;
+        let busy = disk_busy(first, now);
+        if busy.is_none() || start.elapsed() >= QUIESCE_MAX {
+            println!(
+                "  disk: 4 KiB durable after {now:.2?}, limit {:.2?}, waited {:.0?}",
+                first * MAX_SYNC_GROWTH,
+                start.elapsed()
+            );
+            return Ok(busy);
+        }
+        std::thread::sleep(QUIESCE_POLL);
+    }
 }
 
 fn rusage_cpu(who: i32) -> Duration {

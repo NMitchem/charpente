@@ -34,6 +34,10 @@
 //!   BACK to the STOCK build first (see `run_oracle_against_wrong_build`'s
 //!   doc comment and `drive`'s).
 //!
+//! A third, `a_killed_nodes_archive_restores_everything_it_had_received`, asks the same question
+//! of the archive: its machine is gone, and `restore` must bring back what the bucket's manifest
+//! says was received.
+//!
 //! This module is entirely outside DESIGN §1's core determinism fence —
 //! `lib.rs`'s honesty contract already establishes that this crate drives
 //! built binaries as external processes over real TCP with no seed promise.
@@ -1001,6 +1005,196 @@ fn acked_implies_durable_meta_test_has_teeth() {
     // either still preserves its evidence indefinitely.
     let _ = std::fs::remove_dir_all(&run.data_dir);
     let _ = std::fs::remove_dir_all(&run.scenario_root);
+}
+
+// ------------------------------------------------- archived implies restorable
+
+/// Every row of every table, as `(table, [(scope, id, bytes)])`.
+type Rows = Vec<(String, Vec<(u64, u64, Vec<u8>)>)>;
+
+fn open_orders(dir: &Path) -> charpente::http::App {
+    let disk = charpente::prod::ProdDisk::new(dir).expect("data directory");
+    let entropy = charpente::prod::ProdEntropy::new().expect("entropy");
+    outbound_fixture::build(Box::new(disk), Box::new(entropy)).expect("open the app")
+}
+
+fn all_rows(db: &charpente::Db) -> Rows {
+    let snap = db.snapshot().expect("snapshot");
+    db.table_names()
+        .into_iter()
+        .map(|table| {
+            let scoped = db.table_scoped(table).expect("a registered table");
+            let rows = snap.scan_raw_from(table, scoped, None, usize::MAX);
+            (table.to_string(), rows.expect("scan"))
+        })
+        .collect()
+}
+
+/// The manifest in a bucket directory, once there is one.
+fn manifest(bucket: &Path) -> Option<charpente::archive::manifest::Manifest> {
+    let bytes = std::fs::read(bucket.join("node-a/manifest")).ok()?;
+    Some(charpente::archive::manifest::Manifest::decode(&bytes).expect("a whole manifest"))
+}
+
+/// The archive's promise, end to end: a stock `launch` binary serves orders over TCP with
+/// `--archive-to` and is SIGKILLed in the middle of them; its data directory is never looked at
+/// by the recovery; `restore` rebuilds a clean one from the bucket; and what that holds is
+/// exactly what the dead node's own log says it held at the last seq the manifest names. The
+/// dead log is the oracle and not the recovery's source: it is replayed only as far as that seq,
+/// into a third directory. The restored node then answers for every order over TCP.
+///
+/// Its charges go to an address nothing listens on, so jobs are failing and being retried
+/// throughout, and those records are archived too.
+#[test]
+#[ignore]
+fn a_killed_nodes_archive_restores_everything_it_had_received() {
+    let bins = build_bins().expect("build_bins");
+    let root = temp_dir("archive");
+    std::fs::create_dir_all(&root).expect("scenario root dir");
+    let mut scenario = Scenario::new(&root, "archive_restore").expect("Scenario::new");
+    let dir = |name: &str| root.join(name);
+    let env = |addr: &str, data: &Path| {
+        [
+            ("OUTBOUND_NODE_ADDR", addr.to_string()),
+            ("OUTBOUND_NODE_DIR", data.display().to_string()),
+            ("FIXTURE_PAY_KEY", "test-key".to_string()),
+        ]
+    };
+    let nowhere = [
+        "--outbound-base".to_string(),
+        format!("pay.fixture=https://{}", free_addr()),
+    ];
+    let bucket = dir("bucket");
+    let mut args = vec![
+        "--archive-to".to_string(),
+        bucket.display().to_string(),
+        "--archive-prefix".to_string(),
+        "node-a".to_string(),
+    ];
+    args.extend(nowhere.clone());
+
+    let addr = free_addr();
+    let mut node = ChildNode::spawn_env(
+        &bins.outbound_node,
+        &args,
+        &env(&addr, &dir("data")),
+        &addr,
+        &mut scenario,
+    )
+    .expect("spawn the archiving node");
+    // One client, one order at a time, until the node is gone.
+    let client = std::thread::spawn({
+        let addr = addr.clone();
+        move || {
+            let mut http = Http::new(addr);
+            let mut acked = Vec::new();
+            while let Ok(resp) = http.post("/orders", "") {
+                assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+                let id = resp.as_json_string().expect("an id");
+                acked.push(id.parse::<u64>().expect("a number"));
+            }
+            acked
+        }
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while manifest(&bucket).is_none_or(|m| m.segments.len() < 3) {
+        assert!(
+            std::time::Instant::now() < deadline && !client.is_finished(),
+            "no chain of three spans after a minute under load; the node said: {}",
+            std::fs::read_to_string(node.stderr_log()).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(Rng::new().below(1_500)));
+    node.kill9(&mut scenario);
+    let acked = client.join().expect("the client thread");
+    let said = std::fs::read_to_string(node.stderr_log()).expect("stderr log");
+    assert!(
+        said.contains("charpente archive: Archive: caught up."),
+        "nothing told the operator that the backup works: {said}"
+    );
+
+    let received = manifest(&bucket).expect("a manifest");
+    let end = received.segments.last().expect("a chain").end_seq;
+    let restore = Command::new(&bins.outbound_node)
+        .args(["restore", "--from"])
+        .arg(&bucket)
+        .args(["--prefix", "node-a", "--to"])
+        .arg(dir("restored"))
+        .output()
+        .expect("run restore");
+    let printed = String::from_utf8_lossy(&restore.stdout).into_owned();
+    assert!(
+        restore.status.success() && printed.contains(&format!("frontier      seq {end}\n")),
+        "restore: {printed}{}",
+        String::from_utf8_lossy(&restore.stderr)
+    );
+    scenario.record(format!(
+        "{} orders acked, archive through seq {end}, restore: {printed}",
+        acked.len()
+    ));
+
+    let (dead, back) = (open_orders(&dir("data")), open_orders(&dir("restored")));
+    let mut frames = dead.db().read_log(0, usize::MAX).expect("the dead log");
+    let committed = frames.len();
+    frames.retain(|(seq, _)| *seq <= end);
+    let mut replayed = charpente::Db::open(
+        Box::new(charpente::prod::ProdDisk::new(dir("replayed")).expect("replay dir")),
+        dead.config().db.clone(),
+        dead.db().seed_schema(),
+    )
+    .expect("open the replay");
+    replayed
+        .apply_shipped(&frames)
+        .expect("replay the dead log");
+    assert_eq!(back.db().last_applied(), Some(end));
+    assert_eq!(all_rows(back.db()), all_rows(&replayed));
+
+    // And over the wire, order by order. An order the archive had not received is absent, not
+    // damaged, and only ones acknowledged at the very end can be.
+    let orders: HashSet<u64> =
+        charpente::View::scan::<outbound_fixture::Order>(&replayed.snapshot().expect("snapshot"))
+            .expect("scan orders")
+            .iter()
+            .map(|o| o.id.raw())
+            .collect();
+    drop((dead, back, replayed));
+    let addr = free_addr();
+    let restored_node = ChildNode::spawn_env(
+        &bins.outbound_node,
+        &nowhere,
+        &env(&addr, &dir("restored")),
+        &addr,
+        &mut scenario,
+    )
+    .expect("spawn the restored node");
+    let mut http = Http::new(addr);
+    let mut missing = 0;
+    for id in &acked {
+        let status = http.get(&format!("/orders/{id}")).expect("GET").status;
+        let want = if orders.contains(id) { 200 } else { 404 };
+        assert_eq!(
+            status,
+            want,
+            "order {id} of {} (archived through {end})",
+            acked.len()
+        );
+        missing += usize::from(want == 404);
+    }
+    assert!(
+        orders.len() > 20 && acked.len() > missing,
+        "too little survived for this to mean anything: {} orders archived, {} acked",
+        orders.len(),
+        acked.len()
+    );
+    println!(
+        "archive: {} orders acked, {committed} records committed, {} archived, {missing} acked \
+         orders after the archive's last upload",
+        acked.len(),
+        end + 1
+    );
+    drop(restored_node);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 // ---------------------------------------------------------- named-error pins

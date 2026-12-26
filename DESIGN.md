@@ -439,13 +439,11 @@ bounded table read (`TAIL_BATCH_EVENTS` rows), serviced round-robin across live 
 deep resume never starves the rest of the ready set (§6).
 
 The object-storage archive (M2) adds a sixth ready source, `Archive`. `ObjectStore` is the
-fifth IO trait, which is a different count. Like `Tail`, the archive arm carries no timer.
-Spec §8 states that it never reads wall-clock time, directly or transitively, which is also
-why its snapshot cadence counts records rather than seconds. §8 permits the
-data-and-attempts scheduling below but doesn't force it, since a counter-based backoff would
-be clock-free too. A counter is ruled out because it would need a tuning constant that no
-measurement in `docs/BENCH.md` can justify. So the archive's readiness is derived from data,
-and the derivation is the subtle part.
+fifth IO trait, which is a different count. The `Archive` module names no clock: what it
+ships next is a function of the log and the bucket, and its snapshot cadence counts records
+rather than seconds. When the arm runs is the kernel's decision, taken from the monotonic
+clock every other deadline uses, so a universe replays it. Most of its readiness is still
+derived from data, and that derivation is the subtle part.
 
 `Archive::idle()` can't serve as the readiness signal. `idle` answers true in five states,
 four of which still hide un-archived data, and it is a snapshot that only updates when you
@@ -455,22 +453,28 @@ as of the last step that found nothing to do and re-arms the arm when a freshly 
 `last_applied` differs. That is sound because every source of new archive work requires it
 to advance.
 
-Three further clauses gate the set. The first is `Archive::stopped()`, which is terminal: a
+Further clauses gate the set. The first is `Archive::stopped()`, which is terminal: a
 stopped archive answers `idle() == true` forever, so an arm that watched only idle would
 drive a dead archive for the life of the process and present it as healthy. The second is
 `Db::verifying()`, re-read every iteration (spec §4 rule 1: a write-gated node uploads
 nothing, and the gate opening must re-arm the arm with no step in between). The third is a
-retry hold after a failed store operation, since a failed `start` leaves the archive in a
-non-idle state permanently and would otherwise peg the loop for the length of an outage.
+time before which the arm is not ready: 5 ms after a step that found its
+store operation still running, and 1 s after one that failed, since either leaves the archive
+in a non-idle state and would otherwise peg the loop for as long as it lasts. A failed delete
+is never retried, so nothing waits after one.
 
-The data watermark does not release the hold. "New work can exist" and "a failed operation
+The data watermark does not end that wait. "New work can exist" and "a failed operation
 should be retried" are different questions, and conflating them strands the archive where it
-hurts most. Under a flood of requests that stage no record, the ready set is never empty (so
-the kernel never parks) and `last_applied` never moves (so no commit fires either), and an
-archive that hit one PUT error there stopped shipping, permanently and silently. A retry's
-precondition is attempts passing, so the hold is released by any kernel iteration the
-archive arm did not itself consume. That one rule covers a parked kernel, a committing
-kernel and a saturated read-only one.
+hurts most: an archive that hit one PUT error on an app that then stopped committing has a
+whole backlog and no commit coming to wake it. So the wait ends by time, and the kernel parks
+no later than its end. On a serving app that is needed for correctness, because
+`ProdSource` with no deadline parks until the next request.
+
+The same clock paces the tail. Records in the open segment ship when the kernel gives
+`Archive::catch_up`, at most once a second and only while some are missing, so the arm is
+also ready when the last idle step left records unshipped and that second is up. Without an
+archive none of this runs: no deadline, clock read, disk operation or entropy draw is added,
+and every seed of an app that doesn't archive replays unchanged.
 
 One unit of `Ready::Archive` work is exactly one `Archive::step` (start one upload, poll one
 in flight, or read one `read_budget_bytes` bite), never a loop to completion. An archive
@@ -1589,7 +1593,13 @@ across a scope boundary (tenant 2's id 0 can follow tenant 1's id `u64::MAX`).
 `Store::import`/`set_import_meta` are the write-side counterpart. `import` commits typed
 rows through the same `Writer` (and so the same index maintenance) as ordinary `apply`,
 but with no seq or `next_job_id` bookkeeping of its own, since a logical snapshot has no
-log position. `set_import_meta` sets both meta keys explicitly, once,
+log position. Rows of a table that is at an older version in the snapshot than in the
+binary's schema go in through `put_raw` instead (`Seeder::older_rows`), as replay applies
+such a record (§3), and the migration rewrites and indexes them. Until then the store
+doesn't list their indexes, so an older binary that starts there builds them. `BackupCheck` reads the
+snapshot's version records and follows the log after them before `restore` writes
+anything, so a binary that would be refused at the end is refused at the start.
+`set_import_meta` sets both meta keys explicitly, once,
 after every table has landed.
 
 ## 5. Replication & deployment [reversible in mechanism, fixed in stance]
@@ -1604,7 +1614,8 @@ after every table has landed.
   Across charpente minors there is no migration: a node refuses, by name, a data directory
   whose platform tables (`Session`, `ApiKey`, `CronRow`, fingerprinted like an app's) have
   another shape, a peer whose `Hello` declares another `PROTO_VERSION`, and an archive
-  bucket whose manifest `format` is not `MANIFEST_FORMAT` (or is absent). The hand-written
+  bucket whose manifest `format` is neither `MANIFEST_FORMAT` nor the one before it, which
+  lacks only checksums and a count (or is absent). The hand-written
   platform tables (`charpente.jobs`, `charpente.events`, `charpente.schema_versions`,
   `charpente.intents`) have no data-directory detector: a 0.2 directory is refused because
   `CronRow` (always recorded: the session-sweep cron) changed shape in the same release. A
@@ -1618,8 +1629,9 @@ after every table has landed.
   with no HTTP edge that keeps its own durable copy and can be promoted: a hot standby, not
   an off-site snapshot shipper.
   The archive proper (`crates/charpente/src/archive/`) is the shipper. It has a generation
-  model over `<prefix>/manifest`, a full logical snapshot plus the sealed WAL segments that
-  continue it, a bounded retention pin that yields so that an object-store outage does not
+  model over `<prefix>/manifest`, a full logical snapshot plus contiguous spans of the log
+  that continue it (a sealed WAL segment, or the open segment's applied records so far), a
+  bounded retention pin that yields so that an object-store outage does not
   halt the primary, and a sixth kernel arm (§1) that drives it one step at a time. A
   snapshot batch object's bytes follow its table's own scopedness. An unscoped table's batch
   is unchanged from before tenant scoping (`[count][id, row]*[crc]`). A scoped table's batch
@@ -1629,8 +1641,13 @@ after every table has landed.
   name, and restore decodes a batch against the destination schema's word for that table. A
   scoped table found unscoped in the archive (or the reverse) is refused by name, and the
   refusal names the fix. It is never silently imported under the wrong shape.
-  `serve::archive(app, store, cfg)` is the archive-only edge, and `ArchiveConfig::writer` is
-  the identity every manifest records. An archive that meets a manifest written under a
+  `serve::serve_archiving` is the HTTP edge with an archive (`launch`'s `--archive-to`), and
+  `serve::archive(app, store, cfg)` the archive-only one. Both run the store on a thread of
+  its own, so a blocking `ObjectStore` never blocks the kernel. An archive acts only on a
+  generation its data directory says it wrote, in a small file beside the store, and only while
+  its log still holds that generation's newest record. Anything else is another history: the
+  archive stops and leaves the bucket alone, because extending the generation would splice the
+  two and superseding it would delete the only copy of what this log is missing. `ArchiveConfig::writer` is the identity every manifest records. An archive that meets a manifest written under a
   different identity, at open or before any swap, stops permanently and reports it instead
   of interleaving two writers' generations into one prefix. This is detection, not
   prevention, so the identity has to be unique per node and also stable across a redeploy.
@@ -1998,7 +2015,8 @@ record it holds is answered from the record, §2) and reads from its replicated 
 primary ships. A startup role/config mismatch prints to stderr, and config never
 overrides the durable role. `backup(app, repl_disk, repl_cfg)` runs the same kernel on the
 current thread against an `EmptySource` (no HTTP edge, no requests): a node that only
-follows and keeps a promotable copy. `archive(app, store, cfg)` (M2) runs against the same
+follows and keeps a promotable copy. A fourth, `serve_archiving(addr, app, outbound, store,
+cfg)`, is `serve_with` with an archive (GUIDE §15). `archive(app, store, cfg)` (M2) runs against the same
 `EmptySource` with `Kernel::with_archive(app, clock, archive, store)` instead. That
 constructor takes four arguments because `Archive::step` takes the store on every call and
 the `Archive` never holds it, so the `Kernel` keeps the pair. The archive edge defaults
@@ -2685,3 +2703,81 @@ hand-rolled, and it lives in `charpente`, never inside the deterministic `charpe
    Reopening it on inner-loop grounds needs the decomposition that reading does not have:
    split the 436 ms into macro expansion, typecheck, codegen and link, and show link
    dominant.
+6. **Why a backup ends on a fresh snapshot more often** than in 0.8.1, seen in the simulator
+   on 2026-12-25 and not explained. Over 24 bases, in the 2,420 universes whose source has
+   no disk faults, 36 backups that had a log after their last snapshot in 0.8.1 have none
+   now, and 14 newly have one (sign test, p = 0.003). 35 of the 36 were traced one by one.
+   All of them restore and verify as before. With disk faults it evens out, 550 against 565,
+   so the rate of `archive:chained` holds. The archive doesn't take more snapshots: over
+   four of the bases, 1,171 in both versions, and 1,326 against 1,331 with a scoped table.
+   Giving a snapshot up when the log runs over `pin_segments` was the first suspect, and is
+   at work in 1 of the 35. There are slightly more gaps: over the four bases 1,966 where
+   0.8.1 has 1,904, and 3,057 against 3,022 with a scoped table. Among the 835 universes
+   that never restart it is 2,382 against 2,345, more in 52 and fewer in 37, which may be
+   chance. (The snapshots, the gaps and the 35 traces are from 51bc5d56, an earlier commit of
+   this change. Without disk faults the archive ends the same on this one.) In 18 of the 35 a
+   gap was declared between the last two snapshots, so it is what opened the last generation.
+   In 15 the cadence did. In the other 2 a gap had opened the generation, and it was begun
+   again after its first snapshot. Three leads are untested.
+   `Archive::check_history` takes a step before the first look at the bucket. A replaced
+   generation's objects are deleted one manifest swap later. And after a failed PUT of a
+   manifest the archive reads the bucket's manifest again before it repeats the PUT, where
+   0.8.1 repeated it at once (`step_uploading_manifest`, and `step_closing_generation` for
+   the one that closes a generation). Undoing each and counting the same universes again
+   would tell. Also not explained: opening the source again takes between 1.3% fewer and
+   0.8% more store writes than in 0.8.1.
+7. **A restore from a folder may not need its syncs.** `FsObjectStore::get` syncs the object
+   and every directory above it, six or seven full syncs for each object. That is for an
+   archive, which must not act on a manifest that a power loss can still take back. A
+   restore reads thousands of objects, checks each and doesn't change them, so for most of
+   them the syncs could go, and on a slow or busy disk that is a large part of the time
+   (docs/BENCH.md, "Restoring from an archive"). To settle first: the receipt that a restore
+   writes last names the manifest, so at least that one has to be durable.
+8. **A restore could build its indexes after the rows.** It writes each row's index entries with
+   the row, so they land all over the index: 12.2 s for a million rows with three indexes, and
+   2.35 s without (docs/BENCH.md). `Writer::rebuild_index` already puts the entries in sorted,
+   a large chunk at a time, and could run once at the end. This is read from the code and not
+   measured.
+9. **A restore could replay its log with less work for each write.** Every write opens the
+   metadata table twice, reads two counters twice and stores its seq, which once for each object
+   of the log would do. The checkpoints could wait for the end, because a restore that is cut
+   off starts again from nothing. This too is read from the code and not measured. Of the 27 s
+   for the longest log, about 4 are syncs, one for each of its 1,125 objects at 3 to 4 ms. What
+   the rest is needs a profile first.
+10. **A full copy to a folder on the app's own disk slows every reply** (docs/BENCH.md, "What a
+   backup costs a running app": p50 +73%, over the limit set for changing the design). Nobody
+   should run a backup there, but nothing stops or warns them. The likely cause, from the code: a
+   PUT of `FsObjectStore` syncs the object and the six directories above it, 7 syncs for 1,000
+   rows, and the archive starts the next one as soon as it ends. So the disk syncs without a pause,
+   and each commit's own sync waits its turn. Two changes would help, and neither is built or
+   measured:
+   - **Sync only what is new.** Once a process has made a directory durable, a new object in it
+     changes that directory alone, so 2 syncs would do, and a restarted process would sync them all
+     once more. That is a change to `prod.rs` and its power-loss tests. The simulator has a store of
+     its own, so no seed moves. A copy would take about a third of the time. While it lasts, a
+     commit would still wait.
+   - **Pause between the uploads of a copy**, for as long as the last one took. About half of the
+     wait would go, and the copy would take twice as long. Nothing else ships meanwhile, so a lost
+     machine would lose more. It changes when the archive steps, so every archive seed would replay
+     differently, and the floors would have to be checked again.
+   By these estimates neither gets p50 under the limit: with both, a copy would be shorter than
+   today and +73% would become about +37%. On a shared disk a copy costs something for as long as it
+   runs. So the first is worth doing because it makes that time short, and a line on stderr at the
+   start, when the bucket and the data directory are on one device, would do the most. Afterwards
+   the case is measured again with the same rule. The archive's receipt, one sync a second on the
+   thread that answers requests, is not worth moving: it showed no stall.
+11. **What a backup costs under a steady load isn't settled**, on either kind of bucket and also
+   during a copy to a bucket elsewhere. p99 was 13 to 27% longer in the median, and five rounds
+   contradict each other. The run to settle it, before a release: 15 more rounds of the two steady
+   cases with `bench archive`, on a quiet machine, about 40 minutes. They are added to the five of
+   2026-12-25, and none is dropped. A value is worse if it is in at least 15 of the 20 rounds
+   (one-sided sign test, p = 0.02), and then the limits of docs/BENCH.md say by how much. Otherwise
+   this run can't show a cost. The 15 new rounds are also reported alone, because the first five are
+   why the question is asked. This finds a cost that shows in four of five rounds with a
+   probability of 0.8. One that shows in three of five it mostly misses.
+12. **The list of log segments could be kept in memory.** `Db::sealed_segments` lists the log each
+   time, and `ProdDisk::list` walks the whole data folder for it. The archive does that at most
+   twice for each commit while it has nothing to ship, and once more at each look at a running
+   upload, every 5 ms. The cost is in what docs/BENCH.md measured, and hasn't been told apart. `Wal`
+   could keep the first seq of each segment instead. A listing in the simulator moves its clock and
+   its crash countdown, so every archive seed would replay differently.

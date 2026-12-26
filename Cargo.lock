@@ -194,7 +194,9 @@ dependencies = [
 name = "edge-harness"
 version = "0.8.1"
 dependencies = [
+ "charpente",
  "clock-fixture",
+ "outbound-fixture",
 ]
 
 [[package]]

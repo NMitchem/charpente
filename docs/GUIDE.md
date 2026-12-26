@@ -9591,6 +9591,17 @@ indexes. Existing rows come back with `label` populated by whatever `migrate` co
 both visible to the app. A table with no rows yet has nothing to migrate: its first
 write simply adopts the compiled version directly.
 
+### Removing a table
+
+Take its `.table()` line out and deploy. Its rows stay in the store, where nothing reads them.
+
+- **If the start is refused** because "a log record references table" and the schema doesn't
+  include it, the log holds writes to the table that the store hadn't taken in yet. Start the
+  previous build once, which brings the store up to date, then the new one.
+- **A backup may still hold the table**, and a build without it refuses that backup by the
+  table's name (§15, "A backup from before a deploy"). Restore with a build that still has the
+  table, then start the new one on the restored directory.
+
 ### The upgrade procedure
 
 For a replicated deployment (§10): stop both nodes — mixed-version serving is out of
@@ -9726,15 +9737,18 @@ exactly as a hand-rolled `main` would; `myapp describe` and `myapp describe --fo
 are new, for free — and so is `restore` (§15). The serve form takes the operator's outbound
 flags (§5), each repeatable for a different host or CA file, which `launch` hands to
 `serve_with`: `myapp --outbound-base pay.example=https://127.0.0.1:8443 --outbound-ca
-./ca.pem`. An unrecognized verb, a bad `--format` value, or a serve flag that is unknown,
-missing its value, naming a host or CA file a second time, or (for `--outbound-base`) not
-`HOST=URL` exits 2 with a pinned usage message, before the data directory is touched:
+./ca.pem`. It also takes `--archive-to BUCKET --archive-prefix PREFIX`, once and together,
+which back the app up while it serves (§15). An unrecognized verb, a bad `--format` value, or
+a serve flag that is unknown, missing its value, given or naming a host or CA file a second
+time, or not in its form (`HOST=URL`; for a prefix, a name like `node-a` or `myapp/node-a`)
+exits 2 with a pinned usage message, before the data directory is touched:
 
 <!-- pinned -->
 ```text
 usage: <app> [describe [--format json|human]]
        <app> restore --from BUCKET --prefix PREFIX [--to DIR] [--force]
-       <app> [--outbound-base HOST=URL]... [--outbound-ca PATH]...  — no verb serves the app
+       <app> [--archive-to BUCKET --archive-prefix PREFIX]
+             [--outbound-base HOST=URL]... [--outbound-ca PATH]...  — no verb serves the app
 ```
 
 (`launch.rs`'s `the_guide_quotes_the_usage_text_the_binary_actually_prints` `include_str!`s
@@ -9742,7 +9756,7 @@ this file and asserts the block above is the constant verbatim, so the two canno
 apart silently again — they did once, when §15 was added.)
 
 A status-1 exit under `launch` (non-replicated — `launch` only ever calls `serve::serve_with`,
-never `serve_replicated`, so neither a witness conflict nor a strict-witness deadline can
+or `serve::serve_archiving` for `--archive-to`, never `serve_replicated`, so neither a witness conflict nor a strict-witness deadline can
 happen here; those are `charpente::serve_replicated`-only stops) comes from one of three
 distinct moments, each with its own line on stderr:
 
@@ -11140,24 +11154,104 @@ generated API would still owe.
 ## 15. The archive
 
 The archive ships a bucket copy of the database, one **generation** at a time. A generation
-is a full logical snapshot plus the sealed WAL segments that continue it, written under a
+is a full logical snapshot plus the log records that continue it, written under a
 key prefix the archive owns; `<prefix>/manifest` is the pointer to the newest one, and
 writing that manifest is the commit point. Nothing is readable until a manifest names it,
-and nothing is deleted until the *next* manifest is durable.
+and nothing is deleted until a manifest has replaced it and one more has followed.
 
-Three things it is not. It is not `serve::backup`, which is a promotable hot standby holding
+**It holds the newest state and no history.** It protects you from a lost machine and not from a
+mistake: a row that a user or a bug deletes is gone from the archive about a second later, and
+`restore` can't go back to before that. For that, keep copies of the bucket. An atomic snapshot of
+the file system it is on is one, or a copy made while the app is stopped ("Stop the app before you
+copy its bucket", below).
+
+Three other things it is not. It is not `serve::backup`, which is a promotable hot standby holding
 its own data directory — the archive holds objects, and getting a node back from them means
 running `restore`. It is not incremental at the object level: every generation carries a
-whole snapshot, so the snapshot cadence is what bounds restore time. And it is not a
-background thread — hard rule 1 forbids the core spawning one, and an upload schedule off a
-thread would not replay. `Archive::step` is a kernel arm doing one unit of work per call
-(start one upload, poll one in flight, roll one generation), so archive work is interleaved
-with requests, jobs and cron in the one kernel loop rather than racing them.
+whole snapshot, so how often a generation rolls is what bounds restore time. And its
+decisions are not made on a background thread — hard rule 1 forbids the core spawning one,
+and an upload schedule off a thread would not replay. `Archive::step` is a kernel arm doing
+one unit of work per call (start one upload, poll one in flight, roll one generation), so
+archive work is interleaved with requests, jobs and cron in the one kernel loop. Only the
+store's own reads and writes run on a thread, so a slow store holds up no request. One on the app's
+own disk does ("What it costs the app", below).
 
 ### Turning it on
 
-`serve::archive` runs an archiving node on the current thread: no HTTP edge, no replication,
-exactly the shape `serve::backup` has.
+**An app that calls `charpente::launch` needs no code.** Start it with a directory on another
+machine or disk, and a name for this node's archive in it:
+
+```bash
+./myapp --archive-to /mnt/backup/myapp --archive-prefix node-a
+```
+
+It serves as before and backs itself up as it goes. When its machine is lost:
+
+```bash
+./myapp restore --from /mnt/backup/myapp --prefix node-a --to ./data   # on the new machine
+./myapp --archive-to /mnt/backup/myapp --archive-prefix node-a
+```
+
+brings back every write the archive had received, and carries on with the same archive. Run
+`restore` **before** the app: one started on an empty directory serves an empty database, and
+its archive stops rather than replace the backup ("A data directory the bucket is ahead of",
+below). Keep the prefix only if the old machine is gone for good. If it might come back, give
+the new one its own prefix: of two nodes on one prefix only one can go on.
+
+From the first start with `--archive-to` on, always give it. An app that runs without it for
+long, 64 to 128 MiB of log with the defaults, needs a new prefix afterwards ("Switching the
+archive off", below).
+
+A mount that is missing at start looks like an empty directory. Create the bucket's parent
+directory on the mounted disk (`/mnt/backup/myapp` above, with `--archive-to
+/mnt/backup/myapp/bucket`), and a start without the mount is refused by name instead of
+backing up to the local disk.
+
+**What it costs the app.** Put the bucket on another disk or another machine. On the app's own disk it
+is lost together with the app, and its syncs hold up the app's commits. In docs/BENCH.md ("What a
+backup costs a running app") the median reply there took 12 ms instead of 7 while a full copy was
+made, and under full load the app took 8% fewer requests. With a stand-in for a bucket on another
+machine, full load showed no measurable cost. Under a steady load the runs disagreed too much to say,
+so measure your own app if a few milliseconds matter. A full copy is made at the first commit, and
+again after 17 minutes of steady writing at the earliest, or once the bucket is back after an outage
+that left a gap (below).
+
+**What the bucket needs.** Room for two generations, because the old one goes only after the new
+one is complete. A generation is a snapshot of every table and the log since. That log is limited
+in objects and not in bytes, to 1,024 more than the snapshot has, and an app that writes all the
+time fills about one a second. So count on 17 minutes of its writes, and one second more for each
+object of the snapshot, which holds up to 1,000 rows of one table. While it writes, the archive
+makes about three requests a second (a GET of the manifest, a PUT of the new records, a PUT of the
+manifest), or some 260,000 a day, which matters where requests cost money. **Nothing in it is
+encrypted**: whoever can read the bucket can read every row.
+
+An app that calls `serve` itself, or has an `ObjectStore` of its own, uses
+`serve::serve_archiving(addr, app, outbound, store, cfg)`: `serve_with` (§5) with an archive.
+
+```rust
+use charpente::archive::ArchiveConfig;
+use charpente::http::App;
+use charpente::prod::FsObjectStore;
+use charpente::serve::{OutboundOptions, serve_archiving};
+
+fn serve_and_back_up(app: App) -> std::io::Result<()> {
+    let cfg = ArchiveConfig {
+        prefix: "node-a".to_string(),
+        writer: "node-a".to_string(),
+        snapshot_every: 0,
+        pin_segments: 8,
+        read_budget_bytes: 8 << 20,
+    };
+    let store = Box::new(FsObjectStore::new("/mnt/backup/myapp")?);
+    let server = serve_archiving("0.0.0.0:8080", app, OutboundOptions::default(), store, cfg)?;
+    std::process::exit(server.wait())
+}
+```
+
+Those values are what `--archive-to` runs with, `writer` being the prefix.
+
+`serve::archive` is the same archive with no HTTP edge: it runs an archiving node on the
+current thread, exactly the shape `serve::backup` has.
 
 ```rust
 use charpente::archive::ArchiveConfig;
@@ -11189,28 +11283,37 @@ behave in ways worth reading before you pick a value.
 
 - **`writer` must be unique per node and stable across a redeploy.** Ownership of a prefix
   is decided by string equality on this one field, checked when the archive first reads the
-  bucket and again before every manifest swap. Two nodes sharing a `writer` each recognise
-  the other's manifest as their own; one node whose `writer` *changes* refuses permanently
+  bucket and again before every manifest swap. Two nodes sharing a `writer` are told apart
+  only by their data directories' receipts (below), and the second to write stops; one node
+  whose `writer` *changes* refuses permanently
   on a bucket it genuinely owns. So do not derive it from anything a redeploy moves — a bind
   address, a port, a pod name, a container id, an ephemeral IP. A port change would become a
   permanent archive outage.
-- **`snapshot_every` counts committed records, never seconds.** A time-driven cadence would
-  put a wall clock inside the archive's decisions and make replay depend on it. It also
-  gates the *first* upload: the archive writes nothing at all until that many records have
-  committed, because a manifest with no snapshot behind it names a generation that does not
-  exist. `0` means "no cadence configured" — snapshot as soon as there is a frontier to name,
-  and never roll on a record count.
+- **`snapshot_every` counts committed records, never seconds**, and says when a generation
+  rolls: this many records after its snapshot, the next one opens with a fresh snapshot. It
+  does not delay the first, which is taken at the first commit. `0` means "no cadence
+  configured". A generation also rolls, at any setting, once its chain holds more objects than
+  its snapshot plus 1,024, so a restore reads at most twice the snapshot's objects plus 1,024.
+  For a small database that is mostly the 1,024. Requests are more than objects, because each
+  object of the log is read twice, once to check it and once to replay it: 2,354 GETs for the
+  longest log over a snapshot of 100,000 rows (docs/BENCH.md). `0` leaves it to that, and is
+  the right value unless you want restores to replay fewer records.
 
-`pin_segments` is the archive's retention-pin bound, in sealed WAL segments. While the
-archive is behind, it holds the log above the segment it still needs; past this many, it
-releases and lets `Wal::gc` proceed. That is the direction the trade always runs — **on an
-object-store outage the archive yields, never the primary** — and it is why the number is
-not a correctness knob: too small costs wasted uploads and gap churn, too large costs held
-WAL on disk. Size it for the longer of the two waits it covers: an object-store outage you
-want to ride out, and the time one full snapshot takes to upload, during which no segment
-ships at all. `read_budget_bytes` bounds the payload one segment-shipping step reads
-(8 MiB against the 64 MiB production segment size is eight steps per segment); it exists so
-one kernel step is never a 64 MiB read.
+`pin_segments` is the archive's retention-pin bound, in sealed WAL segments. While the archive
+is behind, it holds the log above the segment it still needs; past this many, it releases and
+lets `Wal::gc` proceed. (One segment more stays for the record that the next start compares,
+and up to 2 × (`pin_segments` + 1) after a stop you can repair, below. Between two steps of the
+archive, a second at most while it is behind, the app may not seal more than that either, or a
+crash right then can stop the next start. With the defaults that is over 1.1 GiB of log in a
+second, so it only matters if you make the segments much smaller.) That is the direction the
+trade always runs — **on an object-store outage the archive yields, never the primary** — and
+it is why the number is not a correctness knob: too small costs wasted uploads and gap churn,
+too large costs held WAL on disk. Size it for the longer of the two waits it covers: an
+object-store outage you want to ride out, and the time one full snapshot takes to upload,
+during which nothing else ships at all. `read_budget_bytes` bounds the payload one
+segment-shipping step reads (8 MiB against the 64 MiB production segment size is eight steps
+per segment), and how much of the log one step walks to find its place after a restart; it
+exists so one kernel step is never a 64 MiB read.
 
 Two things to know before you deploy this:
 
@@ -11222,14 +11325,29 @@ node can read: a PUT creates the root but never its parent, so `FsObjectStore::n
 by name, when the store is built, a root whose parent is not an existing directory (and an
 empty path) — the `?` above, which stops the node before it starts. Provision the parent as
 you would the data directory's (§1), durably. A PUT still refuses the root by name if the
-parent is removed while the node runs, and under `serve::archive` that refusal is retried like
+parent is removed while the node runs, and that refusal is retried like
 any failed PUT. A real bucket — S3, GCS,
 Azure Blob — needs an `ObjectStore` implementation you write against the trait in
-`charpente::core::io`; there is no cloud client in the tree. Read `FsObjectStore` first:
+`charpente::core::io`; there is no cloud client in the tree. It may block: every archiving
+edge runs the store on a thread of its own, and a store that panics ends that thread and the
+backup, never the app. Read `FsObjectStore` first:
 whole-object PUTs give a caller nothing to barrier, so the trait has no `sync` method, and
 every implementation still owes the trait's contract — an object a GET or LIST returns is
 durable, and an acknowledged PUT is durable — silently, because nothing in the trait can ask
 for it.
+
+**Three more rules bind an `ObjectStore` of your own, and breaking the first two can cost the
+backup:**
+
+- **`NotFound` means that the key holds nothing.** A store that isn't sure, after a timeout or
+  behind a replica that may lag, returns another error, and the archive tries again. A node that
+  has never archived to a prefix takes a missing manifest for a new bucket, and replaces the backup
+  it wasn't shown.
+- **No cache in front of it.** The archive reads the manifest before it replaces it, to find out
+  that another machine has taken over. A cache that remembers a miss, or an old value, hides that.
+- **A PUT that failed may still land later**, as a request that timed out can. If your store can
+  tell, report a failure only once the PUT can't land any more. "A manifest upload that hangs",
+  below, says what a late one does.
 
 **`serve::archive` is not a sidecar.** There is no `Repl` in it, so the node it runs is a
 primary in every respect except its edges: it runs the app's jobs and cron while it
@@ -11240,17 +11358,244 @@ primary's loop untouched — is not constructible yet: `Kernel` takes replicatio
 archive together only through a private constructor, and every public one passes at least one
 of them `None`.
 
+### How current the archive is
+
+What you can lose depends on what you lost:
+
+- **An ordinary crash or a power cut loses no acknowledged write**, on a disk that keeps what
+  it has synced. A request is answered when the local log is durable, and the node replays
+  that log when it starts again. The archive has no part in it.
+- **Losing the machine or its disk loses everything after the last upload that finished.** The
+  archive ships the newest records about once a second, and the first write after a quiet
+  spell at once, so on a healthy store that is about a second of writes plus one upload. While
+  a full snapshot uploads, nothing else does, so it is everything since the snapshot began.
+  That happens at the first commit and each time a generation rolls, until the old generation
+  is deleted.
+- **While the store is down there is no limit.** The archive falls behind for as long as the
+  outage lasts, and requests go on being answered.
+
+For example, in two runs of the test that kills a node under load and restores its archive
+into an empty directory, 555 of 613 acknowledged orders came back, and 430 of 544. The rest
+had been acknowledged after the last upload finished. Those are counts from one test, not a
+rate to plan with.
+
+This is a backup and not a second replica. Replication (§10) is asynchronous too: neither
+holds an answer until another machine has the write.
+
+stderr says where it stands, prefixed `charpente archive:` like every archive notice:
+
+<!-- pinned -->
+```text
+Archive: caught up. Prefix "<prefix>" holds every write through seq <seq>,
+and restore brings them back.
+```
+
+prints when the first backup is complete, and again after every outage. **If you have never
+seen it, you have no backup.** When a write has been missing from the archive for a minute,
+this prints, and again every 10 minutes until it has caught up:
+
+<!-- pinned -->
+```text
+Archive: behind for <n> s. Prefix "<prefix>" holds <how far>,
+and this node has committed through seq <seq>, so losing this machine now loses the
+difference. <cause>. Requests are not affected and the upload is retried; a line follows
+when it has caught up. Fix: check that the store is reachable, writable and not full.
+```
+
+`<how far>` is `writes through seq N only` or `no writes at all`, and `<cause>` is the store's
+last error, or that nothing has failed and the store is slow or not answering.
+
+The upload is retried once a second for as long as it takes. How long a restore takes depends
+on your database, your disk and your connection. docs/BENCH.md ("Restoring from an archive")
+has figures for four databases on one laptop, how they were measured, and what they can't show.
+Rehearse one on a copy of your own bucket before you rely on a number.
+
+### A data directory the bucket is ahead of
+
+The archive keeps a **receipt** in the data directory, `tables.redb.archive`: the last two
+manifests this directory put in the bucket, and the checksum of the newest record in each. It
+goes on only from one of those, and only if the log still holds the newer one's last record. As
+long as the archive runs, the log keeps that record. Only an outage longer than `pin_segments`
+can't be waited for: then the log drops it, and the receipt names a later one first. If the
+bucket has any other manifest, the log can't show the record, or there is no receipt, the
+archive **stops without touching the bucket**:
+
+```text
+charpente archive: Archive: the manifest at prefix "node-a" (generation 7, through seq 41203)
+is a backup that this data directory has no receipt for. This machine has not been restored
+yet, or the directory was moved without its receipt, the file "tables.redb.archive", or that is
+damaged or was given up at an earlier stop, or charpente 0.8 or older archived it last, or
+another node writes to this prefix as "node-a". The archive has stopped and has left the bucket
+as it is: extending that generation would splice two histories, and starting another would
+delete it. The database goes on serving with NO backup. Fix: If another node has replaced this
+one, shut this one down, and do not restore here: whichever of the two uploads next would stop
+the other's backup. Otherwise, to go back to what the archive holds, stop this process, run
+`<app> restore --from <bucket> --prefix node-a --to <new directory>` and start the app on that
+directory with the same prefix. To keep this directory's records instead, as on the machine
+that replaced another, after a time without the archive or after an upgrade from 0.8, restart
+with a prefix nothing has used (ArchiveConfig::prefix, or --archive-prefix), which starts a new
+backup and leaves the old one alone.
+```
+
+**Coming from 0.8, give the node a new prefix.** 0.8 kept no receipt, so on the old prefix the
+archive stops with the notice above. The old backup stays as it is: delete it once `caught up`
+has printed for the new one.
+
+**The app goes on serving with no backup**, its exit code doesn't change, and there is no
+health value to poll: stderr is where it shows. So the notice prints again every 10 minutes for
+as long as the process runs, starting `Archive: still stopped after <n> min`. Alert on
+`still stopped`. An ordinary crash or power cut doesn't cause this on a disk that keeps what
+it has synced, because only synced records are shipped. Every cause that does needs a person.
+
+This is most often a replacement machine that started before anyone ran `restore`. The app
+serves meanwhile, so stop it soon: whatever it accepts is in neither history.
+
+**A damaged object is not looked for at the start.** The archive reads only the manifest, and
+goes on adding to a generation that has lost an object, or that holds a damaged one. `restore`
+refuses such a generation, by the object's name, and the next one replaces
+it. So rehearse the restore: nothing else reads the whole backup.
+
+What each directory gets:
+
+| the data directory | the archive |
+|---|---|
+| ran with its archive on until it stopped or died, also during an outage | goes on by itself, however long it was off |
+| ran without its archive for a while, and its log still holds the last record the receipt names | goes on by itself |
+| ran without its archive until its log had dropped that record | stops, at this start and at every later one, and needs a new prefix: nothing shows any more whether that log lost records first |
+| was stopped by a manifest that couldn't be read, or by another `writer`, and that is repaired | goes on, if its log hasn't dropped that record since |
+| is empty, or was rolled back, even by one manifest | stops, at this start and at every later one |
+| kept its receipt, but its log ends below that record or has another one there | the same |
+| was restored from this bucket, by one `restore` | goes on with the same prefix |
+| is one of two copies restored from it | the first to upload goes on; the other finds a manifest it didn't write, and stops |
+| was half restored when the machine died | stops, because `restore` writes the receipt last |
+| has no receipt (last archived by 0.8), or a damaged one | stops, whatever its log holds |
+| has a receipt from a newer release | stops, says so, and leaves the receipt as it is, so the newer release can go on |
+
+**Switching the archive off for a while can cost you the prefix.** A checkpoint may drop the
+last archived record once the log has two newer segments. With the defaults that is after 64 to
+128 MiB of log: 11 to 22 minutes for an app that commits 100 KB a second, and days for a quiet
+one. It only counts while the app runs. From then on the old backup stays as it is, and a new
+one needs a new prefix. This also applies if the power went during the very first backup. The old
+prefix may then hold no complete backup at all.
+
+**A stop that you can repair has a limit as well.** Two stops end with a repair and a restart:
+a manifest that couldn't be read, once it is put back, and a node that was given another
+`writer`. The restart compares that same record, so the log keeps it until more than 2 ×
+(`pin_segments` + 1) segments are sealed from that record on. With the defaults that is a
+little over 1.1 GiB of log after the last upload, more than three hours at 100 KB a second. An
+archive that was behind when it stopped has used up a part of that, so the notice says how many
+segments are left. Then this prints, and only a new prefix helps:
+
+```text
+charpente archive: Archive: the log no longer keeps seq 41203, the record that the next start
+compares with the receipt "tables.redb.archive". The log has kept it while it grew by more than
+18 segments, because the archive has stopped or can't write that file. A restart from here
+stops the archive, and leaves the backup at prefix "node-a" as it is. Fix: if the file can't be
+written, check the data directory's disk: an archive that still runs then goes on by itself.
+Otherwise restart with a prefix nothing has used (ArchiveConfig::prefix, or --archive-prefix).
+```
+
+**Never copy files into the directory of a running app, and no log or receipt into another
+directory.** The archive compares its log once, when it starts. It would take a log that was
+put there later for its own, and replace the backup of the real one. Move whole directories,
+with the app stopped, or use `restore`.
+
+**After a downgrade**, a release that can't read the newer one's receipt stops its archive,
+says that `a newer version of charpente has written this data directory's receipt`, and changes
+nothing. Start the newer release again before the log has dropped that record, or give this one
+a new prefix.
+
+The receipt costs one small write and sync per manifest, at most about one a second, one per
+log segment during an outage, and an app that doesn't archive has none. Copying a data
+directory copies its receipt too, so give a copy that runs beside the original its own prefix.
+
+**Only one machine may use a prefix, so switch the old one off before you restore somewhere
+else.** Two on one prefix is a mistake the archive finds but can't prevent, and an old machine
+that comes back is the same thing. Each node reads the manifest before it replaces it, and stops
+if it isn't its own. Until then it can upload, and that damages nothing: every object's name ends
+in a checksum of the generation up to there, so two nodes never write to the same name, except
+for the manifest.
+
+**A manifest upload that hangs, as on a hard NFS mount, can still arrive much later** and put
+the old machine's back over the live one. Restores from that prefix may then fail, because the
+live node has deleted what that manifest names, or they bring back the old machine's records.
+Never a mix of both, and a restore that fails for this leaves a database in its destination as it
+was. The live node stops at its next upload and says so: restart it with a prefix nothing has
+used.
+
+It can also be the live node's own manifest that is late, and it doesn't have to hang for that. It
+only has to be slower than the next one of an old machine that is still running and has just
+started a new generation. That next one comes a second later at the earliest, or sooner if the
+old machine is filling whole log segments, or if its next generation is already due. By then the old machine has deleted what the live
+node's manifest names, and restores fail until the live node starts its next generation. Only the
+old machine finds out, at its next upload. It stops, and says that another node writes to the
+prefix.
+
+**One machine alone can meet this on a store across a network.** An upload that was reported as
+failed can still arrive, and put an older manifest of the same machine back. If that is the one
+before the last, the archive goes on from it with the next commit. If it is older, the archive
+stops at the next commit, with the same notice. Until that commit nothing looks. A restore then
+brings back what the older manifest names, or is refused if that generation has been deleted.
+
+Closing these gaps needs a PUT that fails when the object has changed, which `ObjectStore` doesn't
+have.
+
+So keep a machine you have replaced switched off, and give each node that still runs a prefix of
+its own when you see this notice.
+
+**Stop the app before you copy its bucket.** A running archive replaces the manifest about once a
+second and deletes old generations, so a copy made meanwhile can hold a manifest without the
+objects it names. `restore` refuses such a copy, and that is a bad time to find out.
+
+### A disk that goes away
+
+A bucket's disk that is unmounted leaves an empty directory under the same path, and an upload
+into it succeeds. So the first upload puts a small file in the bucket root,
+`charpente-bucket.mark`, and a process that has seen it looks for it before and after every
+operation. Without it every operation fails: nothing is written or deleted there, `behind` says
+why once a write has waited 60 s, and the archive goes on by itself when the disk is back.
+
+Keep the mark when you copy a bucket or clean one up. If only the mark is lost, uploads stop, and
+the notice names the file and says how to put it back: with `touch`, or with a restart if the
+running process made it. A bucket from an older release gets its mark at the first upload, and
+the archive uploads nothing until it has accepted what the bucket holds.
+
+It doesn't catch:
+
+- a disk that goes and returns within a single operation;
+- a disk that is away for the very first upload to a bucket without a mark. The mark then goes to
+  the directory underneath, and the real bucket is refused until a restart;
+- a directory underneath that has a mark of its own, from that case or because the app once
+  started without the disk;
+- a disk mounted below the bucket root, for one prefix;
+- an `ObjectStore` of your own that writes to a mounted disk.
+
+The first three need a directory underneath that takes the writes. Keep the bucket one level
+below the mount point, as "Turning it on" says, and there is none.
+
+### A bucket whose manifest is missing
+
+An app that starts while its disk is away finds an empty bucket. If its data directory has
+archived there before, the archive doesn't take that for a new one: it begins no backup in it,
+says `behind` at once and again every 10 minutes, looks for the manifest every second, and goes
+on by itself when it is back. It still releases the log past `pin_segments`. A bucket you emptied
+on purpose looks the same, so restart with a new prefix.
+
 ### The notices an archive raises
 
 An archive failure is never a database failure. The kernel arm absorbs every error `step`
 returns — a `?` there would kill a serving node over a transient PUT — and the archive
 retries the same key with the same bytes, so absorbing loses nothing. A PUT that fails
 inside the pin bound therefore produces **no notice at all**, on purpose: it is the expected
-shape of an object store having a bad minute.
+shape of an object store having a bad minute. One that lasts longer than that minute gets the
+`behind` line above.
 
-Three conditions do print, on stderr, prefixed `charpente archive:`. Under `serve::archive`
-that is the entire operator surface — the kernel owns the `Archive`, and there is no handle
-to poll — so this is what to watch.
+Those two lines, the refusal above, the `no longer keeps seq` line above and the three
+conditions below print on stderr, prefixed `charpente archive:`. That is the entire operator
+surface — the kernel owns the `Archive`, and there is no handle to poll — so this is what to
+watch. A caller that drives its own `Kernel` reads the same lines from
+`Kernel::take_archive_notice`, except `no longer keeps seq`: a checkpoint prints that one, also
+when the archive has stopped, and it goes to stderr only.
 
 **A gap.** The archive fell more than `pin_segments` behind, released its pin so `Wal::gc`
 could proceed, and abandoned the generation it was building. The notice names the bound, how
@@ -11262,20 +11607,22 @@ the log reclaims while the pin is released is in no archived generation at all, 
 successful contact opens a fresh generation with a full snapshot rather than resuming the old
 one. Recoverable, and the archive recovers on its own.
 
-**A foreign manifest, or one that will not decode.** Either way the archive releases its pin
-and **stops permanently** — `stopped()` is terminal, and because the archive is an arm of the
-same single process, recovering it costs a *database* restart; there is no in-process
-re-open. A foreign manifest is one naming a different `writer`, and the notice gives both
-identities and both generations. An unreadable one wraps the decode failure — a CRC mismatch,
-a truncated object and a malformed body call for different operator actions, and only the
-decoder can tell them apart — and refuses rather than opening a fresh generation over objects
-it cannot prove are its own. Both name the manifest key, the prefix and the fix, and both say
-what is in the bucket conditionally on which check site raised them: at open this archive has
-uploaded nothing and the generation the manifest names is the live, untouched one, while at a
-swap its own objects are already there and the "remove that manifest object" remedy abandons
-them. Neither retries — two writers on one prefix is a configuration fact no amount of
-retrying reaches, and a silent forever-retry is how an archive stops shipping without ever
-saying so.
+**A foreign manifest, or one that will not decode.** Either way the archive no longer holds the
+log for what it hasn't shipped (only the one record a restart compares, for a while, above),
+and **stops permanently**, and says so again every 10 minutes like the refusal above —
+`stopped()` is terminal, and because the archive is an arm of the same single process,
+recovering it costs a *database* restart; there is no in-process re-open. A foreign manifest is
+one naming a different `writer`, and the notice gives both identities and both generations. An
+unreadable one wraps the decode failure — a CRC mismatch, a truncated object and a malformed
+body call for different operator actions, and only the decoder can tell them apart — and
+refuses rather than opening a fresh generation over objects it cannot prove are its own. Both
+name the manifest key, the prefix and the fix, and both say what is in the bucket conditionally
+on which check site raised them: at open this archive has uploaded nothing and the generation
+the manifest names is the live, untouched one, while at a swap its own objects are already
+there. Don't delete the manifest to get going again: a directory that has archived there before
+waits for it to come back. Start with a new prefix. Neither retries — two writers on one prefix
+is a configuration fact no amount of retrying reaches, and a silent forever-retry is how an
+archive stops shipping without ever saying so.
 
 **Reclamation refusing a retired generation's snapshot.** A superseded generation's
 `snapshot/meta` claimed more batch objects than the archive will enumerate out of one
@@ -11286,9 +11633,12 @@ the prefix and the generation.
 
 ### A bucket from another release is refused
 
-The manifest carries a `format` (`MANIFEST_FORMAT`, 6 in 0.7) that moves when a release
-changes what an archive holds. `restore` and an archiving node that adopts a prefix both refuse a manifest with another
-format, or with none (a 0.2 bucket), and the archive stops rather than write over it (the node keeps serving):
+The manifest carries a `format` (`MANIFEST_FORMAT`, 7) that moves when a release changes what
+an archive holds. `restore` and an archiving node that adopts a prefix both refuse a manifest
+with another format, or with none (a 0.2 bucket), and the archive stops rather than write over
+it (the node keeps serving). Format 6, which 0.7 and 0.8 write, is the exception: it lacks only
+the two fields below, so `restore` reads it, and a node restored from it goes on with the same
+prefix, in a new generation. Any other is refused:
 
 <!-- pinned -->
 ```text
@@ -11297,8 +11647,17 @@ reads <expected>); charpente does not migrate its own formats between releases (
 — archive to a fresh bucket prefix from a node running this release
 ```
 
-New manifest fields go after `format`, so an older binary still reaches this refusal. `<found>` is `none` when the field is absent. Nothing is converted: point the archive at a
-fresh prefix and take a new snapshot.
+New manifest fields go after `format`, so an older binary still reaches this refusal: 0.8
+refuses a bucket this release has written to, by this text, in `restore` and in
+`serve::archive`. Restore it with the release that wrote it, and give a node that goes back to
+0.8 a fresh prefix. `<found>` is `none` when the field is absent. Nothing is converted: point
+the archive at a fresh prefix and take a new snapshot.
+
+Format 7 adds the number of objects in the snapshot, which says when a chain has grown long
+enough to roll, and ends every object's name in a checksum, which the manifest and the snapshot's
+metadata list. In format 6 two nodes on one prefix wrote to the same names and replaced each
+other's objects, and `restore` could bring back part of one node and part of the other. Now each
+has names of its own, and `restore` refuses an object that doesn't match its name.
 
 ### Restoring from an archive
 
@@ -11341,6 +11700,43 @@ restored generation 7 into "./data"
   §6), so restore can re-fire mail and third-party calls that already ran (idempotency keys
   are what make that exactly-once-observable)
 ```
+
+### A backup from before a deploy
+
+The archive goes on with the same generation across your deploys, so a bucket can hold a
+snapshot with a table at version 1 and, after it, the migration to version 2. **Restore with
+the binary that last archived there, or a newer one.** Rows older than the binary go in
+undecoded, and the migration rewrites them: the one in the bucket, or the one that runs when
+the app starts.
+
+A binary that can't read where the backup ends is refused before anything is written, and the
+text says which one can:
+
+```text
+restore: table "Widget" is at persisted version 2 but this binary is compiled for version 1 —
+the binary is older than the data; run a binary built for at least version 2. Fix: run restore
+with the binary that last archived to this prefix. Nothing in the destination has been touched
+```
+
+A migration that the backup ends in the middle of is finished only by the version that began
+it, so there even a newer binary is refused, in the same way.
+
+**Deleting an old migration step** from your source has the same effect as an older binary: a
+backup that ends before that step is refused, with the version it needs. A bucket keeps the old
+rows until the archive starts a new generation, but the log after them holds the migration, so
+once the deployed app has migrated and archived, the step can go.
+
+**A deploy that drops a table** leaves its rows in the bucket until the next generation, and a
+binary without the table has nowhere to put them:
+
+<!-- pinned -->
+```text
+the backup holds writes to table "<table>", which this binary does not register, so it has
+nowhere to put them. Fix: register the table's row type again, as it was, and run restore with
+that build. The build without it can start on the restored directory
+```
+
+So keep the previous build until the archive has started a new generation.
 
 ### Stop the node first
 
@@ -11455,14 +11851,30 @@ print an operator notice when they do. If you see those notices repeatedly, the 
 accumulating and the cause is worth fixing at the source.
 
 **And a third class, which prints nothing.** When a generation rolls, the archive deletes the
-superseded generation's objects one per step. If that drain is interrupted — a gap, a restart,
-the process dying, or the retired generation's snapshot metadata failing to read — whatever it
-had not reached yet stays in the bucket for good. The next roll reclaims the generation it just
+superseded generation's objects one per step, starting with the next manifest it writes. If the
+process stops before that, or the drain is interrupted — a gap, a restart, the process dying, or
+the retired generation's snapshot metadata failing to read — whatever it had not reached yet
+stays in the bucket for good. The next roll reclaims the generation it just
 superseded and never returns to an older one. Unlike the two above, **this leaves no operator
 notice**: every cause of it is an ordinary event that reports itself already, and the leftover
 objects are a silent side effect rather than a failure. In a healthy deployment it is the most
 common source of orphans. Nothing in charpente can reach them, for the same reason as the rest:
 no manifest names them.
+
+**A fourth is what an unclean stop leaves.** A process that dies after an upload and before the
+manifest that names it leaves that object behind: one span, or the part of a snapshot that was
+done. The next start used to write over it. Now that names end in a checksum, it writes to the
+same name only if it uploads the same records. A machine that comes back after it was replaced
+leaves the same, once, and then stops.
+
+**How to tell what is left over.** Objects are named `<prefix>/<generation>/…`. First make sure
+that one machine uses the prefix, and that any machine it replaced is off. Then restore to a
+scratch directory. If that works, `<app> restore` prints the generation that the manifest names,
+and what is under a **lower** number is left over, so you can delete it. If the restore fails, or
+two machines may have used the prefix at the same time, delete nothing: a lower number may be the
+backup you need. Leave the current number and anything above it alone as well, because an upload
+may be running there. What is left over in it can go once the archive has moved on to the next
+generation.
 
 **Why no code closes this.** An object left by a failed upload is orphaned *precisely in
 that no manifest ever recorded it*. Nothing but a LIST of the prefix could find one, and a
@@ -11472,7 +11884,13 @@ lifecycle rule is the mechanism designed for exactly this, so it is where this b
 
 **What the archive does reclaim, so you do not double up.** When a generation rolls, the
 archive deletes the superseded generation's objects **by name**, out of its own manifest and
-its own snapshot metadata. That happens after the new manifest is durable, never before.
+its own snapshot metadata. That happens when the new manifest is durable and the archive has
+found it still in place before writing the one after. So an app that goes quiet right after a
+roll keeps both generations in the bucket until its next commit, and for good if it stops before
+that. What is left over then is a whole backup: a snapshot of every table and the log after it.
+A generation also stays if an older manifest of the archive's own arrives late, as above. If that
+one is from before a roll, and the next manifest is another roll, the generation between the two
+is never deleted.
 Do **not** add an age-based expiry over the generation objects themselves to "help": age has
 nothing to do with supersession, and a rule aggressive enough to reclaim a superseded
 generation will eventually delete a live one that a restore needs.

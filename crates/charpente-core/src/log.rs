@@ -392,6 +392,26 @@ impl Wal {
         up_to: u64,
         max_bytes: usize,
     ) -> io::Result<Vec<(u64, Vec<u8>)>> {
+        self.read_on(from_seq, up_to, max_bytes, u64::MAX, &mut None)
+    }
+
+    /// `read_from`, for a reader that follows the log. Frames have no index,
+    /// so finding one in the middle of a segment means walking every frame
+    /// before it; `at` is where this reader's last call stopped, and the walk
+    /// starts there when that is in the right segment and not past
+    /// `from_seq`. `None` walks from the segment's start. A read that fails
+    /// on the way to `from_seq` keeps the frames already walked, so a retry
+    /// reads on from there. So does one that has walked `max_walk` bytes
+    /// without getting there, which returns no frames: ask again.
+    pub fn read_on(
+        &self,
+        from_seq: u64,
+        up_to: u64,
+        max_bytes: usize,
+        max_walk: u64,
+        at: &mut Option<LogPosition>,
+    ) -> io::Result<Vec<(u64, Vec<u8>)>> {
+        let start = at.take();
         if from_seq < self.base_seq {
             return Err(corrupt(format!(
                 "read_from({from_seq}) but the log's base is {} — those frames are GC'd; \
@@ -408,6 +428,7 @@ impl Wal {
         let names = self.disk.list(&prefix)?;
         let mut out = Vec::new();
         let mut bytes = 0usize;
+        let mut walked = 0u64;
         for (index, name) in names.iter().enumerate() {
             let base = parse_segment_name(&self.cfg.dir, name)?;
             // A segment's end is the next segment's base (the tail segment
@@ -422,21 +443,45 @@ impl Wal {
             }
             let file = self.disk.open(name)?;
             let len = file.len()?;
-            let mut offset = 0u64;
-            let mut seq = base;
+            let (mut offset, mut seq) = match start {
+                Some(p) if p.segment == base && p.seq <= from_seq => (p.offset, p.seq),
+                _ => (0, base),
+            };
             while seq <= up_to {
+                if seq <= from_seq {
+                    *at = Some(LogPosition {
+                        segment: base,
+                        seq,
+                        offset,
+                    });
+                }
                 match read_frame(&*file, len, offset, seq)? {
                     Frame::Valid { payload } => {
                         let flen = payload.len();
-                        if seq >= from_seq {
+                        offset += HEADER_BYTES + flen as u64;
+                        seq += 1;
+                        if seq > from_seq {
                             bytes += flen;
-                            out.push((seq, payload));
+                            out.push((seq - 1, payload));
                             if bytes >= max_bytes {
+                                *at = Some(LogPosition {
+                                    segment: base,
+                                    seq,
+                                    offset,
+                                });
+                                return Ok(out);
+                            }
+                        } else {
+                            walked += HEADER_BYTES + flen as u64;
+                            if walked >= max_walk && seq < from_seq {
+                                *at = Some(LogPosition {
+                                    segment: base,
+                                    seq,
+                                    offset,
+                                });
                                 return Ok(out);
                             }
                         }
-                        seq += 1;
-                        offset += HEADER_BYTES + flen as u64;
                     }
                     Frame::CleanEnd => break,
                     Frame::Invalid => {
@@ -451,6 +496,11 @@ impl Wal {
                 }
             }
             if seq > up_to {
+                *at = Some(LogPosition {
+                    segment: base,
+                    seq,
+                    offset,
+                });
                 break;
             }
         }
@@ -465,6 +515,16 @@ impl Wal {
     /// replays as no-ops through the store's skip_through gate, once
     /// `Db::open` seeds recovery from `base_seq` — T3).
     pub fn gc(&mut self, keep_from: u64, retain_segments: usize) -> io::Result<()> {
+        self.gc_over(|_| keep_from, retain_segments)
+    }
+
+    /// `gc`, with a `keep_from` that depends on the segments there are: it is
+    /// given the first seq of each, oldest first, and the open one is the last.
+    pub(crate) fn gc_over(
+        &mut self,
+        keep_from: impl FnOnce(&[u64]) -> u64,
+        retain_segments: usize,
+    ) -> io::Result<()> {
         self.check_poison()?;
         let prefix = format!("{}/", self.cfg.dir);
         let names = self.guard(self.disk.list(&prefix))?;
@@ -472,6 +532,7 @@ impl Wal {
         for name in &names {
             bases.push(parse_segment_name(&self.cfg.dir, name)?);
         }
+        let keep_from = keep_from(&bases);
         let deletable = names.len().saturating_sub(retain_segments.max(1));
         for i in 0..deletable {
             // names[i]'s frames end where names[i + 1] begins.
@@ -580,6 +641,17 @@ fn read_frame(file: &dyn File, len: u64, offset: u64, expected_seq: u64) -> io::
         return Ok(Frame::Invalid);
     }
     Ok(Frame::Valid { payload })
+}
+
+/// Where a reader of the log stopped (`Wal::read_on`): frame `seq` starts
+/// `offset` bytes into the segment based at `segment`. Appended frames never
+/// move while a `Wal` is open, so one it handed out stays true; the frame's
+/// own seq and checksum are verified there like anywhere else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LogPosition {
+    segment: u64,
+    seq: u64,
+    offset: u64,
 }
 
 /// The frame checksum: both replication sides recompute it independently —

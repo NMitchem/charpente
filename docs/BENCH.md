@@ -1824,3 +1824,259 @@ an explanation found after its refusal.
 - **The clean-build cost of the outbound dependencies is unmeasured.** The
   2026-09-09 reading above predates them, and the rest of outbound effects, and
   describes only the commit it was taken at.
+
+---
+
+## Restoring from an archive
+
+**On one laptop, a database of 1,000,000 rows is back and answering in 2.5 seconds, and in 12.4
+seconds with three indexes. 100,000 rows take 0.4 seconds, and 28 seconds with the longest log
+that the defaults allow.** All of that is without the download, which depends on your connection
+("What it can't show"). Reproduce with `cargo run --release -p bench-harness --bin bench --
+restore`, with `--dir PATH` to measure another disk.
+
+Taken on 2026-12-25 (Apple M4 Pro, 12 cores, Darwin 27.2.0 arm64, apfs, F_FULLFSYNC, `release`
+with redb's debug assertions on), in one invocation. In seconds:
+
+| case | total, median of 5 | lowest to highest | download | check | rows | replay | start |
+|---|---|---|---|---|---|---|---|
+| 1M rows | **2.480** | 2.459 to 2.949 | 0.006 | 0.040 | 2.351 | 0.000 | 0.083 |
+| 100k rows, longest log | **28.101** | 27.316 to 28.629 | 0.012 | 0.573 | 0.299 | 26.856 | 0.362 |
+| 1M rows, 3 indexes | **12.401** | 12.312 to 12.496 | 0.006 | 0.031 | 12.188 | 0.000 | 0.175 |
+| 100k rows | **0.368** | 0.358 to 0.395 | 0.000 | 0.035 | 0.311 | 0.000 | 0.021 |
+
+No run was refused. The spreads are 20%, 5%, 1% and 10%, and before each run the disk took 3.0 to
+4.0 ms for its 4 KiB, with a limit of 6.06 ms.
+
+- **Replaying a write costs about ten times what storing a row does.** The longest log holds
+  1,121,000 writes, 24 µs each. A row of the snapshot takes 2.4 µs without an index. So for a small
+  database the log since the last snapshot decides how long a restore takes, and
+  `ArchiveConfig::snapshot_every` can keep it shorter.
+- **Three indexes made the same restore five times as long.** They add 9.8 s for a million rows,
+  about 3.3 µs for each index entry.
+- **The first start was slower.** In the very first run the app took 0.474 s to answer, and 0.077 to
+  0.096 s in the other four of that case. That run alone makes the spread of 20%. A new machine
+  starts the app for the first time as well, so it may see the longer time. Nothing here says why.
+
+### What it measures
+
+How long a person waits once a machine is lost, from an empty data directory to the first
+answered request. The instrument fills a database, archives it into a directory beside it with
+the settings of `--archive-to` (GUIDE §15), and reads that archive into memory. Then the clock
+starts, and it restores the archive into an empty directory. Then it starts a new process there
+and asks it for the row that was written last. A wrong answer fails the run. Each case is
+restored five times, and the run with the median total is published whole, so its parts add up:
+
+| part | what it is |
+|---|---|
+| download | handing the objects over from memory, all GETs together |
+| check | reading what the backup holds and checking its log, before anything is written |
+| rows | storing the snapshot's rows and opening the database on them |
+| replay | replaying the log since the snapshot, up to the last checkpoint |
+| start | starting the app on the restored directory, up to its first answer |
+
+| case | rows in the snapshot | log since the snapshot | GETs | bytes |
+|---|---|---|---|---|
+| 1M rows | 1,000,000 | none | 1,004 | 240.0 MB |
+| 100k rows, longest log | 100,000 | as many objects as the defaults allow, 1,000 writes in each | 2,354 | 611.4 MB |
+| 1M rows, 3 indexes | 1,000,000 | none | 1,004 | 240.0 MB |
+| 100k rows | 100,000 | none | 104 | 24.0 MB |
+
+A row is about 230 bytes, and a write is a commit that replaces one row.
+
+**Building an index is no part of its own.** `restore` writes a row's index entries together with
+the row, so what three indexes cost is the difference between the first case and the third.
+
+**How long the longest log is.** With the defaults, the archive takes its next snapshot when the
+log holds 1,024 objects more than the snapshot does. The instrument fills the log to within one
+object of that, and fails if a little more doesn't bring the next snapshot. The archive ships
+about once a second, so this is a little under twenty minutes of an app that takes 1,000 writes a
+second. **The limit counts objects, not bytes.** An app that writes more has more in each object,
+up to a whole log segment of 64 MiB, and replays that much more.
+
+### What it can't show
+
+- **The download.** A real one adds the time that the case's bytes take on your connection and
+  about one round trip for each of its GETs, because `restore` asks for one object at a time. The
+  log is read twice, once to check it and once to replay it, and both are counted.
+- **A folder as the bucket.** `FsObjectStore` syncs an object and the directories above it before
+  it hands the object over, six or seven syncs for a GET. What that costs depends on the disk.
+- **A busy disk.** Each run waits for a calm one. "The first method", below, shows how much longer
+  a restore can take without that.
+- **Anything before the restore:** noticing, finding a machine, and building or copying the app.
+- **A restore with a newer version of the app.** Migrations run when it starts, and no case has
+  one.
+
+### What refuses a run
+
+The rules of the compile-latency instrument (above): a machine that was busy before the run or
+slept during it, fewer than three accepted runs, or runs that lie more than 30% apart.
+
+And a busy disk. Before the first case, the instrument writes 4 KiB and syncs them, 20 times, and
+takes the median. It does that again before each run, and waits until the median is at most twice
+the first one. After five minutes it takes the run anyway and refuses it. Each run prints its
+value.
+
+**These were settled before the first number.** The cases run in the order of the table, the most
+telling first, and each prints its result when its fifth run is over. So an invocation that is cut
+off keeps the cases it has finished, and a case without all five runs has no figure, however many
+it had. A case that has a figure isn't measured again to get a better one. A refused case may be
+measured again, whole, and then this section says how often it was refused.
+
+### The first method (2026-12-25)
+
+The first run left the archive in its directory, on the disk that it restored to, and before each
+restore it waited only for the load to fall. (Apple M4 Pro, 12 cores, Darwin 27.2.0 arm64, apfs,
+F_FULLFSYNC, `release` with redb's debug assertions on.) It accepted one case and refused three:
+
+| case | total | of it download | |
+|---|---|---|---|
+| 1M rows | 2.599 s (2.571 to 2.834) | 0.179 s | accepted, spread 10% |
+| 100k rows, longest log | 25.0 to 34.9 s | 0.9 to 4.6 s | **refused**, spread 39% |
+| 1M rows, 3 indexes | 20.9 to 33.4 s | 7.1 to 18.6 s | **refused**, spread 60% |
+| 100k rows | 0.57 to 3.79 s | 0.14 to 2.79 s | **refused**, spread 565% |
+
+**Why the method changed.** Handing over the same 240 MB took 0.2 s in one case and up to 18.6 s
+in another. `FsObjectStore` syncs what it reads, and a sync waits for whatever else its disk has
+still to write, from this restore or from one before it. That is the likely reason, from reading
+the code; nothing has measured it apart. Whoever has lost a machine has the archive on another
+disk. So the objects now come from memory, and each run waits for a calm disk.
+
+**This was decided before any number from the new method existed.** All four cases are measured
+with it, the accepted one too, so that they can be compared. Its 2.599 s stays here and is not a
+figure of the new method. The refused ranges are no figures at all.
+
+## What a backup costs a running app
+
+**On the app's own disk, a backup slows the app while a full copy of the database is made: the median
+reply took 12.0 ms instead of 6.9. By the limits below, that is a reason to change the design.** Under
+full load the app took 8% fewer requests there. With the bucket elsewhere, full load showed no
+measurable cost. Under a steady load the rounds contradict each other too much to say, for either.
+
+Reproduce with `cargo run --release -p bench-harness --bin bench -- archive`, with `--dir PATH` to
+measure another disk.
+
+Taken on 2026-12-25, 19:30 to 19:50, on 9ba43248 (Apple M4 Pro, 12 cores, Darwin 27.2.0 arm64, apfs,
+F_FULLFSYNC, `release` with redb's debug assertions on), in one invocation. No run was refused. The
+medians of five rounds, times in ms:
+
+| case | backup | requests a second | p50 | p99 | p99.9 | slowest |
+|---|---|---|---|---|---|---|
+| steady, during the first backup | off | 856 | 6.9 | 19.4 | 44.0 | 47.0 |
+| | **same-disk** | 856 | **12.0** | 39.1 | 54.6 | 64.8 |
+| | elsewhere | 856 | 7.2 | 23.6 | 43.9 | 50.4 |
+| as many requests as it takes | off | 4,278 | 13.4 | 68.4 | 88.3 | 108.4 |
+| | **same-disk** | **4,042** | 13.7 | 67.2 | 90.2 | 90.6 |
+| | elsewhere | 4,829 | 11.1 | 64.0 | 79.5 | 94.2 |
+| steady | off | 856 | 6.9 | 22.4 | 43.3 | 48.4 |
+| | same-disk | 856 | 7.2 | 27.5 | 50.1 | 57.9 |
+| | elsewhere | 856 | 8.2 | 29.3 | 53.4 | 59.5 |
+
+How much worse than without a backup, round by round: the median change, and the least and the most.
+A minus is better. What decides is this table and not the difference between two medians above.
+
+| case | backup | requests a second | p50 | p99 | p99.9, in syncs | slowest, in syncs | in all |
+|---|---|---|---|---|---|---|---|
+| steady, during the first backup | same-disk | 0% | **+73% (+26 to +86)** | +102% (-99 to +124) | +2.4 (-707 to +5.0) | +3.0 (-708 to +5.6) | **a reason to change the design** |
+| | elsewhere | 0% | +7% (-22 to +21) | +17% (-99 to +90) | +0.4 (-710 to +5.9) | +1.1 (-711 to +8.0) | unresolved |
+| as many requests as it takes | same-disk | **+7.7% (+4.6 to +12.8)** | +6.0% (+2.7 to +11.7) | -1% (-8 to +7) | +0.6 (-6.4 to +3.1) | -0.7 (-9.9 to +2.0) | **noticeable** |
+| | elsewhere | +1.1% (-14.0 to +4.5) | -2.7% (-17.0 to +3.3) | -5% (-14 to -2) | 0.0 (-9.6 to +0.8) | -0.6 (-10.5 to +1.0) | no measurable cost |
+| steady | same-disk | 0% | +5.1% (-12.6 to +11.5) | +27% (-3 to +69) | +0.8 (-0.2 to +8.7) | +2.4 (-0.3 to +10.7) | unresolved |
+| | elsewhere | 0% | +2.2% (-23.5 to +24.1) | +13% (-15 to +74) | +2.5 (-0.5 to +21.9) | +2.8 (0.0 to +24.6) | unresolved |
+
+A sync was 4.01 ms.
+
+- **Unresolved doesn't mean free.** Under the steady load, p99 was longer in four of five rounds with
+  the bucket on the same disk, and in three of five with it elsewhere. DESIGN §9 item 11 has the run
+  that would settle it.
+- **One run without a backup stood still for about 2.8 s.** It was the first run of the case with the
+  first backup, right after its database had been filled, and nothing here says why. No rule refuses
+  it, so it counts, and all the changes near -99% and -700 syncs come from it. It hides a cost. In
+  the other four rounds p50 and p99 were longer in each: with the bucket on the same disk by 64 to
+  86% and by 73 to 124%, and with it elsewhere by 4 to 21% and by 9 to 90%.
+- **The archive's receipt is not what costs.** It was written once a second and took 2.4 to 4.5 ms,
+  while the app answers nobody. That doesn't show as a stall every second. Moments with replies slower
+  than the p99.9 of the run without a backup came 0.00 to 0.35 times a second with one, and 0.10 to
+  0.25 times without.
+- **What probably costs is the bucket's syncs on the disk that the log needs.** `FsObjectStore` makes
+  seven for each object of a full copy, one after the other, and a commit waits for the one that is
+  running. In between it makes 14 a second. This is read from the code, and it fits that the same
+  copy to a bucket elsewhere cost much less. DESIGN §9 item 10 has what could be changed.
+
+**What else was running.** Spotlight indexed from about 19:34 to 19:36, with up to 290% of a core. To
+go by the length of the runs, that was during the case with as many requests as it takes, where three
+of the five rounds took fewer requests in all three kinds of run. Docker was up with four idle
+databases. Nothing was measured again.
+
+### What it can't show
+
+- **A real network.** `elsewhere` answers from memory after 30 ms. A client for a cloud store also
+  needs CPU, for encryption above all, and shares the machine's connection with the app's users.
+- **Another app.** This one writes in every request, one small row at a time. Reads wait for the same
+  thread, and an app that mostly reads commits less.
+- **Another disk.** With a slower sync than 4 ms, a backup on the same disk costs more.
+
+Everything below was written before the first number.
+
+### What it measures
+
+What the users of an app notice when it runs with `--archive-to` (GUIDE §15). The instrument starts
+`bench-app` on a new directory and sends it the canonical transaction over 64 connections. It does
+that with the same binary and the same requests in three ways:
+
+| run | the backup |
+|---|---|
+| off | none |
+| same-disk | to a directory on the app's own disk. This is the worst case for that disk, because the bucket's syncs compete with the log's. GUIDE §15 says to use another one |
+| elsewhere | to a bucket that takes 30 ms for each operation and never touches this disk. It stands in for one on another machine, and leaves what the app itself has to do |
+
+There are three cases:
+
+- **As many requests as it takes.** Each connection sends its next request when it has the reply to
+  the last one.
+- **Steady.** A fifth of what the first case reached without a backup. The requests are due on a
+  schedule that doesn't wait for replies. One that is held up counts from when it was due, so a
+  stall is charged to every request that it holds up.
+- **Steady, during the first backup.** The app holds 2,000,000 rows of about 230 bytes, and the
+  whole window lies within the snapshot. Each new generation makes such a snapshot again.
+
+A run is 5 s of warmup, which don't count, and a window of 20 s. A round is the three runs one after
+the other, and they take turns at going first. Each case has five rounds. `bench-app` also times the
+archive's receipt, the one file that a backup writes and syncs on the app's own disk while no
+request can go on.
+
+### How it is judged
+
+**These limits were settled before the first number.** Each run with a backup is compared with the
+one without in its own round. The median of the five changes decides, by this table:
+
+| value | no measurable cost | small | a reason to change the design |
+|---|---|---|---|
+| requests a second | under 2% fewer | up to 5% | over 10% |
+| p50 | under 2% longer | up to 5% | over 10% |
+| p99 | under 5% longer | up to 10% | over 25% |
+| p99.9, and the slowest reply | under half a sync longer | up to 2 syncs | over 5 syncs |
+
+A sync is what 4 KiB take to be durable on this disk before the first case. One sync of the receipt
+can hold a request up by that much, and by as much again if it just misses a commit, so two are what
+the design is expected to cost. Between small and the last column a cost is noticeable, and GUIDE §15
+has to state it.
+
+If one of the five changes goes the other way, there is no measurable cost as long as the median
+isn't above small. If it is, the case is unresolved and says nothing. The worst value of a case
+counts for the whole case.
+
+### What refuses a run
+
+The rules of the restore benchmark (above): a machine that was busy before the run or slept during
+it, and a disk that takes more than twice as long for a small write as before the first case. And:
+
+- a request that wasn't answered with 200, which ends the invocation;
+- a client that was busy for more than 90% of the window;
+- a backup in the wrong state: any notice of the archive but `caught up`, no `caught up` before the
+  window opens, or, in the third case, one before it closes.
+
+A refused run takes its whole round with it, and at most two rounds are run again for that. A case
+without five rounds has no figure. A case that has a figure isn't measured again to get a better
+one. The cases run in the order above, and an invocation that is cut off keeps the ones it has
+finished.
