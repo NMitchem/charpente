@@ -172,7 +172,7 @@ mod tests {
 
     #[test]
     fn a_reading_is_taken_from_every_reply() {
-        let replies: Vec<Reply> = (1..=1_000)
+        let replies: Vec<Reply> = (1..=1_050)
             .map(|n| Reply {
                 due: ms(n),
                 took: ms(n),
@@ -180,12 +180,12 @@ mod tests {
             .collect();
         let expected = Reading {
             per_second: 500.0,
-            p50: ms(500),
-            p99: ms(990),
-            p999: ms(999),
-            slowest: ms(1_000),
+            p50: ms(525),
+            p99: ms(1_040),
+            p999: ms(1_049),
+            slowest: ms(1_050),
         };
-        assert_eq!(reading(&replies, ms(2_000)), expected);
+        assert_eq!(reading(&replies, ms(2_100)), expected);
     }
 
     #[test]

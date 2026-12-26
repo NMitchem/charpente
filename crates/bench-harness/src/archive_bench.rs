@@ -30,7 +30,7 @@ use crate::measure::{Heartbeat, process_cpu};
 use crate::restore_bench::{Plain, archive_config, mix};
 use crate::wire::{free_addr, spawn_target};
 use crate::wire_accounting::SATURATION_FRACTION;
-use crate::{Bump, SLOTS, Slot, hit};
+use crate::{Bump, SLOTS, hit};
 
 /// As many as one commit takes, so the app is as fast as it gets (docs/BENCH.md's sweep).
 const CONNECTIONS: u32 = 64;
