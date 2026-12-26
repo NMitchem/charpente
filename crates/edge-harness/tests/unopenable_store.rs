@@ -33,7 +33,17 @@ const CHILD_TEST_NAME: &str = "unopenable_store_with_compacted_wal_is_a_named_ha
 /// (`crates/guide-examples/tests/hook_census.rs` holds that at zero).
 #[test]
 fn an_unopenable_store_prints_no_raw_panic_trace() {
-    let out = std::process::Command::new(env!("CARGO"))
+    let mut cargo = std::process::Command::new(env!("CARGO"));
+    // Cargo set these for this test's own package, and `ring`'s build script
+    // watches them: a build that inherits them recompiles `ring` and every
+    // crate above it, and so does the next build without them.
+    for (name, _) in std::env::vars_os() {
+        let name = name.to_string_lossy();
+        if name.starts_with("CARGO_PKG_") || name.starts_with("CARGO_MANIFEST_") {
+            cargo.env_remove(&*name);
+        }
+    }
+    let out = cargo
         .args([
             "test",
             "-p",

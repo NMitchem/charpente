@@ -1,3 +1,5 @@
+mod support;
+
 use std::process::Command;
 
 // Process spawning is edge tooling here, outside the deterministic core
@@ -6,7 +8,7 @@ use std::process::Command;
 // integration tests are separate binaries).
 #[allow(clippy::disallowed_methods)]
 fn charpente() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_charpente"))
+    support::without_package_env(Command::new(env!("CARGO_BIN_EXE_charpente")))
 }
 
 fn invoicing_dir() -> String {

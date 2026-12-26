@@ -1,3 +1,5 @@
+mod support;
+
 use std::process::Command;
 
 // Process spawning is edge tooling here, outside the deterministic core
@@ -11,7 +13,7 @@ use std::process::Command;
 // verdict's, asserting the same exit codes whatever runs them.
 #[allow(clippy::disallowed_methods)]
 fn charpente() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_charpente"));
+    let mut command = support::without_package_env(Command::new(env!("CARGO_BIN_EXE_charpente")));
     command
         .env_remove("CHARPENTE_SIM_NO_SHRINK")
         .env_remove("CHARPENTE_SIM_MASTER_SEED")

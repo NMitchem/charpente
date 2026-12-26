@@ -14,11 +14,13 @@
 //! check for. Nothing here is inside the deterministic boundary.
 #![allow(clippy::disallowed_methods)]
 
+mod support;
+
 use std::path::PathBuf;
 use std::process::Command;
 
 fn charpente() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_charpente"))
+    support::without_package_env(Command::new(env!("CARGO_BIN_EXE_charpente")))
 }
 
 /// An app crate that really calls `charpente::launch`, so the exec'd binary
