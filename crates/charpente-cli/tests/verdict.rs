@@ -2059,6 +2059,49 @@ fn a_mutation_run_leaves_no_mutant_for_the_users_own_cargo_test() {
     }
 }
 
+/// cargo-mutants 27.1.0 tests a mutant that deletes a field from a struct
+/// literal with a `..base` whatever `--re` says. So a run whose `--re` matches
+/// nothing else is refused, and one whose `--re` matches names the others. A
+/// cargo-mutants that filters them too fails this test, and then the rule can
+/// go.
+#[test]
+#[ignore = "runs cargo-mutants 27.1.0 over a stand-in three times: \
+            cargo test -p charpente-cli --test verdict -- --ignored a_deleted_field"]
+#[allow(clippy::disallowed_methods)] // removes its scratch app
+fn a_deleted_field_never_stands_in_for_what_re_asked_for() {
+    let _serial = serial();
+    let app = few_mutants("deleted-field", None);
+    write(
+        &app,
+        "src/lib.rs",
+        "#[derive(Default)]\npub struct Two {\n    pub a: u32,\n    pub b: u32,\n}\n\n\
+         pub fn one() -> u32 {\n    let two = Two {\n        a: 1,\n        \
+         ..Default::default()\n    };\n    two.a + two.b\n}\n",
+    );
+    commit(&app);
+    let field = "src/lib.rs:9:9: delete field a from struct Two expression in one";
+    let r = mutants_over(&app, &["--re", "no_such_function"]);
+    assert_eq!(r.code, 2, "{}", r.stdout);
+    assert!(
+        r.stderr.contains("NOTHING --re ASKED FOR") && r.stderr.contains(field),
+        "{}",
+        r.stderr
+    );
+    let r = mutants_over(&app, &["--re", "one.* with 0"]);
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    assert!(
+        r.stdout.contains("mutants: 2 total — 2 caught")
+            && r.stdout.contains("  1 mutant may not be among")
+            && r.stdout.contains(&format!("\n    {field}\n")),
+        "{}",
+        r.stdout
+    );
+    let r = mutants_over(&app, &["--re", "delete field a"]);
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    assert!(!r.stdout.contains("may not be among"), "{}", r.stdout);
+    let _ = std::fs::remove_dir_all(app.parent().unwrap());
+}
+
 /// `charpente test --mutants` over a `few_mutants` app, with `extra`.
 fn mutants_over(app: &Path, extra: &[&str]) -> Run {
     mutants_over_in(app, extra, &[])

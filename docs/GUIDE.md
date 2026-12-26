@@ -7002,7 +7002,13 @@ the verdict's: remove that one too.
 **It is not part of `cargo test`.** Every mutant is a rebuild plus a test run,
 so this is an on-demand instrument like the edge harness below, not something
 your inner loop pays for. Scope it at a file or a function (`--file`, `--re`)
-rather than turning it loose on a whole workspace. It needs the pinned tool:
+rather than turning it loose on a whole workspace. One kind of mutant gets past
+`--re`: cargo-mutants 27.1.0 deletes each field of a struct literal that ends in
+a `..base`, in every file it reads, whatever `--re` says. The report names those
+beside the ones you asked for, and they count like any other. If they are all
+the run tested, it measured nothing you asked for and exits 2. To ask for one,
+give its name or a part of it word for word, such as `--re 'delete field a'`: the
+verb can't tell whether a pattern matches it. It needs the pinned tool:
 `cargo install cargo-mutants --version 27.1.0 --locked`. The verb checks for it
 (`cargo mutants --version`) before its own test runs, so a machine without it
 exits 2 with that install line rather than after them.

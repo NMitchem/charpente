@@ -246,6 +246,9 @@ pub(crate) struct Mutant {
     package: Option<String>,
     pub(crate) file: String,
     pub(crate) name: String,
+    /// The kind of change, which says whether `--re` applied (`asked_for`).
+    #[serde(default)]
+    genre: String,
     pub(crate) function: Option<Function>,
 }
 
@@ -674,6 +677,7 @@ pub fn run(args: &[String]) -> i32 {
         first_runs: done.first_runs,
         full_count: done.full_count,
         property: opts.property.as_deref(),
+        res: &opts.res,
         where_: done.where_,
     };
     report(
@@ -798,6 +802,10 @@ pub(crate) fn execute(opts: &Opts, args: &[String]) -> Result<Executed, i32> {
         let code = mutants_pass(opts, &argv, &[], timeout.as_deref(), master_seed, None)?;
         let bound = PassTimeout::of(opts, timeout.as_deref());
         let only = read_pass(&outcomes, code, before.as_deref(), bound, &mut stderr)?;
+        if let Some(refusal) = nothing_asked_for(&only, &opts.res) {
+            eprintln!("{refusal}");
+            return Err(2);
+        }
         return Ok(Executed {
             first: only,
             second: None,
@@ -874,6 +882,10 @@ pub(crate) fn execute(opts: &Opts, args: &[String]) -> Result<Executed, i32> {
     )?;
     let bound = PassTimeout::of(opts, quick_timeout.as_deref());
     let first = read_pass(&outcomes, code, before.as_deref(), bound, &mut stderr)?;
+    if let Some(refusal) = nothing_asked_for(&first, &opts.res) {
+        eprintln!("{refusal}");
+        return Err(2);
+    }
     let left = first.missed + first.timeout;
     let second = if left == 0 {
         println!("mutants: pass 1 caught every viable mutant, so pass 2 has none to judge");
@@ -1519,6 +1531,44 @@ fn read_pass(
     }
 }
 
+/// The mutants a record lists, each with its outcome.
+fn mutants_in(o: &Outcomes) -> impl Iterator<Item = (&Outcome, &Mutant)> + Clone {
+    o.outcomes.iter().filter_map(|x| match &x.scenario {
+        Scenario::Mutant(m) => Some((x, m)),
+        Scenario::Baseline => None,
+    })
+}
+
+/// Whether the run's `--re`s, `res`, asked for `m`, as far as the verb can
+/// tell. cargo-mutants 27.1.0 holds every mutant to them but one that deletes a
+/// field from a struct literal with a `..base` (genre `StructField`, in its
+/// `visit_expr_struct`), and tests that one whatever they say. Such a mutant
+/// was asked for if its name holds one of them word for word. Whether one
+/// matches it as a pattern the verb can't tell, having no regex engine, and
+/// then takes it for not asked for.
+fn asked_for(m: &Mutant, res: &[String]) -> bool {
+    res.is_empty() || m.genre != "StructField" || res.iter().any(|re| m.name.contains(re))
+}
+
+/// The refusal of a run given `--re` whose record is `o` when it tested no
+/// mutant that was asked for, only others: cargo-mutants alone would call that
+/// a success. One that did not compile was not tested.
+fn nothing_asked_for(o: &Outcomes, res: &[String]) -> Option<String> {
+    let (asked, others): (Vec<_>, Vec<_>) = mutants_in(o).partition(|(_, m)| asked_for(m, res));
+    if others.is_empty() || asked.iter().any(|(x, _)| x.summary != "Unviable") {
+        return None;
+    }
+    let others: Vec<&str> = others.iter().map(|(_, m)| m.name.as_str()).collect();
+    Some(format!(
+        "error: as far as the verb can tell, this run tested NOTHING --re ASKED FOR: no other \
+         mutant matched, or none that did compiled. cargo-mutants 27.1.0 tests every mutant that \
+         deletes a field from a struct literal with a `..base`, whatever --re says, and those are \
+         all it tested:\n    {}\n  Check that --re names a real function. To ask for one of these, \
+         give its name, or a part of it, word for word and not as a pattern.",
+        others.join("\n    ")
+    ))
+}
+
 /// Holds a pass, whose record is `o` in the directory `dir`, to its logs: each
 /// mutant's crate was compiled for it, and each of those crates for the
 /// unmutated baseline (`builds::built`). Else its tests ran another tree's
@@ -1530,10 +1580,7 @@ fn read_pass(
 // Reads cargo-mutants' own run record, edge tooling as `read_pass` is.
 #[allow(clippy::disallowed_methods)]
 fn prove_builds(o: &Outcomes, dir: &std::path::Path) -> Result<Vec<String>, String> {
-    let mutants = o.outcomes.iter().filter_map(|x| match &x.scenario {
-        Scenario::Mutant(m) => Some((x, m)),
-        Scenario::Baseline => None,
-    });
+    let mutants = mutants_in(o);
     let listed = mutants.clone().count();
     let baselines = o.outcomes.len() - listed;
     if listed as u64 != o.total_mutants || (listed > 0 && baselines == 0) {
@@ -1659,6 +1706,8 @@ struct Run<'a> {
     /// count in every pass.
     full_count: Vec<String>,
     property: Option<&'a str>,
+    /// The run's `--re`s.
+    res: &'a [String],
     /// Where the record is, for `verdict`'s text.
     where_: String,
 }
@@ -1713,6 +1762,18 @@ fn report(
             "  no test package builds {}, so no test runs a mutant there: name a --test-package \
              that depends on it",
             o.unbuilt.join(", ")
+        ));
+    }
+    let others: Vec<&str> = mutants_in(&o)
+        .filter(|(_, m)| !asked_for(m, run.res))
+        .map(|(_, m)| m.name.as_str())
+        .collect();
+    if !others.is_empty() {
+        lines.push(format!(
+            "  {} may not be among those --re asks for: cargo-mutants 27.1.0 tests every mutant \
+             that deletes a field from a struct literal with a `..base`, whatever --re says:\n    {}",
+            count(others.len() as u64, "mutant"),
+            others.join("\n    ")
         ));
     }
     let seed = run.master_seed;
@@ -2136,6 +2197,7 @@ mod tests {
             first_runs,
             full_count: full_count.iter().map(|s| (*s).to_string()).collect(),
             property: None,
+            res: &[],
             where_: "out".to_string(),
         }
     }
@@ -3250,6 +3312,103 @@ mod tests {
             &outcomes(&format!(r#"{{{counts},"outcomes":[{one}]}}"#)),
             "counts 1 mutant and lists 1, with 0 unmutated baselines",
         );
+    }
+
+    /// `named`'s mutant, as the one kind cargo-mutants applies no `--re` to.
+    fn field(line: u32, field: &str, summary: &str) -> String {
+        named(line, "make", summary)
+            .replace(
+                "replace make with ()",
+                &format!("delete field {field} from struct Conf expression in make"),
+            )
+            .replace("\"package\"", "\"genre\":\"StructField\",\"package\"")
+    }
+
+    /// A run given `--re` answers for what `--re` asked for. cargo-mutants
+    /// tests a deleted field whatever `--re` says, so a run that tested no
+    /// other mutant measured nothing that was asked for.
+    #[test]
+    fn a_run_that_tested_nothing_re_asked_for_is_refused() {
+        let res = |res: &[&str]| res.iter().map(|re| (*re).to_string()).collect::<Vec<_>>();
+        let of = |mutants: &[String]| {
+            let n = mutants.len() as u64;
+            outcomes(&record([n, n, 0, 0, 0], mutants))
+        };
+        let fields = [field(3, "a", "CaughtMutant"), field(4, "b", "Unviable")];
+        let refused = nothing_asked_for(&of(&fields), &res(&["no_such.*"])).expect("a refusal");
+        for words in [
+            "NOTHING --re ASKED FOR",
+            "\n    src/lib.rs:3:5: delete field a from struct Conf expression in make\n    \
+             src/lib.rs:4:5: delete field b from struct Conf expression in make\n",
+            "word for word",
+        ] {
+            assert!(refused.contains(words), "{words}: {refused}");
+        }
+        let unviable = [&fields[..], &[named(9, "asked", "Unviable")]].concat();
+        assert!(
+            nothing_asked_for(&of(&unviable), &res(&["asked"])).is_some(),
+            "one that did not compile was not tested"
+        );
+
+        let with =
+            |mutants: &[String], given: &[&str]| nothing_asked_for(&of(mutants), &res(given));
+        assert_eq!(
+            with(&fields, &[]),
+            None,
+            "no --re, so everything was asked for"
+        );
+        assert_eq!(with(&fields, &["no_such", "delete field a"]), None);
+        let missed = [&fields[..], &[named(9, "asked", "MissedMutant")]].concat();
+        assert_eq!(with(&missed, &["asked"]), None);
+        assert_eq!(
+            with(&[named(9, "asked", "Unviable")], &["asked"]),
+            None,
+            "a function with no viable mutant is the report's to name"
+        );
+    }
+
+    /// Beside mutants that were asked for, the others count as they come out,
+    /// and the report says which they are.
+    #[test]
+    fn the_report_names_the_mutants_that_re_did_not_ask_for() {
+        let said = |given: &[&str], summary: &str| {
+            let given: Vec<String> = given.iter().map(|re| (*re).to_string()).collect();
+            let missed = u64::from(summary == "MissedMutant");
+            let mutants = [
+                named(9, "asked", "CaughtMutant"),
+                field(3, "a", summary),
+                field(4, "b", "CaughtMutant"),
+            ];
+            let o = outcomes(&record([3, 3 - missed, missed, 0, 0], &mutants));
+            let run = Run {
+                res: &given,
+                ..run_ctx(None, &["app"])
+            };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = report(o, None, &run, &mut out, &mut err);
+            (code, String::from_utf8(out).unwrap())
+        };
+        let (code, out) = said(&["asked"], "CaughtMutant");
+        assert_eq!(code, 0, "{out}");
+        assert!(
+            out.contains(
+                "  2 mutants may not be among those --re asks for: cargo-mutants 27.1.0 tests \
+                 every mutant that deletes a field from a struct literal with a `..base`, whatever \
+                 --re says:\n    \
+                 src/lib.rs:3:5: delete field a from struct Conf expression in make\n    \
+                 src/lib.rs:4:5: delete field b from struct Conf expression in make\n"
+            ),
+            "{out}"
+        );
+        assert_eq!(
+            said(&["asked"], "MissedMutant").0,
+            1,
+            "a missed mutant is a finding, asked for or not"
+        );
+        let (_, out) = said(&["asked", "field a from"], "CaughtMutant");
+        assert!(out.contains("  1 mutant may not be among"), "{out}");
+        let (_, out) = said(&[], "CaughtMutant");
+        assert!(!out.contains("--re"), "{out}");
     }
 
     /// Spec §4 E: pass 2's verdict replaces pass 1's for each mutant pass 2

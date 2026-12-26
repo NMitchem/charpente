@@ -1414,6 +1414,60 @@ fn mutants_gives_no_verdict_when_cargo_used_a_build_it_found() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// A run whose `--re` matched nothing, but which tested a mutant cargo-mutants
+/// applies no `--re` to, is refused like any that measured nothing: exit 2,
+/// before a second pass, and no result on stdout.
+#[cfg(unix)]
+#[allow(clippy::disallowed_methods)] // scratch records are edge tooling (DESIGN.md §1)
+#[test]
+fn mutants_gives_no_result_when_it_tested_nothing_that_re_asked_for() {
+    let base = std::env::temp_dir().join(format!("charpente-mutants-asked-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    for (summary, counts) in [
+        ("CaughtMutant", [1, 1, 0, 0, 0]),
+        ("MissedMutant", [1, 0, 1, 0, 0]),
+    ] {
+        let record = pass_record(&base, summary, counts, &[("7:5: delete field a", summary)]);
+        let outcomes = record.join("outcomes.json");
+        let text = std::fs::read_to_string(&outcomes).expect("outcomes");
+        std::fs::write(
+            &outcomes,
+            text.replace("\"package\"", "\"genre\":\"StructField\",\"package\""),
+        )
+        .expect("outcomes");
+        for (package, extra) in [("pkg-a", None), ("app", None), ("app", Some("field a"))] {
+            let mut args = vec!["--file", "app/src/lib.rs", "--test-package", package];
+            args.extend(extra.iter().flat_map(|re| ["--re", re]));
+            let (out, recorded) = run_mutants_with_cargo_shim_in(
+                "0",
+                "0",
+                "0",
+                &args,
+                false,
+                &[
+                    ("SHIM_OUTCOMES", &record),
+                    ("SHIM_OUTCOMES_ITERATE", &record),
+                ],
+            );
+            let (stdout, stderr) = (
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+            let refused = stderr.contains("NOTHING --re ASKED FOR");
+            assert_eq!(refused, extra.is_none(), "{args:?}: {stdout}{stderr}");
+            if refused {
+                assert_eq!(out.status.code(), Some(2), "{args:?}: {stderr}");
+                assert!(!stdout.contains(" total — "), "{args:?}: {stdout}");
+                assert!(
+                    !recorded.iter().any(|l| l.contains(" --iterate")),
+                    "{args:?}: {recorded:?}"
+                );
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// The four variables the shim recorded under the call at `at`.
 #[cfg(unix)]
 fn env_under(recorded: &[String], at: usize) -> &[String] {
