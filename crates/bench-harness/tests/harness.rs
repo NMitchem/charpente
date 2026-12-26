@@ -833,6 +833,30 @@ fn a_restored_app_answers_with_the_last_row() {
 
 #[test]
 #[ignore]
+fn a_backup_is_measured_in_every_state() {
+    use bench_harness::archive_bench::{Settings, run};
+    use std::time::Duration;
+    let bin = bench_harness::wire::build_bin("bench-harness", "bench-app").expect("bin builds");
+    let dir = scratch("archive");
+    let settings = Settings {
+        warmup: Duration::from_secs(3),
+        window: Duration::from_secs(1),
+        rounds: 1,
+        rows: 400_000,
+    };
+    let sync = Duration::from_millis(4);
+    let refused = run(&bin, std::path::Path::new(&dir), &settings, sync, || {
+        Ok(None)
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        refused.expect("every request was answered"),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+#[ignore]
 fn a_bogus_subcommand_is_a_usage_error() {
     let bin = bench_harness::wire::build_bin("bench-harness", "bench").expect("bench builds");
     let out = std::process::Command::new(&bin)

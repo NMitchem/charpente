@@ -151,11 +151,22 @@ impl Case {
 
 /// A well spread number for the `n`th value of a write (splitmix64), so that index entries land
 /// all over their index and the content of every row can be worked out again.
-fn mix(write: u64, n: u64) -> u64 {
+pub(crate) fn mix(write: u64, n: u64) -> u64 {
     let mut z = (write * 16 + n + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
+}
+
+/// What `--archive-to` runs with.
+pub(crate) fn archive_config() -> ArchiveConfig {
+    ArchiveConfig {
+        prefix: PREFIX.to_string(),
+        writer: PREFIX.to_string(),
+        snapshot_every: 0,
+        pin_segments: 8,
+        read_budget_bytes: 8 << 20,
+    }
 }
 
 /// The database that is lost, and its archive.
@@ -173,18 +184,10 @@ impl Source<'_> {
         let disk = Box::new(ProdDisk::new(dir.join("data"))?);
         let mut db = Db::open(disk, DbConfig::default(), schema())?;
         write(&mut db, case, 0, case.rows)?;
-        // What `--archive-to` runs with.
-        let cfg = ArchiveConfig {
-            prefix: PREFIX.to_string(),
-            writer: PREFIX.to_string(),
-            snapshot_every: 0,
-            pin_segments: 8,
-            read_budget_bytes: 8 << 20,
-        };
         let bucket = dir.join("bucket");
         let mut source = Source {
             case,
-            archive: Archive::open(cfg, &mut db)?,
+            archive: Archive::open(archive_config(), &mut db)?,
             db,
             store: FsObjectStore::new(&bucket)?,
             bucket,

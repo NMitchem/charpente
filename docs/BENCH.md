@@ -1945,3 +1945,72 @@ disk. So the objects now come from memory, and each run waits for a calm disk.
 **This was decided before any number from the new method existed.** All four cases are measured
 with it, the accepted one too, so that they can be compared. Its 2.599 s stays here and is not a
 figure of the new method. The refused ranges are no figures at all.
+
+## What a backup costs a running app
+
+**Not measured yet.** What follows was written before the first number. Reproduce with
+`cargo run --release -p bench-harness --bin bench -- archive`, with `--dir PATH` to measure another
+disk.
+
+### What it measures
+
+What the users of an app notice when it runs with `--archive-to` (GUIDE §15). The instrument starts
+`bench-app` on a new directory and sends it the canonical transaction over 64 connections. It does
+that with the same binary and the same requests in three ways:
+
+| run | the backup |
+|---|---|
+| off | none |
+| same-disk | to a directory on the app's own disk. This is the worst case for that disk, because the bucket's syncs compete with the log's. GUIDE §15 says to use another one |
+| elsewhere | to a bucket that takes 30 ms for each operation and never touches this disk. It stands in for one on another machine, and leaves what the app itself has to do |
+
+There are three cases:
+
+- **As many requests as it takes.** Each connection sends its next request when it has the reply to
+  the last one.
+- **Steady.** A fifth of what the first case reached without a backup. The requests are due on a
+  schedule that doesn't wait for replies. One that is held up counts from when it was due, so a
+  stall is charged to every request that it holds up.
+- **Steady, during the first backup.** The app holds 2,000,000 rows of about 230 bytes, and the
+  whole window lies within the snapshot. Each new generation makes such a snapshot again.
+
+A run is 5 s of warmup, which don't count, and a window of 20 s. A round is the three runs one after
+the other, and they take turns at going first. Each case has five rounds. `bench-app` also times the
+archive's receipt, the one file that a backup writes and syncs on the app's own disk while no
+request can go on.
+
+### How it is judged
+
+**These limits were settled before the first number.** Each run with a backup is compared with the
+one without in its own round. The median of the five changes decides, by this table:
+
+| value | no measurable cost | small | a reason to change the design |
+|---|---|---|---|
+| requests a second | under 2% fewer | up to 5% | over 10% |
+| p50 | under 2% longer | up to 5% | over 10% |
+| p99 | under 5% longer | up to 10% | over 25% |
+| p99.9, and the slowest reply | under half a sync longer | up to 2 syncs | over 5 syncs |
+
+A sync is what 4 KiB take to be durable on this disk before the first case. One sync of the receipt
+can hold a request up by that much, and by as much again if it just misses a commit, so two are what
+the design is expected to cost. Between small and the last column a cost is noticeable, and GUIDE §15
+has to state it.
+
+If one of the five changes goes the other way, there is no measurable cost as long as the median
+isn't above small. If it is, the case is unresolved and says nothing. The worst value of a case
+counts for the whole case.
+
+### What refuses a run
+
+The rules of the restore benchmark (above): a machine that was busy before the run or slept during
+it, and a disk that takes more than twice as long for a small write as before the first case. And:
+
+- a request that wasn't answered with 200, which ends the invocation;
+- a client that was busy for more than 90% of the window;
+- a backup in the wrong state: any notice of the archive but `caught up`, no `caught up` before the
+  window opens, or, in the third case, one before it closes.
+
+A refused run takes its whole round with it, and at most two rounds are run again for that. A case
+without five rounds has no figure. A case that has a figure isn't measured again to get a better
+one. The cases run in the order above, and an invocation that is cut off keeps the ones it has
+finished.

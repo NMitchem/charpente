@@ -1,5 +1,5 @@
-//! The bench binary (spec §1): device/core/kernel/wire/all/smoke subcommands, and `restore`,
-//! which takes only --dir and prints text.
+//! The bench binary (spec §1): device/core/kernel/wire/all/smoke subcommands, and `restore`
+//! and `archive`, which take only --dir and print text.
 //! Human render → stderr (always); pinned JSON → stdout (with --json).
 //! Exit 0 = valid run; 1 = INVALID (or a layer error); 2 = usage, which also
 //! covers a subcommand that is not implemented yet (T4 review, M-7) and a
@@ -7,6 +7,8 @@
 //! Edge tooling outside the deterministic core (DESIGN §1).
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
+use bench_harness::archive_bench;
+use bench_harness::compile_accounting::contended;
 use bench_harness::device;
 use bench_harness::kernel_bench::{self, TraceMode};
 use bench_harness::measure;
@@ -17,7 +19,7 @@ use bench_harness::restore_bench;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: bench <device|core|kernel|wire|all|smoke|restore> \
+const USAGE: &str = "usage: bench <device|core|kernel|wire|all|smoke|restore|archive> \
 [--json] [--duration SECS] [--warmup SECS] [--requests N] \
 [--target bench-app|invoicing] [--connections N,N,...] [--dir PATH] [--trace-overhead] \
 [--overhead-ns-per-op N [--overhead-resolvable]]";
@@ -81,7 +83,7 @@ fn parse(argv: &[String]) -> Result<Args, String> {
         overhead_resolvable: false,
     };
     if ![
-        "device", "core", "kernel", "wire", "all", "smoke", "restore",
+        "device", "core", "kernel", "wire", "all", "smoke", "restore", "archive",
     ]
     .contains(&args.cmd.as_str())
     {
@@ -622,9 +624,9 @@ fn overhead_gate_refusals(
         .collect()
 }
 
-/// `bench restore`: its own mode like `--trace-overhead`, because a restore is timed once and has
-/// no rate for a `Report`. `report` carries what `main` has found out about the machine.
-fn run_restore(dir: &str, report: &Report) -> std::io::Result<ExitCode> {
+/// `bench restore` and `bench archive`: modes of their own like `--trace-overhead`, because
+/// neither has a rate for a `Report`. `report` carries what `main` has found out about the machine.
+fn run_apart(cmd: &str, dir: &str, report: &Report) -> std::io::Result<ExitCode> {
     println!(
         "{}; {}; {}; {} cores; {}; {}",
         report.hardware,
@@ -641,11 +643,21 @@ fn run_restore(dir: &str, report: &Report) -> std::io::Result<ExitCode> {
     measure::quiesce(report.cores);
     let first = measure::sync_time(&probe)?;
     println!("disk: 4 KiB durable after {first:.2?} before the first case");
-    for case in restore_bench::CASES {
-        let settle = || {
-            measure::quiesce(report.cores);
-            measure::calm_disk(&probe, first)
-        };
+    let settle = || {
+        measure::quiesce(report.cores);
+        let busy = measure::calm_disk(&probe, first)?;
+        Ok(busy.or_else(|| contended(measure::load_average(), report.cores)))
+    };
+    if cmd == "archive" {
+        invalid.extend(archive_bench::run(
+            &bin,
+            dir,
+            &archive_bench::SETTINGS,
+            first,
+            settle,
+        )?);
+    }
+    for case in restore_bench::CASES.iter().filter(|_| cmd == "restore") {
         if let Err(why) = restore_bench::measure(&bin, dir, case, RESTORES, settle)? {
             invalid.push(format!("INVALID: {}: {why}", case.name));
         }
@@ -701,13 +713,13 @@ fn main() -> ExitCode {
     if let Some(reason) = unknown_filesystem_reason(&dir, &report.filesystem) {
         report.invalid.push(reason);
     }
-    if args.cmd == "restore" {
-        let result = run_restore(&dir, &report);
+    if ["restore", "archive"].contains(&args.cmd.as_str()) {
+        let result = run_apart(&args.cmd, &dir, &report);
         let _ = std::fs::remove_dir_all(&dir);
         return match result {
             Ok(code) => code,
             Err(e) => {
-                eprintln!("bench: restore failed: {e}");
+                eprintln!("bench: {} failed: {e}", args.cmd);
                 ExitCode::from(1)
             }
         };

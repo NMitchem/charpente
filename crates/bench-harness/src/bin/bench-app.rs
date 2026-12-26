@@ -13,6 +13,7 @@ fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut addr = None;
     let mut dir = None;
+    let mut archive = None;
     let mut build: fn(_, _) -> _ = bench_harness::build;
     let mut it = argv.iter();
     while let Some(flag) = it.next() {
@@ -20,18 +21,24 @@ fn main() -> ExitCode {
             "--addr" => addr = it.next().cloned(),
             "--data-dir" => dir = it.next().cloned(),
             "--restored" => build = bench_harness::restore_bench::build,
+            "--archive" => archive = it.next().cloned(),
             other => {
                 eprintln!("bench-app: unknown flag {other:?}");
-                eprintln!("usage: bench-app --addr HOST:PORT --data-dir DIR [--restored]");
+                eprintln!(
+                    "usage: bench-app --addr HOST:PORT --data-dir DIR [--restored | --archive HOW]"
+                );
                 return ExitCode::from(2);
             }
         }
     }
     let (Some(addr), Some(dir)) = (addr, dir) else {
-        eprintln!("usage: bench-app --addr HOST:PORT --data-dir DIR [--restored]");
+        eprintln!("usage: bench-app --addr HOST:PORT --data-dir DIR [--restored | --archive HOW]");
         return ExitCode::from(2);
     };
     let serve = || -> std::io::Result<i32> {
+        if let Some(how) = &archive {
+            return bench_harness::archive_bench::run_app(&addr, &dir, how);
+        }
         // Count durable syncs and publish the counter BEFORE serving, so the
         // `/__syncs` route can report a real number instead of the client-side
         // derivation group commit made unsound. The wrapper only counts — it

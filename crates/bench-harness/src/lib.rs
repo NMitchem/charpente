@@ -13,6 +13,8 @@ use charpente::wire::WireU64;
 use charpente::{Id, Schema, Tx, View};
 use charpente::{event, job, jobs, route, routes, table};
 
+pub mod archive_accounting;
+pub mod archive_bench;
 pub mod client;
 pub mod compile;
 pub mod compile_accounting;
