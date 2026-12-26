@@ -2707,7 +2707,7 @@ hand-rolled, and it lives in `charpente`, never inside the deterministic `charpe
    on 2026-12-25 and not explained. Over 24 bases, in the 2,420 universes whose source has
    no disk faults, 36 backups that had a log after their last snapshot in 0.8.1 have none
    now, and 14 newly have one (sign test, p = 0.003). 35 of the 36 were traced one by one.
-   All of them restore and verify as before. With disk faults it evens out, 539 against 549,
+   All of them restore and verify as before. With disk faults it evens out, 550 against 565,
    so the rate of `archive:chained` holds. The archive doesn't take more snapshots: over
    four of the bases, 1,171 in both versions, and 1,326 against 1,331 with a scoped table.
    Giving a snapshot up when the log runs over `pin_segments` was the first suspect, and is

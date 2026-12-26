@@ -7568,52 +7568,70 @@ const CONV_DISK_ERROR_DIVISOR: f64 = 16.0;
 /// **Re-set 2026-12-25** at both bases, two identical batches each, for backups
 /// while serving. Two changes move the source's disk operations, each of which
 /// rolls a fault and shifts every later roll on that disk, so every universe
-/// with disk faults is re-keyed. Over the first 4 of the 24 bases below, per
-/// commit while the app runs, with the scoped table's count second:
-/// `Wal::read_on` reads the log less, because a reader no longer walks a segment
-/// again from its start (4.14 -> 3.27 reads, 3.88 -> 3.03), and the archive
-/// writes and syncs its receipt before each manifest swap (`Receipt::update`:
-/// 0.12 operations more, and 0.16). The unscoped
+/// with disk faults is re-keyed. `Wal::read_on` reads the log less, because a
+/// reader no longer walks a segment again from its start (4.14 -> 3.27 reads for
+/// each commit while the app runs, over the first 4 of the 24 bases below, and
+/// 3.88 -> 3.03 with the scoped table). And the archive writes and syncs its
+/// receipt before each manifest swap, and when the log goes on without it
+/// (`Receipt::update`: 0.17 operations for each commit, over the 2,420 universes
+/// without disk faults in both tests together). The unscoped
 /// base's 6 universes without a verdict are `nothing_published` 4 and
 /// `restore_never_completed` 2; the scoped base's 7 are all
 /// `nothing_published`.
 ///
-/// **Two floors fell, both `restored_substantial`.** By GUIDE §8's re-key rule,
-/// over the same 24 fresh bases (`0x51D2_0001`..`0x51D2_0018`), 0.8.1
-/// (e3b78f89) reads mean 232.42, sd 4.77, and this tree 232.62, sd 4.90 (+0.15
-/// Welch SE), and with the scoped table 232.50, sd 4.30, against 232.29, sd
-/// 4.21 (-0.17 SE), so no decay: 0.8.1's own counts at the pinned bases were
-/// above its mean. Of the 1,210 universes of each property without disk faults,
-/// none gained or lost the key. Of those with them, 86 lost it and 91 gained
-/// it, and 106 and 101 with the scoped table. In 190 of the 192 that lost it
-/// the source has died, as it had in 111 of them before.
+/// **Three floors are below 0.8.1's: `restored_substantial` at both bases, and
+/// `chained` by one.** By GUIDE §8's re-key rule, over the same 24 bases
+/// (`0x51D2_0001`..`0x51D2_0018`), 0.8.1 (e3b78f89) against this tree:
 ///
-/// One comparison did report a fall. Against the commit before the receipt
-/// (cf19847e), over the same bases, the scoped mean fell from 232.83 to 232.29,
-/// 1.05 paired standard errors where more than one counts as a finding, and
-/// the unscoped from 232.75 to 232.62, 0.28. Against 0.8.1 the scoped one
-/// is down 0.27 paired standard errors, and the unscoped one is up 0.26.
+/// | key | 0.8.1: mean, sd | here: mean, sd | Welch SE |
+/// |---|---|---|---|
+/// | `restored` | 239.54, 3.35 | 249.04, 2.16 | +11.68 |
+/// | `restored_substantial` | 232.42, 4.77 | 231.83, 4.99 | -0.41 |
+/// | `chained` | 172.04, 8.46 | 172.08, 8.64 | +0.02 |
+/// | scoped `restored` | 240.67, 4.15 | 248.92, 2.22 | +8.59 |
+/// | scoped `restored_substantial` | 232.50, 4.30 | 232.92, 4.04 | +0.35 |
+/// | scoped `chained` | 163.96, 8.34 | 163.62, 7.55 | -0.15 |
 ///
-/// `chained` is where it was, or one above (172.04 against 171.17, -0.36 SE,
-/// and 163.96 against 164.33). What moves it without disk faults is an open
-/// question in DESIGN §9.
+/// None has decayed: 0.8.1's own counts at the pinned bases were above its mean.
+/// Of the 1,210 universes of each property without disk faults, none gained or
+/// lost `restored_substantial`. Of those with them, 99 lost it and 85 gained it,
+/// and 93 and 103 with the scoped table. What moves `chained` without disk
+/// faults is an open question in DESIGN §9.
 ///
-/// | floor | was | now |
+/// **One number stays without a cause.** Before the receipt also moved on with
+/// the log (51bc5d56), the unscoped `restored_substantial` read 232.62 at the
+/// same bases. 27 universes lost it since and 8 gained it (p = 0.002), all with
+/// disk faults, and in all 27 the source has died. With the scoped table it is
+/// 27 and 42. We call it chance. The receipt's own operations ended no source in
+/// any of the 635 universes that changed one of the three keys: when one fails,
+/// the archive's step fails and is tried again. And in the 2,420 universes
+/// without disk faults both do exactly as many writes and syncs of the log and
+/// the store. So a failing disk has as many chances to stop the app as before,
+/// and an extra write of the receipt only moves the fault to another operation.
+///
+/// An earlier fall is gone. The scoped `restored_substantial` had read 232.83
+/// before the receipt (cf19847e) and 232.29 with it (51bc5d56), 1.05 paired
+/// standard errors less, where more than one counts as a finding.
+///
+/// | floor | 0.8.1 | now |
 /// |---|---|---|
 /// | `CONV_RESTORED_FLOOR` | 238 | 250 |
 /// | `CONV_SUBSTANTIAL_FLOOR` | 236 | 232 |
+/// | `CONV_CHAINED_FLOOR` | 175 | 174 |
 /// | `CONV_SCOPED_RESTORED_FLOOR` | 238 | 249 |
-/// | `CONV_SCOPED_SUBSTANTIAL_FLOOR` | 238 | 234 |
-/// | `CONV_SCOPED_CHAINED_FLOOR` | 168 | 169 |
+/// | `CONV_SCOPED_SUBSTANTIAL_FLOOR` | 238 | 233 |
+/// | `CONV_SCOPED_CHAINED_FLOOR` | 168 | 170 |
 ///
 /// `restored_substantial` can exceed `restored`: it is covered once the
 /// manifest's frontier is known, before the restore and its verification run.
 const CONV_RESTORED_FLOOR: u64 = 250;
 // Lower than 0.8.1's 236: fewer log reads (`Wal::read_on`) and the receipt's
-// write and sync shift the fault draws. Over 24 fresh bases the mean is 232.4
-// in 0.8.1 and 232.6 here.
+// write and sync shift the fault draws. Over 24 other bases the mean is 232.4
+// in 0.8.1 and 231.8 here.
 const CONV_SUBSTANTIAL_FLOOR: u64 = 232;
-const CONV_CHAINED_FLOOR: u64 = 175;
+// One lower than in 0.8.1, for the same two reasons: over 24 other bases the mean
+// is 172.0 in 0.8.1 and 172.1 here.
+const CONV_CHAINED_FLOOR: u64 = 174;
 
 /// `archive_converges_with_a_scoped_table`'s own base and floors. Separate
 /// numbers because they are rates against a different workload — one extra row
@@ -7650,10 +7668,10 @@ const CONV_CHAINED_FLOOR: u64 = 175;
 /// `CONV_RESTORED_FLOOR`.
 const ARCHIVE_SCOPED_CONVERGENCE_BASE: u64 = 0xA2C0_5C09;
 const CONV_SCOPED_RESTORED_FLOOR: u64 = 249;
-// Lower than 0.8.1's 238, for the same two reasons: over 24 fresh bases the mean
-// is 232.5 in 0.8.1 and 232.3 here.
-const CONV_SCOPED_SUBSTANTIAL_FLOOR: u64 = 234; // 164, then 160 after the 2026-09-07 open-path barrier; see CONV_RESTORED_FLOOR
-const CONV_SCOPED_CHAINED_FLOOR: u64 = 169;
+// Lower than 0.8.1's 238, for the same two reasons: over 24 other bases the mean
+// is 232.5 in 0.8.1 and 232.9 here.
+const CONV_SCOPED_SUBSTANTIAL_FLOOR: u64 = 233; // 164, then 160 after the 2026-09-07 open-path barrier; see CONV_RESTORED_FLOOR
+const CONV_SCOPED_CHAINED_FLOOR: u64 = 170;
 
 /// The give-up caps, exact at the two pinned bases: 6 and 7 of 256 universes
 /// gave up in two identical batches each (2026-12-25, with the floors; 18 and 18
@@ -9351,17 +9369,23 @@ fn conv_swarm_sim(seed: u64) -> Sim {
 /// from `0x3C7A_5D01` on, tried in order with `CHARPENTE_BASE_SEED`. It is in
 /// `0x3C7A_5D03`.
 ///
-/// **Known cases.** Over those fresh bases, `..01` to `..0C`, these eight
+/// **Known cases.** Over those fresh bases, `..01` to `..0C`, eight universes
 /// restored and verified before the last act of a restore was a checkpoint and a
-/// receipt, and don't within 64 tries since. `CHARPENTE_SEED` replays one:
+/// receipt, and didn't within 64 tries after that. These seven still don't.
+/// `CHARPENTE_SEED` replays one:
 ///
 /// | property | arm | seeds |
 /// |---|---|---|
 /// | `archive_converges` | restore | `0x6683f4a5ea62a5da`, `0x4743c89be1d7eb08`, `0x38b6aa8d89908bed` |
-/// | `archive_converges` | verify | `0xdb48672f8ac96e7d`, `0x5b09aa2038d372e3` |
+/// | `archive_converges` | verify | `0x5b09aa2038d372e3` |
 /// | `archive_converges_with_a_scoped_table` | restore | `0x2b5f5085292016a5`, `0xc8fb276f00cafe39`, `0xce5fb7c95b5b4da9` |
 ///
-/// They are unlucky and not stuck: with 4,096 tries, every universe that ends in
+/// The eighth, `0xdb48672f8ac96e7d`, restores and verifies again since b5a6c619.
+/// `restore` is the same. The archive writes its receipt once more at commit 248
+/// there, so the fault that stopped the source at commit 289 hits a sync of the
+/// receipt instead. The source lives on to commit 305, and leaves another backup.
+///
+/// They were unlucky and not stuck: with 4,096 tries, every universe that ends in
 /// one of these two arms at those bases or the pinned one finished, after 73 to
 /// 531 of them.
 #[test]
