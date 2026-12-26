@@ -2714,9 +2714,11 @@ hand-rolled, and it lives in `charpente`, never inside the deterministic `charpe
    at work in 1 of the 35. There are slightly more gaps: over the four bases 1,966 where
    0.8.1 has 1,904, and 3,057 against 3,022 with a scoped table. Among the 835 universes
    that never restart it is 2,382 against 2,345, more in 52 and fewer in 37, which may be
-   chance. In 18 of the 35 a gap was declared between the last two snapshots, so it is what
-   opened the last generation. In 15 the cadence did. In the other 2 a gap had opened the
-   generation, and it was begun again after its first snapshot. Three leads are untested.
+   chance. (The snapshots, the gaps and the 35 traces are from 51bc5d56, an earlier commit of
+   this change. Without disk faults the archive ends the same on this one.) In 18 of the 35 a
+   gap was declared between the last two snapshots, so it is what opened the last generation.
+   In 15 the cadence did. In the other 2 a gap had opened the generation, and it was begun
+   again after its first snapshot. Three leads are untested.
    `Archive::check_history` takes a step before the first look at the bucket. A replaced
    generation's objects are deleted one manifest swap later. And after a failed PUT of a
    manifest the archive reads the bucket's manifest again before it repeats the PUT, where

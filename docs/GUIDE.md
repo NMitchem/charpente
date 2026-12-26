@@ -11159,7 +11159,13 @@ key prefix the archive owns; `<prefix>/manifest` is the pointer to the newest on
 writing that manifest is the commit point. Nothing is readable until a manifest names it,
 and nothing is deleted until a manifest has replaced it and one more has followed.
 
-Three things it is not. It is not `serve::backup`, which is a promotable hot standby holding
+**It holds the newest state and no history.** It protects you from a lost machine and not from a
+mistake: a row that a user or a bug deletes is gone from the archive about a second later, and
+`restore` can't go back to before that. For that, keep copies of the bucket. An atomic snapshot of
+the file system it is on is one, or a copy made while the app is stopped ("Stop the app before you
+copy its bucket", below).
+
+Three other things it is not. It is not `serve::backup`, which is a promotable hot standby holding
 its own data directory — the archive holds objects, and getting a node back from them means
 running `restore`. It is not incremental at the object level: every generation carries a
 whole snapshot, so how often a generation rolls is what bounds restore time. And its
@@ -11199,6 +11205,15 @@ A mount that is missing at start looks like an empty directory. Create the bucke
 directory on the mounted disk (`/mnt/backup/myapp` above, with `--archive-to
 /mnt/backup/myapp/bucket`), and a start without the mount is refused by name instead of
 backing up to the local disk.
+
+**What the bucket needs.** Room for two generations, because the old one goes only after the new
+one is complete. A generation is a snapshot of every table and the log since. That log is limited
+in objects and not in bytes, to 1,024 more than the snapshot has, and an app that writes all the
+time fills about one a second. So count on 17 minutes of its writes, and one second more for each
+object of the snapshot, which holds up to 1,000 rows of one table. While it writes, the archive
+makes about three requests a second (a GET of the manifest, a PUT of the new records, a PUT of the
+manifest), or some 260,000 a day, which matters where requests cost money. **Nothing in it is
+encrypted**: whoever can read the bucket can read every row.
 
 An app that calls `serve` itself, or has an `ObjectStore` of its own, uses
 `serve::serve_archiving(addr, app, outbound, store, cfg)`: `serve_with` (§5) with an archive.
@@ -11310,6 +11325,19 @@ whole-object PUTs give a caller nothing to barrier, so the trait has no `sync` m
 every implementation still owes the trait's contract — an object a GET or LIST returns is
 durable, and an acknowledged PUT is durable — silently, because nothing in the trait can ask
 for it.
+
+**Three more rules bind an `ObjectStore` of your own, and breaking the first two can cost the
+backup:**
+
+- **`NotFound` means that the key holds nothing.** A store that isn't sure, after a timeout or
+  behind a replica that may lag, returns another error, and the archive tries again. A node that
+  has never archived to a prefix takes a missing manifest for a new bucket, and replaces the backup
+  it wasn't shown.
+- **No cache in front of it.** The archive reads the manifest before it replaces it, to find out
+  that another machine has taken over. A cache that remembers a miss, or an old value, hides that.
+- **A PUT that failed may still land later**, as a request that timed out can. If your store can
+  tell, report a failure only once the PUT can't land any more. "A manifest upload that hangs",
+  below, says what a late one does.
 
 **`serve::archive` is not a sidecar.** There is no `Repl` in it, so the node it runs is a
 primary in every respect except its edges: it runs the app's jobs and cron while it
