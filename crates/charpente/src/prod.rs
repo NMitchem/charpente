@@ -307,6 +307,26 @@ fn chain_end(root: &Path) -> PathBuf {
     parent_dir(root).unwrap_or_else(|| root.to_path_buf())
 }
 
+/// Whether a bucket root and a data directory are on one filesystem, by the
+/// device numbers of the two directories. A bucket root that isn't there yet
+/// is made in its parent, so that one counts.
+///
+/// `true` is sure: two filesystems mounted at once never share a number.
+/// `false` isn't, for two filesystems can be on one disk (partitions, the
+/// volumes of an APFS container, btrfs subvolumes, ZFS datasets), and a
+/// directory that can't be asked is `false` too.
+pub(crate) fn on_one_filesystem(bucket_root: &Path, data_dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let device = |dir: &Path| std::fs::metadata(dir).ok().map(|m| m.dev());
+    // The link itself, if it is one: a link to a disk that isn't mounted is
+    // there, and no PUT makes a bucket in its place.
+    let bucket = match std::fs::symlink_metadata(bucket_root) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => device(&chain_end(bucket_root)),
+        _ => device(bucket_root),
+    };
+    bucket.is_some() && bucket == device(data_dir)
+}
+
 /// Fsyncs `dir` and every directory above it, up to and including `top`:
 /// each holds the entry of the one below it, so a name under `dir` is
 /// reachable after a power loss only once all of them are durable. The
@@ -2909,6 +2929,36 @@ mod tests {
         assert_eq!(get(&s, "p/manifest").unwrap(), "one");
         put(&s, "p/manifest", b"two").unwrap();
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// `/dev` is a filesystem of its own on macOS and Linux. Everything that isn't sure is `false`.
+    #[test]
+    fn one_filesystem_is_named_only_when_the_device_numbers_say_so() {
+        let dir = temp_root("one-filesystem");
+        let data = dir.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let bucket = dir.join("bucket");
+        assert!(on_one_filesystem(&bucket, &data), "it is made in {dir:?}");
+        std::fs::create_dir(&bucket).unwrap();
+        assert!(on_one_filesystem(&bucket, &data));
+
+        let link = |name: &str, to: &str| {
+            let link = dir.join(name);
+            std::os::unix::fs::symlink(to, &link).unwrap();
+            link
+        };
+        for elsewhere in [
+            PathBuf::from("/dev"),
+            PathBuf::from("/dev/bucket"),
+            link("to-a-disk", "/dev"),
+            link("to-a-disk-that-is-away", "/no/such/disk"),
+            dir.join("no/parent"),
+            PathBuf::new(),
+        ] {
+            assert!(!on_one_filesystem(&elsewhere, &data), "{elsewhere:?}");
+        }
+        assert!(!on_one_filesystem(&bucket, &dir.join("no-data")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A clean-up took the mark and left the bucket. The refusal must not blame the mount, and has

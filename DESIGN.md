@@ -2750,10 +2750,12 @@ hand-rolled, and it lives in `charpente`, never inside the deterministic `charpe
    the rest is needs a profile first.
 10. **A full copy to a folder on the app's own disk slows every reply** (docs/BENCH.md, "What a
    backup costs a running app": p50 +73%, over the limit set for changing the design). Nobody
-   should run a backup there, but nothing stops or warns them. The likely cause, from the code: a
-   PUT of `FsObjectStore` syncs the object and the six directories above it, 7 syncs for 1,000
-   rows, and the archive starts the next one as soon as it ends. So the disk syncs without a pause,
-   and each commit's own sync waits its turn. Two changes would help:
+   should run a backup there. Since 2026-12-25 `launch` says so at every start with both on one
+   filesystem. It goes by the device numbers of the two directories, so it never says it wrongly,
+   and it misses two filesystems on one disk. The likely cause, from the code: a PUT of
+   `FsObjectStore` synced the object and the six directories above it, 7 syncs for 1,000 rows, and
+   the archive starts the next one as soon as it ends. So the disk syncs without a pause, and each
+   commit's own sync waits its turn. Two changes would help:
    - **Sync only what is new. Built, and not measured yet.** Once a process has made a directory
      durable, a new object in it changes that directory alone, so 2 syncs do, and a restarted
      process syncs them all once more. The simulator has a store of its own, so no seed moves. A
@@ -2764,10 +2766,9 @@ hand-rolled, and it lives in `charpente`, never inside the deterministic `charpe
      would replay differently, and the floors would have to be checked again.
    By these estimates neither gets p50 under the limit: with both, a copy would be shorter than
    today and +73% would become about +37%. On a shared disk a copy costs something for as long as it
-   runs. So the first is worth having because it makes that time short, and a line on stderr at the
-   start, when the bucket and the data directory are on one device, would do the most. Afterwards
-   the case is measured again with the same rule. The archive's receipt, one sync a second on the
-   thread that answers requests, is not worth moving: it showed no stall.
+   runs. So the first is worth having because it makes that time short, and the line at the start
+   should do the most. The case is to be measured again with the same rule. The archive's receipt,
+   one sync a second on the thread that answers requests, is not worth moving: it showed no stall.
 11. **What a backup costs under a steady load isn't settled**, on either kind of bucket and also
    during a copy to a bucket elsewhere. p99 was 13 to 27% longer in the median, and five rounds
    contradict each other. The run to settle it, before a release: 15 more rounds of the two steady

@@ -9,6 +9,7 @@
 //! `--archive-to`), and the loopback smoke test in serve.rs covers it.
 
 use std::io;
+use std::path::Path;
 
 use charpente_core::db::Refusal;
 use charpente_core::io::{Disk, Entropy};
@@ -17,7 +18,7 @@ use crate::archive::ArchiveConfig;
 use crate::archive::restore::{RestoreOpts, restore};
 use crate::describe::{to_human, to_json};
 use crate::http::App;
-use crate::prod::{FsObjectStore, ProdDisk, ProdEntropy, is_flat_name};
+use crate::prod::{FsObjectStore, ProdDisk, ProdEntropy, is_flat_name, on_one_filesystem};
 use crate::serve::{BindFailed, OutboundOptions};
 
 /// The permission-pin helper `tests/archive.rs` shares (D2 re-review R4).
@@ -103,7 +104,7 @@ pub(crate) fn dispatch(
         };
         // Before the data directory for the same reason: this only checks
         // that the bucket's parent exists, and creates nothing.
-        let archive = match archive.map(|(to, cfg)| Ok((FsObjectStore::new(to)?, cfg))) {
+        let archive = match archive.map(|(to, cfg)| Ok((FsObjectStore::new(&to)?, to, cfg))) {
             None => None,
             Some(Ok(archive)) => Some(archive),
             Some(Err::<_, io::Error>(e)) => {
@@ -167,7 +168,10 @@ pub(crate) fn dispatch(
         // `serve_failure_line` names which of its three failures it was.
         let server = match archive {
             None => crate::serve::serve_with(addr, app, opts),
-            Some((store, cfg)) => {
+            Some((store, to, cfg)) => {
+                if on_one_filesystem(Path::new(&to), Path::new(data_dir)) {
+                    let _ = writeln!(err, "{}", one_filesystem_line(&to, data_dir));
+                }
                 crate::serve::serve_archiving(addr, app, opts, Box::new(store), cfg)
             }
         };
@@ -219,6 +223,17 @@ pub(crate) fn dispatch(
     };
 
     describe(build, format, out)
+}
+
+/// What a start says when a lost disk would take the backup with the app. It
+/// names the filesystem, which is what the start can know: one filesystem may
+/// be on several disks, and two may be on one (`on_one_filesystem`).
+fn one_filesystem_line(bucket: &str, data_dir: &str) -> String {
+    format!(
+        "charpente archive: the bucket {bucket:?} is on the same filesystem as the data directory \
+         {data_dir:?}. If that is lost, both are, and the app answers more slowly while a full copy \
+         is made. Point --archive-to at another disk or another machine"
+    )
 }
 
 /// What `serve_with`'s or `serve_archiving`'s `Err` prints, by its class,
@@ -710,6 +725,42 @@ mod tests {
             String::from_utf8(err).unwrap(),
             "charpente refused to start: test fixture: refuses to open\n"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// One line at the start when the bucket shares the data directory's
+    /// filesystem, and none when it doesn't. An occupied port ends both
+    /// starts before the archive writes anything.
+    #[test]
+    #[allow(clippy::disallowed_types)]
+    fn a_bucket_on_the_data_directorys_filesystem_is_named_at_the_start() {
+        let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = holder.local_addr().unwrap().to_string();
+        let dir = fresh_data_dir("one-filesystem");
+        let data = dir.to_str().unwrap();
+        let start = |bucket: &str| {
+            let args = ["--archive-to", bucket, "--archive-prefix", "node-a"].map(String::from);
+            let mut err = Vec::new();
+            let code = dispatch(&args, &addr, data, tiny_app, &mut Vec::new(), &mut err).unwrap();
+            assert_eq!(code, 1);
+            String::from_utf8(err).unwrap()
+        };
+        let bind = format!("charpente failed to start — could not bind {addr}: ");
+
+        let bucket = format!("{data}-bucket");
+        let said = start(&bucket);
+        let rest = said
+            .strip_prefix(&format!(
+                "charpente archive: the bucket \"{bucket}\" is on the same filesystem as the data \
+                 directory \"{data}\". If that is lost, both are, and the app answers more slowly \
+                 while a full copy is made. Point --archive-to at another disk or another machine\n"
+            ))
+            .unwrap_or_else(|| panic!("{said}"));
+        assert!(rest.starts_with(&bind), "{said}");
+        assert!(!Path::new(&bucket).exists(), "asking made the bucket");
+
+        let said = start("/dev/charpente-bucket"); // a filesystem of its own
+        assert!(said.starts_with(&bind), "{said}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

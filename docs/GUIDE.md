@@ -11216,6 +11216,19 @@ so measure your own app if a few milliseconds matter. A full copy is made at the
 again after 17 minutes of steady writing at the earliest, or once the bucket is back after an outage
 that left a gap (below).
 
+With the bucket on the data directory's filesystem, `launch` prints this at every start, and starts:
+
+<!-- pinned -->
+```text
+charpente archive: the bucket "<bucket>" is on the same filesystem as the data
+directory "<data directory>". If that is lost, both are, and the app answers more slowly while a full
+copy is made. Point --archive-to at another disk or another machine
+```
+
+It also prints when the bucket's disk isn't mounted and the bucket would land underneath. No such
+line doesn't mean two disks: partitions and the volumes of one disk are filesystems of their own. An
+app that calls `serve_archiving` itself gets no line.
+
 **What the bucket needs.** Room for two generations, because the old one goes only after the new
 one is complete. A generation is a snapshot of every table and the log since. That log is limited
 in objects and not in bytes, to 1,024 more than the snapshot has, and an app that writes all the
@@ -11592,11 +11605,12 @@ shape of an object store having a bad minute. One that lasts longer than that mi
 `behind` line above.
 
 Those two lines, the refusal above, the `no longer keeps seq` line above and the three
-conditions below print on stderr, prefixed `charpente archive:`. That is the entire operator
-surface — the kernel owns the `Archive`, and there is no handle to poll — so this is what to
-watch. A caller that drives its own `Kernel` reads the same lines from
-`Kernel::take_archive_notice`, except `no longer keeps seq`: a checkpoint prints that one, also
-when the archive has stopped, and it goes to stderr only.
+conditions below print on stderr, prefixed `charpente archive:`, and so does `launch`'s line about
+a bucket on the app's own filesystem. That is the entire operator surface — the kernel owns the
+`Archive`, and there is no handle to poll — so this is what to watch. A caller that drives its
+own `Kernel` reads the same lines from `Kernel::take_archive_notice`, except `launch`'s and `no
+longer keeps seq`: a checkpoint prints that one, also when the archive has stopped, and it goes
+to stderr only.
 
 **A gap.** The archive fell more than `pin_segments` behind, released its pin so `Wal::gc`
 could proceed, and abandoned the generation it was building. The notice names the bound, how
