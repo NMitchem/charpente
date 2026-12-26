@@ -28,8 +28,7 @@ binaries. Writes one record (default: <cargo's target directory>/charpente/verdi
 0 green, 1 red, 2 when it could not run. The master seed is drawn fresh and recorded; only --check \
 replays a record's. --check re-runs the record on its seed and exits 0 when this checkout gives the \
 same record, 1 when it differs, 2 when it could not run or a mutant timed out here; it writes no record.
-       --jobs N        cargo-mutants' parallelism (each job builds in its own copy's target/;
-                       refused above 1 when a cargo config sets build.target-dir)
+       --jobs N        cargo-mutants' parallelism (each job builds in its own copy's target/)
        --timeout SECS  each mutant's test timeout (default: 5x the baseline's wall time)";
 
 const MASTER_SEED_REFUSAL: &str = "charpente verdict: --master-seed is refused: a fresh verdict draws its own seed and records it, so a check that fails a few runs in a batch cannot be made green by trying seeds, each try costing a whole verdict instead. Only `charpente verdict --check FILE` replays a seed, the one its record names. Fix: drop --master-seed.";
@@ -466,7 +465,6 @@ pub fn judge(app: &App, master_seed: u64, opts: &RunOpts) -> Result<Record, i32>
     // Read now, so a verdict.toml that does not parse costs no run.
     let arguments = holes::read_arguments(&app.dir).map_err(fail)?;
     let configs = fence::configs(app).map_err(fail)?;
-    shared_target(opts.jobs.as_deref(), &configs).map_err(fail)?;
     let scratch = scratch_dir(app);
     let build = builds::own_dir(&app.root, &scratch);
     println!(
@@ -666,33 +664,6 @@ fn moved(first: &identity::Identity, last: &identity::Identity) -> Result<(), St
         Some((field, a, b)) => Err(format!(
             "charpente verdict: the app's {field} hash moved during the run, from {a} to {b}, so its stages judged different bytes and no record could say which. Fix: let nothing edit the app (its source, tests, Cargo.lock or verdict.toml) while a verdict runs, and rerun."
         )),
-    }
-}
-
-/// R68: `--jobs` above 1 when a cargo config sets `build.target-dir`, argued
-/// or not, is refused: every cargo-mutants job would build in that one
-/// directory.
-fn shared_target(jobs: Option<&str>, configs: &fence::Configs) -> Result<(), String> {
-    let n = jobs.and_then(|j| j.parse::<u64>().ok()).unwrap_or(1);
-    let key = "build.target-dir";
-    let file = configs
-        .holes
-        .iter()
-        .filter(|h| h.name == key)
-        .map(|h| h.file.as_str())
-        .chain(
-            configs
-                .machine
-                .iter()
-                .filter(|m| m.keys.iter().any(|k| k == key))
-                .map(|m| m.file.as_str()),
-        )
-        .next();
-    match file {
-        Some(file) if n > 1 => Err(format!(
-            "charpente verdict: --jobs {n} is refused, because {file} sets {key}: every cargo-mutants job would build in that one directory, where cargo names an artifact the same whichever mutant it was built from, so one mutant's tests could run against another's build and a missed mutant read as caught. Fix: run with --jobs 1 (the default), or remove {key} from {file}."
-        )),
-        _ => Ok(()),
     }
 }
 

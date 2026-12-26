@@ -160,8 +160,8 @@ pub const USAGE: &str = "usage: charpente test --mutants [--file PATH]… [--re 
 default is the oracle-bearing set; outside it, --file is required)\n\
        --re REGEX   only mutants whose description matches\n\
        --dir PATH   the workspace directory to run in (default: .)\n\
-       --jobs N     cargo-mutants' parallelism (also CARGO_MUTANTS_JOBS); refused above 1 when \
-CARGO_TARGET_DIR is inherited\n\
+       --jobs N     cargo-mutants' parallelism (also CARGO_MUTANTS_JOBS); each job \
+builds in its own copy's target/\n\
        --test-package NAME  whose tests judge the mutants (repeatable). Required outside \
 charpente's own workspace. Inside it, the default is charpente-core and charpente-sim's tests \
 — the default target set's oracles — so a --file in any other crate must name its own package \
@@ -268,42 +268,6 @@ pub(crate) struct Span {
 pub(crate) struct LineCol {
     pub(crate) line: u32,
     pub(crate) column: u32,
-}
-
-/// `Some(refusal)` when the effective `--jobs` (flag or `CARGO_MUTANTS_JOBS`,
-/// cargo-mutants' own env alias) is `> 1` combined with an inherited
-/// `CARGO_TARGET_DIR`. cargo-mutants isolates parallel jobs by building each
-/// scratch tree into its own `target/`; an inherited `CARGO_TARGET_DIR`
-/// points every job at ONE directory, and cargo's artifact filename hash does
-/// not vary by mutation content — so a mutant's tests can run against a
-/// different mutant's (or the baseline's) build and report a MISSED or a
-/// CAUGHT that measured nothing. Observed 2026-09-10: one rlib hash shared by
-/// 21 of 36 mutants' logs including the baseline's, and a MISSED that flipped
-/// to CAUGHT with only `--jobs` changed. The combination is reachable by
-/// following this repo's own advice (a dedicated `CARGO_TARGET_DIR` per
-/// worktree), so the verb refuses it by name rather than trusting the operator
-/// to know. Pure so the message is unit-testable; `run` supplies the env.
-/// `jobs` is `(how it was set, value)` — `("--jobs ", "4")` or
-/// `("CARGO_MUTANTS_JOBS=", "4")` — so the message names its source.
-fn shared_target_dir_refusal(
-    jobs: Option<(&str, &str)>,
-    target_dir: Option<&std::ffi::OsStr>,
-) -> Option<String> {
-    let (how, val) = jobs?;
-    let n: u64 = val.parse().ok()?;
-    if n <= 1 {
-        return None;
-    }
-    let dir = target_dir?.to_string_lossy().into_owned();
-    Some(format!(
-        "error: {how}{n} with CARGO_TARGET_DIR set ({dir}) — cargo-mutants builds each \
-         job's scratch tree into a target dir of its own, and an inherited CARGO_TARGET_DIR \
-         points every job at ONE directory; cargo's artifact hash does not vary by mutation \
-         content, so a mutant's tests can run against a different mutant's build and report \
-         a MISSED (or a CAUGHT) that measured nothing (observed 2026-09-10: one rlib hash \
-         shared by 21 of 36 mutants' logs). Fix: run with --jobs 1, or unset CARGO_TARGET_DIR \
-         (and CARGO_MUTANTS_JOBS) for this invocation."
-    ))
 }
 
 /// `cargo mutants --version` in `dir`, or how it failed (`exited 101`, `could
@@ -750,26 +714,6 @@ pub(crate) struct Executed {
 /// run is then not run, and the full-count timeout is derived from that time,
 /// unless `--timeout` was given, which still wins.
 pub(crate) fn execute(opts: &Opts, args: &[String]) -> Result<Executed, i32> {
-    // cargo-mutants' own precedence (clap): an explicit --jobs flag overrides
-    // CARGO_MUTANTS_JOBS.
-    let env_jobs = std::env::var("CARGO_MUTANTS_JOBS").ok();
-    let jobs = opts
-        .jobs
-        .as_deref()
-        .map(|j| ("--jobs ", j))
-        .or(env_jobs.as_deref().map(|j| ("CARGO_MUTANTS_JOBS=", j)));
-    // With `opts.target_dir` set, no cargo-mutants job inherits a target
-    // directory (`mutants_pass`), so no two share one.
-    if let Some(refusal) = shared_target_dir_refusal(
-        jobs,
-        std::env::var_os("CARGO_TARGET_DIR")
-            .as_deref()
-            .filter(|_| opts.target_dir.is_none()),
-    ) {
-        eprintln!("{refusal}");
-        return Err(2);
-    }
-
     let meta = workspace_metadata(&opts.dir, opts.spawn);
     let opts = &Opts {
         target_dir: opts
@@ -2054,9 +1998,7 @@ pub(crate) struct Opts {
     /// (`output_dir`). No flag sets it.
     pub(crate) out_dir: Option<PathBuf>,
     /// Where the verb's own `cargo test` runs build, when the caller keeps a
-    /// directory for that and runs cargo under a fixed environment that names
-    /// none (`spawn`), so with no `--jobs` refusal. `None` for `own_target`. No
-    /// flag sets it.
+    /// directory for that. `None` for `own_target`. No flag sets it.
     pub(crate) target_dir: Option<PathBuf>,
     /// How each process the verb starts is made. No flag sets it.
     pub(crate) spawn: Spawn,
@@ -2988,49 +2930,6 @@ mod tests {
             ],
             "{:?}",
             v.lines
-        );
-    }
-
-    #[test]
-    fn parallel_jobs_under_a_shared_target_dir_are_refused_by_name() {
-        let dir = std::ffi::OsStr::new("/tmp/shared");
-        let msg = shared_target_dir_refusal(Some(("--jobs ", "4")), Some(dir)).expect("refused");
-        assert!(msg.starts_with("error: --jobs 4 with CARGO_TARGET_DIR set (/tmp/shared)"));
-        assert!(msg.contains("observed 2026-09-10"));
-        assert!(msg.ends_with(
-            "run with --jobs 1, or unset CARGO_TARGET_DIR (and CARGO_MUTANTS_JOBS) for this invocation."
-        ));
-
-        let env_msg = shared_target_dir_refusal(Some(("CARGO_MUTANTS_JOBS=", "4")), Some(dir))
-            .expect("refused");
-        assert!(
-            env_msg
-                .starts_with("error: CARGO_MUTANTS_JOBS=4 with CARGO_TARGET_DIR set (/tmp/shared)")
-        );
-    }
-
-    #[test]
-    fn the_refusal_needs_both_halves() {
-        let dir = std::ffi::OsStr::new("/tmp/shared");
-        assert!(
-            shared_target_dir_refusal(Some(("--jobs ", "1")), Some(dir)).is_none(),
-            "one job cannot collide"
-        );
-        assert!(
-            shared_target_dir_refusal(None, Some(dir)).is_none(),
-            "no --jobs and no CARGO_MUTANTS_JOBS is the tool's default of 1"
-        );
-        assert!(
-            shared_target_dir_refusal(Some(("--jobs ", "4")), None).is_none(),
-            "no shared dir, no collision"
-        );
-        assert!(
-            shared_target_dir_refusal(Some(("--jobs ", "many")), Some(dir)).is_none(),
-            "an unparseable --jobs is cargo-mutants' to refuse, not ours"
-        );
-        assert!(
-            shared_target_dir_refusal(Some(("CARGO_MUTANTS_JOBS=", "1")), Some(dir)).is_none(),
-            "one env-sourced job cannot collide either"
         );
     }
 

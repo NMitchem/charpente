@@ -712,76 +712,6 @@ fn usage_errors_exit_two_and_name_the_flag() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("--univeres"));
 }
 
-/// `--jobs > 1` with an inherited `CARGO_TARGET_DIR` makes every cargo-mutants
-/// scratch tree build into ONE directory, and cargo's artifact hash does not
-/// vary by mutation content — so a mutant's tests can judge another mutant's
-/// build. Observed 2026-09-10 (one rlib hash in 21 of 36 mutants' logs; a
-/// MISSED that flipped to CAUGHT with only `--jobs` changed). The verb must
-/// refuse BEFORE spawning anything, exit 2, and name the contract, the site
-/// and both fixes (hard rule 5).
-#[test]
-fn mutants_refuses_parallel_jobs_under_a_shared_target_dir() {
-    let out = charpente()
-        .args([
-            "test",
-            "--mutants",
-            "--jobs",
-            "2",
-            "--re",
-            "no-such-mutant-anywhere",
-        ])
-        .env(
-            "CARGO_TARGET_DIR",
-            "/tmp/charpente-shared-target-dir-for-this-test",
-        )
-        .output()
-        .expect("charpente binary runs");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(
-        out.status.code(),
-        Some(2),
-        "the refusal is a usage error (exit 2); stderr:\n{stderr}"
-    );
-    assert!(
-        stderr.contains("--jobs 2 with CARGO_TARGET_DIR set")
-            && stderr.contains("run with --jobs 1, or unset CARGO_TARGET_DIR"),
-        "the refusal must name the combination and both fixes; got:\n{stderr}"
-    );
-    // The negative space — `--jobs 1`, no `--jobs`, no variable, an
-    // unparseable `--jobs` — is pinned on the pure function in mutants.rs's
-    // unit tests. Spawning the non-refused shape here would run cargo-mutants
-    // for real against this crate's cwd and leave a stray
-    // `crates/charpente-cli/target/` behind (`.gitignore` is `/target`,
-    // root-only).
-}
-
-#[test]
-fn mutants_refuses_env_sourced_parallel_jobs_under_a_shared_target_dir() {
-    let out = charpente()
-        .args(["test", "--mutants", "--re", "no-such-mutant-anywhere"])
-        .env("CARGO_MUTANTS_JOBS", "2")
-        .env(
-            "CARGO_TARGET_DIR",
-            "/tmp/charpente-shared-target-dir-for-this-test",
-        )
-        .output()
-        .expect("charpente binary runs");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(
-        out.status.code(),
-        Some(2),
-        "the refusal is a usage error (exit 2); stderr:\n{stderr}"
-    );
-    assert!(
-        stderr.contains("CARGO_MUTANTS_JOBS=2 with CARGO_TARGET_DIR set")
-            && stderr.contains("run with --jobs 1, or unset CARGO_TARGET_DIR"),
-        "the refusal must name the env-sourced job count and both fixes; got:\n{stderr}"
-    );
-    // cargo-mutants reads `--jobs` from CARGO_MUTANTS_JOBS too (`cargo mutants
-    // --help`: `[env: CARGO_MUTANTS_JOBS=]`), so an operator with it exported
-    // reaches the shared-target-dir collision with no flag on the command line.
-}
-
 /// A `cargo` placed first on PATH so the verb's `Command::new("cargo")`
 /// resolves to it. It records every invocation's arguments, one line each,
 /// in call order, each followed by four indented lines with the
@@ -1173,6 +1103,45 @@ fn mutants_tells_every_build_where_to_go_in_both_variables() {
     assert_eq!(timed, build, "the timed run runs what was built");
     assert!(pass.starts_with("cargo mutants --output"), "{pass}");
     assert_eq!(copies, "target and target", "each copy builds in its own");
+}
+
+/// Several jobs run under an inherited `CARGO_TARGET_DIR`, whether the flag or
+/// cargo-mutants' own variable asks for them, since each builds in its copy's
+/// own `target/` all the same. The by-hand test `a_mutation_runs_jobs_each_…`
+/// holds the outcomes to one job's.
+#[cfg(unix)]
+#[test]
+fn mutants_runs_several_jobs_under_an_inherited_target_dir() {
+    let path = std::path::Path::new;
+    let inherited = (
+        "CARGO_TARGET_DIR",
+        path("/tmp/charpente-another-trees-builds"),
+    );
+    for (extra, envs) in [
+        (&["--timeout", "60", "--jobs", "4"][..], &[inherited][..]),
+        (
+            &["--timeout", "60"],
+            &[inherited, ("CARGO_MUTANTS_JOBS", path("4"))],
+        ),
+    ] {
+        let args = [&["--test-package", "pkg-a"], extra].concat();
+        let (out, recorded) = run_mutants_with_cargo_shim_in("0", "0", "0", &args, false, envs);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let pass = recorded
+            .iter()
+            .position(|l| l.starts_with("cargo mutants --output"))
+            .unwrap_or_else(|| panic!("{envs:?}: no pass ran; stderr:\n{stderr}"));
+        assert_eq!(
+            recorded[pass].ends_with(" --jobs 4"),
+            extra.contains(&"--jobs"),
+            "{envs:?}: {}",
+            recorded[pass]
+        );
+        assert!(
+            recorded[pass..].contains(&"  builds in target and target".to_string()),
+            "{envs:?}: {recorded:?}"
+        );
+    }
 }
 
 /// A machine without cargo-mutants learns that before the timing run, which
