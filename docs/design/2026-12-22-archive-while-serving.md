@@ -1,6 +1,7 @@
 # Back up while serving: design
 
-Status: proposed, 2026-12-22, on branch `feat/archive-while-serving`. It builds on the
+Status: proposed 2026-12-22, accepted 2026-12-26 (DECISIONS §17), with one question still
+open ("Open: what a stop should do to the app"). It builds on the
 archive that shipped in M2 (GUIDE §15, DESIGN §5) and changes when that archive ships, not
 what a bucket looks like.
 

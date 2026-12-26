@@ -556,10 +556,11 @@ Reopen if:
   checks can't be written in a sensible amount of the maintainer's time. This reopens order C (spec
   §5): the work falls back to A, and the gate stays (proposed, not the maintainer's own hand).
 
-## 17. A serving app backs itself up, and its archive never replaces a history it lacks (2026-12-22, **proposed**)
+## 17. A serving app backs itself up, and its archive never replaces a history it lacks (2026-12-22, accepted 2026-12-26)
 
-Proposed on `feat/archive-while-serving`, not ratified. The design is
-docs/design/2026-12-22-archive-while-serving.md.
+**Status: accepted by the maintainer, 2026-12-26.** The design is
+docs/design/2026-12-22-archive-while-serving.md. One question in it is still open: what a stop
+of the archive should do to the app. Until that is decided the app serves on and says so.
 
 An app that serves HTTP archives itself (`serve_archiving`, `launch --archive-to`): the log's
 newest records ship about once a second, as ordinary spans of the existing bucket format. A
