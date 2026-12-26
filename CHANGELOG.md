@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **`charpente verdict` and `charpente test --mutants` judge every mutant on its own build, whatever your cargo config sets.** A config that sets `build.build-dir` to one fixed directory (cargo 1.91 or newer) sent every build there, past the verdict's own target directory. With `--jobs` above 1, a mutant's tests could then run another mutant's build, and a mutant that no check notices read as caught, so a verdict that had to be red could be green. With any `--jobs`, a verdict could run the build that another checkout left in that directory, and your own next `cargo test` could run the last mutant's. `test --mutants` had the same fault with a `build.target-dir` in a config. Every cargo command of theirs that builds now gets its directory in both of cargo's variables, which outrank any config.
+  - **If a cargo config of yours sets either key to a fixed path, run again what you accepted on such a run:** `verdict` since 0.8.0, `test --mutants` since 0.1.0. With neither key, only `test --mutants` under an exported `CARGO_TARGET_DIR` was affected: it left its last mutant's build there for your own `cargo test`, and if checkouts share that directory, its unmutated tests could run another one's build.
+  - `test --mutants` now builds the unmutated tests it runs itself in a directory of its own too, so the first run in each checkout compiles your dependencies once more.
+
 ## 0.8.1 (unreleased)
 
 **What to do:**
