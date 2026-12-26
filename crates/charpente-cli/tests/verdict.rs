@@ -4053,13 +4053,14 @@ fn three_crates(test: &str) -> PathBuf {
         (
             "app",
             "\n[dependencies]\nmodel = { path = \"../model\" }\n",
-            "pub fn twice() -> u32 {\n    model::laps() * 2\n}\n",
+            "pub fn twice() -> u32 {\n    model::three() * 2\n}\n",
         ),
         (
             "model",
             "",
-            "pub struct Wide(pub [u8; 99]);\n\npub fn wide() -> Wide {\n    Wide([7; 99])\n}\n\n\
-             pub fn laps() -> u32 {\n    let mut n = 1;\n    while n < 3 {\n        n += 1;\n    }\n    n\n}\n\n\
+            "pub mod ends;\n\npub struct Wide(pub [u8; 99]);\n\n\
+             pub fn wide() -> Wide {\n    Wide([7; 99])\n}\n\n\
+             pub fn three() -> u32 {\n    3\n}\n\n\
              pub fn unseen() -> bool {\n    true\n}\n",
         ),
         ("apart", "", "pub fn alone() -> bool {\n    true\n}\n"),
@@ -4076,8 +4077,14 @@ fn three_crates(test: &str) -> PathBuf {
     }
     write(
         &dir,
-        "app/tests/laps.rs",
-        "#[test]\nfn laps() {\n    assert_eq!((app::twice(), model::laps()), (6, 3));\n}\n",
+        "model/src/ends.rs",
+        "pub fn ends() -> bool {\n    true\n}\n",
+    );
+    write(
+        &dir,
+        "app/tests/judge.rs",
+        "#[test]\nfn judge() {\n    assert_eq!((app::twice(), model::three()), (6, 3));\n    \
+         while !model::ends::ends() {}\n}\n",
     );
     write(&dir, ".gitignore", "/target\n");
     dir
@@ -4090,7 +4097,7 @@ fn mutants_over_crates(ws: &Path, extra: &[&str], env: &[(&str, &str)]) -> (Run,
     let r = run(Command::new(env!("CARGO_BIN_EXE_charpente"))
         .args(["test", "--mutants", "--dir"])
         .arg(ws)
-        .args(["--test-package", "app", "--timeout", "5"])
+        .args(["--test-package", "app"])
         .args(extra)
         .env_remove("CARGO_TARGET_DIR")
         .env_remove("CARGO_BUILD_BUILD_DIR")
@@ -4105,7 +4112,16 @@ fn mutants_over_crates(ws: &Path, extra: &[&str], env: &[(&str, &str)]) -> (Run,
     (r, lines)
 }
 
-const TWO_FILES: [&str; 4] = ["--file", "model/src/lib.rs", "--file", "app/src/lib.rs"];
+/// The files whose mutants all end at once, under a limit that no machine is
+/// slow enough to reach. The one mutant of `model/src/ends.rs` never ends.
+const TWO_FILES: [&str; 6] = [
+    "--timeout",
+    "600",
+    "--file",
+    "model/src/lib.rs",
+    "--file",
+    "app/src/lib.rs",
+];
 
 /// A PATH whose first `cargo` is the real one but for a mutation run, before
 /// which it does `first`.
@@ -4133,8 +4149,8 @@ fn cargo_wrapper(dir: &Path, first: &str) -> String {
 /// tested one's, whatever its verdict, and with any `--jobs`. A mutant in a
 /// crate the tests don't build is missed as ever, and the report says why.
 #[test]
-#[ignore = "runs cargo-mutants 27.1.0 over a workspace three times: \
-            cargo test -p charpente-cli --test verdict -- --ignored mutants_of_every_crate"]
+#[ignore = "runs cargo-mutants 27.1.0 over a workspace four times, and one mutant to its 30 s \
+            limit: cargo test -p charpente-cli --test verdict -- --ignored mutants_of_every_crate"]
 #[allow(clippy::disallowed_methods)] // removes its scratch workspace
 fn mutants_of_every_crate_in_a_workspace_are_judged_on_their_own_builds() {
     let _serial = serial();
@@ -4143,18 +4159,17 @@ fn mutants_of_every_crate_in_a_workspace_are_judged_on_their_own_builds() {
     assert_eq!(r.code, 1, "{}", r.stderr);
     for (verdict, mutant) in [
         ("caught", "app/src/lib.rs:2:5: replace twice -> u32 with 0"),
-        ("caught", "model/src/lib.rs:8:5: replace laps -> u32 with 0"),
         (
-            "MISSED",
-            "model/src/lib.rs:16:5: replace unseen -> bool with false",
+            "caught",
+            "model/src/lib.rs:10:5: replace three -> u32 with 0",
         ),
         (
-            "TIMEOUT",
-            "model/src/lib.rs:10:11: replace += with *= in laps",
+            "MISSED",
+            "model/src/lib.rs:14:5: replace unseen -> bool with false",
         ),
         (
             "unviable",
-            "model/src/lib.rs:4:5: replace wide -> Wide with Default::default()",
+            "model/src/lib.rs:6:5: replace wide -> Wide with Default::default()",
         ),
     ] {
         let line = format!("  {verdict:<8} {mutant} (one full pass)");
@@ -4164,7 +4179,23 @@ fn mutants_of_every_crate_in_a_workspace_are_judged_on_their_own_builds() {
         mutants_over_crates(&ws, &[&TWO_FILES[..], &["--jobs", "4"]].concat(), &[]);
     assert_eq!(four_jobs, one_job);
 
-    let (r, apart) = mutants_over_crates(&ws, &["--file", "apart/src/lib.rs"], &[]);
+    let endless = ["--timeout", "30", "--file", "model/src/ends.rs"];
+    let (r, endless) = mutants_over_crates(&ws, &endless, &[]);
+    assert_eq!(
+        (r.code, endless),
+        (
+            1,
+            vec![
+                "  TIMEOUT  model/src/ends.rs:2:5: replace ends -> bool with false (one full pass)"
+                    .to_string()
+            ]
+        ),
+        "{}",
+        r.stderr
+    );
+
+    let apart = ["--timeout", "600", "--file", "apart/src/lib.rs"];
+    let (r, apart) = mutants_over_crates(&ws, &apart, &[]);
     assert_eq!((r.code, apart.len()), (1, 1), "{}", r.stderr);
     assert!(apart[0].starts_with("  MISSED "), "{apart:?}");
     assert!(
@@ -4262,11 +4293,13 @@ fn a_run_whose_builds_all_went_to_one_directory_gives_no_verdict() {
     let app = stand_in("forced-verdict", None, 0);
     let root = app.parent().unwrap();
     write(&app, "tests/sim.rs", ONE_IS_ONE);
-    write(
-        &app,
-        "src/lib.rs",
-        "pub fn one() -> u32 {\n    1\n}\n\npub fn two() -> u32 {\n    2\n}\n",
+    // Enough mutants that some of the four jobs surely build at the same time.
+    let numbers = (1..=8).map(|n| format!("pub fn f{n}() -> u32 {{\n    {n}\n}}\n"));
+    let lib = format!(
+        "pub fn one() -> u32 {{\n    1\n}}\n{}",
+        numbers.collect::<String>()
     );
+    write(&app, "src/lib.rs", &lib);
     commit(&app);
     let out = root.join("verdict.json");
     let r = run(verdict()
