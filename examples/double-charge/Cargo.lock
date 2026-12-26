@@ -53,9 +53,9 @@ checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
 
 [[package]]
 name = "charpente"
-version = "0.8.1"
+version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "faeb34e27564f5d3c05dd67f7fb769f0654d43cd2958dc7ce207d93d2dfc6cf7"
+checksum = "a41b8108a657bae5747acc0d283cb9fc5234acb83f5c1369687ef93734e5f044"
 dependencies = [
  "base64ct",
  "charpente-core",
@@ -76,9 +76,9 @@ dependencies = [
 
 [[package]]
 name = "charpente-core"
-version = "0.8.1"
+version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d42e4deea9be25da47c9c43e0ec1c661989ae75d4c88d8c5d32e59e9c02c41d"
+checksum = "35e3aa1c2b5379f87f0ad6c24b2172ca35d913521a63198f18cf5fda64d3c1f5"
 dependencies = [
  "redb",
  "serde",
@@ -86,9 +86,9 @@ dependencies = [
 
 [[package]]
 name = "charpente-macros"
-version = "0.8.1"
+version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "20311573bf543a3c74349bd70b31301b497a556881d9bede10687293b316977b"
+checksum = "e5f34920c917cec1b58970c1c4a3ef209b7b0b6aa6bd48118fd8e1c43da5fdbe"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -97,9 +97,9 @@ dependencies = [
 
 [[package]]
 name = "charpente-sim"
-version = "0.8.1"
+version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "317fd2985ef07e74f0c1d676aa7da80186c9f946f7db8589b4ebc3dbf32da765"
+checksum = "afadd84dcde69249fe1f3670bd2854ae43fc8a76a36c262e92a22018a31c29e8"
 dependencies = [
  "charpente",
  "charpente-core",
