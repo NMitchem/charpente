@@ -120,9 +120,11 @@ rows marked "In 1.0" are 1.0 work.
   viable mutant caught, 1 a finding (**MISSED** = no oracle noticed, i.e. a one-sided
   property) or an unresolved run (**a timeout is not a catch**), 2 usage, infrastructure,
   or a baseline that was not green.
-  `--jobs > 1` (flag or `CARGO_MUTANTS_JOBS`) is refused under an inherited
-  `CARGO_TARGET_DIR`: cargo's artifact hash does not vary by mutation content, so parallel
-  jobs sharing one target dir report results that measured nothing. Every mutant must
+  Every build goes to a directory that nothing else writes, named in both `CARGO_TARGET_DIR`
+  and `CARGO_BUILD_BUILD_DIR` (`builds.rs`): each mutant's copy in its own `target/`, the
+  verb's own runs in `<cargo's target directory>/charpente-mutants/build/<key>`. cargo's
+  artifact hash does not vary by mutation content, so jobs sharing one directory would
+  report results that measured nothing. Every mutant must
   prove its build: cargo's `Compiling` or `Fresh` line for the mutated crate is read from
   its log (`builds::built`), and one that was `Fresh`, or whose log doesn't say, ends the
   run with exit 2. Read the verb's output,
@@ -131,7 +133,10 @@ rows marked "In 1.0" are 1.0 work.
   zero. The verb consults that exit code in exactly one place — when there is no
   `outcomes.json` — to tell "matched nothing" (exit 0) from "died before running" (any other
   exit), and it creates its own `--output` directory, so an exported CARGO_TARGET_DIR no
-  longer needs a hand `mkdir`. Mutants proven equivalent are hidden by name in
+  longer needs a hand `mkdir`. `--re` does not bind every mutant: cargo-mutants 27.1.0
+  deletes the fields of a struct literal with a `..base` whatever `--re` says, so a run that
+  tested nothing else exits 2, and the report names them beside asked-for ones
+  (`asked_for`). Mutants proven equivalent are hidden by name in
   `.cargo/mutants.toml`, one rationale comment per entry, and `tests/mutants_exclusions.rs`
   pins the count — a third survivor is a property to write, not an entry to add.
 - **Verdict (on demand, NOT in `cargo test --workspace`):** `charpente verdict [--dir PATH]
@@ -148,11 +153,10 @@ rows marked "In 1.0" are 1.0 work.
   never judged. A charpente crate built from a path is a hole (`crates/sim-fixture`'s
   `verdict.toml` argues them). It refuses a path package the app builds that its
   workspace does not hold, a sim batch weaker than the full count on the seed it drew (a
-  forced machine `[env]` can make one), `--jobs` above 1 when a config sets
-  `build.target-dir`, a mutation run in which cargo did not compile the mutated crate for
-  every mutant, and a run whose hashed inputs moved while it ran. Its own
-  builds go to a target directory of its own under cargo's, and it never runs
-  `cargo clean`. It writes one record to `--out`, default
+  forced machine `[env]` can make one), a mutation run in which cargo did not compile the
+  mutated crate for every mutant, and a run whose hashed inputs moved while it ran. Its own
+  builds go to a directory of its own under cargo's, named in both of cargo's variables, and
+  it never runs `cargo clean`. It writes one record to `--out`, default
   `<cargo's target directory>/charpente/verdict.json`, deleting only an earlier record
   there. Exit 0 green, 1 red (a failure, or a hole `verdict.toml` does not argue), 2 usage,
   refusal or infrastructure, which leaves no record. It draws its own master seed and refuses `--master-seed`. `charpente verdict --check FILE` re-runs a record on its seed against
