@@ -2,8 +2,9 @@
 //! a backup costs a running app", says what the numbers do and don't show.
 //!
 //! Every round starts the same `bench-app` three times on a fresh directory: without a backup,
-//! with one on the app's own disk, and with one that stands in for another machine's. The three
-//! take turns at going first. Each gets the same requests, and is compared with the run without a
+//! with one on the app's own disk, and with one that stands in for another machine's. With
+//! `--steady` the third is on the app's own disk too, and syncs as it did until 2026-12-25. The
+//! three take turns at going first. Each gets the same requests, and is compared with the run without a
 //! backup in its own round.
 //!
 //! Edge tooling outside the deterministic core (DESIGN §1).
@@ -51,13 +52,16 @@ pub struct Settings {
     /// How many rows the app holds when its first backup is made under load. Each thousand is an
     /// object, and there have to be enough of them for the warmup and the window.
     pub rows: u64,
+    /// How long the disk rests between the filling of that app and its first run.
+    pub rest: Duration,
 }
 
 pub const SETTINGS: Settings = Settings {
     warmup: Duration::from_secs(5),
     window: Duration::from_secs(20),
     rounds: 5,
-    rows: 2_000_000,
+    rows: 6_000_000,
+    rest: Duration::from_secs(60),
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,9 +69,15 @@ enum Backup {
     Off,
     SameDisk,
     Elsewhere,
+    EveryPath,
 }
 
-const BACKUPS: [Backup; 3] = [Backup::Off, Backup::SameDisk, Backup::Elsewhere];
+const BACKUPS: [Backup; 4] = [
+    Backup::Off,
+    Backup::SameDisk,
+    Backup::Elsewhere,
+    Backup::EveryPath,
+];
 
 impl Backup {
     fn name(self) -> &'static str {
@@ -75,6 +85,7 @@ impl Backup {
             Backup::Off => "off",
             Backup::SameDisk => "same-disk",
             Backup::Elsewhere => "elsewhere",
+            Backup::EveryPath => "every-path",
         }
     }
 }
@@ -191,6 +202,24 @@ impl ObjectStore for Elsewhere {
     }
 }
 
+/// The bucket on the app's own disk as it was until 2026-12-25, with every directory above an
+/// object synced each time. A store remembers which it has synced, so here each operation gets a
+/// store of its own.
+struct EveryPath(String, RefCell<Option<FsObjectStore>>);
+
+impl ObjectStore for EveryPath {
+    fn start(&self, op: ObjectOp) -> io::Result<()> {
+        let store = FsObjectStore::new(&self.0)?;
+        store.start(op)?;
+        self.1.replace(Some(store));
+        Ok(())
+    }
+
+    fn poll(&self) -> Option<io::Result<ObjectDone>> {
+        self.1.take()?.poll()
+    }
+}
+
 fn schema() -> Schema {
     crate::schema().table::<Plain>()
 }
@@ -205,6 +234,7 @@ pub fn run_app(addr: &str, dir: &str, how: &str) -> io::Result<i32> {
     let store: Box<dyn ObjectStore> = match how {
         "off" => return Ok(serve(addr, app)?.wait()),
         "same-disk" => Box::new(FsObjectStore::new(format!("{dir}.bucket"))?),
+        "every-path" => Box::new(EveryPath(format!("{dir}.bucket"), RefCell::default())),
         "elsewhere" => Box::new(Elsewhere::default()),
         other => {
             let known = BACKUPS.map(Backup::name);
@@ -228,6 +258,8 @@ struct Case<'a> {
     /// A data directory to start from. Its first backup must outlast the window. Without one, the
     /// first backup must be complete before the window.
     filled: Option<&'a Path>,
+    /// Without a backup, and the two that are compared with it.
+    backups: [Backup; 3],
 }
 
 struct Run {
@@ -235,6 +267,8 @@ struct Run {
     reading: Reading,
     /// Receipts a second, and how long one takes.
     receipts: (f64, Duration),
+    /// How many files the bucket on this disk holds when the window closes.
+    copied: usize,
     refused: Option<String>,
 }
 
@@ -309,6 +343,18 @@ fn wrong_state(case: &Case, backup: Backup, opened: &str, closed: &str) -> Optio
     }
 }
 
+fn files_under(dir: &Path) -> io::Result<usize> {
+    let mut files = 0;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        files += match entry.file_type()?.is_dir() {
+            true => files_under(&entry.path())?,
+            false => 1,
+        };
+    }
+    Ok(files)
+}
+
 fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
     std::fs::create_dir(to)?;
     for entry in std::fs::read_dir(from)? {
@@ -364,6 +410,10 @@ fn run_once(
     let (closed, after) = (said()?, receipts_so_far(&addr)?);
     let busy = (process_cpu() - cpu).as_secs_f64() / settings.window.as_secs_f64();
     let suspension = heartbeat.finish();
+    let copied = match backup {
+        Backup::SameDisk | Backup::EveryPath => files_under(&dir.join("app.bucket"))?,
+        Backup::Off | Backup::Elsewhere => 0,
+    };
 
     let mut replies = Vec::new();
     let mut failed = Ok(());
@@ -393,6 +443,7 @@ fn run_once(
             n as f64 / settings.window.as_secs_f64(),
             Duration::from_nanos((after.1 - before.1) / n.max(1)),
         ),
+        copied,
         refused,
     })
 }
@@ -441,17 +492,18 @@ fn measure(
         if rounds.len() == settings.rounds {
             break;
         }
-        let mut order = BACKUPS;
+        let mut order = case.backups;
         order.rotate_left(n % 3);
         let mut runs = Vec::new();
         for backup in order {
             let run = run_once(bin, &dir.join("run"), case, backup, settings, settle)?;
             println!(
-                "  round {n} {:9}: {}; {:.2} receipts/s, {:.2?} each",
+                "  round {n} {:10}: {}; {:.2} receipts/s, {:.2?} each; {} files in the bucket",
                 backup.name(),
                 show(&run.reading),
                 run.receipts.0,
-                run.receipts.1
+                run.receipts.1,
+                run.copied
             );
             if let Some(why) = &run.refused {
                 println!("    REFUSED: {why}");
@@ -460,14 +512,17 @@ fn measure(
         }
         let of = |backup| &runs.iter().find(|(b, _)| *b == backup).expect("ran").1;
         let without = of(Backup::Off).reading;
-        let slow = BACKUPS.map(|b| slow_moments(&of(b).replies, without.p999, settings.window));
+        let slow = case.backups.map(|b| {
+            let moments = slow_moments(&of(b).replies, without.p999, settings.window);
+            format!("{moments:.2} {}", b.name())
+        });
         println!(
-            "  round {n}: moments a second with replies over {:.2?}: {:.2} off, {:.2} same-disk, \
-             {:.2} elsewhere",
-            without.p999, slow[0], slow[1], slow[2]
+            "  round {n}: moments a second with replies over {:.2?}: {}",
+            without.p999,
+            slow.join(", ")
         );
         if runs.iter().all(|(_, run)| run.refused.is_none()) {
-            rounds.push(BACKUPS.map(|b| of(b).reading));
+            rounds.push(case.backups.map(|b| of(b).reading));
         }
     }
     if rounds.len() < settings.rounds {
@@ -483,7 +538,7 @@ fn measure(
     let without = medians(&column(0));
     println!("  SUMMARY {}: off: {}", case.name, show(&without));
     for at in [1, 2] {
-        let name = BACKUPS[at].name();
+        let name = case.backups[at].name();
         println!(
             "  SUMMARY {}: {name}: {}",
             case.name,
@@ -524,11 +579,13 @@ fn fill(dir: &Path, rows: u64) -> io::Result<()> {
 }
 
 /// Every case under `dir`, and why any of them has no figure. `sync` is what a small write takes
-/// on this disk while it is quiet.
+/// on this disk while it is quiet. With `steady`, only the first backup, at that many requests a
+/// second and on this disk alone: as it is, and as it was with every path synced.
 pub fn run(
     bin: &Path,
     dir: &Path,
     settings: &Settings,
+    steady: Option<f64>,
     sync: Duration,
     settle: impl Fn() -> io::Result<Option<Invalid>>,
 ) -> io::Result<Vec<String>> {
@@ -540,27 +597,38 @@ pub fn run(
         }
         Ok(got)
     };
-    let most = run(Case {
-        name: "as many requests as it takes",
-        pace: None,
-        filled: None,
-    })?;
-    let Some(most) = most else {
-        return Ok(refused);
+    let usual = [Backup::Off, Backup::SameDisk, Backup::Elsewhere];
+    let (pace, backups) = match steady {
+        Some(pace) => (pace, [Backup::Off, Backup::SameDisk, Backup::EveryPath]),
+        None => {
+            let most = run(Case {
+                name: "as many requests as it takes",
+                pace: None,
+                filled: None,
+                backups: usual,
+            })?;
+            let Some(most) = most else {
+                return Ok(refused);
+            };
+            let pace = (most / STEADY_PART).round();
+            println!("steady is {} requests/s", most / STEADY_PART);
+            run(Case {
+                name: "steady",
+                pace: Some(pace),
+                filled: None,
+                backups: usual,
+            })?;
+            (pace, usual)
+        }
     };
-    let pace = Some((most / STEADY_PART).round());
-    println!("steady is {} requests/s", most / STEADY_PART);
-    run(Case {
-        name: "steady",
-        pace,
-        filled: None,
-    })?;
     let filled = dir.join("filled");
     fill(&filled, settings.rows)?;
+    std::thread::sleep(settings.rest);
     run(Case {
         name: "steady, during the first backup",
-        pace,
+        pace: Some(pace),
         filled: Some(&filled),
+        backups,
     })?;
     std::fs::remove_dir_all(&filled)?;
     Ok(refused)
