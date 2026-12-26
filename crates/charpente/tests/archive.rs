@@ -7571,10 +7571,11 @@ const CONV_DISK_ERROR_DIVISOR: f64 = 16.0;
 /// with disk faults is re-keyed. `Wal::read_on` reads the log less, because a
 /// reader no longer walks a segment again from its start (4.14 -> 3.27 reads for
 /// each commit while the app runs, over the first 4 of the 24 bases below, and
-/// 3.88 -> 3.03 with the scoped table). And the archive writes and syncs its
-/// receipt before each manifest swap, and when the log goes on without it
-/// (`Receipt::update`: 0.17 operations for each commit, over the 2,420 universes
-/// without disk faults in both tests together). The unscoped
+/// 3.88 -> 3.03 with the scoped table. Both are from 51bc5d56, an earlier commit
+/// of this change, and the reads have risen by 1.8% since). And the archive
+/// writes and syncs its receipt before each manifest swap, and when the log goes
+/// on without it (`Receipt::update`: 0.17 operations for each commit, over the
+/// 2,420 universes without disk faults in both tests together). The unscoped
 /// base's 6 universes without a verdict are `nothing_published` 4 and
 /// `restore_never_completed` 2; the scoped base's 7 are all
 /// `nothing_published`.
@@ -7598,20 +7599,30 @@ const CONV_DISK_ERROR_DIVISOR: f64 = 16.0;
 /// and 93 and 103 with the scoped table. What moves `chained` without disk
 /// faults is an open question in DESIGN §9.
 ///
-/// **One number stays without a cause.** Before the receipt also moved on with
-/// the log (51bc5d56), the unscoped `restored_substantial` read 232.62 at the
-/// same bases. 27 universes lost it since and 8 gained it (p = 0.002), all with
-/// disk faults, and in all 27 the source has died. With the scoped table it is
-/// 27 and 42. We call it chance. The receipt's own operations ended no source in
-/// any of the 635 universes that changed one of the three keys: when one fails,
-/// the archive's step fails and is tried again. And in the 2,420 universes
-/// without disk faults both do exactly as many writes and syncs of the log and
-/// the store. So a failing disk has as many chances to stop the app as before,
-/// and an extra write of the receipt only moves the fault to another operation.
+/// **Against 51bc5d56, where the receipt didn't yet move on with the log, three
+/// fell** by more than one paired standard error at those bases, which counts as
+/// a finding: `restored_substantial` (232.62 -> 231.83, -2.69), scoped `restored`
+/// (249.04 -> 248.92, -1.81: 3 universes lost it, none gained it) and scoped
+/// `chained` (164.33 -> 163.62, -1.17: 170 lost it, 153 gained it).
 ///
-/// An earlier fall is gone. The scoped `restored_substantial` had read 232.83
-/// before the receipt (cf19847e) and 232.29 with it (51bc5d56), 1.05 paired
-/// standard errors less, where more than one counts as a finding.
+/// The first was the clearest: 27 universes lost it and 8 gained it (p = 0.002).
+/// A value that low comes up for one of six keys in about 1 of 90 such
+/// comparisons. So that key was tried again at 24 bases nobody had looked at
+/// (`0x51D3_0001`..`0x51D3_0018`), by a rule written first, and **it was not
+/// repeated**: 21 lost it, 28 gained it, and the mean went from 232.88 to 233.17.
+///
+/// Nor does the source die more often. Over all 12,288 universes of both tests at
+/// the first 24 bases it died in 1,525 on 51bc5d56 and in 1,534 here, 75 of them
+/// only there and 84 only here, and in 784 on both at the second 24. In the 635
+/// universes that changed a key, no operation of the receipt ended one: when it
+/// fails, the archive's step fails and is tried again. In all 27 above the source
+/// has died, and in 15 it had on 51bc5d56 too.
+///
+/// **Against cf19847e, before there was a receipt,** `restored_substantial` is
+/// down as well: 232.75 -> 231.83, -1.80 paired standard errors, 72 lost it and 50
+/// gained it (p = 0.06). That one has not been tried at other bases. With the
+/// scoped table an earlier fall is gone: 232.83 there, 232.29 on 51bc5d56, 232.92
+/// here.
 ///
 /// | floor | 0.8.1 | now |
 /// |---|---|---|
