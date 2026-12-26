@@ -1322,6 +1322,7 @@ mod tests {
     #[derive(Clone)]
     struct CrashFs(Arc<Mutex<Model>>);
 
+    #[derive(Clone)]
     struct Model {
         /// Inode 0 is `/`, which is durable from the start.
         nodes: Vec<Node>,
@@ -1335,8 +1336,12 @@ mod tests {
         failing_call: Option<u64>,
         /// The path of every sync that made something durable, in order.
         synced: Vec<PathBuf>,
+        /// Syncs left before one says that it has made something durable and
+        /// hasn't: a sync that a store leaves out.
+        syncs_before_a_lie: Option<usize>,
     }
 
+    #[derive(Clone)]
     enum Node {
         File {
             live: Vec<u8>,
@@ -1425,7 +1430,10 @@ mod tests {
                     path.display()
                 )));
             }
+            let lies = self.syncs_before_a_lie == Some(0);
+            self.syncs_before_a_lie = self.syncs_before_a_lie.and_then(|n| n.checked_sub(1));
             match &mut self.nodes[ino] {
+                _ if lies => {}
                 Node::File { live, durable } => *durable = live.clone(),
                 Node::Dir { live, durable } => *durable = live.clone(),
             }
@@ -1446,6 +1454,7 @@ mod tests {
                 calls: 0,
                 failing_call: None,
                 synced: Vec::new(),
+                syncs_before_a_lie: None,
             })))
         }
 
@@ -1486,6 +1495,15 @@ mod tests {
 
         fn calls(&self) -> u64 {
             self.model().calls
+        }
+
+        /// What a power loss right now would leave, on a machine of its own.
+        /// This one runs on.
+        fn if_the_power_went_out_now(&self) -> CrashFs {
+            let copy = CrashFs(Arc::new(Mutex::new(self.model().clone())));
+            copy.model().failing_call = None;
+            copy.power_loss();
+            copy
         }
 
         /// The syncs since the last time this was asked.
@@ -2158,6 +2176,70 @@ mod tests {
         assert_eq!(fs.synced(), ["/bucket/p/1/b.tmp", "/bucket/p/1"]);
     }
 
+    /// The table on `FsObjectStore`, row by row, for a key as deep as a snapshot's. The seven syncs
+    /// of a first PUT are each left out once, and each time the next power loss takes the object. The
+    /// next PUT into the same directory makes two syncs, and the object needs both. It can't make up
+    /// for one that the first PUT left out higher up, so the store has to be sure of those.
+    #[test]
+    fn each_sync_that_a_put_makes_keeps_the_object_and_the_next_put_needs_only_two() {
+        const FIRST: &str = "p/7/snapshot/T/0";
+        const NEXT: &str = "p/7/snapshot/T/1";
+        // Which of the two a power loss leaves whole, after `keys` were PUT and sync `left_out` lied.
+        let left = |keys: &[&'static str], left_out: Option<usize>| {
+            let fs = CrashFs::new();
+            fs.model().syncs_before_a_lie = left_out;
+            let s = store(&fs);
+            for key in keys {
+                put(&s, key, key.as_bytes()).unwrap();
+            }
+            let synced = fs.synced();
+            fs.power_loss();
+            let whole = |key: &str| get(&store(&fs), key).is_ok_and(|found| found == key);
+            (synced, [whole(FIRST), whole(NEXT)])
+        };
+
+        let table = [
+            "/bucket/p/7/snapshot/T/0.tmp",
+            "/bucket/p/7/snapshot/T",
+            "/bucket/p/7/snapshot",
+            "/bucket/p/7",
+            "/bucket/p",
+            "/bucket",
+            "/",
+        ];
+        let next = ["/bucket/p/7/snapshot/T/1.tmp", "/bucket/p/7/snapshot/T"];
+        assert_eq!(
+            left(&[FIRST], None),
+            (table.map(String::from).to_vec(), [true, false])
+        );
+        let both = [&table[..], &next].concat();
+        let (synced, whole) = left(&[FIRST, NEXT], None);
+        assert_eq!(
+            (synced, whole),
+            (
+                both.iter().map(|p| p.to_string()).collect::<Vec<_>>(),
+                [true, true]
+            )
+        );
+
+        for (n, sync) in table.iter().enumerate() {
+            let (_, whole) = left(&[FIRST], Some(n));
+            assert_eq!(whole, [false, false], "without the sync of {sync}");
+        }
+        for (n, sync) in table.iter().enumerate().skip(2) {
+            let (_, whole) = left(&[FIRST, NEXT], Some(n));
+            assert_eq!(whole, [false, false], "without the first sync of {sync}");
+        }
+        for (n, sync) in next.iter().enumerate() {
+            let (_, whole) = left(&[FIRST, NEXT], Some(table.len() + n));
+            assert_eq!(
+                whole,
+                [true, false],
+                "without the second PUT's sync of {sync}"
+            );
+        }
+    }
+
     /// What one store remembers never costs an object it acknowledged. In the
     /// life below it reads a bucket that has no mark yet, makes the mark and
     /// directories, and finds directories gone that it had settled. Every
@@ -2705,33 +2787,63 @@ mod tests {
             self.fs.rename(Path::new(comes), Path::new(ROOT)).unwrap();
         }
 
-        /// Whether every object that the manifest on the disk names is on the disk, which is what
-        /// a restore after losing the machine right now would need.
         fn backup_is_whole(&self) -> Result<Manifest, String> {
             let root = if self.mounted.get() { ROOT } else { "/disk" };
             let disk = FsObjectStore::with_fs(root, Box::new(self.fs.clone()));
-            let text = |e: io::Error| e.to_string();
-            let m = Manifest::decode(&disk.get(&manifest_key(ARCHIVE)).map_err(text)?);
-            let m = m.map_err(text)?;
-            let meta_key = snapshot_meta_key(ARCHIVE, m.generation, m.checksum);
-            let meta = disk.get(&meta_key).map_err(text)?;
-            let meta = SnapshotMeta::decode(&meta, m.format).map_err(text)?;
-            let there: BTreeSet<String> = disk.list("").map_err(text)?.into_iter().collect();
-            let generation = m.generation;
-            let batches = meta.tables.iter().flat_map(move |t| {
-                (0u64..).zip(&t.checksums).map(move |(n, sum)| {
-                    snapshot_batch_key(ARCHIVE, generation, &t.name, n, Some(*sum))
-                })
-            });
-            let segments = m.segments.iter();
-            let segments =
-                segments.map(|s| segment_key(ARCHIVE, generation, s.base_seq, s.checksum));
-            let gone = batches.chain(segments).find(|key| !there.contains(key));
-            match gone {
-                Some(key) => Err(format!("the manifest names \"{key}\", which is gone")),
-                None => Ok(m),
-            }
+            Ok(whole_backup(&disk)?.0)
         }
+    }
+
+    /// The manifest on the disk and the keys it names, if every one of them is on the disk, which
+    /// is what a restore after losing the machine right now would need.
+    fn whole_backup(disk: &FsObjectStore) -> Result<(Manifest, Vec<String>), String> {
+        let text = |e: io::Error| e.to_string();
+        let m = Manifest::decode(&read(disk, &manifest_key(ARCHIVE)).map_err(text)?);
+        let m = m.map_err(text)?;
+        let meta_key = snapshot_meta_key(ARCHIVE, m.generation, m.checksum);
+        let meta = read(disk, &meta_key).map_err(text)?;
+        let meta = SnapshotMeta::decode(&meta, m.format).map_err(text)?;
+        let there: BTreeSet<String> = list(disk, "").map_err(text)?.into_iter().collect();
+        let generation = m.generation;
+        let batches = meta.tables.iter().flat_map(move |t| {
+            (0u64..).zip(&t.checksums).map(move |(n, sum)| {
+                snapshot_batch_key(ARCHIVE, generation, &t.name, n, Some(*sum))
+            })
+        });
+        let segments = m.segments.iter();
+        let segments = segments.map(|s| segment_key(ARCHIVE, generation, s.base_seq, s.checksum));
+        let named: Vec<String> = batches.chain(segments).chain([meta_key]).collect();
+        match named.iter().find(|key| !there.contains(*key)) {
+            Some(key) => Err(format!("the manifest names \"{key}\", which is gone")),
+            None => Ok((m, named)),
+        }
+    }
+
+    fn read(s: &FsObjectStore, key: &str) -> io::Result<Vec<u8>> {
+        match run(s, ObjectOp::Get { key: key.into() })? {
+            ObjectDone::Get(bytes) => Ok(bytes),
+            other => panic!("a Get completed as {other:?}"),
+        }
+    }
+
+    /// The rows that `restore` brings back from the bucket into an empty data directory.
+    fn restored(bucket: &CrashFs) -> Result<Vec<String>, String> {
+        let fresh = CrashFs::provisioned(NODE);
+        let disk = ProdDisk::over(PathBuf::from(NODE), Box::new(fresh.clone()));
+        let opts = RestoreOpts {
+            prefix: ARCHIVE.to_string(),
+            force: false,
+        };
+        restore(
+            &store(bucket),
+            Box::new(disk.unwrap()),
+            DbConfig::default(),
+            Schema::new().table::<CronRow>(),
+            opts,
+            &mut |_| {},
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(names(&boot(&fresh).unwrap()))
     }
 
     impl ObjectStore for OnAMount {
@@ -2832,22 +2944,7 @@ mod tests {
                     "nothing rolled, or no span was shipped after it: {m:?}"
                 ));
             }
-            let fresh = CrashFs::provisioned(NODE);
-            let disk = ProdDisk::over(PathBuf::from(NODE), Box::new(fresh.clone()));
-            let opts = RestoreOpts {
-                prefix: ARCHIVE.to_string(),
-                force: false,
-            };
-            restore(
-                &store(&bucket),
-                Box::new(disk.unwrap()),
-                DbConfig::default(),
-                Schema::new().table::<CronRow>(),
-                opts,
-                &mut |_| {},
-            )
-            .map_err(|e| e.to_string())?;
-            let (have, want) = (names(&boot(&fresh).unwrap()), names(&db));
+            let (have, want) = (restored(&bucket)?, names(&db));
             if have == want {
                 Ok(())
             } else {
@@ -2884,6 +2981,164 @@ mod tests {
             lost.is_empty(),
             "{} outages of a life of {ops} operations went wrong:\n{}",
             lost.len(),
+            lost.join("\n")
+        );
+    }
+
+    /// `FsObjectStore` on a bucket whose machine can lose its power, while the app and so what the
+    /// store remembers live on. The power is back before the next operation. After every operation it
+    /// is judged what a power loss right then would leave.
+    struct Judged {
+        fs: CrashFs,
+        store: FsObjectStore,
+        /// Every object's bytes as they were sent, by key.
+        sent: RefCell<BTreeMap<String, Vec<u8>>>,
+        /// The manifests that may be in the bucket: the last one that was acknowledged, and those
+        /// that failed since, which may have landed.
+        manifests: RefCell<Vec<Vec<u8>>>,
+        /// Whether the operation in flight is a PUT of the manifest.
+        manifest_put: Cell<bool>,
+        wrong: RefCell<Option<String>>,
+    }
+
+    impl Judged {
+        fn judge(&self) -> Result<(), String> {
+            let left = store(&self.fs.if_the_power_went_out_now());
+            let (_, named) = whole_backup(&left)?;
+            let manifest = read(&left, &manifest_key(ARCHIVE)).map_err(|e| e.to_string())?;
+            if !self.manifests.borrow().contains(&manifest) {
+                return Err("an acknowledged manifest is gone".to_string());
+            }
+            let sent = self.sent.borrow();
+            for key in named {
+                let found = read(&left, &key).map_err(|e| e.to_string())?;
+                if sent.get(&key).is_some_and(|bytes| *bytes != found) {
+                    return Err(format!("\"{key}\" has {} of its bytes", found.len()));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl ObjectStore for Judged {
+        fn start(&self, op: ObjectOp) -> io::Result<()> {
+            self.manifest_put.set(false);
+            match &op {
+                ObjectOp::Put { key, data } if *key == manifest_key(ARCHIVE) => {
+                    self.manifest_put.set(true);
+                    self.manifests.borrow_mut().push(data.clone());
+                }
+                ObjectOp::Put { key, data } => {
+                    self.sent.borrow_mut().insert(key.clone(), data.clone());
+                }
+                _ => {}
+            }
+            self.store.start(op)
+        }
+
+        fn poll(&self) -> Option<io::Result<ObjectDone>> {
+            let done = self.store.poll()?;
+            if self.fs.model().calls_left == Some(0) {
+                self.fs.power_loss();
+            }
+            if self.manifest_put.get() && done.is_ok() {
+                let mut manifests = self.manifests.borrow_mut();
+                let older = manifests.len() - 1;
+                manifests.drain(..older);
+            }
+            if self.wrong.borrow().is_none() {
+                *self.wrong.borrow_mut() = self.judge().err();
+            }
+            Some(done)
+        }
+    }
+
+    enum Trouble {
+        None,
+        PowerCut(u64),
+        FailedCall(u64),
+    }
+
+    /// A life like `a_life_with_the_disk_away`'s, with trouble at one call to the bucket's filesystem.
+    /// Returns how many calls it made, and the first thing that went wrong.
+    fn a_life_with(trouble: Trouble) -> (u64, Result<(), String>) {
+        let (data, bucket) = archived_node();
+        let mut db = boot(&data).unwrap();
+        let s = Judged {
+            fs: bucket.clone(),
+            store: store(&bucket),
+            sent: RefCell::default(),
+            manifests: RefCell::new(vec![read(&store(&bucket), &manifest_key(ARCHIVE)).unwrap()]),
+            manifest_put: Cell::new(false),
+            wrong: RefCell::default(),
+        };
+        let mut arc = archive_of(&mut db, 4);
+        let generation = whole_backup(&store(&bucket)).unwrap().0.generation;
+        bucket.power_loss(); // nothing above may have made anything durable for the store
+        let before = bucket.calls();
+        match trouble {
+            Trouble::None => {}
+            Trouble::PowerCut(n) => bucket.power_out_after(n),
+            Trouble::FailedCall(n) => bucket.model().failing_call = Some(before + n),
+        }
+        let mut lived = Ok(());
+        // Five rows roll the generation, and so do four more. Each time a span follows.
+        for ids in [3..5, 5..6, 6..9, 9..10] {
+            for id in ids {
+                write(&mut db, id, &format!("row {id}")).unwrap();
+            }
+            lived = lived.and_then(|()| settle(&mut arc, &db, &s, || {}));
+        }
+        let calls = bucket.calls() - before;
+        let done = s
+            .wrong
+            .take()
+            .map_or(Ok(()), Err)
+            .and(lived)
+            .and_then(|()| {
+                let left = bucket.if_the_power_went_out_now();
+                let (m, _) = whole_backup(&store(&left))?;
+                if m.generation < generation + 2 || m.segments.is_empty() {
+                    return Err(format!(
+                        "it rolled less than twice, or shipped no span after that: {m:?}"
+                    ));
+                }
+                let (have, want) = (restored(&left)?, names(&db));
+                if have == want {
+                    Ok(())
+                } else {
+                    Err(format!("restored {have:?} of {want:?}"))
+                }
+            });
+        (calls, done)
+    }
+
+    /// The machine with the bucket loses its power after any one of the calls that the archive makes
+    /// to its filesystem, or that call fails, and the store goes on with what it remembers. At every
+    /// moment a power loss would leave a whole backup with everything that was acknowledged, and the
+    /// archive carries on by itself.
+    #[test]
+    fn whichever_call_the_power_goes_out_at_the_backup_is_whole_and_goes_on() {
+        let (calls, undisturbed) = a_life_with(Trouble::None);
+        assert_eq!(undisturbed, Ok(()));
+        assert!(
+            calls > 200,
+            "only {calls} calls: the sweep has nothing to cut"
+        );
+        let mut lost = Vec::new();
+        for n in 1..=calls {
+            if let (_, Err(why)) = a_life_with(Trouble::PowerCut(n)) {
+                lost.push(format!("the power went out after call {n}: {why}"));
+            }
+            if let (_, Err(why)) = a_life_with(Trouble::FailedCall(n)) {
+                lost.push(format!("call {n} failed: {why}"));
+            }
+        }
+        assert!(
+            lost.is_empty(),
+            "{} of {} lives of {calls} calls went wrong:\n{}",
+            lost.len(),
+            2 * calls,
             lost.join("\n")
         );
     }
