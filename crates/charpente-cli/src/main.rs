@@ -7,6 +7,7 @@
 //! `gen-client`/`check-client` (the TypeScript client and its staleness gate),
 //! `serve` (DESIGN.md §7).
 
+mod builds;
 mod ctl;
 mod describe;
 mod genclient;

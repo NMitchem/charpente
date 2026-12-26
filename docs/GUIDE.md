@@ -6750,6 +6750,14 @@ found unviable listed in `previously_caught.txt`, and `mutants.out.old` holds
 pass 1's. Both sit under `target/`, which the scaffold's `.gitignore` leaves
 out of the repository.
 
+The verb builds where nothing else does, whatever `CARGO_TARGET_DIR` or a cargo
+config's `build.target-dir` or `build.build-dir` says: each mutant in its copy's
+own `target/`, and the unmutated tests it runs itself in
+`<cargo's target directory>/charpente-mutants/build/<key>`, the key taken from
+the workspace root's path. In a directory that copies or checkouts share, one's
+tests can run another's build ("Accepting a change: charpente verdict", below,
+says why). So a checkout's first run compiles its dependencies once more.
+
 The same mutant, judged by the honest sibling, is **CAUGHT**:
 
 ```
@@ -7162,12 +7170,11 @@ default is built, judged and hashed like any other. The run, in order:
    packages, with `--no-config`, so an app's `.cargo/mutants.toml` hides
    nothing. The two passes, the derived timeout and the refusals are the ones
    above, but for one: the fixed environment (below) never passes
-   `CARGO_TARGET_DIR`, so each job builds in its own copy's `target/`, and
-   `--jobs N` is not refused for an inherited one. A `build.target-dir` in any
-   cargo config the build reads points every job at one directory, where cargo
-   names an artifact the same whichever mutant it was built from, so `--jobs`
-   above 1 is refused then, argued or not, naming the file. `--jobs N` (from the
-   flag alone) and `--timeout SECS` are passed on. Its run directory,
+   `CARGO_TARGET_DIR`, so `--jobs N` is not refused for an inherited one. Each
+   job builds in its own copy's `target/`, whatever a cargo config says.
+   `--jobs` above 1 is refused all the same when any cargo config the build
+   reads sets `build.target-dir`, argued or not, naming the file. `--jobs N`
+   (from the flag alone) and `--timeout SECS` are passed on. Its run directory,
    with each surviving mutant's diff, is
    `<cargo's target directory>/charpente/<package>/mutants/mutants.out/`. Every
    mutant cargo-mutants listed there (`mutants.json`) must have an outcome: a
@@ -7222,17 +7229,20 @@ say), or a test of the baseline fails (one reads a variable), the verdict is
 red rather than refused, and its report carries the same note.
 
 The verdict's own builds (the fence's clippy, the baseline and the release
-build) go to `<cargo's target directory>/charpente/<package>/build/<key>`,
-the key taken from the workspace root's path, and cargo-mutants builds each
-mutant in its copy's own `target/`. cargo names an artifact the same whatever
-tree it was built from, so in a shared target directory a build another tree
-left (a mutant's copy, or another checkout of the app) would look fresh to the
-real one and a baseline would run it. Nothing but a verdict of this checkout
-writes there, so the verdict never runs `cargo clean`, which in a shared
-directory deletes other packages' artifacts of the same name. A checkout's
-first verdict compiles its dependencies once more. cargo's target directory is
-the one the cargo configs name (`build.target-dir`), else `target/` in the
-workspace root: an inherited `CARGO_TARGET_DIR` never reaches it.
+build) go to `<cargo's target directory>/charpente/<package>/build/<key>`, the
+key taken from the workspace root's path, and cargo-mutants builds each mutant
+in its copy's own `target/`. Every one of them is told so in both
+`CARGO_TARGET_DIR` and `CARGO_BUILD_BUILD_DIR`, since a config's
+`build.build-dir` moves the test programs out of the target directory. cargo
+names an artifact the same whatever tree it was built from, so in a shared
+directory a build another tree left (a mutant's copy, or another checkout of
+the app) would look fresh to the real one and a baseline would run it. Nothing
+but a verdict of this checkout writes there, so the verdict never runs
+`cargo clean`, which in a shared directory deletes other packages' artifacts of
+the same name. A checkout's first verdict compiles its dependencies once more.
+cargo's target directory is the one the cargo configs name
+(`build.target-dir`), else `target/` in the workspace root: an inherited
+`CARGO_TARGET_DIR` never reaches it.
 
 **There is no `--master-seed`.** A fresh verdict draws its master seed and
 records it, and refuses the flag with the reason. With a seed you chose, a check

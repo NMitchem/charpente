@@ -49,6 +49,7 @@
 //! runs the unmutated tests once at the full count, so the coverage rules and
 //! the untested rule judge the baseline even when pass 2 has nothing to judge.
 
+use crate::builds;
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -413,6 +414,18 @@ fn workspace_metadata(dir: &str, spawn: Spawn) -> Option<serde_json::Value> {
     serde_json::from_slice(&out.stdout).ok()
 }
 
+/// Where `charpente test --mutants` builds the unmutated tests it runs itself:
+/// `<cargo's target directory>/charpente-mutants/build/<key>`
+/// (`builds::own_dir`), beside the record (`output_dir`). Those runs judge the
+/// coverage rules, so they must not run a build that another checkout left.
+fn own_target(meta: &serde_json::Value) -> Option<PathBuf> {
+    let at = |key: &str| Some(std::path::Path::new(meta.get(key)?.as_str()?));
+    Some(builds::own_dir(
+        at("workspace_root")?,
+        &at("target_directory")?.join("charpente-mutants"),
+    ))
+}
+
 /// The first refusal over every workspace member in `meta`.
 fn unrewritten_path_refusal_in(meta: &serde_json::Value) -> Option<String> {
     let root = PathBuf::from(meta.get("workspace_root")?.as_str()?);
@@ -751,6 +764,13 @@ pub(crate) fn execute(opts: &Opts, args: &[String]) -> Result<Executed, i32> {
     }
 
     let meta = workspace_metadata(&opts.dir, opts.spawn);
+    let opts = &Opts {
+        target_dir: opts
+            .target_dir
+            .clone()
+            .or_else(|| own_target(meta.as_ref()?)),
+        ..opts.clone()
+    };
     if let Some(refusal) = meta.as_ref().and_then(unrewritten_path_refusal_in) {
         eprintln!("{refusal}");
         return Err(2);
@@ -1023,10 +1043,10 @@ fn record_start(path: &std::path::Path) -> Option<String> {
 }
 
 /// One cargo-mutants pass: `argv`, then `extra` (pass 2's `--iterate`), the
-/// pass's timeout and `--jobs`, under the pass's environment. Under the
-/// verdict's fixed environment (`opts.spawn`) the pass inherits no target
-/// directory, so each job builds in its scratch copy's own `target/` and no
-/// mutant's build can stand in for another's or for the verb's own. `Ok`
+/// pass's timeout and `--jobs`, under the pass's environment. Each job builds
+/// in its scratch copy's own `target/` (`builds::build_in_each_copy`), so no
+/// mutant's build can stand in for another's, for the verb's own, or, left
+/// behind, for the app's in a later `cargo test`. `Ok`
 /// carries the tool's exit code, which `read_pass` reads only when it left no
 /// record.
 fn mutants_pass(
@@ -1038,7 +1058,9 @@ fn mutants_pass(
     first_runs: Option<u64>,
 ) -> Result<Option<i32>, i32> {
     let mut command = (opts.spawn)("cargo");
-    command.args(argv).args(extra);
+    builds::build_in_each_copy(&mut command)
+        .args(argv)
+        .args(extra);
     if let Some(t) = timeout {
         command.args(["--timeout", t]);
     }
@@ -1262,8 +1284,8 @@ struct Timed {
     red: Option<String>,
 }
 
-/// `time_the_package_set`'s build and timed run, and its text, both with
-/// `CARGO_TARGET_DIR` at `target` when it is given, and `REPORT_DIR_ENV` set
+/// `time_the_package_set`'s build and timed run, and its text, both building
+/// in `target` when it is given (`builds::build_in`), and `REPORT_DIR_ENV` set
 /// on the timed run when `report_dir` is given. `Err` is a build that failed
 /// or a run that did not start; a red run is `Ok`, its output printed and its
 /// error in `red`.
@@ -1293,7 +1315,7 @@ fn test_the_package_set(
         let mut command = spawn("cargo");
         command.args(args).current_dir(dir);
         if let Some(target) = target {
-            command.env("CARGO_TARGET_DIR", target);
+            builds::build_in(&mut command, target);
         }
         sim_env(&mut command, master_seed, first_runs);
         command
@@ -1868,6 +1890,7 @@ pub(crate) fn findings(o: &Outcomes) -> Findings {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Opts {
     pub(crate) dir: String,
     pub(crate) files: Vec<String>,
@@ -1897,9 +1920,9 @@ pub(crate) struct Opts {
     /// (`output_dir`). No flag sets it.
     pub(crate) out_dir: Option<PathBuf>,
     /// Where the verb's own `cargo test` runs build, when the caller keeps a
-    /// target directory of its own and runs cargo-mutants under a fixed
-    /// environment without one (`spawn`), so with no `--jobs` refusal. `None`
-    /// for the inherited environment. No flag sets it.
+    /// directory for that and runs cargo under a fixed environment that names
+    /// none (`spawn`), so with no `--jobs` refusal. `None` for `own_target`. No
+    /// flag sets it.
     pub(crate) target_dir: Option<PathBuf>,
     /// How each process the verb starts is made. No flag sets it.
     pub(crate) spawn: Spawn,
