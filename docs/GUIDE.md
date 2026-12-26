@@ -11320,7 +11320,8 @@ Two things to know before you deploy this:
 **`FsObjectStore` is the only production `ObjectStore` that ships.** It writes objects as
 files under a root directory, atomically (temp file, sync, rename, then sync every directory
 from the object's up to the root's parent), and it syncs an object and those directories
-before a GET or LIST returns it. Point the root at a directory whose parent exists and the
+before a GET or LIST returns it. A PUT or GET syncs the directories above the object's own only
+until the process has done so once. Point the root at a directory whose parent exists and the
 node can read: a PUT creates the root but never its parent, so `FsObjectStore::new` refuses
 by name, when the store is built, a root whose parent is not an existing directory (and an
 empty path) — the `?` above, which stops the node before it starts. Provision the parent as

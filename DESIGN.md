@@ -208,6 +208,9 @@ acknowledges can vanish, and the archive's properties test the archive against t
 through it. The production store over a filesystem, `FsObjectStore`, has to earn the
 contract with fsyncs: of the object, and of every directory from its key's directory up to
 the bucket root's parent, on every `Put` and before every `Get` or `List` returns (prod.rs).
+Since 2026-12-25 a `Put` or `Get` leaves out the directories above the key's own once the same
+store has synced them: a new object changes only the directory that names it. The table on
+`FsObjectStore` says what each fsync keeps.
 Before 2026-10-01 it did not. A `Put` that failed after its rename left an object that a
 later process could read back from the page cache and the next power loss could take away.
 And an acknowledged `Put` under a new prefix could lose its whole subdirectory to a power
@@ -2727,7 +2730,8 @@ hand-rolled, and it lives in `charpente`, never inside the deterministic `charpe
    would tell. Also not explained: opening the source again takes between 1.3% fewer and
    0.8% more store writes than in 0.8.1.
 7. **A restore from a folder may not need its syncs.** `FsObjectStore::get` syncs the object
-   and every directory above it, six or seven full syncs for each object. That is for an
+   and the directory that names it, two full syncs for each object. (It was six or seven until
+   2026-12-25, when docs/BENCH.md was measured.) That is for an
    archive, which must not act on a manifest that a power loss can still take back. A
    restore reads thousands of objects, checks each and doesn't change them, so for most of
    them the syncs could go, and on a slow or busy disk that is a large part of the time
@@ -2749,20 +2753,18 @@ hand-rolled, and it lives in `charpente`, never inside the deterministic `charpe
    should run a backup there, but nothing stops or warns them. The likely cause, from the code: a
    PUT of `FsObjectStore` syncs the object and the six directories above it, 7 syncs for 1,000
    rows, and the archive starts the next one as soon as it ends. So the disk syncs without a pause,
-   and each commit's own sync waits its turn. Two changes would help, and neither is built or
-   measured:
-   - **Sync only what is new.** Once a process has made a directory durable, a new object in it
-     changes that directory alone, so 2 syncs would do, and a restarted process would sync them all
-     once more. That is a change to `prod.rs` and its power-loss tests. The simulator has a store of
-     its own, so no seed moves. A copy would take about a third of the time. While it lasts, a
-     commit would still wait.
-   - **Pause between the uploads of a copy**, for as long as the last one took. About half of the
-     wait would go, and the copy would take twice as long. Nothing else ships meanwhile, so a lost
-     machine would lose more. It changes when the archive steps, so every archive seed would replay
-     differently, and the floors would have to be checked again.
+   and each commit's own sync waits its turn. Two changes would help:
+   - **Sync only what is new. Built, and not measured yet.** Once a process has made a directory
+     durable, a new object in it changes that directory alone, so 2 syncs do, and a restarted
+     process syncs them all once more. The simulator has a store of its own, so no seed moves. A
+     copy should take about a third of the time. While it lasts, a commit still waits.
+   - **Pause between the uploads of a copy**, for as long as the last one took. Not built. About
+     half of the wait would go, and the copy would take twice as long. Nothing else ships meanwhile,
+     so a lost machine would lose more. It changes when the archive steps, so every archive seed
+     would replay differently, and the floors would have to be checked again.
    By these estimates neither gets p50 under the limit: with both, a copy would be shorter than
    today and +73% would become about +37%. On a shared disk a copy costs something for as long as it
-   runs. So the first is worth doing because it makes that time short, and a line on stderr at the
+   runs. So the first is worth having because it makes that time short, and a line on stderr at the
    start, when the bucket and the data directory are on one device, would do the most. Afterwards
    the case is measured again with the same rule. The archive's receipt, one sync a second on the
    thread that answers requests, is not worth moving: it showed no stall.

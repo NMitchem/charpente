@@ -5,6 +5,7 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -192,16 +193,17 @@ impl Fs for StdFs {
 
 /// Creates `root` when it is absent — and nothing above it. The highest
 /// directory charpente syncs is the root's parent (`ProdDisk::new` at every
-/// start, a PUT on every PUT), so a directory created above that would hold
+/// start, a store's first PUT), so a directory created above that would hold
 /// an entry nothing ever syncs, and existing is not being durable: the boot
 /// that created it may have died before anything synced it. So a root
 /// whose parent is missing is refused by name, and the durability boundary
 /// is the parent the operator made. `what` names the root ("data
-/// directory", "bucket root"); `acked` names what rests on it.
-fn create_root(fs: &dyn Fs, root: &Path, what: &str, acked: &str) -> io::Result<()> {
+/// directory", "bucket root"); `acked` names what rests on it. Answers
+/// whether it made one.
+fn create_root(fs: &dyn Fs, root: &Path, what: &str, acked: &str) -> io::Result<bool> {
     refuse_empty(root, what)?;
     match fs.create_dir(root) {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let parent = parent_dir(root).expect(
                 "only `/` and the empty path have no parent: `/` always exists, and the empty \
@@ -209,7 +211,7 @@ fn create_root(fs: &dyn Fs, root: &Path, what: &str, acked: &str) -> io::Result<
             );
             Err(missing_parent(root, &parent, what, acked))
         }
-        Err(_) if fs.is_dir(root) => Ok(()),
+        Err(_) if fs.is_dir(root) => Ok(false),
         Err(e) => Err(io::Error::new(
             e.kind(),
             format!(
@@ -259,8 +261,8 @@ fn missing_parent(root: &Path, parent: &Path, what: &str, acked: &str) -> io::Er
 
 /// `std::fs::create_dir_all` bounded by `root`: creates `dir` and whatever
 /// is missing between it and `root`, never `root` itself (its creator's
-/// job, `create_root`) or anything above it.
-fn create_under(fs: &dyn Fs, root: &Path, dir: &Path) -> io::Result<()> {
+/// job, `create_root`) or anything above it. Answers whether it made any.
+fn create_under(fs: &dyn Fs, root: &Path, dir: &Path) -> io::Result<bool> {
     assert!(
         dir.starts_with(root),
         "create_under: \"{}\" is not under the root \"{}\" — every path here comes from a \
@@ -269,12 +271,12 @@ fn create_under(fs: &dyn Fs, root: &Path, dir: &Path) -> io::Result<()> {
         root.display()
     );
     if dir == root {
-        return Ok(());
+        return Ok(false);
     }
     match fs.create_dir(dir) {
-        Ok(()) => return Ok(()),
+        Ok(()) => return Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(_) if fs.is_dir(dir) => return Ok(()),
+        Err(_) if fs.is_dir(dir) => return Ok(false),
         Err(e) => return Err(e),
     }
     let parent = dir
@@ -282,8 +284,8 @@ fn create_under(fs: &dyn Fs, root: &Path, dir: &Path) -> io::Result<()> {
         .expect("a directory strictly under the root has a parent");
     create_under(fs, root, parent)?;
     match fs.create_dir(dir) {
-        Ok(()) => Ok(()),
-        Err(_) if fs.is_dir(dir) => Ok(()),
+        Ok(()) => Ok(true),
+        Err(_) if fs.is_dir(dir) => Ok(true),
         Err(e) => Err(e),
     }
 }
@@ -300,7 +302,7 @@ fn parent_dir(dir: &Path) -> Option<PathBuf> {
 /// The directory holding `root`'s own entry: its parent, the highest
 /// directory charpente creates an entry in, since it never creates above
 /// the root (`create_root`). `ProdDisk::new` syncs it at every start; an
-/// object's chain ends there on every PUT, GET and LIST.
+/// object's chain ends there (`FsObjectStore::sync_names`).
 fn chain_end(root: &Path) -> PathBuf {
     parent_dir(root).unwrap_or_else(|| root.to_path_buf())
 }
@@ -772,23 +774,45 @@ const OBJECT_OWED: &str = "an object is durable only once every directory from t
 /// against a process dying, but neither the renamed file's bytes nor any
 /// entry on the path to it is durable against a power loss until fsynced.
 ///
-/// So a PUT writes `<key>.tmp`, fsyncs it, renames it onto `<key>`, then
-/// fsyncs the key's directory and every directory above it up to the bucket
-/// root's parent (`sync_up`). Dropping the first fsync lets a power loss
-/// leave the key holding zeros; dropping any directory fsync lets it lose an
-/// acknowledged object, and a whole new generation prefix with it. The whole
-/// chain on EVERY PUT, not only the directories this PUT created: a PUT that
-/// created them and then failed leaves them existing but not durable, and a
-/// retry that trusted their existence would be acknowledged over entries the
-/// next power loss drops. Existing is not being durable. A PUT creates the
+/// So a PUT writes `<key>.tmp`, fsyncs it, renames it onto `<key>` and
+/// fsyncs directories. For `p/7/snapshot/T/0`, this is what a power loss
+/// takes without each fsync:
+///
+/// | fsync of | without it, a power loss takes | needed |
+/// |---|---|---|
+/// | the temp file, before the rename | the object's bytes: the key holds zeros | at every PUT |
+/// | `p/7/snapshot/T` | the object's name | at every PUT |
+/// | `p/7/snapshot` | the entry `T`, and every object of that table | until it is durable |
+/// | `p/7` | the entry `snapshot` | until it is durable |
+/// | `p` | the entry `7`, a whole generation | until it is durable |
+/// | the bucket root | the entry `p`, and the bucket's mark | until it is durable |
+/// | the root's parent | the bucket's own entry | until it is durable |
+///
+/// Only the first two protect something that this PUT writes. The entries
+/// further up are written once, when their directory is made, and a new
+/// object doesn't change them. So once this store has fsynced the whole chain
+/// (`sync_up`), it remembers its directories (`settled`), and from then on a
+/// PUT into one of them fsyncs the object and that directory.
+///
+/// What it remembers is what it has fsynced itself, never what it finds:
+/// another process, or a PUT of its own that then failed, leaves directories
+/// that exist and are not durable. Existing is not being durable. It forgets
+/// everything when a PUT makes a directory or the mark, because one that was
+/// settled may have been removed in between, and when any operation fails,
+/// because that one may have made a directory first. A PUT creates the
 /// bucket root when it is absent and nothing above it, so every directory it
 /// creates is on that chain: a bucket root whose parent does not exist is
 /// refused by name when the store is built and again on every PUT, as
 /// `ProdDisk` refuses a data directory.
 ///
+/// What it can't notice: somebody else puts copies in the place of
+/// directories while this store runs, and doesn't fsync them. A power loss
+/// soon after can then take a copy, with what this store has PUT in it
+/// since. Charpente never does that: it removes no directory of a bucket.
+///
 /// A GET and a LIST sync before they return (DESIGN §2's "readable is not
-/// durable", one layer up): a GET fsyncs the object and the same directory
-/// chain, a LIST every directory it walks, every object it lists and the
+/// durable", one layer up): a GET fsyncs the object and its directories as a
+/// PUT does, a LIST every directory it walks, every object it lists and the
 /// root's parent. Without that, a PUT that failed after its rename — not
 /// acknowledged, and so never retried by a process that died — is readable
 /// from the page cache by the next process, which can act on an object the
@@ -807,11 +831,10 @@ const OBJECT_OWED: &str = "an object is durable only once every directory from t
 /// it has accepted what the bucket holds. A disk that goes and returns within
 /// one operation is not noticed.
 ///
-/// The cost is one fsync per directory level per operation, on a store whose
-/// PUTs carry whole WAL segments and snapshot batches and whose GETs are a
-/// manifest per swap and one per object at restore. Held by the crash model
-/// in this module's tests (`CrashFs`): a power cut after every filesystem
-/// call of a workload, and one pin per sync above. A DELETE is not made
+/// The cost is two fsyncs per operation, and one more per directory level
+/// where the chain isn't settled. Held by the crash model in this module's
+/// tests (`CrashFs`): a power cut after every filesystem call of a workload,
+/// a failure of every call in one store's life, and one pin per sync above. A DELETE is not made
 /// durable — the trait owes nothing for one, and a power loss may bring a
 /// deleted object back.
 pub struct FsObjectStore {
@@ -822,6 +845,10 @@ pub struct FsObjectStore {
     /// `Send` whenever `T` is.
     in_flight: RefCell<Option<ObjectOp>>,
     mark: Cell<Mark>,
+    /// Directories whose whole chain of entries, from the root's parent down,
+    /// this store has fsynced. A new generation makes directories and so
+    /// empties it, which keeps it small.
+    settled: RefCell<BTreeSet<PathBuf>>,
 }
 
 impl FsObjectStore {
@@ -853,6 +880,7 @@ impl FsObjectStore {
             fs: Box::new(StdFs),
             in_flight: RefCell::new(None),
             mark: Cell::new(Mark::Unseen),
+            settled: RefCell::default(),
         })
     }
 
@@ -865,6 +893,7 @@ impl FsObjectStore {
             fs,
             in_flight: RefCell::new(None),
             mark: Cell::new(Mark::Unseen),
+            settled: RefCell::default(),
         }
     }
 
@@ -944,15 +973,19 @@ impl FsObjectStore {
         let parent = path
             .parent()
             .expect("resolve joins onto the root, so there is always a parent");
-        create_root(&*self.fs, &self.root, "bucket root", "an acknowledged PUT")?;
+        let mut made = create_root(&*self.fs, &self.root, "bucket root", "an acknowledged PUT")?;
         if self.mark.get() == Mark::Unseen {
-            // Not synced here: its name is all that counts, and `sync_up`
+            // Not synced here: its name is all that counts, and `sync_names`
             // makes that durable before this PUT is acknowledged.
             let mark = self.fs.create(&self.root.join(BUCKET_MARK))?;
             self.mark.set(Mark::Made);
             mark.write_at(0, BUCKET_MARK_TEXT)?;
+            made = true;
         }
-        create_under(&*self.fs, &self.root, parent)?;
+        made |= create_under(&*self.fs, &self.root, parent)?;
+        if made {
+            self.settled.borrow_mut().clear();
+        }
         let tmp = path.with_file_name(format!(
             "{}{TMP_SUFFIX}",
             path.file_name()
@@ -968,7 +1001,19 @@ impl FsObjectStore {
         self.fs.rename(&tmp, &path)?;
         // After the rename: the directory entry that makes the object exist
         // is itself a write, and so is every entry on the path down to it.
-        sync_up(&*self.fs, parent, &chain_end(&self.root), OBJECT_OWED)
+        self.sync_names(parent)
+    }
+
+    /// Makes every name in `dir` durable, and `dir`'s own path down from the
+    /// root's parent unless this store has done that already (`settled`).
+    fn sync_names(&self, dir: &Path) -> io::Result<()> {
+        if self.settled.borrow().contains(dir) {
+            return sync_dir_named(&*self.fs, dir, OBJECT_OWED);
+        }
+        sync_up(&*self.fs, dir, &chain_end(&self.root), OBJECT_OWED)?;
+        let chain = dir.ancestors().take_while(|d| d.starts_with(&self.root));
+        self.settled.borrow_mut().extend(chain.map(PathBuf::from));
+        Ok(())
     }
 
     fn get(&self, key: &str) -> io::Result<Vec<u8>> {
@@ -989,12 +1034,7 @@ impl FsObjectStore {
         sync_file_named(&*file, &path, READ_FILE_OWED)?;
         let mut bytes = vec![0; usize::try_from(file.len()?).expect("an object fits in memory")];
         file.read_at(0, &mut bytes)?;
-        sync_up(
-            &*self.fs,
-            path.parent().expect("resolve joins onto the root"),
-            &chain_end(&self.root),
-            OBJECT_OWED,
-        )?;
+        self.sync_names(path.parent().expect("resolve joins onto the root"))?;
         Ok(bytes)
     }
 
@@ -1100,6 +1140,9 @@ impl ObjectStore for FsObjectStore {
             self.same_bucket()?;
             done
         });
+        if done.is_err() {
+            self.settled.borrow_mut().clear();
+        }
         Some(done.map_err(|e| named(&e, verb, &key)))
     }
 }
@@ -1268,6 +1311,10 @@ mod tests {
         /// call fails until `power_loss`.
         calls_left: Option<u64>,
         calls: u64,
+        /// This call fails, and the ones after it don't.
+        failing_call: Option<u64>,
+        /// The path of every sync that made something durable, in order.
+        synced: Vec<PathBuf>,
     }
 
     enum Node {
@@ -1284,6 +1331,9 @@ mod tests {
     impl Model {
         fn tick(&mut self) -> io::Result<()> {
             self.calls += 1;
+            if self.failing_call == Some(self.calls) {
+                return Err(io::Error::other("CrashFs: injected failure of one call"));
+            }
             match &mut self.calls_left {
                 None => Ok(()),
                 Some(0) => Err(io::Error::other("CrashFs: the power is out")),
@@ -1359,6 +1409,7 @@ mod tests {
                 Node::File { live, durable } => *durable = live.clone(),
                 Node::Dir { live, durable } => *durable = live.clone(),
             }
+            self.synced.push(path.to_path_buf());
             Ok(())
         }
     }
@@ -1373,6 +1424,8 @@ mod tests {
                 failing_syncs: Vec::new(),
                 calls_left: None,
                 calls: 0,
+                failing_call: None,
+                synced: Vec::new(),
             })))
         }
 
@@ -1413,6 +1466,25 @@ mod tests {
 
         fn calls(&self) -> u64 {
             self.model().calls
+        }
+
+        /// The syncs since the last time this was asked.
+        fn synced(&self) -> Vec<String> {
+            let synced = std::mem::take(&mut self.model().synced);
+            synced.iter().map(|p| p.display().to_string()).collect()
+        }
+
+        /// Somebody else removes the directory with all that is in it, durably.
+        fn remove_tree(&self, dir: &str) {
+            let mut m = self.model();
+            let (parent, name) = m.parent_of(Path::new(dir)).unwrap();
+            match &mut m.nodes[parent] {
+                Node::Dir { live, durable } => {
+                    live.remove(&name).expect("it is there");
+                    durable.remove(&name);
+                }
+                Node::File { .. } => unreachable!("a parent is a directory"),
+            }
         }
 
         /// `open(2)` with `O_CREAT`, and `O_TRUNC` when `truncate`.
@@ -2023,6 +2095,126 @@ mod tests {
                 get(&s, &key).unwrap_or_else(|e| {
                     panic!("cut {cut}: LIST named \"{key}\", which GET cannot read: {e}")
                 });
+            }
+        }
+    }
+
+    /// Two syncs an operation, in a directory whose path this store has made
+    /// durable: the object, and the directory that names it. The whole path
+    /// where it hasn't, whoever made the directories.
+    #[test]
+    fn a_store_syncs_a_path_once_and_then_only_the_object_and_its_directory() {
+        let fs = CrashFs::provisioned(ROOT);
+        put(&store(&fs), "p/0/old", b"by another process").unwrap();
+        let s = store(&fs);
+        fs.synced();
+
+        assert_eq!(get(&s, "p/0/old").unwrap(), "by another process");
+        let path = [
+            "/bucket/p/0/old",
+            "/bucket/p/0",
+            "/bucket/p",
+            "/bucket",
+            "/",
+        ];
+        assert_eq!(fs.synced(), path);
+        put(&s, "p/0/a", b"a").unwrap();
+        assert_eq!(fs.synced(), ["/bucket/p/0/a.tmp", "/bucket/p/0"]);
+        put(&s, "p/manifest", b"m").unwrap();
+        assert_eq!(fs.synced(), ["/bucket/p/manifest.tmp", "/bucket/p"]);
+        get(&s, "p/manifest").unwrap();
+        assert_eq!(fs.synced(), ["/bucket/p/manifest", "/bucket/p"]);
+
+        put(&s, "p/1/a", b"a").unwrap();
+        let path = [
+            "/bucket/p/1/a.tmp",
+            "/bucket/p/1",
+            "/bucket/p",
+            "/bucket",
+            "/",
+        ];
+        assert_eq!(fs.synced(), path);
+        put(&s, "p/1/b", b"b").unwrap();
+        assert_eq!(fs.synced(), ["/bucket/p/1/b.tmp", "/bucket/p/1"]);
+    }
+
+    /// What one store remembers never costs an object it acknowledged. In the
+    /// life below it reads a bucket that has no mark yet, makes the mark and
+    /// directories, and finds directories gone that it had settled. Every
+    /// filesystem call of that life fails once, with a caller that repeats
+    /// the operation and with one that goes on to the next, and the power
+    /// goes out after every operation.
+    #[test]
+    fn what_one_store_acknowledged_survives_whichever_call_failed_before() {
+        enum Op {
+            Get(&'static str),
+            Put(&'static str),
+            Gone(&'static str),
+        }
+        use Op::{Get, Gone, Put};
+        static LIFE: [Op; 12] = [
+            Get("p/manifest"),
+            Put("p/manifest"),
+            Put("p/0/segments/a"),
+            Put("p/0/segments/b"),
+            Put("p/manifest"),
+            Gone("p/0"),
+            Put("p/0/segments/c"),
+            Put("p/0/meta"),
+            Gone("p"),
+            Put("p/1/segments/d"),
+            Put("p/1/meta"),
+            Put("p/manifest"),
+        ];
+        // The first `ops` operations, with a failure of call `fails`. Returns how many calls it made.
+        let live = |ops: usize, fails: u64, repeats: bool| {
+            let fs = CrashFs::provisioned(ROOT);
+            put(&store(&fs), "p/manifest", b"from before").unwrap();
+            fs.remove_file(&mark_path()).unwrap();
+            fs.sync_dir(Path::new(ROOT)).unwrap();
+            let before = fs.calls();
+            fs.model().failing_call = Some(before + fails);
+            let s = store(&fs);
+            let mut acked: BTreeMap<&str, usize> = BTreeMap::new();
+            let mut marked = false;
+            for (n, op) in LIFE.iter().enumerate().take(ops) {
+                match op {
+                    Get(key) => drop(get(&s, key)),
+                    Put(key) => {
+                        let put = || put(&s, key, n.to_string().as_bytes());
+                        if put().is_ok() || (repeats && put().is_ok()) {
+                            acked.insert(key, n);
+                            marked = true;
+                        } else {
+                            // It may have landed all the same.
+                            acked.remove(key);
+                        }
+                    }
+                    Gone(dir) => {
+                        if fs.is_dir(&Path::new(ROOT).join(dir)) {
+                            fs.remove_tree(&format!("{ROOT}/{dir}"));
+                        }
+                        acked.retain(|key, _| !key.starts_with(&format!("{dir}/")));
+                    }
+                }
+            }
+            let calls = fs.calls() - before;
+            fs.model().failing_call = None;
+            fs.power_loss();
+            let how = format!("{ops} operations, call {fails} failed, repeats: {repeats}");
+            for (key, n) in acked {
+                match get(&store(&fs), key) {
+                    Ok(found) => assert_eq!(found, n.to_string(), "{how}: {key}"),
+                    Err(e) => panic!("{how}: the acknowledged {key} is gone: {e}"),
+                }
+            }
+            assert!(!marked || fs.open(&mark_path()).is_ok(), "{how}: no mark");
+            calls
+        };
+        for ops in 1..=LIFE.len() {
+            for fails in 0..=live(ops, 0, true) {
+                live(ops, fails, true);
+                live(ops, fails, false);
             }
         }
     }
