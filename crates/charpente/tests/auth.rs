@@ -861,8 +861,9 @@ fn assert_no_raw_credentials_on_disk(
 ) -> Result<(), String> {
     for name in list_view(sim, disk)? {
         let bytes = read_view(sim, disk, &name)?;
+        let text = String::from_utf8_lossy(&bytes);
         for raw in raws {
-            if !raw.is_empty() && bytes.windows(raw.len()).any(|w| w == raw.as_bytes()) {
+            if !raw.is_empty() && text.contains(raw.as_str()) {
                 return Err(format!(
                     "raw credential {raw:?} found in durable file {name:?} on {label} — \
                      credentials must be hashed at rest (DESIGN §8), never stored raw"
@@ -878,7 +879,7 @@ fn assert_no_raw_credentials_on_disk(
 fn disk_contains(sim: &Sim, disk: &impl Disk, needle: &str) -> Result<bool, String> {
     for name in list_view(sim, disk)? {
         let bytes = read_view(sim, disk, &name)?;
-        if !needle.is_empty() && bytes.windows(needle.len()).any(|w| w == needle.as_bytes()) {
+        if !needle.is_empty() && String::from_utf8_lossy(&bytes).contains(needle) {
             return Ok(true);
         }
     }
@@ -1168,6 +1169,29 @@ fn raw_credentials_never_touch_the_durable_store() {
     );
 }
 
+/// The scan finds a raw wherever it sits in a file: at the start, in the
+/// middle, across a sector's edge and at the very end. The bytes around it are
+/// ones a text conversion could trip on, unfinished UTF-8 sequences. A raw
+/// with its last byte missing is not one.
+#[test]
+fn the_scan_finds_a_raw_wherever_it_sits() {
+    let raw = "0123456789abcdef".repeat(4);
+    let filler: Vec<u8> = [0xF0, 0x9F, b'0', 0xE2, 0x82].repeat(820);
+    let end = filler.len();
+    for at in [0, 1, 2, 3, 512 - 32, end / 2, 4096 - 1, end - 1, end] {
+        for (planted, found) in [(&raw[..], true), (&raw[..63], false)] {
+            let sim = Sim::with_faults(0x2EB3_5CA7, FaultConfig::none());
+            let disk = sim.disk();
+            let bytes = [&filler[..at], planted.as_bytes(), &filler[at..]].concat();
+            disk.open("wal/x").unwrap().write_at(0, &bytes).unwrap();
+            let scan =
+                assert_no_raw_credentials_on_disk(&sim, &disk, "x", std::slice::from_ref(&raw));
+            assert_eq!(scan.is_err(), found, "planted at {at}: {scan:?}");
+            assert_eq!(disk_contains(&sim, &disk, &raw), Ok(found), "at {at}");
+        }
+    }
+}
+
 /// The naive victim (hard rule 3): a mint path that stores the RAW token where
 /// only its hash belongs. Routes can't express this bug — `create_session`
 /// always hashes, and apps see only `&mut Tx` — so the victim drives the table
@@ -1217,7 +1241,7 @@ fn the_harness_catches_a_raw_token_written_to_disk() {
     let mut wal_has_raw = false;
     for name in disk.list("wal/").unwrap() {
         let bytes = read_view(&sim, &disk, &name).unwrap();
-        if bytes.windows(raw.len()).any(|w| w == raw.as_bytes()) {
+        if String::from_utf8_lossy(&bytes).contains(&raw) {
             wal_has_raw = true;
             break;
         }
