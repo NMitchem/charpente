@@ -6758,6 +6758,20 @@ the workspace root's path. In a directory that copies or checkouts share, one's
 tests can run another's build ("Accepting a change: charpente verdict", below,
 says why). So a checkout's first run compiles its dependencies once more.
 
+Every mutant must also prove its build. cargo-mutants' log of a mutant has a
+line from cargo for each crate, `Compiling` or `Fresh`, and the mutated crate's
+must be `Compiling`. A `Fresh` build is one that cargo found: it may be another
+mutant's or another checkout's, and a mutant judged on it can read as caught. So
+one such mutant, or one whose log does not say, ends the run with exit 2, naming
+the mutant, its log and what to look for, and gives no verdict on any mutant.
+The same goes for each pass's unmutated baseline. It is the whole run because,
+where jobs share a directory, one can also overwrite another's build after it
+was compiled and before its tests start, which no log shows. A mutant in a crate
+that no test package builds has no build to mix up, and the report names the
+crate, since no test runs a mutant there. If your `.cargo/mutants.toml` sets
+`test_tool = "nextest"`, cargo's lines name only what it compiled, so such a
+mutant ends the run as well.
+
 The same mutant, judged by the honest sibling, is **CAUGHT**:
 
 ```
@@ -7180,6 +7194,9 @@ default is built, judged and hashed like any other. The run, in order:
    mutant cargo-mutants listed there (`mutants.json`) must have an outcome: a
    worker that died, on a full disk say, leaves the outcomes short while every
    count still adds up, and the verdict refuses that run, naming both counts.
+   Every mutant must prove its build, as above, or the run ends with no record.
+   Step 3's baseline can't be held to that, since a repeated verdict rightly
+   finds it built; the directory of its own (below) is what protects it.
    It needs cargo-mutants 27.1.0, and a machine without it is refused before
    anything is built.
 5. **Binaries.** `cargo build --release --locked --bins`, and each binary's

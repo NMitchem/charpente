@@ -1361,8 +1361,8 @@ fn mutants_passes_an_explicit_timeout_through_without_a_timing_run() {
 
 /// A pass's record dir under `base`: `outcomes.json` with these counters
 /// (total, caught, missed, timeout, unviable) and mutants (`(name, summary)`),
-/// after a green baseline. Its `start_time` is `pass`, so two passes' records
-/// differ as two real runs' do.
+/// after a green baseline, all built from their own source by the one log. Its
+/// `start_time` is `pass`, so two passes' records differ as two real runs' do.
 #[cfg(unix)]
 #[allow(clippy::disallowed_methods)] // scratch records are edge tooling (DESIGN.md §1)
 fn pass_record(
@@ -1378,19 +1378,71 @@ fn pass_record(
         .iter()
         .map(|(name, summary)| {
             format!(
-                r#"{{"scenario":{{"Mutant":{{"name":"app/src/lib.rs:{name} with ()","file":"app/src/lib.rs","function":{{"function_name":"f"}}}}}},"summary":"{summary}"}}"#
+                r#"{{"scenario":{{"Mutant":{{"name":"app/src/lib.rs:{name} with ()","package":"app","file":"app/src/lib.rs","function":{{"function_name":"f"}}}}}},"summary":"{summary}","log_path":"app.log"}}"#
             )
         })
         .collect();
     std::fs::write(
         dir.join("outcomes.json"),
         format!(
-            r#"{{"total_mutants":{total},"caught":{caught},"missed":{missed},"timeout":{timeout},"unviable":{unviable},"start_time":"{pass}","outcomes":[{{"scenario":"Baseline","summary":"Success"}},{}]}}"#,
+            r#"{{"total_mutants":{total},"caught":{caught},"missed":{missed},"timeout":{timeout},"unviable":{unviable},"start_time":"{pass}","outcomes":[{{"scenario":"Baseline","summary":"Success","log_path":"app.log"}},{}]}}"#,
             mutants.join(",")
         ),
     )
     .expect("outcomes");
+    std::fs::write(
+        dir.join("app.log"),
+        "*** /bin/cargo test --no-run --verbose --package=app@0.1.0\n   \
+         Compiling app v0.1.0 (/tmp/copy.tmp)\n*** result: Success\n",
+    )
+    .expect("log");
     dir
+}
+
+/// A mutant that ran a build cargo found, and did not compile for it, makes the
+/// run void in either pass: exit 2, and no mutant's verdict on stdout.
+#[cfg(unix)]
+#[allow(clippy::disallowed_methods)] // scratch records are edge tooling (DESIGN.md §1)
+#[test]
+fn mutants_gives_no_verdict_when_cargo_used_a_build_it_found() {
+    let base = std::env::temp_dir().join(format!("charpente-mutants-found-{}", std::process::id()));
+    for found_in in ["first", "second"] {
+        let _ = std::fs::remove_dir_all(&base);
+        let missed = [("7:5: replace in_band", "MissedMutant")];
+        let first = pass_record(&base, "first", [1, 0, 1, 0, 0], &missed);
+        let caught = [("7:5: replace in_band", "CaughtMutant")];
+        let second = pass_record(&base, "second", [1, 1, 0, 0, 0], &caught);
+        let log = base.join(found_in).join("app.log");
+        let found = std::fs::read_to_string(&log).expect("log");
+        std::fs::write(&log, found.replace("Compiling", "Fresh")).expect("log");
+        let (out, recorded) = run_mutants_with_cargo_shim_in(
+            "0",
+            "0",
+            "0",
+            &["--file", "app/src/lib.rs", "--test-package", "app"],
+            false,
+            &[
+                ("SHIM_OUTCOMES", &first),
+                ("SHIM_OUTCOMES_ITERATE", &second),
+            ],
+        );
+        let (stdout, stderr) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert_eq!(out.status.code(), Some(2), "{found_in}: {stdout}{stderr}");
+        assert!(stderr.contains("cargo did not compile app for"), "{stderr}");
+        assert!(
+            !stdout.contains("replace in_band") && !stdout.contains(" total — "),
+            "{found_in}: {stdout}"
+        );
+        assert_eq!(
+            recorded.iter().any(|l| l.contains(" --iterate")),
+            found_in == "second",
+            "{found_in}: pass 2 runs only after a pass 1 that counts: {recorded:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// The four variables the shim recorded under the call at `at`.

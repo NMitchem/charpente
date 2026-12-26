@@ -6,6 +6,7 @@
 //! oracle.
 
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -1875,11 +1876,10 @@ fn every_build_of_a_verdict_is_told_where_to_go_in_both_variables() {
     );
 }
 
-/// An app of four mutants, one of which its batch notices: `one` returning 0.
-/// Nothing looks at `two`, which returns 0 or 1, or at an empty `main`. It
-/// builds in `<app>/../shared`, by `key`, as other checkouts and cargo-mutants'
-/// copies of it do.
-fn four_mutants(test: &str, key: &str) -> PathBuf {
+/// An app of a few mutants. Its batch notices `one` returning another value,
+/// and nothing looks at `two` or `main`. With a `key` it builds in
+/// `<app>/../shared`, as other checkouts and cargo-mutants' copies of it do.
+fn few_mutants(test: &str, key: Option<&str>) -> PathBuf {
     let app = stand_in(test, None, 0);
     write(&app, "tests/sim.rs", ONE_IS_ONE);
     write(
@@ -1887,9 +1887,49 @@ fn four_mutants(test: &str, key: &str) -> PathBuf {
         "src/lib.rs",
         "pub fn one() -> u32 {\n    1\n}\n\npub fn two() -> u32 {\n    2\n}\n",
     );
-    share(&app, key, &app.parent().unwrap().join("shared"));
+    if let Some(key) = key {
+        share(&app, key, &app.parent().unwrap().join("shared"));
+    }
     commit(&app);
     app
+}
+
+/// What each pass under `out` found, by cargo-mutants' own lists: the names of
+/// the mutants in `caught.txt`, `missed.txt` and so on. A pass that did not run
+/// has no lists and reads as empty ones.
+#[allow(clippy::disallowed_methods)] // reads cargo-mutants' lists
+fn outcomes(out: &Path) -> BTreeMap<String, Vec<String>> {
+    let mut found = BTreeMap::new();
+    for pass in ["mutants.out.old", "mutants.out"] {
+        for list in ["caught", "missed", "timeout", "unviable"] {
+            let mut names: Vec<String> =
+                std::fs::read_to_string(out.join(pass).join(format!("{list}.txt")))
+                    .unwrap_or_default()
+                    .lines()
+                    .map(str::to_string)
+                    .collect();
+            names.sort();
+            found.insert(format!("{pass}/{list}"), names);
+        }
+    }
+    found
+}
+
+/// The outcomes of `few_mutants` when nothing can mix up their builds: one job,
+/// and no directory shared. Some mutant is caught and some is missed, so an
+/// outcome taken from another mutant's build shows.
+#[allow(clippy::disallowed_methods)] // removes its scratch app
+fn outcomes_alone(test: &str) -> BTreeMap<String, Vec<String>> {
+    let app = few_mutants(test, None);
+    mutants_over(&app, &["--jobs", "1"]);
+    let out = app.join("target/charpente-mutants");
+    let alone = outcomes(&out);
+    assert_eq!(judged_on_another_build(&out), Vec::<String>::new());
+    for list in ["mutants.out.old/caught", "mutants.out/missed"] {
+        assert!(!alone[list].is_empty(), "{list}: {alone:?}");
+    }
+    let _ = std::fs::remove_dir_all(app.parent().unwrap());
+    alone
 }
 
 /// The logs of the mutants under `out`, in both passes, whose tests ran
@@ -1907,7 +1947,12 @@ fn judged_on_another_build(out: &Path) -> Vec<String> {
             }
         }
     }
-    assert_eq!(seen, 9, "four mutants, three again, and two baselines");
+    let judged: usize = outcomes(out).values().map(Vec::len).sum();
+    assert_eq!(
+        seen,
+        judged + 2,
+        "a log for each mutant of a pass, and two baselines"
+    );
     foreign
 }
 
@@ -1920,7 +1965,8 @@ fn judged_on_another_build(out: &Path) -> Vec<String> {
 #[allow(clippy::disallowed_methods)] // removes its scratch app
 fn a_verdicts_jobs_each_judge_their_own_build_under_a_shared_build_dir() {
     let _serial = serial();
-    let app = four_mutants("jobs-verdict", "build-dir");
+    let alone = outcomes_alone("jobs-verdict-alone");
+    let app = few_mutants("jobs-verdict", Some("build-dir"));
     let root = app.parent().unwrap();
     let r = run(verdict()
         .arg("--dir")
@@ -1928,15 +1974,9 @@ fn a_verdicts_jobs_each_judge_their_own_build_under_a_shared_build_dir() {
         .arg("--out")
         .arg(root.join("verdict.json"))
         .args(["--jobs", "4"]));
-    let record: Value = serde_json::from_str(&read(&root.join("verdict.json"))).unwrap();
-    let mutation = &record["mutation"];
-    assert_eq!(
-        [&mutation["total"], &mutation["caught"], &mutation["missed"]],
-        [4, 1, 3],
-        "{}",
-        r.stdout
-    );
-    let foreign = judged_on_another_build(&app.join("target/charpente/stand-in/mutants"));
+    let out = app.join("target/charpente/stand-in/mutants");
+    assert_eq!(outcomes(&out), alone, "{}", r.stdout);
+    let foreign = judged_on_another_build(&out);
     assert_eq!(foreign, Vec::<String>::new());
     let _ = std::fs::remove_dir_all(root);
 }
@@ -1950,16 +1990,13 @@ fn a_verdicts_jobs_each_judge_their_own_build_under_a_shared_build_dir() {
 #[allow(clippy::disallowed_methods)] // removes its scratch apps
 fn a_mutation_runs_jobs_each_judge_their_own_build_under_a_shared_directory() {
     let _serial = serial();
+    let alone = outcomes_alone("jobs-mutants-alone");
     for key in ["target-dir", "build-dir"] {
-        let app = four_mutants(&format!("jobs-mutants-{key}"), key);
-        let r = mutants_over_four(&app, &["--jobs", "4"]);
-        assert!(
-            r.stdout
-                .contains("mutants: 4 total — 1 caught, 3 missed, 0 unviable, 0 timed out"),
-            "{key}: {}",
-            r.stdout
-        );
-        let foreign = judged_on_another_build(&app.join("target/charpente-mutants"));
+        let app = few_mutants(&format!("jobs-mutants-{key}"), Some(key));
+        let r = mutants_over(&app, &["--jobs", "4"]);
+        let out = app.join("target/charpente-mutants");
+        assert_eq!(outcomes(&out), alone, "{key}: {}", r.stdout);
+        let foreign = judged_on_another_build(&out);
         assert_eq!(foreign, Vec::<String>::new(), "{key}");
         let _ = std::fs::remove_dir_all(app.parent().unwrap());
     }
@@ -1975,8 +2012,8 @@ fn a_mutation_runs_jobs_each_judge_their_own_build_under_a_shared_directory() {
 fn a_mutation_run_leaves_no_mutant_for_the_users_own_cargo_test() {
     let _serial = serial();
     for key in ["target-dir", "build-dir"] {
-        let app = four_mutants(&format!("leftover-{key}"), key);
-        let r = mutants_over_four(&app, &["--re", "one.* with 0"]);
+        let app = few_mutants(&format!("leftover-{key}"), Some(key));
+        let r = mutants_over(&app, &["--re", "one.* with 0"]);
         assert!(
             r.stdout.contains("mutants: 1 total — 1 caught"),
             "{key}: the last build of the run is a caught mutant's: {}",
@@ -1991,9 +2028,9 @@ fn a_mutation_run_leaves_no_mutant_for_the_users_own_cargo_test() {
     }
 }
 
-/// `charpente test --mutants` over a `four_mutants` app, with `extra`.
+/// `charpente test --mutants` over a `few_mutants` app, with `extra`.
 #[allow(clippy::disallowed_methods)] // drives the built binary as a user would
-fn mutants_over_four(app: &Path, extra: &[&str]) -> Run {
+fn mutants_over(app: &Path, extra: &[&str]) -> Run {
     run(Command::new(env!("CARGO_BIN_EXE_charpente"))
         .args(["test", "--mutants", "--dir"])
         .arg(app)
@@ -3952,4 +3989,373 @@ fn every_way_to_put_code_or_a_weaker_batch_out_of_reach_is_refused_or_listed() {
         let _ = std::fs::remove_dir_all(app.parent().unwrap());
     }
     assert!(slipped.is_empty(), "out of reach:\n{}", slipped.join("\n"));
+}
+
+/// A verdict whose cargo-mutants is a stand-in: one mutant, caught, and `log`
+/// as its log and the baseline's. The run, and whether it left a record.
+#[allow(clippy::disallowed_methods)] // removes its scratch app
+fn verdict_over_a_mutant_logged(test: &str, log: &str) -> (Run, bool) {
+    let app = stand_in(test, Some(GREEN_REPORT), 0);
+    let root = app.parent().unwrap();
+    let listing = r#"[{"package":"stand-in","path":"src/lib.rs"}]"#;
+    let path = mutants_shim_listing(root, 0, Some(listing));
+    let tool = root.join("tool");
+    write(&tool, "build.log", log);
+    write(
+        &tool,
+        "outcomes.json",
+        r#"{"total_mutants":1,"caught":1,"missed":0,"timeout":0,"unviable":0,"start_time":"now",
+            "outcomes":[{"scenario":"Baseline","summary":"Success","log_path":"build.log"},
+            {"scenario":{"Mutant":{"name":"src/lib.rs:2:5: replace one -> u32 with 0",
+            "package":"stand-in","file":"src/lib.rs","function":{"function_name":"one",
+            "return_type":"-> u32","span":{"start":{"line":1,"column":1},"end":{"line":3,"column":2}}}}},
+            "summary":"CaughtMutant","log_path":"build.log"}]}"#,
+    );
+    write(
+        &tool,
+        "mutants.json",
+        r#"[{"name":"src/lib.rs:2:5: replace one -> u32 with 0"}]"#,
+    );
+    edit(
+        &root.join("shim-bin"),
+        "cargo-mutants",
+        "echo \"shim:",
+        &format!(
+            "if [ \"$2\" = --output ]; then cp -R '{}' \"$3/mutants.out\"; exit 0; fi\necho \"shim:",
+            tool.display()
+        ),
+    );
+    let out = root.join("verdict.json");
+    let r = run(verdict()
+        .arg("--dir")
+        .arg(&app)
+        .arg("--out")
+        .arg(&out)
+        .env("PATH", path));
+    let left = out.exists();
+    let _ = std::fs::remove_dir_all(root);
+    (r, left)
+}
+
+/// A verdict counts only mutants that cargo's own log shows were compiled: one
+/// that ran a build cargo found, or whose log does not say, ends the run with
+/// exit 2 and no record.
+#[test]
+fn a_verdict_leaves_no_record_unless_every_mutant_was_compiled() {
+    let log = |lines: &str| {
+        format!(
+            "*** cargo test --no-run --verbose --package=stand-in@0.1.0\n{lines}*** result: Success\n"
+        )
+    };
+    let (r, left) = verdict_over_a_mutant_logged(
+        "proven",
+        &log("   Compiling stand-in v0.1.0 (/tmp/copy.tmp)\n"),
+    );
+    assert!(left && r.code != 2, "exit {}: {}", r.code, r.stderr);
+    for (test, line, said) in [
+        (
+            "found",
+            "       Fresh stand-in v0.1.0 (/tmp/copy.tmp)\n",
+            "error: cargo did not compile stand-in for",
+        ),
+        (
+            "silent",
+            "",
+            "error: can't tell whether cargo compiled stand-in",
+        ),
+    ] {
+        let (r, left) = verdict_over_a_mutant_logged(test, &log(line));
+        assert!(
+            r.code == 2 && !left,
+            "{test}: exit {}: {}",
+            r.code,
+            r.stdout
+        );
+        assert!(r.stderr.contains(said), "{test}: {}", r.stderr);
+        assert!(!r.stdout.contains("GREEN"), "{test}: {}", r.stdout);
+    }
+}
+
+/// A workspace whose `app` is tested and depends on `model`; no crate depends
+/// on `apart`. `model` holds a mutant for each verdict: caught, missed,
+/// timed out (`*=` never ends the loop) and unviable (`Wide` has no Default).
+fn three_crates(test: &str) -> PathBuf {
+    let dir = scratch(test).join("ws");
+    write(
+        &dir,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"app\", \"model\", \"apart\"]\nresolver = \"3\"\n",
+    );
+    let crates = [
+        (
+            "app",
+            "\n[dependencies]\nmodel = { path = \"../model\" }\n",
+            "pub fn twice() -> u32 {\n    model::three() * 2\n}\n",
+        ),
+        (
+            "model",
+            "",
+            "pub mod ends;\n\npub struct Wide(pub [u8; 99]);\n\n\
+             pub fn wide() -> Wide {\n    Wide([7; 99])\n}\n\n\
+             pub fn three() -> u32 {\n    3\n}\n\n\
+             pub fn unseen() -> bool {\n    true\n}\n",
+        ),
+        ("apart", "", "pub fn alone() -> bool {\n    true\n}\n"),
+    ];
+    for (name, depends, lib) in crates {
+        write(
+            &dir,
+            &format!("{name}/Cargo.toml"),
+            &format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{depends}"
+            ),
+        );
+        write(&dir, &format!("{name}/src/lib.rs"), lib);
+    }
+    write(
+        &dir,
+        "model/src/ends.rs",
+        "pub fn ends() -> bool {\n    true\n}\n",
+    );
+    write(
+        &dir,
+        "app/tests/judge.rs",
+        "#[test]\nfn judge() {\n    assert_eq!((app::twice(), model::three()), (6, 3));\n    \
+         while !model::ends::ends() {}\n}\n",
+    );
+    write(&dir, ".gitignore", "/target\n");
+    dir
+}
+
+/// `charpente test --mutants` over a `three_crates` workspace, `app`'s tests
+/// the judge, and each mutant's line in its report.
+#[allow(clippy::disallowed_methods)] // drives the built binary as a user would
+fn mutants_over_crates(ws: &Path, extra: &[&str], env: &[(&str, &str)]) -> (Run, Vec<String>) {
+    let r = run(Command::new(env!("CARGO_BIN_EXE_charpente"))
+        .args(["test", "--mutants", "--dir"])
+        .arg(ws)
+        .args(["--test-package", "app"])
+        .args(extra)
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_BUILD_DIR")
+        .envs(env.iter().copied()));
+    let mut lines: Vec<String> = r
+        .stdout
+        .lines()
+        .filter(|l| l.ends_with("(one full pass)"))
+        .map(str::to_string)
+        .collect();
+    lines.sort();
+    (r, lines)
+}
+
+/// The files whose mutants all end at once, under a limit that no machine is
+/// slow enough to reach. The one mutant of `model/src/ends.rs` never ends.
+const TWO_FILES: [&str; 6] = [
+    "--timeout",
+    "600",
+    "--file",
+    "model/src/lib.rs",
+    "--file",
+    "app/src/lib.rs",
+];
+
+/// A PATH whose first `cargo` is the real one but for a mutation run, before
+/// which it does `first`.
+#[allow(clippy::disallowed_methods)] // test scaffolding writes the wrapper and reads PATH
+fn cargo_wrapper(dir: &Path, first: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = dir.join("wrapper-bin");
+    write(
+        &bin,
+        "cargo",
+        &format!(
+            "#!/bin/sh\ncase \"$1 $2\" in 'mutants --output') {first};; esac\nexec '{}' \"$@\"\n",
+            env!("CARGO")
+        ),
+    );
+    std::fs::set_permissions(bin.join("cargo"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    )
+}
+
+/// In a workspace each mutant is proven by its own crate's build, not by the
+/// tested one's, whatever its verdict, and with any `--jobs`. A mutant in a
+/// crate the tests don't build is missed as ever, and the report says why.
+#[test]
+#[ignore = "runs cargo-mutants 27.1.0 over a workspace four times, and one mutant to its 30 s \
+            limit: cargo test -p charpente-cli --test verdict -- --ignored mutants_of_every_crate"]
+#[allow(clippy::disallowed_methods)] // removes its scratch workspace
+fn mutants_of_every_crate_in_a_workspace_are_judged_on_their_own_builds() {
+    let _serial = serial();
+    let ws = three_crates("crates");
+    let (r, one_job) = mutants_over_crates(&ws, &TWO_FILES, &[]);
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    for (verdict, mutant) in [
+        ("caught", "app/src/lib.rs:2:5: replace twice -> u32 with 0"),
+        (
+            "caught",
+            "model/src/lib.rs:10:5: replace three -> u32 with 0",
+        ),
+        (
+            "MISSED",
+            "model/src/lib.rs:14:5: replace unseen -> bool with false",
+        ),
+        (
+            "unviable",
+            "model/src/lib.rs:6:5: replace wide -> Wide with Default::default()",
+        ),
+    ] {
+        let line = format!("  {verdict:<8} {mutant} (one full pass)");
+        assert!(one_job.contains(&line), "{line} in {one_job:#?}");
+    }
+    let (_, four_jobs) =
+        mutants_over_crates(&ws, &[&TWO_FILES[..], &["--jobs", "4"]].concat(), &[]);
+    assert_eq!(four_jobs, one_job);
+
+    let endless = ["--timeout", "30", "--file", "model/src/ends.rs"];
+    let (r, endless) = mutants_over_crates(&ws, &endless, &[]);
+    assert_eq!(
+        (r.code, endless),
+        (
+            1,
+            vec![
+                "  TIMEOUT  model/src/ends.rs:2:5: replace ends -> bool with false (one full pass)"
+                    .to_string()
+            ]
+        ),
+        "{}",
+        r.stderr
+    );
+
+    let apart = ["--timeout", "600", "--file", "apart/src/lib.rs"];
+    let (r, apart) = mutants_over_crates(&ws, &apart, &[]);
+    assert_eq!((r.code, apart.len()), (1, 1), "{}", r.stderr);
+    assert!(apart[0].starts_with("  MISSED "), "{apart:?}");
+    assert!(
+        r.stdout.contains("no test package builds apart"),
+        "{}",
+        r.stdout
+    );
+    let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+}
+
+/// Whatever a config or the environment does to cargo's output, a build is
+/// proven or the run is refused: the settings cargo has give the outcomes they
+/// give without them, and a cargo that names no crate gives none.
+#[test]
+#[ignore = "runs cargo-mutants 27.1.0 over a workspace four times: \
+            cargo test -p charpente-cli --test verdict -- --ignored a_cargo_that_does_not"]
+#[allow(clippy::disallowed_methods)] // writes a cargo stand-in and removes its scratch workspace
+fn a_cargo_that_does_not_say_what_it_compiled_is_never_believed() {
+    use std::os::unix::fs::PermissionsExt;
+    let _serial = serial();
+    let ws = three_crates("output");
+    let plain = mutants_over_crates(&ws, &TWO_FILES, &[]).1;
+    assert!(!plain.is_empty());
+    let env = [("CARGO_TERM_QUIET", "true"), ("CARGO_TERM_COLOR", "always")];
+    assert_eq!(
+        mutants_over_crates(&ws, &TWO_FILES, &env).1,
+        plain,
+        "by the environment"
+    );
+    write(
+        &ws,
+        ".cargo/config.toml",
+        "[term]\nquiet = true\ncolor = \"always\"\n",
+    );
+    assert_eq!(
+        mutants_over_crates(&ws, &TWO_FILES, &[]).1,
+        plain,
+        "by a config"
+    );
+
+    let root = ws.parent().unwrap();
+    write(
+        root,
+        "quiet-cargo",
+        &format!(
+            "#!/bin/sh\nfor a; do shift; [ \"$a\" = --verbose ] && a=--quiet; set -- \"$@\" \"$a\"; done\nexec '{}' \"$@\"\n",
+            env!("CARGO")
+        ),
+    );
+    let quiet = root.join("quiet-cargo");
+    std::fs::set_permissions(&quiet, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = cargo_wrapper(
+        root,
+        &format!(
+            "export CARGO='{}'; exec cargo-mutants \"$@\"",
+            quiet.display()
+        ),
+    );
+    let (r, none) = mutants_over_crates(&ws, &TWO_FILES, &[("PATH", &path)]);
+    assert_eq!((r.code, none.len()), (2, 0), "{}", r.stdout);
+    assert!(
+        r.stderr.contains("can't tell whether cargo compiled"),
+        "{}",
+        r.stderr
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Where something sends every build to one directory all the same, past the
+/// variables the verbs set, jobs run each other's builds, and both verbs
+/// refuse the run instead of giving a verdict.
+#[test]
+#[ignore = "runs cargo-mutants 27.1.0 over a workspace and a stand-in: \
+            cargo test -p charpente-cli --test verdict -- --ignored a_run_whose_builds"]
+#[allow(clippy::disallowed_methods)] // removes its scratch apps
+fn a_run_whose_builds_all_went_to_one_directory_gives_no_verdict() {
+    let _serial = serial();
+    let ws = three_crates("forced");
+    let force = |root: &Path| {
+        let shared = root.join("shared").display().to_string();
+        let first = format!("export CARGO_TARGET_DIR='{shared}' CARGO_BUILD_BUILD_DIR='{shared}'");
+        cargo_wrapper(root, &first)
+    };
+    let path = force(ws.parent().unwrap());
+    let extra = [&TWO_FILES[..], &["--jobs", "4"]].concat();
+    let (r, none) = mutants_over_crates(&ws, &extra, &[("PATH", &path)]);
+    assert_eq!((r.code, none.len()), (2, 0), "{}", r.stdout);
+    assert!(
+        r.stderr.contains("error: cargo did not compile "),
+        "{}",
+        r.stderr
+    );
+    let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+
+    let app = stand_in("forced-verdict", None, 0);
+    let root = app.parent().unwrap();
+    write(&app, "tests/sim.rs", ONE_IS_ONE);
+    // Enough mutants that some of the four jobs surely build at the same time.
+    let numbers = (1..=8).map(|n| format!("pub fn f{n}() -> u32 {{\n    {n}\n}}\n"));
+    let lib = format!(
+        "pub fn one() -> u32 {{\n    1\n}}\n{}",
+        numbers.collect::<String>()
+    );
+    write(&app, "src/lib.rs", &lib);
+    commit(&app);
+    let out = root.join("verdict.json");
+    let r = run(verdict()
+        .arg("--dir")
+        .arg(&app)
+        .arg("--out")
+        .arg(&out)
+        .args(["--jobs", "4"])
+        .env("PATH", force(root)));
+    assert!(
+        r.code == 2 && !out.exists(),
+        "exit {}: {}",
+        r.code,
+        r.stdout
+    );
+    assert!(
+        r.stderr.contains("error: cargo did not compile stand-in"),
+        "{}",
+        r.stderr
+    );
+    let _ = std::fs::remove_dir_all(root);
 }
