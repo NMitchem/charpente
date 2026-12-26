@@ -3239,7 +3239,7 @@ mod tests {
         let both = by_nextest(&[("Compiling", "model"), ("Compiling", "app")]);
         let (app, none) = (by_nextest(&[("Compiling", "app")]), by_nextest(&[]));
         let ways_out = [
-            "nextest",
+            "nextest built the tests",
             "leave its files out of --file",
             "a --test-package that depends on it",
             "`test_tool = \"nextest\"` out of `.cargo/mutants.toml`",
