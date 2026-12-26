@@ -4078,7 +4078,7 @@ fn a_verdict_leaves_no_record_unless_every_mutant_was_compiled() {
 
 /// A workspace whose `app` is tested and depends on `model`; no crate depends
 /// on `apart`. `model` holds a mutant for each verdict: caught, missed,
-/// timed out (`*=` never ends the loop) and unviable (`Wide` has no Default).
+/// unviable (`Wide` has no Default), and one in `ends.rs` that never ends.
 fn three_crates(test: &str) -> PathBuf {
     let dir = scratch(test).join("ws");
     write(
