@@ -9,6 +9,7 @@ mod holes;
 mod identity;
 mod record;
 
+use crate::builds;
 use crate::mutants;
 use app::App;
 use identity::Binary;
@@ -467,7 +468,7 @@ pub fn judge(app: &App, master_seed: u64, opts: &RunOpts) -> Result<Record, i32>
     let configs = fence::configs(app).map_err(fail)?;
     shared_target(opts.jobs.as_deref(), &configs).map_err(fail)?;
     let scratch = scratch_dir(app);
-    let build = fence::build_dir(app, &scratch);
+    let build = builds::own_dir(&app.root, &scratch);
     println!(
         "verdict: the fence: clippy over {} with charpente's deny-list and lint levels forced, dev and release",
         names.join(", ")
@@ -1045,10 +1046,10 @@ fn binaries(app: &App, build: &Path) -> Result<Vec<Binary>, String> {
     }
     let command = format!("cargo {}", args.join(" "));
     println!("verdict: running `{command}`, to hash the binaries");
-    let out = spawn("cargo")
+    let mut cargo = spawn("cargo");
+    let out = builds::build_in(&mut cargo, build)
         .args(&args)
         .current_dir(&app.root)
-        .env("CARGO_TARGET_DIR", build)
         .output()
         .map_err(|e| {
             format!(

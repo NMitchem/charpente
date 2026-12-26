@@ -799,6 +799,8 @@ fn mutants_refuses_env_sourced_parallel_jobs_under_a_shared_target_dir() {
 /// defaults are concerned, and `cargo metadata` answers with the five (from
 /// `$SHIM_METADATA`, which `envs` may point elsewhere): `app` alone declares
 /// the `sim_tests!` target, so `--test-package app` makes the run two passes.
+/// Every other call leaves one more line, with the two directories cargo was
+/// told to build in (CARGO_TARGET_DIR and CARGO_BUILD_BUILD_DIR).
 /// With `$SHIM_OUTCOMES` set,
 /// `cargo mutants` copies that directory in as `<--output>/mutants.out`, the
 /// run record the verb then reads, moving an earlier one to `mutants.out.old`
@@ -891,8 +893,9 @@ fn run_mutants_with_cargo_shim_in(
     std::fs::write(
         &metadata,
         format!(
-            r#"{{"workspace_root":"{}","packages":[{}]}}"#,
+            r#"{{"workspace_root":"{}","target_directory":"{}","packages":[{}]}}"#,
             ws.display(),
+            ws.join("configured").display(),
             packages.join(",")
         ),
     )
@@ -906,6 +909,7 @@ fn run_mutants_with_cargo_shim_in(
          echo \"  CHARPENTE_SIM_FIRST_RUNS=${CHARPENTE_SIM_FIRST_RUNS-unset}\" >> \"$SHIM_RECORD\"\n\
          echo \"  CHARPENTE_SIM_MASTER_SEED=${CHARPENTE_SIM_MASTER_SEED-unset}\" >> \"$SHIM_RECORD\"\n\
          if [ \"$1\" = metadata ]; then cat \"$SHIM_METADATA\"; exit 0; fi\n\
+         echo \"  builds in ${CARGO_TARGET_DIR-unset} and ${CARGO_BUILD_BUILD_DIR-unset}\" >> \"$SHIM_RECORD\"\n\
          if [ \"$1\" = test ] && [ \"$2\" = --no-run ]; then exit \"${SHIM_BUILD_EXIT:-$SHIM_TEST_EXIT}\"; fi\n\
          if [ \"$1\" = test ] && [ -n \"$SHIM_TEST_STDOUT\" ]; then cat \"$SHIM_TEST_STDOUT\"; fi\n\
          if [ \"$1\" = test ] && [ -n \"$SHIM_SLEEP_FULL\" ] && [ -z \"$CHARPENTE_SIM_FIRST_RUNS\" ]; \
@@ -963,6 +967,7 @@ fn run_mutants_with_cargo_shim_in(
         .env("SHIM_RECORD", &record)
         .env("SHIM_METADATA", &metadata)
         .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_BUILD_DIR")
         .env_remove("CARGO_MUTANTS_JOBS")
         .env_remove("SHIM_OUTCOMES")
         .env_remove("SHIM_OUTCOMES_ITERATE")
@@ -1118,6 +1123,52 @@ fn mutants_turns_shrinking_off_for_the_tool_and_its_timing_run() {
             "`{run}`: the shim saw {recorded:?}"
         );
     }
+}
+
+/// A mutant's tests must run that mutant's build. Every cargo command of the
+/// verb's that builds is told where, in both of cargo's variables: its own runs
+/// in a directory of this checkout's, each scratch copy in its own `target/`.
+/// An inherited pair, as set here, reaches neither. With `CARGO_TARGET_DIR`
+/// alone, a `build.build-dir` in a cargo config sends every copy to one
+/// directory, and jobs judge each other's builds.
+#[cfg(unix)]
+#[test]
+fn mutants_tells_every_build_where_to_go_in_both_variables() {
+    let inherited = std::path::Path::new("/tmp/charpente-another-trees-builds");
+    let (_, recorded) = run_mutants_with_cargo_shim_in(
+        "0",
+        "0",
+        "0",
+        &["--test-package", "pkg-a", "--test-package", "pkg-b"],
+        false,
+        &[
+            ("CARGO_TARGET_DIR", inherited),
+            ("CARGO_BUILD_BUILD_DIR", inherited),
+        ],
+    );
+    let builds: Vec<(&str, &str)> = (0..recorded.len())
+        .filter(|&i| {
+            recorded[i].starts_with("cargo test ")
+                || recorded[i].starts_with("cargo mutants --output")
+        })
+        .map(|i| {
+            let mut after = recorded[i..].iter();
+            let dirs = after.find_map(|l| l.strip_prefix("  builds in ")).unwrap();
+            (recorded[i].as_str(), dirs)
+        })
+        .collect();
+    let [(_, build), (_, timed), (pass, copies)] = builds[..] else {
+        panic!("a build, a timed run and one pass; the shim saw {recorded:?}");
+    };
+    let (target_dir, build_dir) = build.split_once(" and ").unwrap();
+    assert_eq!(target_dir, build_dir, "both name one directory");
+    assert!(
+        target_dir.contains("/ws/configured/charpente-mutants/build/"),
+        "the verb's own runs build under cargo's target directory: {target_dir}"
+    );
+    assert_eq!(timed, build, "the timed run runs what was built");
+    assert!(pass.starts_with("cargo mutants --output"), "{pass}");
+    assert_eq!(copies, "target and target", "each copy builds in its own");
 }
 
 /// A machine without cargo-mutants learns that before the timing run, which

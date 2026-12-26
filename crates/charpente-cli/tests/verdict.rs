@@ -1676,15 +1676,22 @@ const ONE_IS_ONE: &str = r#"fn main() {
 /// builds in a directory keyed by the workspace root's path, which nothing
 /// but a verdict of that checkout writes. The copy here passes where the real
 /// source fails. Both trees share the target through an argued
-/// `build.target-dir`, the one way left to share one (A).
+/// `build.target-dir`, the one way left to share one (A), or through a
+/// `build.build-dir`, which `CARGO_TARGET_DIR` alone does not move.
 #[test]
-#[allow(clippy::disallowed_methods)] // test scaffolding builds a second tree
 fn a_build_another_tree_left_in_a_shared_target_is_never_what_the_baseline_runs() {
-    let app = stand_in("shared-target", None, 0);
+    for key in ["target-dir", "build-dir"] {
+        the_baseline_runs_its_own_build_under_a_shared(key);
+    }
+}
+
+#[allow(clippy::disallowed_methods)] // test scaffolding builds a second tree
+fn the_baseline_runs_its_own_build_under_a_shared(key: &str) {
+    let app = stand_in(&format!("shared-{key}"), None, 0);
     let target = app.parent().unwrap().join("target");
     write(&app, "tests/sim.rs", ONE_IS_ONE);
     edit(&app, "src/lib.rs", "    1\n", "    2\n");
-    share_target(&app, &target);
+    share(&app, key, &target);
     commit(&app);
     let copy = app.parent().unwrap().join("copy");
     for file in [
@@ -1713,7 +1720,7 @@ fn a_build_another_tree_left_in_a_shared_target_is_never_what_the_baseline_runs(
     assert_eq!(
         build(&app, &["test", "--test", "sim"]),
         Some(0),
-        "the real source fails, so a pass here is the copy's build"
+        "{key}: the real source fails, so a pass here is the copy's build"
     );
     // The copy judged first, as another checkout of the app would be, into the
     // same shared target: its green batch takes its run on to the stand-in
@@ -1729,7 +1736,7 @@ fn a_build_another_tree_left_in_a_shared_target_is_never_what_the_baseline_runs(
         .env("PATH", mutants_shim(app.parent().unwrap(), 0)));
     assert!(
         r.code == 2 && r.stderr.contains("shim: this test runs no mutation"),
-        "the copy's run reached its mutation stage: {}",
+        "{key}: the copy's run reached its mutation stage: {}",
         r.stderr
     );
     let out = app.parent().unwrap().join("verdict.json");
@@ -1739,15 +1746,205 @@ fn a_build_another_tree_left_in_a_shared_target_is_never_what_the_baseline_runs(
         .arg("--out")
         .arg(&out)
         .env("PATH", mutants_shim(app.parent().unwrap(), 0)));
-    assert_eq!(r.code, 1, "{}", r.stderr);
+    assert_eq!(r.code, 1, "{key}: {}", r.stderr);
     let record: Value = serde_json::from_str(&read(&out)).unwrap();
     assert_eq!(
         record["result"]["reasons"],
         serde_json::json!([
             "sim: stand-in: FAILED, 1 check(s) not ok (first: one FAILED)",
             "mutation did not run: the sim batch it would judge against is red"
-        ])
+        ]),
+        "{key}"
     );
+}
+
+/// Every cargo command of a verdict's that builds is told where, in both of
+/// cargo's variables: the fence, the baseline and the release build in the
+/// verdict's directory for this checkout, each mutant's copy in its own
+/// `target/`. A red batch takes the run to the release build, a green one to
+/// the mutation pass. A cargo command this test doesn't know fails it, so a new
+/// one is sorted here before it can build where another tree does.
+#[test]
+#[allow(clippy::disallowed_methods)] // test scaffolding writes the recorder and reads PATH
+fn every_build_of_a_verdict_is_told_where_to_go_in_both_variables() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut building = std::collections::BTreeSet::new();
+    for (name, report, exit) in [("told-red", RED_REPORT, 1), ("told-green", GREEN_REPORT, 0)] {
+        let app = stand_in(name, Some(report), exit);
+        let root = app.parent().unwrap();
+        let path = mutants_shim_listing(
+            root,
+            0,
+            Some(r#"[{"package":"stand-in","path":"src/lib.rs"}]"#),
+        );
+        let (bin, record) = (root.join("shim-bin"), root.join("cargo-calls"));
+        write(
+            &bin,
+            "cargo",
+            &format!(
+                "#!/bin/sh\necho \"$*|$CARGO_TARGET_DIR|$CARGO_BUILD_BUILD_DIR\" >> {:?}\nexec {:?} \"$@\"\n",
+                record.display().to_string(),
+                env!("CARGO")
+            ),
+        );
+        std::fs::set_permissions(bin.join("cargo"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        run(verdict()
+            .arg("--dir")
+            .arg(&app)
+            .arg("--out")
+            .arg(root.join("verdict.json"))
+            .env("PATH", path));
+        let own = own_build(&app.join("target"), &app).display().to_string();
+        for call in read(&record).lines() {
+            let [args, target_dir, build_dir] = call.split('|').collect::<Vec<_>>()[..] else {
+                panic!("{name}: {call}");
+            };
+            let words: Vec<&str> = args.split(' ').collect();
+            let want = match words[..] {
+                ["clippy" | "test" | "build", ..] => own.as_str(),
+                ["mutants", "--output", ..] => "target",
+                ["metadata" | "package" | "-V", ..]
+                | ["mutants", "--version" | "--list-files", ..] => continue,
+                _ => panic!("does `cargo {args}` build? sort it into this test"),
+            };
+            assert_eq!([target_dir, build_dir], [want; 2], "{name}: cargo {args}");
+            building.insert(words[0].to_string());
+        }
+    }
+    assert_eq!(
+        building.iter().map(String::as_str).collect::<Vec<_>>(),
+        ["build", "clippy", "mutants", "test"],
+        "the two runs reach every stage that builds"
+    );
+}
+
+/// An app of four mutants, one of which its batch notices: `one` returning 0.
+/// Nothing looks at `two`, which returns 0 or 1, or at an empty `main`. It
+/// builds in `<app>/../shared`, by `key`, as other checkouts and cargo-mutants'
+/// copies of it do.
+fn four_mutants(test: &str, key: &str) -> PathBuf {
+    let app = stand_in(test, None, 0);
+    write(&app, "tests/sim.rs", ONE_IS_ONE);
+    write(
+        &app,
+        "src/lib.rs",
+        "pub fn one() -> u32 {\n    1\n}\n\npub fn two() -> u32 {\n    2\n}\n",
+    );
+    share(&app, key, &app.parent().unwrap().join("shared"));
+    commit(&app);
+    app
+}
+
+/// The logs of the mutants under `out`, in both passes, whose tests ran
+/// without the app having been compiled for them: they judged another build.
+#[allow(clippy::disallowed_methods)] // reads cargo-mutants' run record
+fn judged_on_another_build(out: &Path) -> Vec<String> {
+    let mut foreign = Vec::new();
+    let mut seen = 0;
+    for pass in ["mutants.out", "mutants.out.old"] {
+        for log in std::fs::read_dir(out.join(pass).join("log")).unwrap() {
+            let log = log.unwrap().path();
+            seen += 1;
+            if !read(&log).contains("Compiling stand-in v") {
+                foreign.push(log.display().to_string());
+            }
+        }
+    }
+    assert_eq!(seen, 9, "four mutants, three again, and two baselines");
+    foreign
+}
+
+/// Jobs that wait for one another's builds in one directory take the newest for
+/// their own, and a mutant that nothing notices reads as caught.
+/// `CARGO_TARGET_DIR` does not move a `build.build-dir`.
+#[test]
+#[ignore = "runs cargo-mutants 27.1.0 over a stand-in: \
+            cargo test -p charpente-cli --test verdict -- --ignored a_verdicts_jobs_each"]
+#[allow(clippy::disallowed_methods)] // removes its scratch app
+fn a_verdicts_jobs_each_judge_their_own_build_under_a_shared_build_dir() {
+    let _serial = serial();
+    let app = four_mutants("jobs-verdict", "build-dir");
+    let root = app.parent().unwrap();
+    let r = run(verdict()
+        .arg("--dir")
+        .arg(&app)
+        .arg("--out")
+        .arg(root.join("verdict.json"))
+        .args(["--jobs", "4"]));
+    let record: Value = serde_json::from_str(&read(&root.join("verdict.json"))).unwrap();
+    let mutation = &record["mutation"];
+    assert_eq!(
+        [&mutation["total"], &mutation["caught"], &mutation["missed"]],
+        [4, 1, 3],
+        "{}",
+        r.stdout
+    );
+    let foreign = judged_on_another_build(&app.join("target/charpente/stand-in/mutants"));
+    assert_eq!(foreign, Vec::<String>::new());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// `a_verdicts_jobs_each_…` for `charpente test --mutants`, whose environment
+/// is the user's: the directory comes from a config, so no `--jobs` refusal
+/// sees it.
+#[test]
+#[ignore = "runs cargo-mutants 27.1.0 over a stand-in twice: \
+            cargo test -p charpente-cli --test verdict -- --ignored a_mutation_runs_jobs_each"]
+#[allow(clippy::disallowed_methods)] // removes its scratch apps
+fn a_mutation_runs_jobs_each_judge_their_own_build_under_a_shared_directory() {
+    let _serial = serial();
+    for key in ["target-dir", "build-dir"] {
+        let app = four_mutants(&format!("jobs-mutants-{key}"), key);
+        let r = mutants_over_four(&app, &["--jobs", "4"]);
+        assert!(
+            r.stdout
+                .contains("mutants: 4 total — 1 caught, 3 missed, 0 unviable, 0 timed out"),
+            "{key}: {}",
+            r.stdout
+        );
+        let foreign = judged_on_another_build(&app.join("target/charpente-mutants"));
+        assert_eq!(foreign, Vec::<String>::new(), "{key}");
+        let _ = std::fs::remove_dir_all(app.parent().unwrap());
+    }
+}
+
+/// A mutation run leaves no mutant's build where the app's own `cargo test`
+/// builds. That one would take it for fresh, since it is newer than the
+/// sources, and judge the mutant: here a caught one, so it would fail.
+#[test]
+#[ignore = "runs cargo-mutants 27.1.0 over a stand-in twice: \
+            cargo test -p charpente-cli --test verdict -- --ignored a_mutation_run_leaves_no_mutant"]
+#[allow(clippy::disallowed_methods)] // runs the user's own cargo test, removes its scratch apps
+fn a_mutation_run_leaves_no_mutant_for_the_users_own_cargo_test() {
+    let _serial = serial();
+    for key in ["target-dir", "build-dir"] {
+        let app = four_mutants(&format!("leftover-{key}"), key);
+        let r = mutants_over_four(&app, &["--re", "one.* with 0"]);
+        assert!(
+            r.stdout.contains("mutants: 1 total — 1 caught"),
+            "{key}: the last build of the run is a caught mutant's: {}",
+            r.stdout
+        );
+        let own = run(Command::new("cargo")
+            .args(["test", "--test", "sim"])
+            .current_dir(&app)
+            .env_remove("CARGO_TARGET_DIR"));
+        assert_eq!(own.code, 0, "{key}: the app's own tests are green");
+        let _ = std::fs::remove_dir_all(app.parent().unwrap());
+    }
+}
+
+/// `charpente test --mutants` over a `four_mutants` app, with `extra`.
+#[allow(clippy::disallowed_methods)] // drives the built binary as a user would
+fn mutants_over_four(app: &Path, extra: &[&str]) -> Run {
+    run(Command::new(env!("CARGO_BIN_EXE_charpente"))
+        .args(["test", "--mutants", "--dir"])
+        .arg(app)
+        .args(["--file", "src/lib.rs", "--file", "src/main.rs"])
+        .args(["--test-package", "stand-in"])
+        .args(extra)
+        .env_remove("CARGO_TARGET_DIR"))
 }
 
 /// R8: a package with a sim harness whose batch wrote no report is a refusal
@@ -2164,10 +2361,15 @@ fn relative(root: &Path, path: &Path) -> String {
 
 /// An app's own `.cargo/config.toml` pointing its builds at `target`, argued.
 fn share_target(app: &Path, target: &Path) {
+    share(app, "target-dir", target);
+}
+
+/// `share_target` by `key`, cargo's `build.target-dir` or `build.build-dir`.
+fn share(app: &Path, key: &str, dir: &Path) {
     write(
         app,
         ".cargo/config.toml",
-        &format!("[build]\ntarget-dir = {:?}\n", target.display().to_string()),
+        &format!("[build]\n{key} = {:?}\n", dir.display().to_string()),
     );
     let mut arguments = read(&app.join("verdict.toml"));
     arguments.push_str(

@@ -7,6 +7,7 @@
 use super::app::App;
 use super::holes::{Hole, HoleKind};
 use super::identity::package_files;
+use crate::builds;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -282,22 +283,6 @@ fn shell(arg: &str) -> String {
     }
 }
 
-/// The target directory the verdict's own cargo commands build in:
-/// `<scratch>/build/<key>`, the key the first 16 hex digits of the sha256 of
-/// the workspace root's path. Nothing but a verdict of this checkout writes
-/// there, so no build another tree left (a mutant's copy, or another checkout
-/// of the app under a shared `CARGO_TARGET_DIR`, whose artifacts cargo names
-/// the same) can look fresh to it, and the verdict never needs `cargo clean`,
-/// which in a shared directory deletes other packages' same-named artifacts.
-pub fn build_dir(app: &App, scratch: &Path) -> PathBuf {
-    use sha2::{Digest, Sha256};
-    let key = format!(
-        "{:x}",
-        Sha256::digest(app.root.as_os_str().as_encoded_bytes())
-    );
-    scratch.join("build").join(&key[..16])
-}
-
 fn sort_holes(holes: &mut Vec<Hole>) {
     holes.sort_by(|a, b| (&a.file, a.line, &a.name).cmp(&(&b.file, b.line, &b.name)));
     holes.dedup();
@@ -307,7 +292,7 @@ fn sort_holes(holes: &mut Vec<Hole>) {
 /// default features: the builds the verdict judges. charpente's deny-list and
 /// the lint levels come from outside (`CLIPPY_CONF_DIR`, `FORCED`), so neither
 /// the app's clippy.toml, its `[lints]` tables, nor any attribute can hide a
-/// use. It builds in the verdict's own target directory (`build_dir`).
+/// use. It builds in the verdict's own target directory (`builds::own_dir`).
 /// `Err` means clippy could not run; code that does not compile is
 /// `passed: false`.
 pub fn forced_clippy(app: &App, scratch: &Path) -> Result<Forced, String> {
@@ -352,11 +337,12 @@ pub fn forced_clippy(app: &App, scratch: &Path) -> Result<Forced, String> {
             args.iter().map(|a| shell(a)).collect::<Vec<_>>().join(" ")
         );
         // From the root, as every cargo command the verdict runs (identity's toolchain too).
-        let out = super::spawn("cargo")
+        let mut cargo = super::spawn("cargo");
+        builds::build_in(&mut cargo, &builds::own_dir(&app.root, scratch));
+        let out = cargo
             .args(&args)
             .current_dir(&app.root)
             .env("CLIPPY_CONF_DIR", &conf)
-            .env("CARGO_TARGET_DIR", build_dir(app, scratch))
             .output()
             .map_err(|e| {
                 format!(
@@ -598,7 +584,7 @@ pub fn configs(app: &App) -> Result<Configs, String> {
 /// output named under `$OUT_DIR`, once for both profiles), each build script,
 /// each manifest check-cfg naming clippy, and each key the app's own cargo
 /// configs set that the verdict does not allow; sorted by file, line and name. The forced deny-list lands in
-/// `<scratch>/clippy`, and the builds in `build_dir`.
+/// `<scratch>/clippy`, and the builds in `builds::own_dir`.
 pub fn check(app: &App, scratch: &Path) -> Result<(Vec<Hole>, Clippy, Sources), String> {
     let mut holes = Vec::new();
     let mut packaged = BTreeSet::new();
