@@ -6770,7 +6770,9 @@ was compiled and before its tests start, which no log shows. A mutant in a crate
 that no test package builds has no build to mix up, and the report names the
 crate, since no test runs a mutant there. If your `.cargo/mutants.toml` sets
 `test_tool = "nextest"`, cargo's lines name only what it compiled, so such a
-mutant ends the run as well.
+mutant ends the run as well. The error names the three ways out: leave the
+crate's files out of `--file`, name a `--test-package` that depends on it, or
+take that line out of `.cargo/mutants.toml`.
 
 The same mutant, judged by the honest sibling, is **CAUGHT**:
 

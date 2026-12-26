@@ -57,6 +57,9 @@ pub(crate) enum Built {
     Found,
     /// The build succeeded, and the crate is not among those it names.
     NotInIt,
+    /// The same of a build by nextest, which proves nothing: under it cargo
+    /// names only what it compiles, so it may have found the crate.
+    ByNextest,
     /// Nothing to go by, and why.
     Unknown(&'static str),
 }
@@ -67,8 +70,8 @@ pub(crate) enum Built {
 /// build in one line, `Compiling` or `Fresh`, a crate of the workspace with
 /// its path. Only that phase counts: after it come the tests' own lines, and a
 /// test can print anything. Where a `.cargo/mutants.toml` sets `test_tool` to
-/// nextest, cargo names only what it compiles, so a crate it does not name may
-/// have been found.
+/// nextest, the build is `cargo nextest run --no-run --verbose`
+/// (`Built::ByNextest`).
 pub(crate) fn built(log: &str, package: &str) -> Built {
     let mut lines = log.lines().map(plain);
     let Some(command) = lines.find(|l| l.starts_with("*** ") && l.contains(" --no-run ")) else {
@@ -100,19 +103,16 @@ pub(crate) fn built(log: &str, package: &str) -> Built {
             found = true;
         }
     }
+    // A build is asked for its test packages by name, so it names those.
+    let asked = command.contains(&format!(" --package={package}@"));
+    let by_test = command.contains(" test --no-run ");
     match (named, found, done) {
         (_, true, _) => Built::Found,
+        (_, _, true) if !asked && !by_test => Built::ByNextest,
         (false, ..) => Built::Unknown("its build names no crate as Compiling or Fresh"),
-        // A build is asked for its test packages by name, so it names those.
-        _ if command.contains(&format!(" --package={package}@")) => {
-            Built::Unknown("its build was asked for the crate and does not name it")
-        }
-        (true, false, true) if command.contains(" test --no-run ") => Built::NotInIt,
-        (true, false, true) => Built::Unknown(
-            "its build by nextest does not name the crate, so cargo found it, or no \
-             --test-package builds it",
-        ),
-        (true, false, false) => Built::Unknown("its build stopped before it reached the crate"),
+        _ if asked => Built::Unknown("its build was asked for the crate and does not name it"),
+        (.., true) => Built::NotInIt,
+        (.., false) => Built::Unknown("its build stopped before it reached the crate"),
     }
 }
 
@@ -223,7 +223,13 @@ mod tests {
         };
         let app = "   Compiling app v0.1.0 (/tmp/copy.tmp)";
         assert_eq!(built(&nextest(app), "app"), Built::Compiled);
-        assert!(matches!(built(&nextest(app), "model"), Built::Unknown(_)));
+        for lines in [app, ""] {
+            assert_eq!(built(&nextest(lines), "model"), Built::ByNextest, "{lines}");
+        }
+        assert!(
+            matches!(built(&nextest(""), "app"), Built::Unknown(_)),
+            "asked for app, so cargo found it"
+        );
     }
 
     #[test]

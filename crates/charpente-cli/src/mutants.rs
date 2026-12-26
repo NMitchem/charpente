@@ -1608,17 +1608,32 @@ fn prove_builds(o: &Outcomes, dir: &std::path::Path) -> Result<Vec<String>, Stri
     let mut unknown = all
         .iter()
         .filter_map(|(built, what, package, x)| match built {
-            Built::Unknown(why) => Some((why, what, package, x)),
+            Built::Unknown(why) => Some((
+                *why,
+                "the verb goes by the `Compiling` and `Fresh` lines of `cargo test --verbose` in \
+                 cargo-mutants 27.1.0's logs, so look for what silences or changes them: a \
+                 `cargo` wrapper on PATH, or another version of either tool.",
+                what,
+                package,
+                x,
+            )),
+            Built::ByNextest => Some((
+                "nextest built the tests, and under it cargo names only the crates it compiles, \
+                 not this one, so either no --test-package builds it or cargo used a build it found",
+                "three ways out: leave its files out of --file; name a --test-package that depends \
+                 on it; or take `test_tool = \"nextest\"` out of `.cargo/mutants.toml`, since \
+                 `cargo test` names every crate.",
+                what,
+                package,
+                x,
+            )),
             _ => None,
         });
-    if let Some((why, what, package, x)) = unknown.next() {
+    if let Some((why, fix, what, package, x)) = unknown.next() {
         return Err(format!(
             "error: can't tell whether cargo compiled {package} for `{what}`: {why}. That goes for \
              {} of this pass's {of} builds — NO RESULT OF THIS RUN CAN BE TRUSTED, since a mutant \
-             judged on another build can read as caught. Its log: {}\n  the verb goes by the \
-             `Compiling` and `Fresh` lines of `cargo test --verbose` in cargo-mutants 27.1.0's \
-             logs, so look for what silences or changes them: a `cargo` wrapper on PATH, or \
-             another version of either tool.",
+             judged on another build can read as caught. Its log: {}\n  {fix}",
             unknown.count() + 1,
             log(x)
         ));
@@ -3148,6 +3163,48 @@ mod tests {
                 "was asked for the crate",
             ],
         );
+    }
+
+    /// Under nextest the refusal names it and the three ways out, since nothing
+    /// is wrong with the tools, and under `cargo test` it names neither.
+    #[test]
+    fn a_crate_that_nextest_does_not_name_ends_the_run_with_the_ways_out() {
+        let by_nextest = |lines: &[(&str, &str)]| {
+            log_of(lines, "Success")
+                .replace("cargo test --no-run", "cargo nextest run --no-run")
+                .replace("       Fresh serde v1.0.230\n", "")
+        };
+        let both = by_nextest(&[("Compiling", "model"), ("Compiling", "app")]);
+        let (app, none) = (by_nextest(&[("Compiling", "app")]), by_nextest(&[]));
+        let ways_out = [
+            "nextest",
+            "leave its files out of --file",
+            "a --test-package that depends on it",
+            "`test_tool = \"nextest\"` out of `.cargo/mutants.toml`",
+        ];
+        for (tag, logs, what) in [
+            (
+                "nextest-baseline",
+                [&app, &app, &none],
+                "the unmutated baseline",
+            ),
+            (
+                "nextest-mutant",
+                [&both, &app, &none],
+                "src/lib.rs:1:1: replace model",
+            ),
+        ] {
+            let (code, out, err) = pass_with_logs(tag, logs.map(String::as_str));
+            assert_eq!((code, out.as_str()), (2, ""), "{tag}: {err}");
+            let first = format!("can't tell whether cargo compiled model for `{what}`");
+            assert!(err.contains(&first), "{tag}: {err}");
+            for way in ways_out {
+                assert!(err.contains(way), "{tag}: {way}: {err}");
+            }
+        }
+        let quiet = log_of(&[], "Success").replace("       Fresh serde v1.0.230\n", "");
+        let (code, _, err) = pass_with_logs("by-cargo", [&quiet; 3]);
+        assert!(code == 2 && !err.contains("nextest"), "{err}");
     }
 
     /// A crate that no test package builds has no build to mix up: its mutants
