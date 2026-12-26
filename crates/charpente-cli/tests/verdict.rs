@@ -6,6 +6,7 @@
 //! oracle.
 
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -1875,11 +1876,10 @@ fn every_build_of_a_verdict_is_told_where_to_go_in_both_variables() {
     );
 }
 
-/// An app of four mutants, one of which its batch notices: `one` returning 0.
-/// Nothing looks at `two`, which returns 0 or 1, or at an empty `main`. It
-/// builds in `<app>/../shared`, by `key`, as other checkouts and cargo-mutants'
-/// copies of it do.
-fn four_mutants(test: &str, key: &str) -> PathBuf {
+/// An app of a few mutants. Its batch notices `one` returning another value,
+/// and nothing looks at `two` or `main`. With a `key` it builds in
+/// `<app>/../shared`, as other checkouts and cargo-mutants' copies of it do.
+fn few_mutants(test: &str, key: Option<&str>) -> PathBuf {
     let app = stand_in(test, None, 0);
     write(&app, "tests/sim.rs", ONE_IS_ONE);
     write(
@@ -1887,9 +1887,49 @@ fn four_mutants(test: &str, key: &str) -> PathBuf {
         "src/lib.rs",
         "pub fn one() -> u32 {\n    1\n}\n\npub fn two() -> u32 {\n    2\n}\n",
     );
-    share(&app, key, &app.parent().unwrap().join("shared"));
+    if let Some(key) = key {
+        share(&app, key, &app.parent().unwrap().join("shared"));
+    }
     commit(&app);
     app
+}
+
+/// What each pass under `out` found, by cargo-mutants' own lists: the names of
+/// the mutants in `caught.txt`, `missed.txt` and so on. A pass that did not run
+/// has no lists and reads as empty ones.
+#[allow(clippy::disallowed_methods)] // reads cargo-mutants' lists
+fn outcomes(out: &Path) -> BTreeMap<String, Vec<String>> {
+    let mut found = BTreeMap::new();
+    for pass in ["mutants.out.old", "mutants.out"] {
+        for list in ["caught", "missed", "timeout", "unviable"] {
+            let mut names: Vec<String> =
+                std::fs::read_to_string(out.join(pass).join(format!("{list}.txt")))
+                    .unwrap_or_default()
+                    .lines()
+                    .map(str::to_string)
+                    .collect();
+            names.sort();
+            found.insert(format!("{pass}/{list}"), names);
+        }
+    }
+    found
+}
+
+/// The outcomes of `few_mutants` when nothing can mix up their builds: one job,
+/// and no directory shared. Some mutant is caught and some is missed, so an
+/// outcome taken from another mutant's build shows.
+#[allow(clippy::disallowed_methods)] // removes its scratch app
+fn outcomes_alone(test: &str) -> BTreeMap<String, Vec<String>> {
+    let app = few_mutants(test, None);
+    mutants_over(&app, &["--jobs", "1"]);
+    let out = app.join("target/charpente-mutants");
+    let alone = outcomes(&out);
+    assert_eq!(judged_on_another_build(&out), Vec::<String>::new());
+    for list in ["mutants.out.old/caught", "mutants.out/missed"] {
+        assert!(!alone[list].is_empty(), "{list}: {alone:?}");
+    }
+    let _ = std::fs::remove_dir_all(app.parent().unwrap());
+    alone
 }
 
 /// The logs of the mutants under `out`, in both passes, whose tests ran
@@ -1907,7 +1947,12 @@ fn judged_on_another_build(out: &Path) -> Vec<String> {
             }
         }
     }
-    assert_eq!(seen, 9, "four mutants, three again, and two baselines");
+    let judged: usize = outcomes(out).values().map(Vec::len).sum();
+    assert_eq!(
+        seen,
+        judged + 2,
+        "a log for each mutant of a pass, and two baselines"
+    );
     foreign
 }
 
@@ -1920,7 +1965,8 @@ fn judged_on_another_build(out: &Path) -> Vec<String> {
 #[allow(clippy::disallowed_methods)] // removes its scratch app
 fn a_verdicts_jobs_each_judge_their_own_build_under_a_shared_build_dir() {
     let _serial = serial();
-    let app = four_mutants("jobs-verdict", "build-dir");
+    let alone = outcomes_alone("jobs-verdict-alone");
+    let app = few_mutants("jobs-verdict", Some("build-dir"));
     let root = app.parent().unwrap();
     let r = run(verdict()
         .arg("--dir")
@@ -1928,15 +1974,9 @@ fn a_verdicts_jobs_each_judge_their_own_build_under_a_shared_build_dir() {
         .arg("--out")
         .arg(root.join("verdict.json"))
         .args(["--jobs", "4"]));
-    let record: Value = serde_json::from_str(&read(&root.join("verdict.json"))).unwrap();
-    let mutation = &record["mutation"];
-    assert_eq!(
-        [&mutation["total"], &mutation["caught"], &mutation["missed"]],
-        [4, 1, 3],
-        "{}",
-        r.stdout
-    );
-    let foreign = judged_on_another_build(&app.join("target/charpente/stand-in/mutants"));
+    let out = app.join("target/charpente/stand-in/mutants");
+    assert_eq!(outcomes(&out), alone, "{}", r.stdout);
+    let foreign = judged_on_another_build(&out);
     assert_eq!(foreign, Vec::<String>::new());
     let _ = std::fs::remove_dir_all(root);
 }
@@ -1950,16 +1990,13 @@ fn a_verdicts_jobs_each_judge_their_own_build_under_a_shared_build_dir() {
 #[allow(clippy::disallowed_methods)] // removes its scratch apps
 fn a_mutation_runs_jobs_each_judge_their_own_build_under_a_shared_directory() {
     let _serial = serial();
+    let alone = outcomes_alone("jobs-mutants-alone");
     for key in ["target-dir", "build-dir"] {
-        let app = four_mutants(&format!("jobs-mutants-{key}"), key);
-        let r = mutants_over_four(&app, &["--jobs", "4"]);
-        assert!(
-            r.stdout
-                .contains("mutants: 4 total — 1 caught, 3 missed, 0 unviable, 0 timed out"),
-            "{key}: {}",
-            r.stdout
-        );
-        let foreign = judged_on_another_build(&app.join("target/charpente-mutants"));
+        let app = few_mutants(&format!("jobs-mutants-{key}"), Some(key));
+        let r = mutants_over(&app, &["--jobs", "4"]);
+        let out = app.join("target/charpente-mutants");
+        assert_eq!(outcomes(&out), alone, "{key}: {}", r.stdout);
+        let foreign = judged_on_another_build(&out);
         assert_eq!(foreign, Vec::<String>::new(), "{key}");
         let _ = std::fs::remove_dir_all(app.parent().unwrap());
     }
@@ -1975,8 +2012,8 @@ fn a_mutation_runs_jobs_each_judge_their_own_build_under_a_shared_directory() {
 fn a_mutation_run_leaves_no_mutant_for_the_users_own_cargo_test() {
     let _serial = serial();
     for key in ["target-dir", "build-dir"] {
-        let app = four_mutants(&format!("leftover-{key}"), key);
-        let r = mutants_over_four(&app, &["--re", "one.* with 0"]);
+        let app = few_mutants(&format!("leftover-{key}"), Some(key));
+        let r = mutants_over(&app, &["--re", "one.* with 0"]);
         assert!(
             r.stdout.contains("mutants: 1 total — 1 caught"),
             "{key}: the last build of the run is a caught mutant's: {}",
@@ -1991,9 +2028,9 @@ fn a_mutation_run_leaves_no_mutant_for_the_users_own_cargo_test() {
     }
 }
 
-/// `charpente test --mutants` over a `four_mutants` app, with `extra`.
+/// `charpente test --mutants` over a `few_mutants` app, with `extra`.
 #[allow(clippy::disallowed_methods)] // drives the built binary as a user would
-fn mutants_over_four(app: &Path, extra: &[&str]) -> Run {
+fn mutants_over(app: &Path, extra: &[&str]) -> Run {
     run(Command::new(env!("CARGO_BIN_EXE_charpente"))
         .args(["test", "--mutants", "--dir"])
         .arg(app)
