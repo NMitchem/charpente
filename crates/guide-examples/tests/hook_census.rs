@@ -32,13 +32,14 @@
 //! byte-identical from the signature line through the closing brace.
 //!
 //! And one more of the same kind: `charpente test --mutants` sets the variables
-//! an app's sim harness reads to turn shrinking off, pin the master seed and
-//! run a quick pass, and charpente-cli does not link charpente-sim, so it spells
-//! the names itself. A drift would go unread with nothing red: every caught
-//! mutant shrinking against its timeout, each batch drawing its own seed, or a
-//! pass 1 at the full count. So the last test holds the CLI's spellings to
-//! `charpente_sim::harness`'s `NO_SHRINK_ENV`, `MASTER_SEED_ENV` and
-//! `FIRST_RUNS_ENV`.
+//! an app's sim harness reads to turn shrinking off, pin the master seed, run
+//! a quick pass and stop at the first failed run, and charpente-cli does not
+//! link charpente-sim, so it spells the names itself. A drift would go unread
+//! with nothing red: every caught mutant shrinking against its timeout, each
+//! batch drawing its own seed, a pass 1 at the full count, or a caught mutant
+//! running every run it has left. So the last test holds the CLI's spellings to
+//! `charpente_sim::harness`'s `NO_SHRINK_ENV`, `MASTER_SEED_ENV`,
+//! `FIRST_RUNS_ENV` and `STOP_AT_FAILURE_ENV`.
 
 // Walking the repo's sources is build tooling outside the deterministic
 // boundary, the same sanctioned-edge pattern as tests/doc_inventory.rs.
@@ -224,6 +225,11 @@ fn the_verb_sets_the_variables_the_harness_reads() {
             "FIRST_RUNS_ENV",
             charpente_sim::harness::FIRST_RUNS_ENV,
             "pass 1 runs only the first runs of each check",
+        ),
+        (
+            "STOP_AT_FAILURE_ENV",
+            charpente_sim::harness::STOP_AT_FAILURE_ENV,
+            "a mutant's batch stops at the first failed run, which catches it",
         ),
     ] {
         let want = format!("const {name}: &str = \"{value}\";");

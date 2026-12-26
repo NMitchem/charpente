@@ -10,8 +10,9 @@ use std::process::Command;
 // as a real subprocess, exactly as a user would.
 // `charpente test --mutants` exports CHARPENTE_SIM_NO_SHRINK,
 // CHARPENTE_SIM_MASTER_SEED and, in its first pass, CHARPENTE_SIM_FIRST_RUNS
-// to every test it runs, these included, and `charpente verdict`'s baseline
-// adds CHARPENTE_SIM_REPORT_DIR; removed here, so the batches below shrink,
+// to every test it runs, these included, with CHARPENTE_SIM_STOP_AT_FAILURE on
+// a mutant's, and `charpente verdict`'s baseline adds
+// CHARPENTE_SIM_REPORT_DIR; removed here, so the batches below shrink,
 // draw their own seeds, run in full and write no report over the verdict's,
 // asserting the same exit codes whatever runs them.
 #[allow(clippy::disallowed_methods)]
@@ -21,6 +22,7 @@ fn charpente() -> Command {
         .env_remove("CHARPENTE_SIM_NO_SHRINK")
         .env_remove("CHARPENTE_SIM_MASTER_SEED")
         .env_remove("CHARPENTE_SIM_FIRST_RUNS")
+        .env_remove("CHARPENTE_SIM_STOP_AT_FAILURE")
         .env_remove("CHARPENTE_SIM_REPORT_DIR");
     command
 }
@@ -479,6 +481,103 @@ fn patched_scaffold(name: &str) -> PathBuf {
     std::fs::write(app.join("Cargo.toml"), manifest).unwrap();
     pin_to_workspace_lock(&ws, &app);
     app
+}
+
+/// The seed the scaffold replays in both build modes below, chosen because it
+/// tells them apart without the redb table, which few seeds do: 1 of 2500
+/// random ones, each replayed on 2026-12-23 in release with the table and
+/// without it. So a seed picked at random would let this test pass with the
+/// table gone. This one came from the scaffold's batch, `--runs 4000
+/// --master-seed 0x1`, run both ways: its run gave up with the table and
+/// passed without it, the one outcome of 16000 that moved.
+const MODES_SEED: &str = "0x52d5d22eb51aa6c3";
+
+/// `app`'s JSON report of `MODES_SEED`, from `cargo test` in `mode`, its release
+/// profile's `opt-level` set to `opt_level` when given.
+#[allow(clippy::disallowed_methods)] // running cargo over the scaffold is edge tooling
+fn replay_modes_seed(app: &Path, mode: &[&str], opt_level: Option<&str>) -> String {
+    let mut cargo = Command::new("cargo");
+    cargo
+        .current_dir(app)
+        .env("CARGO_TARGET_DIR", target_dir())
+        .env_remove("CARGO_PROFILE_RELEASE_OPT_LEVEL")
+        .env_remove("CHARPENTE_SIM_NO_SHRINK");
+    if let Some(level) = opt_level {
+        cargo.env("CARGO_PROFILE_RELEASE_OPT_LEVEL", level);
+    }
+    let out = cargo
+        .arg("test")
+        .args(mode)
+        .args(["--test", "sim", "--", "--format", "json", "--seed"])
+        .arg(MODES_SEED)
+        .output()
+        .unwrap();
+    let report = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        report.starts_with(&format!("{{\"seed\":\"{MODES_SEED}\"")),
+        "cargo test {mode:?} ran the seed (exit {:?})\nstdout:\n{report}\nstderr:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    report
+}
+
+/// The scaffold's release table holds a seed to the run it is in dev. Cargo
+/// takes profiles from the root manifest alone, so the scaffold carries the
+/// root `Cargo.toml`'s redb tables itself. The report is the run's whole
+/// record, every fault that fired included. Without the release table redb
+/// skips a page check at open, and where that check reads the disk the same
+/// seed draws other faults: the last build below shows that the table is what
+/// holds the two together, and that this seed can tell. The scaffold's text is
+/// held elsewhere; only building it both ways shows that cargo applies the
+/// table and that redb still needs it.
+///
+/// Its release builds are not optimised, so it says nothing about what an
+/// optimiser does to a run: `a_scaffolds_seed_is_one_run_in_dev_and_in_an_optimised_release_build`
+/// does, by hand, and CI's "Cross-build-mode seed replay" steps
+/// (`.github/workflows/ci.yml`) replay this workspace's pinned seeds so.
+#[test]
+// Rewriting the scaffold's manifest and running cargo over it are edge tooling
+// (DESIGN.md §1): the rig setting up the builds, not code the sim exercises.
+#[allow(clippy::disallowed_methods)]
+fn the_scaffolds_redb_table_holds_a_seed_to_one_run_in_an_unoptimised_release_build() {
+    let app = patched_scaffold("modes");
+    // The table is about debug assertions, and optimising is most of a release
+    // build's time.
+    let replay = |mode: &[&str]| replay_modes_seed(&app, mode, Some("0"));
+    let dev = replay(&[]);
+    assert_eq!(
+        dev,
+        replay(&["--release"]),
+        "seed {MODES_SEED} is one run in dev and another in release: the scaffold's Cargo.toml \
+         must keep [profile.release.package.redb] debug-assertions = true"
+    );
+
+    let manifest = read(&app.join("Cargo.toml"));
+    let table = "[profile.release.package.redb]\ndebug-assertions = true\n";
+    assert_eq!(manifest.matches(table).count(), 1, "{manifest}");
+    std::fs::write(app.join("Cargo.toml"), manifest.replace(table, "")).unwrap();
+    assert_ne!(
+        dev,
+        replay(&["--release"]),
+        "seed {MODES_SEED} no longer tells the two builds apart without the table, so this test \
+         proves nothing: pin a seed that does, or, if none does, drop the table and this test"
+    );
+}
+
+/// The build a user ships: the scaffold's release profile as it is written,
+/// optimised, replays dev's run of the seed. CI replays only this workspace's
+/// seeds that way, never a new app's.
+#[test]
+#[ignore = "builds a scaffold optimised: cargo test -p charpente-cli --test new -- --ignored \
+            a_scaffolds_seed_is_one_run_in_dev_and_in_an_optimised_release_build"]
+fn a_scaffolds_seed_is_one_run_in_dev_and_in_an_optimised_release_build() {
+    let app = patched_scaffold("optimised");
+    assert_eq!(
+        replay_modes_seed(&app, &[], None),
+        replay_modes_seed(&app, &["--release"], None),
+        "seed {MODES_SEED} is one run in dev and another in an optimised release build"
+    );
 }
 
 /// A patched scaffold with `delete` (whole lines of `src/lib.rs`) removed,
