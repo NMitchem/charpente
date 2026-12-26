@@ -118,16 +118,18 @@ sim runner supplies its own `main` instead.
 The two `[profile]` tables are about `redb`, the table store under every
 `charpente` app. Cargo takes profiles only from the manifest at the root of the
 build, never from a dependency, so charpente cannot set them for you. The first
-changes how long a sim run takes and nothing about what it does. The second is
-what makes a seed one run: at open, `redb` checks its pages only when
-`debug-assertions` are on, each page that check reads from the disk is an
-operation the simulator draws a delay and a possible error for, and one draw
-more moves every later one. Without the table, a rare seed is one run under
-`charpente test --sim` and another in a `--release` build of the same test, so
-a failure can be missing where you go to replay it. **An app made before
-`charpente new` wrote these tables needs both added by hand**, and an app that
-is a member of a workspace needs them in the workspace root's `Cargo.toml`:
-Cargo ignores a member's profiles, with a warning.
+takes away most of the time a sim run needs and changes nothing about what the
+run does. The second is what makes a seed one run: at open, `redb` checks its
+pages only when `debug-assertions` are on, each page that check reads from the
+disk is an operation the simulator draws a delay and a possible error for, and
+one draw more moves every later one. Without the table, a rare seed is one run
+under `charpente test --sim` and another in a `--release` build of the same
+test, so a failure can be missing where you go to replay it.
+
+**An app made before `charpente new` wrote these tables needs both added by
+hand.** Upgrading charpente does not add them, and nothing warns that they are
+missing. An app that is a member of a workspace needs them in the workspace
+root's `Cargo.toml`: Cargo ignores a member's profiles, with a warning.
 
 ### The fence
 
