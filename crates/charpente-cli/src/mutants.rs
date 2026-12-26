@@ -49,7 +49,7 @@
 //! runs the unmutated tests once at the full count, so the coverage rules and
 //! the untested rule judge the baseline even when pass 2 has nothing to judge.
 
-use crate::builds;
+use crate::builds::{self, Built};
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -203,6 +203,10 @@ pub(crate) struct Outcomes {
     /// record from one an earlier pass or run left.
     #[serde(default)]
     pub(crate) start_time: Option<String>,
+    /// The mutated crates that the tests don't build (`prove_builds`); set by
+    /// the verb, not read.
+    #[serde(skip)]
+    unbuilt: Vec<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -237,6 +241,9 @@ pub(crate) enum Scenario {
 /// outside any function.
 #[derive(serde::Deserialize)]
 pub(crate) struct Mutant {
+    /// The crate it is in, which its build must compile (`prove_builds`).
+    #[serde(default)]
+    package: Option<String>,
     pub(crate) file: String,
     pub(crate) name: String,
     pub(crate) function: Option<Function>,
@@ -1559,7 +1566,127 @@ fn read_pass(
         }
         return Err(2);
     }
-    Ok(o)
+    match prove_builds(&o, path.parent().unwrap_or(path)) {
+        Ok(unbuilt) => Ok(Outcomes { unbuilt, ..o }),
+        Err(e) => {
+            writeln!(err, "{e}").expect("failed printing to stderr");
+            Err(2)
+        }
+    }
+}
+
+/// Holds a pass, whose record is `o` in the directory `dir`, to its logs: each
+/// mutant's crate was compiled for it, and each of those crates for the
+/// unmutated baseline (`builds::built`). Else its tests ran another tree's
+/// build, or may have, and the error refuses the whole pass: jobs that share a
+/// build directory can also overwrite a build after it was compiled and before
+/// its tests start, which no log shows, so the pass's other outcomes prove
+/// nothing either. `Ok` names the mutated crates that the tests don't build,
+/// where nothing can be mixed up and no test runs a mutant.
+// Reads cargo-mutants' own run record, edge tooling as `read_pass` is.
+#[allow(clippy::disallowed_methods)]
+fn prove_builds(o: &Outcomes, dir: &std::path::Path) -> Result<Vec<String>, String> {
+    let mutants = o.outcomes.iter().filter_map(|x| match &x.scenario {
+        Scenario::Mutant(m) => Some((x, m)),
+        Scenario::Baseline => None,
+    });
+    let listed = mutants.clone().count();
+    let baselines = o.outcomes.len() - listed;
+    if listed as u64 != o.total_mutants || (listed > 0 && baselines == 0) {
+        return Err(format!(
+            "error: the record in {} counts {} and lists {listed}, with {} — a mutant or a \
+             baseline it doesn't list can't be shown to have run its own build, so NO RESULT OF \
+             THIS RUN CAN BE TRUSTED. The verb reads cargo-mutants 27.1.0's outcomes.json: check \
+             `cargo mutants --version`.",
+            display(dir),
+            count(o.total_mutants, "mutant"),
+            count(baselines as u64, "unmutated baseline"),
+        ));
+    }
+    let mut crates: Vec<&str> = mutants
+        .clone()
+        .filter_map(|(_, m)| m.package.as_deref())
+        .collect();
+    crates.sort_unstable();
+    crates.dedup();
+    let judge = |x: &Outcome, package: Option<&str>| {
+        let Some(package) = package else {
+            return Built::Unknown("the record does not name its crate");
+        };
+        match x.log_path.as_ref().map(|log| std::fs::read(dir.join(log))) {
+            Some(Ok(log)) => builds::built(&String::from_utf8_lossy(&log), package),
+            _ => Built::Unknown("its log can't be read"),
+        }
+    };
+    let mut all = Vec::new();
+    for x in &o.outcomes {
+        if matches!(x.scenario, Scenario::Baseline) {
+            all.extend(crates.iter().map(|&package| {
+                let built = match judge(x, Some(package)) {
+                    Built::NotInIt => Built::Unknown("its build does not name the crate"),
+                    built => built,
+                };
+                (built, "the unmutated baseline", package, x)
+            }));
+        }
+    }
+    all.extend(mutants.map(|(x, m)| {
+        let package = m.package.as_deref();
+        (
+            judge(x, package),
+            m.name.as_str(),
+            package.unwrap_or("the mutated crate"),
+            x,
+        )
+    }));
+    let log = |x: &Outcome| {
+        let log = x.log_path.as_ref().map(|log| dir.join(log));
+        log.map_or_else(
+            || "(the record names none)".to_string(),
+            |log| display(&log),
+        )
+    };
+    let of = all.len();
+    let mut found = all.iter().filter(|(built, ..)| *built == Built::Found);
+    if let Some((_, what, package, x)) = found.next() {
+        return Err(format!(
+            "error: cargo did not compile {package} for `{what}`: it used a build it found, so the \
+             tests may have run another mutant's code, or another checkout's. {} of this pass's {of} \
+             builds are like that — NO RESULT OF THIS RUN MEANS ANYTHING, the other mutants' \
+             included. Its log: {}\n  the verb tells cargo to build each copy in its own \
+             `target/`, by CARGO_TARGET_DIR and CARGO_BUILD_BUILD_DIR, so look for what sends \
+             builds to a shared directory all the same: a `cargo` wrapper on PATH, or a cargo \
+             setting that outranks both.",
+            found.count() + 1,
+            log(x)
+        ));
+    }
+    let mut unknown = all
+        .iter()
+        .filter_map(|(built, what, package, x)| match built {
+            Built::Unknown(why) => Some((why, what, package, x)),
+            _ => None,
+        });
+    if let Some((why, what, package, x)) = unknown.next() {
+        return Err(format!(
+            "error: can't tell whether cargo compiled {package} for `{what}`: {why}. That goes for \
+             {} of this pass's {of} builds — NO RESULT OF THIS RUN CAN BE TRUSTED, since a mutant \
+             judged on another build can read as caught. Its log: {}\n  the verb goes by the \
+             `Compiling` and `Fresh` lines of `cargo test --verbose` in cargo-mutants 27.1.0's \
+             logs, so look for what silences or changes them: a `cargo` wrapper on PATH, or \
+             another version of either tool.",
+            unknown.count() + 1,
+            log(x)
+        ));
+    }
+    let mut unbuilt: Vec<String> = all
+        .iter()
+        .filter(|(built, ..)| *built == Built::NotInIt)
+        .map(|(_, _, package, _)| (*package).to_string())
+        .collect();
+    unbuilt.sort_unstable();
+    unbuilt.dedup();
+    Ok(unbuilt)
 }
 
 /// What the report says about the run around its verdicts.
@@ -1622,6 +1749,13 @@ fn report(
     }
     let v = verdict(&o, &run.where_, run.property, None);
     lines.extend(v.lines);
+    if !o.unbuilt.is_empty() {
+        lines.push(format!(
+            "  no test package builds {}, so no test runs a mutant there: name a --test-package \
+             that depends on it",
+            o.unbuilt.join(", ")
+        ));
+    }
     let seed = run.master_seed;
     match run.first_runs {
         Some(n) => {
@@ -2077,6 +2211,8 @@ mod tests {
         let report_of = |name: &str, record: Option<&str>| {
             let path = dir.join(name);
             if let Some(record) = record {
+                let record = serde_json::from_str::<Outcomes>(record)
+                    .map_or_else(|_| record.to_string(), |_| logged(&dir, record));
                 std::fs::write(&path, record).expect("write the record");
             }
             one_pass_report(&path, Some(0))
@@ -2099,29 +2235,26 @@ mod tests {
             assert_eq!((code, out.as_str()), (2, ""), "{name}: {err}");
             assert!(err.starts_with("error: "), "{name}: {err}");
         }
-        let clean = format!(
-            r#"{{"total_mutants":5,"caught":5,"missed":0,"timeout":0,"unviable":0,{OK_BASELINE}}}"#
-        );
+        let clean = record([1, 1, 0, 0, 0], &[named(3, "f", "CaughtMutant")]);
         let (code, out, err) = report_of("clean.json", Some(&clean));
         assert_eq!(
             (code, out.as_str(), err.as_str()),
             (
                 0,
-                "mutants: 5 total — 5 caught, 0 missed, 0 unviable, 0 timed out\n  one full pass \
-                 on master seed 0x1: no test package has a sim_tests! harness to take a quick \
-                 pass (app)\nrerun exactly this mutation run: charpente test --mutants \
-                 --master-seed 0x1\n",
+                "mutants: each mutant's verdict, and the pass that decided it:\n  caught   \
+                 src/lib.rs:3:5: replace f with () (one full pass)\nmutants: 1 total — 1 caught, \
+                 0 missed, 0 unviable, 0 timed out\n  one full pass on master seed 0x1: no test \
+                 package has a sim_tests! harness to take a quick pass (app)\nrerun exactly \
+                 this mutation run: charpente test --mutants --master-seed 0x1\n",
                 ""
             )
         );
-        let missed = format!(
-            r#"{{"total_mutants":5,"caught":4,"missed":1,"timeout":0,"unviable":0,{OK_BASELINE}}}"#
-        );
+        let missed = record([1, 0, 1, 0, 0], &[named(3, "f", "MissedMutant")]);
         let (code, out, err) = report_of("missed.json", Some(&missed));
         assert_eq!((code, err.as_str()), (1, ""), "{out}");
         assert!(
-            out.starts_with(
-                "mutants: 5 total — 4 caught, 1 missed, 0 unviable, 0 timed out\n  1 MISSED: "
+            out.contains(
+                "\nmutants: 1 total — 0 caught, 1 missed, 0 unviable, 0 timed out\n  1 MISSED: "
             ),
             "{out}"
         );
@@ -2294,7 +2427,8 @@ mod tests {
         std::fs::create_dir_all(dir.join("log")).expect("scratch");
         std::fs::write(
             dir.join("log/baseline.log"),
-            "error: No space left on device (os error 28)\n",
+            log_of(&[("Compiling", "app")], "Success")
+                + "error: No space left on device (os error 28)\n",
         )
         .expect("log");
         let json = format!(
@@ -2302,7 +2436,7 @@ mod tests {
             "outcomes":[{{"scenario":"Baseline","summary":"Success","log_path":"log/baseline.log"}},{}]}}"#,
             named(3, "every_run", "CaughtMutant")
         );
-        std::fs::write(dir.join("outcomes.json"), json).expect("outcomes");
+        std::fs::write(dir.join("outcomes.json"), logged(&dir, &json)).expect("outcomes");
         let (code, out, err) = one_pass_report(&dir.join("outcomes.json"), Some(0));
         assert_eq!((code, err.as_str()), (0, ""), "{out}");
         assert!(
@@ -2941,7 +3075,7 @@ mod tests {
     /// One mutant's record, named as cargo-mutants names it.
     fn named(line: u32, function: &str, summary: &str) -> String {
         format!(
-            r#"{{"scenario":{{"Mutant":{{"name":"src/lib.rs:{line}:5: replace {function} with ()","file":"src/lib.rs","function":{{"function_name":"{function}"}}}}}},"summary":"{summary}"}}"#
+            r#"{{"scenario":{{"Mutant":{{"name":"src/lib.rs:{line}:5: replace {function} with ()","package":"app","file":"src/lib.rs","function":{{"function_name":"{function}"}}}}}},"summary":"{summary}"}}"#
         )
     }
 
@@ -2951,6 +3085,46 @@ mod tests {
         format!(
             r#"{{"total_mutants":{total},"caught":{caught},"missed":{missed},"timeout":{timeout},"unviable":{unviable},"outcomes":[{{"scenario":"Baseline","summary":"Success"}},{}]}}"#,
             mutants.join(",")
+        )
+    }
+
+    /// `record` with a log for each outcome that names none, written under
+    /// `dir`: cargo compiled the mutant's crate, or all of them for the
+    /// baseline.
+    #[allow(clippy::disallowed_methods)] // writes the record `read_pass` reads
+    fn logged(dir: &std::path::Path, record: &str) -> String {
+        let mut record: serde_json::Value = serde_json::from_str(record).expect("a record");
+        let of = |x: &serde_json::Value| {
+            let package = &x["scenario"]["Mutant"]["package"];
+            package.as_str().map(str::to_string)
+        };
+        let outcomes = record["outcomes"].as_array_mut().expect("outcomes");
+        let crates: Vec<String> = outcomes.iter().filter_map(of).collect();
+        std::fs::create_dir_all(dir.join("log")).expect("log dir");
+        for (n, x) in outcomes.iter_mut().enumerate() {
+            if x.get("log_path").is_none() {
+                let built = of(x).map_or_else(|| crates.clone(), |package| vec![package]);
+                let lines: Vec<(&str, &str)> =
+                    built.iter().map(|p| ("Compiling", p.as_str())).collect();
+                std::fs::write(dir.join(format!("log/{n}.log")), log_of(&lines, "Success"))
+                    .expect("log");
+                x["log_path"] = format!("log/{n}.log").into();
+            }
+        }
+        record.to_string()
+    }
+
+    /// A build's log as cargo-mutants 27.1.0 writes it: `lines` are cargo's
+    /// word and the crate, of the workspace.
+    fn log_of(lines: &[(&str, &str)], result: &str) -> String {
+        let lines: String = lines
+            .iter()
+            .map(|(word, package)| format!("{word:>12} {package} v0.1.0 (/tmp/copy.tmp)\n"))
+            .collect();
+        format!(
+            "\n*** a scenario\n\n*** /bin/cargo test --no-run --verbose --package=app@0.1.0\n\
+             \x20      Fresh serde v1.0.230\n{lines}\n*** result: {result}\n\n\
+             *** /bin/cargo test --verbose --package=app@0.1.0\n\n*** result: Success\n"
         )
     }
 
@@ -2967,7 +3141,7 @@ mod tests {
             .map(|(n, text)| {
                 let path = dir.join(format!("pass-{n}/outcomes.json"));
                 std::fs::create_dir_all(path.parent().unwrap()).expect("scratch");
-                std::fs::write(&path, text).expect("record");
+                std::fs::write(&path, logged(path.parent().unwrap(), text)).expect("record");
                 let mut err = Vec::new();
                 read_pass(&path, Some(0), None, None, &mut err)
                     .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&err)))
@@ -2975,6 +3149,151 @@ mod tests {
             .collect();
         let _ = std::fs::remove_dir_all(&dir);
         read
+    }
+
+    /// A pass of two mutants, in `app` and `model`, whose logs are `logs`: the
+    /// baseline's, then theirs.
+    #[allow(clippy::disallowed_methods)] // writes the record `read_pass` reads
+    fn pass_with_logs(tag: &str, logs: [&str; 3]) -> (i32, String, String) {
+        let dir =
+            std::env::temp_dir().join(format!("charpente-mutants-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("log")).expect("scratch");
+        for (name, log) in ["base", "app", "model"].iter().zip(logs) {
+            std::fs::write(dir.join(format!("log/{name}.log")), log).expect("log");
+        }
+        let of = |package: &str| {
+            let mutant = mutant("src/lib.rs", package, "CaughtMutant")
+                .replace("\"package\":\"app\"", &format!("\"package\":\"{package}\""));
+            format!(
+                "{},\"log_path\":\"log/{package}.log\"}}",
+                &mutant[..mutant.len() - 1]
+            )
+        };
+        let path = dir.join("outcomes.json");
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"total_mutants":2,"caught":2,"missed":0,"timeout":0,"unviable":0,"outcomes":[{{"scenario":"Baseline","summary":"Success","log_path":"log/base.log"}},{},{}]}}"#,
+                of("app"),
+                of("model")
+            ),
+        )
+        .expect("record");
+        let read = one_pass_report(&path, Some(0));
+        let _ = std::fs::remove_dir_all(&dir);
+        read
+    }
+
+    /// A mutant whose crate cargo did not compile ran another tree's build, and
+    /// then nothing in the pass counts: jobs that share a directory can also
+    /// overwrite a build that was compiled. A log that does not say is refused
+    /// too, in other words, and so is a baseline that proves nothing.
+    #[test]
+    fn a_pass_counts_only_if_every_mutants_crate_was_compiled_for_it() {
+        let both = [("Compiling", "model"), ("Compiling", "app")];
+        let (all, app) = (log_of(&both, "Success"), log_of(&both[1..], "Success"));
+        let found = log_of(&[("Fresh", "model"), ("Compiling", "app")], "Success");
+        let (code, out, err) = pass_with_logs("proven", [&all, &app, &all]);
+        assert_eq!((code, err.as_str()), (0, ""), "{out}");
+        assert!(!out.contains("no test package builds"), "{out}");
+
+        let void = |tag: &str, logs, words: &[&str]| {
+            let (code, out, err) = pass_with_logs(tag, logs);
+            assert_eq!((code, out.as_str()), (2, ""), "{tag}: {err}");
+            for word in words {
+                assert!(err.contains(word), "{tag}: {word}: {err}");
+            }
+        };
+        void(
+            "found",
+            [&all, &app, &found],
+            &[
+                "cargo did not compile model for `src/lib.rs:1:1: replace model`",
+                "1 of this pass's 4 builds",
+                "log/model.log",
+                "shared directory",
+            ],
+        );
+        void(
+            "found-baseline",
+            [&found, &app, &all],
+            &["cargo did not compile model for `the unmutated baseline`"],
+        );
+        let quiet = log_of(&[], "Success").replace("       Fresh serde v1.0.230\n", "");
+        void(
+            "quiet",
+            [&all, &quiet, &quiet],
+            &[
+                "can't tell whether cargo compiled app",
+                "2 of this pass's 4 builds",
+                "log/app.log",
+            ],
+        );
+        void(
+            "baseline-without-model",
+            [&app, &app, &all],
+            &["can't tell whether cargo compiled model for `the unmutated baseline`"],
+        );
+        let stopped = log_of(&[], "Failure(101)");
+        void(
+            "stopped",
+            [&all, &app, &stopped],
+            &["stopped before it reached the crate"],
+        );
+        let no_app = log_of(&both[..1], "Success");
+        void(
+            "app-not-named",
+            [&all, &no_app, &all],
+            &[
+                "can't tell whether cargo compiled app",
+                "was asked for the crate",
+            ],
+        );
+    }
+
+    /// A crate that no test package builds has no build to mix up: its mutants
+    /// are judged as they were, and the report says why nothing notices them.
+    #[test]
+    fn a_mutant_in_a_crate_the_tests_do_not_build_is_judged_and_said() {
+        let both = [("Compiling", "model"), ("Compiling", "app")];
+        let (all, app) = (log_of(&both, "Success"), log_of(&both[1..], "Success"));
+        let (code, out, err) = pass_with_logs("apart", [&all, &app, &app]);
+        assert_eq!((code, err.as_str()), (0, ""), "{out}");
+        assert!(
+            out.contains("no test package builds model, so no test runs a mutant there"),
+            "{out}"
+        );
+    }
+
+    /// A record that names no crate, counts a mutant it does not list, or has
+    /// no baseline proves no build.
+    #[test]
+    fn a_record_that_leaves_out_what_a_proof_needs_is_refused() {
+        let dir = std::path::Path::new("no-such-dir");
+        let one = mutant("src/lib.rs", "f", "CaughtMutant");
+        let counts = r#""total_mutants":1,"caught":1,"missed":0,"timeout":0,"unviable":0"#;
+        let refused = |o: &Outcomes, words: &str| {
+            let e = prove_builds(o, dir).expect_err("a refusal");
+            assert!(e.contains(words), "{words}: {e}");
+        };
+        refused(
+            &run_of(counts, &[one.replace("\"package\":\"app\",", "")]),
+            "the record does not name its crate",
+        );
+        refused(
+            &run_of(counts, std::slice::from_ref(&one)),
+            "its log can't be read",
+        );
+        refused(
+            &outcomes(&format!(
+                r#"{{{counts},"outcomes":[{{"scenario":"Baseline","summary":"Success"}}]}}"#
+            )),
+            "counts 1 mutant and lists 0, with 1 unmutated baseline",
+        );
+        refused(
+            &outcomes(&format!(r#"{{{counts},"outcomes":[{one}]}}"#)),
+            "counts 1 mutant and lists 1, with 0 unmutated baselines",
+        );
     }
 
     /// Spec §4 E: pass 2's verdict replaces pass 1's for each mutant pass 2
@@ -3190,13 +3509,12 @@ mod tests {
             std::env::temp_dir().join(format!("charpente-mutants-stale-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("scratch");
         let path = dir.join("outcomes.json");
-        std::fs::write(
-            &path,
-            r#"{"total_mutants":1,"caught":0,"missed":1,"timeout":0,"unviable":0,
-                "start_time":"2026-11-01T05:04:18.099487Z",
-                "outcomes":[{"scenario":"Baseline","summary":"Success"}]}"#,
-        )
-        .expect("record");
+        let left = record([1, 0, 1, 0, 0], &[named(3, "f", "MissedMutant")]).replacen(
+            '{',
+            r#"{"start_time":"2026-11-01T05:04:18.099487Z","#,
+            1,
+        );
+        std::fs::write(&path, logged(&dir, &left)).expect("record");
         assert_eq!(
             record_start(&path).as_deref(),
             Some("2026-11-01T05:04:18.099487Z")
