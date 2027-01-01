@@ -7071,16 +7071,31 @@ argues: this repo's fixtures argue charpente's crates, which charpente's own
 suites judge. One that comes from git or another registry is the same hole,
 named by its source (line 0, `<name>, not from crates.io (commit <sha>), so no
 oracle of this verdict judges it`), which `[[file]] path = "<source>"` argues:
-a fork can ship a simulator that injects nothing. A fork under another package
-name (`charpente = { package = "…" }`) is an ordinary dependency here, and no
-hole names it. Every other package the app builds from a path must be a member
+a fork can ship a simulator that injects nothing. So is one that a source
+replacement in cargo's config puts in the place of crates.io, such as a
+vendored directory. It is named `charpente-0.8.2` by its name and version,
+which `[[file]] path` argues. A fork under another package name
+(`charpente = { package = "…" }`) is an ordinary dependency here, and no hole
+names it. Every other package the app builds from a path must be a member
 of its workspace: a sibling outside it, a directory its `exclude` names, or a
 `[patch]` that points a registry crate at a checkout would be in no hash,
 skipped by the fence's clippy and never mutated, so each is refused by name
 before anything is built, with the fix (make it a member, or build against a
 published version). Every test of the
-judged packages judges: the `sim_tests!` batch, unit tests, goldens. The
-verdict judges what cargo builds with default features, in the dev profile
+judged packages judges: the `sim_tests!` batch, unit tests, goldens.
+
+**An edited dependency is refused.** cargo checks a crate's checksum when it
+downloads it, and never reads its unpacked copy under `$CARGO_HOME/registry`
+again. An edit there, a debugging line that stayed for instance, is built under
+an unchanged `Cargo.lock`, and what cargo built stays after the edit is undone.
+So the verdict compares every registry crate the app builds with its download,
+which the checksum in `Cargo.lock` names, before the first build and after the
+last. One that differs ends the run with exit 2, naming the file. The fix is to
+delete the two paths it names, and cargo downloads the crate again. Two kinds of
+dependency are not compared: one from git, and one from a source replacement,
+which leaves no download there. The verdict needs `tar` for this.
+
+The verdict judges what cargo builds with default features, in the dev profile
 (what the sim and the tests run) and the release profile (what the binaries
 are), for the machine it runs on. Code behind a feature that is off by
 default, or behind another target's `cfg`, is in neither build, and nothing
@@ -7288,7 +7303,8 @@ by name and kept. Its fields, in order:
 - `format`: `1`.
 - `identity`: step 1's versions and hashes (`platform` is `null` when no crate
   of charpente's is built from a path: `Cargo.lock` pins one from crates.io by
-  its checksum and one from git by its commit, and the second is a hole), the
+  its checksum, which the verdict holds its files to, and one from git by its
+  commit, and the second is a hole), the
   judged `packages`, the `commit` (`git rev-parse HEAD` of the repo holding the
   `--dir` package, with `+dirty` added when git's own comparison of HEAD with
   the worktree, over the files the hashes read, finds a covered file whose

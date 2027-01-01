@@ -468,9 +468,15 @@ pub fn judge(app: &App, master_seed: u64, opts: &RunOpts) -> Result<Record, i32>
     let configs = fence::configs(app).map_err(fail)?;
     let scratch = scratch_dir(app);
     let build = builds::own_dir(&app.root, &scratch);
-    // Before the first build: cargo keeps what it compiles from an edited copy
-    // in `build`, and calls it fresh once the edit is undone.
+    // cargo keeps what it compiles from an edited copy of a crate, and calls it
+    // fresh once the edit is undone. So nothing is built before the check, and
+    // `build` is kept only from a run whose last check passed: this file says so.
     let stand_ins = published::check(&app.published, &scratch).map_err(fail)?;
+    let checked = build.join("charpente-checked");
+    #[allow(clippy::disallowed_methods)] // edge tooling owns this directory
+    if std::fs::remove_file(&checked).is_err() {
+        clear(&build).map_err(fail)?;
+    }
     println!(
         "verdict: the fence: clippy over {} with charpente's deny-list and lint levels forced, dev and release",
         names.join(", ")
@@ -603,12 +609,14 @@ pub fn judge(app: &App, master_seed: u64, opts: &RunOpts) -> Result<Record, i32>
     // only bytes that held still from the first stage to the last.
     let after = identity::identify(app, &opts.out, master_seed).map_err(fail)?;
     moved(&identity, &after).map_err(fail)?;
-    // Until here an edit of cargo's copies could be undone before anything
-    // read them again, and what was built from one would stay.
-    if let Err(e) = published::check(&app.published, &scratch) {
-        clear(&build).map_err(fail)?;
-        return Err(fail(e));
-    }
+    published::check(&app.published, &scratch).map_err(fail)?;
+    #[allow(clippy::disallowed_methods)] // edge tooling owns this directory
+    std::fs::write(&checked, "").map_err(|e| {
+        fail(format!(
+            "charpente verdict: cannot write {}: {e}. Fix: make it writable and rerun.",
+            checked.display()
+        ))
+    })?;
     // Every check a batch ran, which a `[[fault_read]]` entry must name.
     let sim_checks: Option<BTreeSet<String>> = (!sim.is_empty()).then(|| {
         sim.iter()

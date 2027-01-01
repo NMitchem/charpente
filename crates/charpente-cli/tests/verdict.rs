@@ -1264,8 +1264,7 @@ fn judged_at_home(app: &Path, root: &Path) -> (Run, Option<Value>) {
         .arg("--out")
         .arg(&out)
         .env("PATH", mutants_shim(root, 0))
-        .env("CARGO_HOME", root.join("home"))
-        .env("CARGO_TARGET_DIR", root.join("target")));
+        .env("CARGO_HOME", root.join("home")));
     let record = out
         .is_file()
         .then(|| serde_json::from_str(&read(&out)).unwrap());
@@ -1363,15 +1362,13 @@ fn charpente_from_a_source_that_stands_in_for_crates_io_is_a_hole_until_argued()
     );
 }
 
-/// cargo checks a crate's checksum when it downloads it, never again, and keeps what it compiled
-/// from an edited copy after the edit is undone. So the verdict refuses before it builds anything.
-#[test]
-#[allow(clippy::disallowed_methods)] // test scaffolding builds a registry and edits cargo's copy
-fn an_edited_copy_of_a_dependency_is_refused_before_the_first_build() {
+/// A stand-in app that depends on `helper` from a registry of one crate, which cargo reads over
+/// file://, and cargo's unpacked copy of it. `helper::N` is 1, and the app's binary prints it.
+#[allow(clippy::disallowed_methods)] // test scaffolding builds a registry
+fn app_on_a_registry(test: &str) -> (Scratch, PathBuf, PathBuf) {
     use sha2::Digest;
-    let app = stand_in("edited-copy", Some(RED_REPORT), 1);
+    let app = stand_in(test, Some(RED_REPORT), 1);
     let root = app.parent().unwrap().to_path_buf();
-    // A registry of one crate, which cargo reads over file://.
     let registry = root.join("registry");
     let manifest = "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
     write(&registry, "helper-0.1.0/Cargo.toml", manifest);
@@ -1410,19 +1407,29 @@ fn an_edited_copy_of_a_dependency_is_refused_before_the_first_build() {
         &root,
         "helper = { version = \"0.1.0\", registry = \"ours\" }",
     );
+    let main = "fn main() {\n    println!(\"{} {}\", stand_in::one(), helper::N);\n}\n";
+    write(&app, "src/main.rs", main);
+    commit_tree(&app);
+    let home = format!("CARGO_HOME={}", root.join("home").display());
+    sh(&app, "env", &[&home, "cargo", "fetch", "--locked"]);
+    let copies = std::fs::read_dir(root.join("home/registry/src")).unwrap();
+    let copy = copies.map(|d| d.unwrap().path().join("helper-0.1.0"));
+    let copy = copy.into_iter().next().unwrap();
+    (app, root, copy)
+}
 
+/// cargo checks a crate's checksum when it downloads it, never again, and keeps what it compiled
+/// from an edited copy after the edit is undone. So the verdict refuses before it builds anything.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test edits cargo's copy
+fn an_edited_copy_of_a_dependency_is_refused_before_the_first_build() {
+    let (app, root, copy) = app_on_a_registry("edited-copy");
     let (r, record) = judged_at_home(&app, &root);
     assert!(
         record.is_some(),
         "an untouched copy is judged: {}",
         r.stderr
     );
-
-    let copies = std::fs::read_dir(root.join("home/registry/src")).unwrap();
-    let copy = copies
-        .map(|d| d.unwrap().path().join("helper-0.1.0"))
-        .next()
-        .unwrap();
     write(&copy, "src/lib.rs", "pub const N: u8 = 2;\n");
     let (r, record) = judged_at_home(&app, &root);
     assert_eq!((r.code, record), (2, None), "{}", r.stderr);
@@ -1444,6 +1451,41 @@ fn an_edited_copy_of_a_dependency_is_refused_before_the_first_build() {
     std::fs::remove_dir_all(&copy).unwrap();
     let (r, record) = judged_at_home(&app, &root);
     assert!(record.is_some(), "{}", r.stderr);
+}
+
+/// A charpente before 0.9.0 built from an edited copy, and what it built stayed in the verdict's
+/// own directory when the edit was undone. cargo calls that fresh, so a verdict that finds a
+/// directory no finished run checked starts with an empty one. Seen on 0.8.2: a green record named
+/// the hash of a binary that no source on the disk gives.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test does what an older charpente did
+fn what_an_older_charpente_built_from_an_edited_copy_is_not_kept() {
+    let (app, root, copy) = app_on_a_registry("edited-build");
+    let hash = || {
+        let (r, record) = judged_at_home(&app, &root);
+        let record = record.unwrap_or_else(|| panic!("{}", r.stderr));
+        record["identity"]["binaries"][0]["sha256"].clone()
+    };
+    let published = hash();
+    assert!(published.is_string(), "{published}");
+    assert_eq!(hash(), published);
+
+    let builds = app.join("target/charpente/stand-in/build");
+    let build = std::fs::read_dir(builds).unwrap().next().unwrap().unwrap();
+    std::fs::remove_dir_all(build.path()).unwrap();
+    let lib = copy.join("src/lib.rs");
+    let as_published = read(&lib);
+    std::fs::write(&lib, "pub const N: u8 = 2;\n").unwrap();
+    let home = format!("CARGO_HOME={}", root.join("home").display());
+    let target = format!("CARGO_TARGET_DIR={}", build.path().display());
+    let release = ["cargo", "build", "--release", "--locked", "--bins"];
+    sh(
+        &app,
+        "env",
+        &[&[home.as_str(), &target][..], &release].concat(),
+    );
+    std::fs::write(&lib, as_published).unwrap();
+    assert_eq!(hash(), published);
 }
 
 /// Task 2's red arm of the full-count baseline: a sim batch that fails is a
