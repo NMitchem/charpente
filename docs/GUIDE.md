@@ -3934,6 +3934,10 @@ here — it tells Cargo not to link the default libtest harness into that
 binary, so `charpente_sim::sim_tests! { ... }` can supply its own `main`
 instead, one that knows how to run many seeded runs and report on
 them, rather than running a fixed list of `#[test]` functions once each.
+A package has one `sim_tests!`, in `tests/sim.rs`, and a process runs one
+batch: a check that starts another ends the process with exit 2. Work on the
+`Sim` you are given, too. A run whose check put another in its place fails,
+since what it drew and excused went with the first.
 
 A workload is a plain function, `fn(&mut Sim) -> Result<(), String>`: `Ok(())`
 means the run passed; `Err(message)` means it didn't, and so does a
@@ -6319,8 +6323,8 @@ charpente test --sim [--runs N] [--seed 0x…] [--master-seed 0x…] \
   A batch also writes this JSON to
   `<dir>/<package>.json` when `CHARPENTE_SIM_REPORT_DIR=<dir>` is set (set by
   `charpente verdict`); stdout is unchanged, a `--seed` replay writes nothing,
-  and a write that fails exits 2. Each of `failures` lists every failing run, in seed order, as
-  `{check, seed, config, fired, outage, message, inputs, faults_off,
+  and a write that fails exits 2, as it does where a report already is. Each of
+  `failures` lists every failing run, in seed order, as `{check, seed, config, fired, outage, message, inputs, faults_off,
   first_message, not_shrunk, replays, repro}`, with `config` carrying every
   fault axis and `outage` the provider outage that opened in the run, as
   `{host, at_ns, refused}` (the opening call's virtual time and the calls
