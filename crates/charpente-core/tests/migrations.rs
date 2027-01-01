@@ -2770,7 +2770,8 @@ fn a_migration_of_large_rows_fits_its_batches_into_log_records() {
 }
 
 /// A row whose new form is larger than a log record can't be written by any batch, so the check
-/// before the first write refuses it by name. The largest that it takes is one that fits.
+/// before the first write refuses it by name. The largest that it takes fills one to the last byte,
+/// as it did before there was a check.
 #[test]
 fn a_row_that_grows_past_a_log_record_is_refused_before_the_first_write() {
     let sim = Sim::with_faults(0x2EB7_0054, FaultConfig::none());
@@ -2789,22 +2790,26 @@ fn a_row_that_grows_past_a_log_record_is_refused_before_the_first_write() {
         GROWTH.set(0);
         done.inspect_err(|_| assert_eq!(db.last_applied(), before, "a record was written"))
     };
-    // A record of 1 << 24 bytes, less 136 for its count and the version record, less 29 that
+    // A record of 1 << 24 bytes, less 88 for its count and the version record, less 21 that
     // every row of this table costs, less the 22 bytes of the row before it grows.
-    let largest = (1 << 24) - 187;
+    let largest = (1 << 24) - 131;
     let err = try_growth(largest + 1).unwrap_err();
     assert!(Refusal::of(&err).is_some(), "{err}");
     assert_eq!(
         err.to_string(),
         "table \"Blob\" can't be migrated from version 1 to version 2: its migration refuses 2 of \
-         its rows (row 0: it grows to 16777052 bytes, and a log record has room for 16777051; row \
-         1: it grows to 16777052 bytes, and a log record has room for 16777051). No row was \
+         its rows (row 0: it grows to 16777108 bytes, and a log record has room for 16777107; row \
+         1: it grows to 16777108 bytes, and a log record has room for 16777107). No row was \
          changed, so a build that could open this directory before still can. Fix: make the \
          table's TableMigration take these rows, or change them with the build that wrote them, \
          and start again (GUIDE §12)"
     );
     open_blobs(&sim, 1, Schema::new().table::<Blob<1>>()).expect("the build before it starts");
     try_growth(largest).expect("the largest row that the check takes fits in a record");
+    let db = open_blobs(&sim, 1, blobs_v2()).unwrap();
+    let log = db.read_log(0, usize::MAX).unwrap();
+    let full = log.iter().filter(|(_, record)| record.len() == 1 << 24);
+    assert_eq!(full.count(), 2, "a record for each of the two rows");
 }
 
 /// A write into a table that still waits for its migration would leave a row of the new version

@@ -3699,16 +3699,32 @@ struct TablePlan {
 const MIGRATION_READ_BYTES: usize = MAX_RECORD_BYTES / 2;
 
 impl TablePlan {
-    /// The bytes a batch's record has for rows: all but the record's count and
-    /// the table's `SchemaVersion`, whose fields take less than this.
+    /// The bytes a batch's record has for rows: all but its count and the
+    /// watermark that it commits with them (`encode_record`).
     fn room(&self) -> usize {
-        MAX_RECORD_BYTES - 128 - 2 * self.table.len()
+        let mut watermark = Vec::new();
+        self.progress(Some((0, 0))).encode_row(&mut watermark);
+        let table = crate::migration::SchemaVersion::TABLE;
+        MAX_RECORD_BYTES - 4 - (1 + 4 + table.len() + 4 + watermark.len())
     }
 
     /// The bytes that a row of `len` takes of `room`: its tag, its table's
-    /// name, its tenant, its id and two lengths (`encode_record`).
+    /// name, its tenant if it has one, its id and two lengths.
     fn cost(&self, len: usize) -> usize {
-        1 + 4 + self.table.len() + 8 + 8 + 4 + len
+        let tenant = if self.scoped { 8 } else { 0 };
+        1 + 4 + self.table.len() + tenant + 8 + 4 + len
+    }
+
+    /// The table's version record while rows of it are still to be migrated.
+    fn progress(&self, through: Option<(u64, u64)>) -> crate::migration::SchemaVersion {
+        crate::migration::SchemaVersion {
+            id: crate::migration::schema_version_id(self.table),
+            table: self.table.to_string(),
+            version: self.from, // not done until the close-out
+            fingerprint: self.fingerprint,
+            migrating_through: through,
+            migrating_to: Some(self.to),
+        }
     }
 
     /// `id` is the key that the row is stored under, before and after.
@@ -5614,6 +5630,7 @@ impl Db {
         const LISTED: usize = 5;
         let batch_size = self.cfg.migration_batch_size as usize;
         let (mut refused, mut rows) = (0u64, Vec::new());
+        let room = plan.room();
         let mut misplaced = false;
         let mut through = watermark;
         loop {
@@ -5630,11 +5647,11 @@ impl Db {
             through = Some((scope, id));
             for (scope, id, row) in batch {
                 let why = match plan.migrate(id, row) {
-                    Ok(row) if plan.cost(row.len()) <= plan.room() => None,
+                    Ok(row) if plan.cost(row.len()) <= room => None,
                     Ok(row) => Some(format!(
                         "it grows to {} bytes, and a log record has room for {}",
                         row.len(),
-                        plan.room() - plan.cost(0)
+                        room - plan.cost(0)
                     )),
                     Err(why) => {
                         misplaced |=
@@ -5734,7 +5751,6 @@ impl Db {
         let &TablePlan {
             table,
             scoped,
-            from,
             to,
             fingerprint,
             ..
@@ -5795,14 +5811,7 @@ impl Db {
                 for (scope, id, bytes) in migrated {
                     tx.migrate_put(table, scoped.then_some(scope), id, bytes);
                 }
-                tx.put_schema_version(&crate::migration::SchemaVersion {
-                    id: vid,
-                    table: table.to_string(),
-                    version: from, // not done until the close-out above
-                    fingerprint,
-                    migrating_through: new_watermark,
-                    migrating_to: Some(to),
-                });
+                tx.put_schema_version(&plan.progress(new_watermark));
                 Ok(())
             })
             .map_err(tx_err_to_io)?;
@@ -6621,6 +6630,35 @@ impl Seeder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the check before a migration calls room is all of the record that the batch's
+    /// watermark leaves, for a table with tenants and for one without.
+    #[test]
+    fn a_migrations_rows_fill_a_record_to_its_last_byte() {
+        for scoped in [false, true] {
+            let plan = TablePlan {
+                table: "Invoice",
+                scoped,
+                from: 1,
+                to: 2,
+                fingerprint: 7,
+                steps: Vec::new(),
+            };
+            let mut effects = TxEffects::default();
+            let mut watermark = Vec::new();
+            plan.progress(Some((9, 1))).encode_row(&mut watermark);
+            let table = crate::migration::SchemaVersion::TABLE;
+            let versions = effects.overlay.entry(table).or_default();
+            versions.insert((UNSCOPED, 1), Some(watermark));
+            let small = vec![7; 100];
+            let large = vec![7; plan.room() - plan.cost(100) - plan.cost(0)];
+            for (id, row) in [(0, small), (1, large)] {
+                let scope = scoped.then_some(9);
+                effects.migrate_puts.push((plan.table, scope, id, row));
+            }
+            assert_eq!(encode_record(&effects).len(), MAX_RECORD_BYTES, "{scoped}");
+        }
+    }
 
     // ------------------------------------------- the Dead record (0.5.0 §5 C)
 
