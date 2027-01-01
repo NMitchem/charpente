@@ -4061,6 +4061,52 @@ fn converged_v1_follower_catches_up_via_shipped_migrateputs() {
     }
 }
 
+/// GUIDE §12: a step can be deleted once every node has started with it. The log from record 0 still
+/// has the rows from before it, and a follower without the step can't replay those.
+#[test]
+fn a_new_follower_gets_a_copy_when_the_log_has_rows_from_before_a_migration() {
+    let sim = Sim::with_faults(0x2EB8_0005, FaultConfig::none());
+    let start = |host: &str, cfg: ReplConfig, schema: Schema| {
+        spawn_node_with_schema(&sim, host, cfg, no_gc_cfg(), schema).unwrap()
+    };
+    let mut p = start("p", primary_cfg("p:1"), make_schema_v1());
+    for i in 0..5u64 {
+        let row = WidgetV1 {
+            id: Id::from_raw(i),
+            count: i as u32,
+        };
+        p.db.as_mut()
+            .unwrap()
+            .transact(|tx| {
+                tx.put(&row);
+                Ok::<(), io::Error>(())
+            })
+            .unwrap();
+    }
+    for schema in [
+        make_schema_v2(),
+        Schema::new().table::<WidgetV2>(), // the step is deleted
+    ] {
+        p.db.as_mut().unwrap().checkpoint().unwrap();
+        p.db = None;
+        p.schema = schema;
+        p.host.restart();
+        reopen(&sim, &mut p).unwrap();
+        p.db.as_mut().unwrap().migrate_schema().unwrap();
+    }
+    assert_eq!(p.db.as_ref().unwrap().log_base(), 0);
+
+    let without_step = Schema::new().table::<WidgetV2>();
+    let mut f = start("f", follower_cfg("f:1", "p:1"), without_step);
+    run_until(&sim, &mut [&mut p, &mut f], converged, CONVERGE_BUDGET).unwrap();
+    for k in 0..5u32 {
+        let on = |node: &Node| count_index_snapshot(node.db.as_ref().unwrap(), k);
+        assert_eq!(on(&f), [(u64::from(k), k, "v2".to_string())]);
+        assert_eq!(on(&p), on(&f));
+    }
+    assert_eq!(total_seeds(&f), 1);
+}
+
 /// Step 4's own fixture: `migrate_schema`'s batch records are tiny for a
 /// handful of rows (well under `FRAMES_BATCH_BYTES`, 256 KiB), so the real
 /// shipper would ship an entire small migration in one `Msg::Frames` —

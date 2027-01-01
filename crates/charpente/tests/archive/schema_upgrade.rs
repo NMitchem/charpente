@@ -74,6 +74,12 @@ impl<const V: u32, S: Tenancy> Row for Item<V, S> {
     }
 }
 
+thread_local! {
+    /// Whether a replay files an undecoded row under its first 8 bytes, as charpente did before
+    /// 0.9.0: here, version 1 and the count.
+    static BEFORE_0_9: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl<const V: u32, S: Tenancy> RowShape for Item<V, S> {
     const VERSION: u32 = V;
     fn fingerprint(_: &str) -> Option<u64> {
@@ -81,7 +87,11 @@ impl<const V: u32, S: Tenancy> RowShape for Item<V, S> {
     }
 
     fn row_id(&self) -> u64 {
-        self.id
+        if BEFORE_0_9.get() {
+            1 | u64::from(self.count) << 32
+        } else {
+            self.id
+        }
     }
     fn encode_row(&self, out: &mut Vec<u8>) {
         Row::encode_row(self, out)
@@ -311,6 +321,51 @@ fn a_backup_survives_a_deploy_that_changes_a_table() {
         "a snapshot from version 1"
     );
     assert_restores(&bucket, 2, 2, db.last_applied().unwrap(), &model);
+}
+
+/// A charpente before 0.9.0 misplaced the rows that it replayed undecoded, and then archived its
+/// migration of them. This one can't replay that, and says so while the destination is still whole.
+/// The rows are in the chain, or in the snapshot too.
+#[test]
+fn a_backup_of_a_migration_over_misplaced_rows_is_refused_before_the_destination_is_lost() {
+    for before in [0, 2] {
+        let (sim, bucket, mut model) = (fresh_sim(), Bucket::default(), Model::new());
+        let mut db = open(&sim, 1);
+        for n in 0..before {
+            commit::<1>(&mut db, &mut model, n);
+        }
+        let mut arc = Archive::open(cadence(0), &mut db).unwrap();
+        settle(&mut arc, &db, &bucket);
+        for n in before..3 {
+            commit::<1>(&mut db, &mut model, n);
+        }
+        settle(&mut arc, &db, &bucket);
+        sim.restart(); // before any checkpoint, so the start replays all of it
+        drop((arc, db));
+
+        BEFORE_0_9.set(true);
+        let refused = Db::open(Box::new(sim.disk()), restore_cfg(), schema(2)).unwrap_err();
+        assert!(refused.to_string().contains("unrecovered writes"));
+        let mut db = open(&sim, 2);
+        let mut arc = Archive::open(cadence(0), &mut db).unwrap();
+        db.migrate_schema().unwrap();
+        settle(&mut arc, &db, &bucket);
+        drop((arc, db));
+        BEFORE_0_9.set(false);
+
+        let in_use = fresh_sim();
+        let mut db = open(&in_use, 2);
+        commit::<2>(&mut db, &mut Model::new(), 7);
+        db.checkpoint().unwrap();
+        drop(db);
+        for dst in [in_use, fresh_sim()] {
+            let needles = [
+                "the backup's migration of table \"Item\" left out row 0",
+                "start this release on it and archive to a new prefix",
+            ];
+            assert_refused(&bucket, schema(2), &dst, &needles);
+        }
+    }
 }
 
 /// A bucket as an app on 0.8 leaves it, with the machine gone before or after the deploy has reached
