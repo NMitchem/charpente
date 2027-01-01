@@ -35,6 +35,29 @@ pub struct Package {
     pub proc_macros: Vec<PathBuf>,
 }
 
+/// The oldest charpente-sim a verdict judges an app with, as major and minor:
+/// the first whose `sim_tests!` runs `harness::main`. An older one writes its
+/// reads of the arguments and the environment, and its exit, into the app's own
+/// `tests/sim.rs`, where the fence would name three holes the app never wrote.
+const OLDEST_SIM: [u64; 2] = [0, 9];
+
+/// The refusal for a published charpente-sim older than `OLDEST_SIM`.
+fn old_sim(published: &[Published]) -> Option<String> {
+    let old = published
+        .iter()
+        .filter(|p| p.name == "charpente-sim" && p.source == CRATES_IO)
+        .find(|p| {
+            let parts = p.version.split('.').take(2);
+            let version: Vec<u64> = parts.filter_map(|n| n.parse().ok()).collect();
+            version.as_slice() < OLDEST_SIM.as_slice()
+        })?;
+    let [major, minor] = OLDEST_SIM;
+    Some(format!(
+        "charpente verdict: Cargo.lock holds charpente-sim {}, and this CLI judges an app built on {major}.{minor} or later. Fix: set charpente and charpente-sim to one version, {major}.{minor} or later, together in Cargo.toml, let cargo write the lock (`cargo check`), and commit both; or judge this app with the CLI of its own version, `cargo install charpente-cli --version {} --locked`.",
+        old.version, old.version
+    ))
+}
+
 /// How cargo names crates.io, whichever protocol it uses to reach it.
 pub const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
 
@@ -430,6 +453,9 @@ pub fn resolve(dir: &Path) -> Result<App, String> {
         })
         .collect();
     published.sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
+    if let Some(refusal) = old_sim(&published) {
+        return Err(refusal);
+    }
     let build = |ids: &BTreeSet<&str>| -> Vec<Package> {
         let mut out: Vec<Package> = ids
             .iter()
@@ -517,6 +543,41 @@ mod tests {
 
     /// M6: run from a monorepo's virtual root, the refusal names the fix and
     /// the members to pick from.
+    /// An app on a charpente-sim older than this CLI judges is refused in one
+    /// line that says what to upgrade. The first release after 0.8.2 must be one
+    /// it accepts, or the CLI would refuse the apps it scaffolds.
+    #[test]
+    fn a_charpente_sim_older_than_the_cli_judges_is_refused_with_the_upgrade() {
+        let sim = |version: &str, source: &str| Published {
+            name: "charpente-sim".into(),
+            version: version.into(),
+            source: source.into(),
+            dir: PathBuf::new(),
+            checksum: None,
+        };
+        let refusal = old_sim(&[sim("0.8.2", CRATES_IO)]).expect("refused");
+        for want in [
+            "charpente-sim 0.8.2",
+            "set charpente and charpente-sim to one version, 0.9 or later, together",
+            "`cargo install charpente-cli --version 0.8.2 --locked`",
+        ] {
+            assert!(refusal.contains(want), "{want}: {refusal}");
+        }
+        for version in ["0.9.0", "0.10.1", "1.0.0"] {
+            assert_eq!(old_sim(&[sim(version, CRATES_IO)]), None, "{version}");
+        }
+        // A fork is a hole by its source, whatever number it gives itself.
+        assert_eq!(
+            old_sim(&[sim("0.1.0", "git+https://example.invalid/x")]),
+            None
+        );
+        let this = env!("CARGO_PKG_VERSION");
+        assert!(
+            this == "0.8.2" || old_sim(&[sim(this, CRATES_IO)]).is_none(),
+            "this CLI, {this}, refuses an app on its own charpente-sim: set OLDEST_SIM to this release"
+        );
+    }
+
     #[test]
     fn a_virtual_workspace_root_is_refused_naming_its_members() {
         let root = tree(

@@ -483,9 +483,15 @@ pub fn judge(app: &App, master_seed: u64, opts: &RunOpts) -> Result<Record, i32>
     if std::fs::remove_file(&checked).is_err() {
         clear(&build).map_err(fail)?;
     }
+    let checks: Vec<&str> = app.check_packages.iter().map(|p| p.name.as_str()).collect();
     println!(
-        "verdict: the fence: clippy over {} with charpente's deny-list and lint levels forced, dev and release",
-        names.join(", ")
+        "verdict: the fence: clippy over {}{} with charpente's deny-list and lint levels forced, dev, release and the release binaries",
+        names.join(", "),
+        if checks.is_empty() {
+            String::new()
+        } else {
+            format!(", and {}, which the tests build with,", checks.join(", "))
+        }
     );
     let (mut holes, clippy, sources) = fence::check(app, &scratch).map_err(fail)?;
     holes.extend(gated_bins(app));
@@ -518,6 +524,7 @@ pub fn judge(app: &App, master_seed: u64, opts: &RunOpts) -> Result<Record, i32>
             first_runs: mutants::DEFAULT_FIRST_RUNS,
             master_seed: Some(master_seed),
             no_config: true,
+            no_doctests: true,
             baseline_secs: Some(baseline.secs),
             packages: names.clone(),
             out_dir: Some(scratch.join("mutants")),
@@ -919,7 +926,7 @@ fn reports(app: &App, dir: &Path, master_seed: u64) -> Result<Vec<SimSection>, S
         #[allow(clippy::disallowed_methods)] // edge tooling reads the report the batch wrote
         let text = std::fs::read_to_string(&path).map_err(|e| {
             format!(
-                "charpente verdict: {} has a sim harness (tests/sim.rs, harness = false), but its batch wrote no report to {} ({e}), so the record could not say what the sim judged. Fix: make tests/sim.rs a `charpente_sim::sim_tests!` harness built against charpente-sim {} (whose batch writes the report under CHARPENTE_SIM_REPORT_DIR), and run nothing else in that directory while the verdict runs.",
+                "charpente verdict: {} has a sim harness (tests/sim.rs, harness = false), but its batch wrote no report to {} ({e}), so the record could not say what the sim judged. An `error:` line above says why, if the batch stopped itself. Fix: make tests/sim.rs a `charpente_sim::sim_tests!` harness built against charpente-sim {} (whose batch writes the report under CHARPENTE_SIM_REPORT_DIR), and run nothing else in that directory while the verdict runs.",
                 p.name,
                 path.display(),
                 env!("CARGO_PKG_VERSION")

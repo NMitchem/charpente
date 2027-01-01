@@ -2451,8 +2451,8 @@ Charpente treats the coding agent as the primary developer persona:
   runners hold the same rule: a test in which every universe gave up fails.
 - **`charpente verdict` (v0, implemented; `crates/charpente-cli/src/verdict/`).** The run a
   change is accepted on, by someone who does not read it: from a commit, it forces the
-  fence and the `unsafe_code` lint from outside the app in dev and release, runs the full-count sim batch as the
-  baseline, mutates the files cargo-mutants walks for the app's lib and bin targets, hashes
+  fence and the `unsafe_code` lint from outside the app, over the tests' builds and the
+  release binaries' own, runs the full-count sim batch as the baseline, mutates the files cargo-mutants walks for the app's lib and bin targets, hashes
   the release binaries and the inputs, and writes one record of what it judged, how, and
   every hole, green only when `verdict.toml` argues each one; `--check` re-runs a record on
   its seed against the same code (GUIDE §8). Where it decides what it accepts, it accepts by

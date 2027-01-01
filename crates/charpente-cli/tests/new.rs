@@ -292,6 +292,33 @@ fn a_scaffolded_app_is_fmt_clean_clippy_clean_under_the_fence_and_green_under_th
         "charpente test --sim on the scaffold",
     );
 
+    // One batch per process. Each of these checks fails by what it finds and
+    // hides it: it starts a batch of its own, whose one check holds, or the
+    // file's own main again. Either would report green and end the process.
+    let checks = read(&app.join("tests/sim.rs"));
+    for (hides, batch) in [
+        ("by a second harness", "again::batch()"),
+        ("by its own main", "(main as fn())()"),
+    ] {
+        let sim = format!(
+            "fn hides(_: &mut charpente_sim::Sim) -> Result<(), String> {{\n    {batch};\n    Ok(())\n}}\n\ncharpente_sim::sim_tests!(hides);\n\n#[allow(dead_code)]\nmod again {{\n    fn hides(_: &mut charpente_sim::Sim) -> Result<(), String> {{\n        Ok(())\n    }}\n    charpente_sim::sim_tests!(hides);\n    pub fn batch() {{\n        main()\n    }}\n}}\n"
+        );
+        std::fs::write(app.join("tests/sim.rs"), sim).unwrap();
+        let out = support::without_package_env(Command::new("cargo"))
+            .current_dir(&app)
+            .env("CARGO_TARGET_DIR", &target)
+            .args(["test", "--test", "sim", "--", "--runs", "2"])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("error: a second sim batch was started inside the first")
+                && err.contains("(exit status: 2)"),
+            "{hides}: {err}"
+        );
+    }
+    std::fs::write(app.join("tests/sim.rs"), checks).unwrap();
+
     // The app's fence stands between it and charpente's own production edge,
     // and the harness its sim runs in: each entry that names one is an error
     // where the lib uses it.
