@@ -1221,7 +1221,7 @@ type a field holds leaves it unchanged (GUIDE §12). A decode failure under a ma
 fingerprint is therefore reported naming both causes, that change or corrupt bytes, with
 both fixes.
 
-**The gate, the barrier, and the seven refusals.** A built-in table,
+**The gate, the barrier, and the eight refusals.** A built-in table,
 `charpente.schema_versions`, records each versioned table's last-known `(version,
 fingerprint, migrating_through, migrating_to)`. Its row is written lazily, piggybacked on
 the table's first data write in the same effects record (adoption-at-first-write:
@@ -1241,15 +1241,15 @@ leading prefix, so no foreign-version decode is needed, and a scoped table's
 below-compiled Put/Delete carries its scope through this path the same way its
 compiled-version replay does. The authoritative decision runs once replay completes. It
 admits a table whose history reached the compiled version or is a resumable in-flight
-migration, and refuses everything else by name. Seven named refusals cover the space:
+migration, and refuses everything else by name. Eight named refusals cover the space:
 fingerprint drift under an unchanged version; version downgrade; the upgrade barrier
 itself (a foreign, unrecovered WAL tail from an older binary); its in-flight-target
 variant (an interrupted migration aimed at a version other than the compiled one); its
 in-flight-target-fingerprint variant (an interrupted migration to the compiled version
 begun by a binary whose target shape differs, caught without a new field because the
 persisted `fingerprint` field already carries the original target's shape); a missing
-migration chain link; and a migration-transform failure (a rejecting
-`TableMigration::migrate`). Two checkpoints, one on clean shutdown and one at open after a
+migration chain link; an old shape that is not the recorded one (below); and a
+migration-transform failure (a rejecting `TableMigration::migrate`). Two checkpoints, one on clean shutdown and one at open after a
 replay, reduce the barrier's remedy to "run the previous binary once to a clean shutdown,
 then upgrade", with no new operator verb.
 
@@ -1267,6 +1267,19 @@ changed, at the one start that changes them. Until a table is migrated, `Group::
 refuses every put and delete to it (`TableBehindRefusal`) except the executor's own, because
 a row of the new version among the old ones is one that neither binary can read. Reads are
 refused too ("Migrations: replication", below).
+
+**The old shape is checked against the record.** The first step of a chain decodes stored
+rows through a `#[row_shape]` that somebody wrote later, by hand. A wrong one can decode them
+with no error. `charpente.schema_versions` holds the fingerprint of the shape they were written
+in, so a start compares `RowShape::fingerprint` with it before it tries a row, and a restore
+before it replaces anything (`chain`, which both ask). The old shape is a struct of
+another name than the table, and names itself in `id: Id<WidgetV1>` where the table had
+`id: Id<Widget>`. So the macro emits the fold in pieces, cut at the struct's own name, and core
+fills in the table's. Nothing new is stored, and data written by any release has the record.
+Unchecked: a type that changed under its own name, as everywhere in the fingerprint; the later
+steps of a chain, which read only what the step before them wrote; and a migration in flight,
+whose record holds the target's fingerprint. Its first start compared the old one, unless a
+release before this check began it.
 
 **Execution: `MigratePut`.** The rewrite is an ordinary sequence of `Db::transact` calls
 using one new effect kind, `MigratePut(table, id, bytes)`. It is applied everywhere (live

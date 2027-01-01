@@ -43,6 +43,9 @@ impl Row for WidgetV1 {
 }
 impl RowShape for WidgetV1 {
     const VERSION: u32 = 1;
+    fn fingerprint(_: &str) -> Option<u64> {
+        <Self as Row>::FINGERPRINT
+    }
     fn encode_row(&self, out: &mut Vec<u8>) {
         Row::encode_row(self, out)
     }
@@ -110,6 +113,9 @@ impl Row for Widget2 {
 }
 impl RowShape for Widget2 {
     const VERSION: u32 = 2;
+    fn fingerprint(_: &str) -> Option<u64> {
+        <Self as Row>::FINGERPRINT
+    }
     fn encode_row(&self, out: &mut Vec<u8>) {
         Row::encode_row(self, out)
     }
@@ -161,6 +167,9 @@ impl Row for Widget3 {
 }
 impl RowShape for Widget3 {
     const VERSION: u32 = 3;
+    fn fingerprint(_: &str) -> Option<u64> {
+        <Self as Row>::FINGERPRINT
+    }
     fn encode_row(&self, out: &mut Vec<u8>) {
         Row::encode_row(self, out)
     }
@@ -1038,6 +1047,9 @@ fn in_flight_target_refusal_and_rejection_mid_chain_are_pinned_verbatim() {
     }
     impl RowShape for Widget2Rejecting {
         const VERSION: u32 = 2;
+        fn fingerprint(_: &str) -> Option<u64> {
+            <Self as Row>::FINGERPRINT
+        }
         fn encode_row(&self, out: &mut Vec<u8>) {
             Row::encode_row(self, out)
         }
@@ -1093,6 +1105,9 @@ fn in_flight_target_refusal_and_rejection_mid_chain_are_pinned_verbatim() {
     }
     impl RowShape for Widget2OtherFingerprint {
         const VERSION: u32 = 2;
+        fn fingerprint(_: &str) -> Option<u64> {
+            <Self as Row>::FINGERPRINT
+        }
         fn encode_row(&self, out: &mut Vec<u8>) {
             Row::encode_row(self, out)
         }
@@ -1332,6 +1347,9 @@ fn migrated_index_rebuilds_and_survives_a_replayed_close_out() {
     }
     impl RowShape for WidgetIndexedV1 {
         const VERSION: u32 = 1;
+        fn fingerprint(_: &str) -> Option<u64> {
+            <Self as Row>::FINGERPRINT
+        }
         fn encode_row(&self, out: &mut Vec<u8>) {
             Row::encode_row(self, out)
         }
@@ -1373,6 +1391,9 @@ fn migrated_index_rebuilds_and_survives_a_replayed_close_out() {
     }
     impl RowShape for WidgetIndexedV2 {
         const VERSION: u32 = 2;
+        fn fingerprint(_: &str) -> Option<u64> {
+            <Self as Row>::FINGERPRINT
+        }
         fn encode_row(&self, out: &mut Vec<u8>) {
             Row::encode_row(self, out)
         }
@@ -1523,6 +1544,9 @@ impl Row for ScopedWidgetV1 {
 }
 impl RowShape for ScopedWidgetV1 {
     const VERSION: u32 = 1;
+    fn fingerprint(_: &str) -> Option<u64> {
+        <Self as Row>::FINGERPRINT
+    }
     fn encode_row(&self, out: &mut Vec<u8>) {
         Row::encode_row(self, out)
     }
@@ -1564,6 +1588,9 @@ impl Row for ScopedWidgetV2 {
 }
 impl RowShape for ScopedWidgetV2 {
     const VERSION: u32 = 2;
+    fn fingerprint(_: &str) -> Option<u64> {
+        <Self as Row>::FINGERPRINT
+    }
     fn encode_row(&self, out: &mut Vec<u8>) {
         Row::encode_row(self, out)
     }
@@ -2180,6 +2207,9 @@ impl<const LATE: bool, const V: u32> Row for Item<LATE, V> {
 }
 impl<const LATE: bool, const V: u32> RowShape for Item<LATE, V> {
     const VERSION: u32 = V;
+    fn fingerprint(_: &str) -> Option<u64> {
+        <Self as Row>::FINGERPRINT
+    }
     fn encode_row(&self, out: &mut Vec<u8>) {
         Row::encode_row(self, out)
     }
@@ -2497,6 +2527,9 @@ impl<const V: u32> Row for Blob<V> {
 }
 impl<const V: u32> RowShape for Blob<V> {
     const VERSION: u32 = V;
+    fn fingerprint(_: &str) -> Option<u64> {
+        <Self as Row>::FINGERPRINT
+    }
     fn encode_row(&self, out: &mut Vec<u8>) {
         Row::encode_row(self, out)
     }

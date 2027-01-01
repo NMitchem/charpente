@@ -150,6 +150,9 @@ impl<const V: u32, const I: usize, T: Table> Row for Counted<V, I, T> {
 
 impl<const V: u32, const I: usize, T: Table> RowShape for Counted<V, I, T> {
     const VERSION: u32 = V;
+    fn fingerprint(_: &str) -> Option<u64> {
+        <Self as Row>::FINGERPRINT
+    }
     fn encode_row(&self, out: &mut Vec<u8>) {
         Row::encode_row(self, out)
     }

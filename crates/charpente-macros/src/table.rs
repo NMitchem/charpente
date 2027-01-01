@@ -212,6 +212,9 @@ pub(crate) fn expand(
 
         impl ::charpente::core::table::RowShape for #name {
             const VERSION: u32 = #version;
+            fn fingerprint(_: &str) -> ::std::option::Option<u64> {
+                <Self as ::charpente::core::table::Row>::FINGERPRINT
+            }
             fn encode_row(&self, out: &mut ::std::vec::Vec<u8>) {
                 <Self as ::charpente::core::table::Row>::encode_row(self, out)
             }

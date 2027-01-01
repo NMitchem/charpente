@@ -306,6 +306,13 @@ pub struct IndexDef<R> {
 /// implement both, delegating one to the other.
 pub trait RowShape: Sized {
     const VERSION: u32;
+    /// The fingerprint that `table`'s version record has if its rows were
+    /// written in this shape. `#[row_shape]` and `#[table]` give it. `None`
+    /// for a hand-written shape, which a migration then takes at its word.
+    fn fingerprint(table: &str) -> Option<u64> {
+        let _ = table;
+        None
+    }
     fn encode_row(&self, out: &mut Vec<u8>);
     fn decode_row(bytes: &[u8]) -> io::Result<Self>;
 }

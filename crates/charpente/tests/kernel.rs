@@ -6429,6 +6429,9 @@ impl Row for GadgetV1 {
 }
 impl RowShape for GadgetV1 {
     const VERSION: u32 = 1;
+    fn fingerprint(_: &str) -> Option<u64> {
+        <Self as Row>::FINGERPRINT
+    }
     fn encode_row(&self, out: &mut Vec<u8>) {
         Row::encode_row(self, out)
     }

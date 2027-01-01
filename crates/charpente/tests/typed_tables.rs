@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use charpente::{Db, DbConfig, Schema, table};
+use charpente_core::db::Refusal;
 use charpente_core::engine::{Engine, StateMachine};
 use charpente_core::io::{Disk, Entropy, File};
 use charpente_core::job::JobRow;
@@ -1514,4 +1515,403 @@ fn an_index_added_to_a_field_finds_the_rows_that_were_there() {
     let db = open(Schema::new().table::<after::Note>());
     let notes = after::Note::by_author(&db.snapshot().unwrap(), &7).unwrap();
     assert_eq!(notes.iter().map(|n| n.id.raw()).collect::<Vec<_>>(), [1]);
+}
+
+// ---------------------------------------- an old shape that isn't the old one
+
+/// GUIDE §12's worked example, word for word: the old shape is another struct, so it spells
+/// `Id<WidgetV1>` where the table that wrote the rows had `Id<Widget>`.
+mod the_guides_example {
+    use charpente::core::migration::{MigrationError, TableMigration};
+    use charpente::{Id, row_shape, table};
+
+    pub mod before {
+        use charpente::{Id, table};
+        #[table(global)]
+        pub struct Widget {
+            pub id: Id<Widget>,
+            pub count: u32,
+        }
+    }
+
+    #[row_shape(version = 1)]
+    pub struct WidgetV1 {
+        pub id: Id<WidgetV1>,
+        pub count: u32,
+    }
+
+    #[table(version = 2, global)]
+    pub struct Widget {
+        pub id: Id<Widget>,
+        pub count: u32,
+        pub label: String,
+    }
+
+    impl TableMigration for Widget {
+        type Prev = WidgetV1;
+        fn migrate(prev: WidgetV1) -> Result<Widget, MigrationError> {
+            Ok(Widget {
+                id: Id::from_raw(prev.id.raw()),
+                count: prev.count,
+                label: String::new(),
+            })
+        }
+    }
+}
+
+#[test]
+fn the_guides_migration_is_taken() {
+    use the_guides_example::{Widget, before};
+    let sim = Sim::with_faults(0x2EB7_0080, FaultConfig::none());
+    let open = |schema| Db::open(Box::new(sim.disk()), DbConfig::default(), schema).unwrap();
+    let mut db = open(Schema::new().table::<before::Widget>());
+    db.transact(|tx| -> Result<(), ()> {
+        tx.put(&before::Widget {
+            id: Id::from_raw(1),
+            count: 7,
+        });
+        Ok(())
+    })
+    .unwrap();
+    db.checkpoint().unwrap();
+    drop(db);
+    let mut db = open(
+        Schema::new()
+            .table::<Widget>()
+            .migration::<Widget>("Widget"),
+    );
+    db.migrate_schema().unwrap();
+    let rows = db.snapshot().unwrap().scan::<Widget>().unwrap();
+    assert_eq!((rows[0].count, rows[0].label.as_str()), (7, ""));
+}
+
+mod boxes {
+    use charpente::core::migration::{MigrationError, TableMigration};
+    use charpente::{Id, row_shape, table};
+
+    pub mod before {
+        use charpente::{Id, table};
+        #[table(global)]
+        pub struct Package {
+            pub id: Id<Package>,
+            pub width: u64,
+            pub height: u64,
+        }
+    }
+
+    /// Declares one old shape of `Package` and the step from it, in a module of its own.
+    macro_rules! after {
+        ($module:ident, $old:ident { $($field:ident: $ty:ty),* }, $prev:ident => $width:expr, $height:expr) => {
+            pub mod $module {
+                use super::*;
+                #[row_shape(version = 1)]
+                pub struct $old { pub id: Id<$old>, $(pub $field: $ty),* }
+                #[table(version = 2, global)]
+                pub struct Package { pub id: Id<Package>, pub width: u64, pub height: u64, pub depth: u64 }
+                impl TableMigration for Package {
+                    type Prev = $old;
+                    fn migrate($prev: $old) -> Result<Package, MigrationError> {
+                        Ok(Package { id: Id::from_raw($prev.id.raw()), width: $width, height: $height, depth: 1 })
+                    }
+                }
+            }
+        };
+    }
+    after!(right, PackageV1 { width: u64, height: u64 }, prev => prev.width, prev.height);
+    after!(swapped, PackageV1 { height: u64, width: u64 }, prev => prev.width, prev.height);
+    after!(renamed, PackageV1 { depth: u64, height: u64 }, prev => prev.depth, prev.height);
+    after!(retyped, PackageV1 { width: i64, height: u64 }, prev => prev.width as u64, prev.height);
+    after!(short, PackageV1 { width: u64 }, prev => prev.width, 0);
+}
+
+/// A `#[row_shape]` that isn't the shape the rows were written in can decode them all the same,
+/// and then the migration stores wrong values and reports nothing. The table's version record
+/// holds the fingerprint of the shape they were written in, so the start refuses it.
+#[test]
+fn an_old_shape_that_the_rows_were_not_written_in_is_refused_by_name() {
+    use boxes::{before, renamed, retyped, right, short, swapped};
+    macro_rules! start {
+        ($after:ident) => {{
+            let sim = Sim::with_faults(0x2EB7_0081, FaultConfig::none());
+            let open = |schema| Db::open(Box::new(sim.disk()), DbConfig::default(), schema);
+            let mut db = open(Schema::new().table::<before::Package>()).unwrap();
+            db.transact(|tx| -> Result<(), ()> {
+                tx.put(&before::Package {
+                    id: Id::from_raw(1),
+                    width: 2,
+                    height: 30,
+                });
+                Ok(())
+            })
+            .unwrap();
+            db.checkpoint().unwrap();
+            drop(db);
+            let schema = Schema::new()
+                .table::<$after::Package>()
+                .migration::<$after::Package>("Package");
+            let mut db = open(schema).unwrap();
+            let answer = db.migrate_schema().map(|()| {
+                let rows = db.snapshot().unwrap().scan::<$after::Package>().unwrap();
+                (rows[0].width, rows[0].height)
+            });
+            drop(db);
+            if answer.is_err() {
+                open(Schema::new().table::<before::Package>()).expect("the build before it starts");
+            }
+            answer
+        }};
+    }
+    assert_eq!(start!(right).unwrap(), (2, 30));
+    for (wrong, answer) in [
+        ("swapped", start!(swapped)),
+        ("renamed", start!(renamed)),
+        ("retyped", start!(retyped)),
+        ("short", start!(short)),
+    ] {
+        let err = answer.expect_err(wrong);
+        assert!(Refusal::of(&err).is_some(), "{wrong}: {err}");
+        let text = err.to_string();
+        let (before, rest) = text.split_once(" (0x").expect("the shape compiled");
+        let (_, after) = rest
+            .split_once(" recorded with the rows), ")
+            .expect("and the one recorded");
+        assert_eq!(
+            before,
+            "table \"Package\" can't be migrated from version 1 to version 2: the \
+             #[row_shape(version = 1)] that its migration reads is not the shape that its rows \
+             were written in",
+            "{wrong}"
+        );
+        assert_eq!(
+            after,
+            "so it could read wrong values out of them and report nothing. No row was changed. \
+             Fix: give the #[row_shape] \
+             the fields that the #[table] had at version 1, with the same names, in the same \
+             order, and with every type spelled as it was there, and start again (GUIDE §12)",
+            "{wrong}"
+        );
+    }
+}
+
+/// `Doc` at versions 1, 2 and 3. `later` has an old shape of version 2 that is a step itself, and
+/// `mislaid` has the fields of version 1 in another order.
+mod docs {
+    use charpente::core::migration::{MigrationError, TableMigration};
+    use charpente::{Id, row_shape, table};
+
+    thread_local! {
+        /// How many more rows the step from version 1 takes.
+        pub static TAKES: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
+    }
+
+    pub mod first {
+        use charpente::{Id, table};
+        #[table(global)]
+        pub struct Doc {
+            pub id: Id<Doc>,
+            pub parent: Option<Id<Doc>>,
+            pub a: u64,
+            pub b: u64,
+        }
+    }
+
+    macro_rules! later {
+        ($module:ident, $($field:ident),*) => {
+            pub mod $module {
+                use super::*;
+                #[row_shape(version = 1)]
+                pub struct DocV1 { pub id: Id<DocV1>, pub parent: Option<Id<DocV1>>, $(pub $field: u64),* }
+                #[row_shape(version = 2)]
+                pub struct DocV2 { pub id: Id<DocV2>, pub a: u64, pub b: u64 }
+                impl TableMigration for DocV2 {
+                    type Prev = DocV1;
+                    fn migrate(prev: DocV1) -> Result<DocV2, MigrationError> {
+                        if TAKES.get() == 0 {
+                            return Err(MigrationError::Reject("no more".to_string()));
+                        }
+                        TAKES.set(TAKES.get() - 1);
+                        Ok(DocV2 { id: Id::from_raw(prev.id.raw()), a: prev.a, b: prev.b })
+                    }
+                }
+                #[table(version = 3, global)]
+                pub struct Doc { pub id: Id<Doc>, pub sum: u64 }
+                impl TableMigration for Doc {
+                    type Prev = DocV2;
+                    fn migrate(prev: DocV2) -> Result<Doc, MigrationError> {
+                        Ok(Doc { id: Id::from_raw(prev.id.raw()), sum: prev.a * 10 + prev.b })
+                    }
+                }
+                pub fn schema() -> charpente::Schema {
+                    charpente::Schema::new().table::<Doc>().migration::<DocV2>("Doc").migration::<Doc>("Doc")
+                }
+            }
+        };
+    }
+    later!(later, a, b);
+    later!(mislaid, b, a);
+
+    /// The build between them.
+    pub mod second {
+        use super::*;
+        #[table(version = 2, global)]
+        pub struct Doc {
+            pub id: Id<Doc>,
+            pub a: u64,
+            pub b: u64,
+        }
+        impl TableMigration for Doc {
+            type Prev = later::DocV1;
+            fn migrate(prev: later::DocV1) -> Result<Doc, MigrationError> {
+                Ok(Doc {
+                    id: Id::from_raw(prev.id.raw()),
+                    a: prev.a,
+                    b: prev.b,
+                })
+            }
+        }
+    }
+}
+
+/// What the check can't know must not stop a start: the record of an interrupted migration holds
+/// the shape that it goes to, and of a chain only the first step reads stored rows.
+#[test]
+fn an_old_shape_is_compared_only_with_rows_that_it_will_read() {
+    use docs::{TAKES, first, later, mislaid, second};
+    let sim = Sim::with_faults(0x2EB7_0082, FaultConfig::none());
+    let cfg = DbConfig {
+        migration_batch_size: 1,
+        ..DbConfig::default()
+    };
+    let open = |sim: &Sim, schema| Db::open(Box::new(sim.disk()), cfg.clone(), schema).unwrap();
+    let write = |sim: &Sim| {
+        let mut db = open(sim, Schema::new().table::<first::Doc>());
+        db.transact(|tx| -> Result<(), ()> {
+            for id in 1..=2 {
+                tx.put(&first::Doc {
+                    id: Id::from_raw(id),
+                    parent: Some(Id::from_raw(1)),
+                    a: id,
+                    b: 5,
+                });
+            }
+            Ok(())
+        })
+        .unwrap();
+        db.checkpoint().unwrap();
+    };
+    let sums = |db: &Db| -> Vec<u64> {
+        let rows = db.snapshot().unwrap().scan::<later::Doc>().unwrap();
+        rows.iter().map(|doc| doc.sum).collect()
+    };
+
+    // Version 1's rows are read by the chain's first step, so its shape has to be theirs.
+    write(&sim);
+    let mut db = open(&sim, mislaid::schema());
+    let err = db.migrate_schema().unwrap_err().to_string();
+    assert!(
+        err.contains("the #[row_shape(version = 1)] that its migration reads"),
+        "{err}"
+    );
+    drop(db);
+
+    // Interrupted between the two rows, and finished by the next start.
+    let mut db = open(&sim, later::schema());
+    TAKES.set(3);
+    let stopped = db.migrate_schema().unwrap_err().to_string();
+    TAKES.set(u32::MAX);
+    assert!(stopped.contains("row 2 to version 3: no more"), "{stopped}");
+    drop(db);
+    let mut db = open(&sim, later::schema());
+    db.migrate_schema().unwrap();
+    assert_eq!(sums(&db), [15, 25]);
+
+    // Rows at version 2 are never read by the step from version 1, whatever its shape says.
+    let sim = Sim::with_faults(0x2EB7_0083, FaultConfig::none());
+    write(&sim);
+    let schema = Schema::new()
+        .table::<second::Doc>()
+        .migration::<second::Doc>("Doc");
+    open(&sim, schema).migrate_schema().unwrap();
+    let mut db = open(&sim, mislaid::schema());
+    db.migrate_schema().unwrap();
+    drop(db);
+    assert_eq!(sums(&open(&sim, later::schema())), [15, 25]);
+}
+
+/// `Cents` was called `Money` when the rows were written. The comparison is of the text, so the
+/// old shape has to call it that, and an alias beside it is enough: no name is frozen for good.
+mod prices {
+    use charpente::core::migration::{MigrationError, TableMigration};
+    use charpente::{Id, row_shape, table};
+
+    pub type Cents = u64;
+
+    pub mod before {
+        use charpente::{Id, table};
+        pub type Money = u64;
+        #[table(global)]
+        pub struct Price {
+            pub id: Id<Price>,
+            pub amount: Money,
+        }
+    }
+
+    macro_rules! after {
+        ($module:ident, $ty:ident, $($alias:item)?) => {
+            pub mod $module {
+                use super::*;
+                mod old {
+                    use super::*;
+                    $($alias)?
+                    #[row_shape(version = 1)]
+                    pub struct PriceV1 { pub id: Id<PriceV1>, pub amount: $ty }
+                }
+                #[table(version = 2, global)]
+                pub struct Price { pub id: Id<Price>, pub amount: Cents, pub paid: bool }
+                impl TableMigration for Price {
+                    type Prev = old::PriceV1;
+                    fn migrate(prev: old::PriceV1) -> Result<Price, MigrationError> {
+                        Ok(Price { id: Id::from_raw(prev.id.raw()), amount: prev.amount, paid: false })
+                    }
+                }
+            }
+        };
+    }
+    after!(renamed, Cents,);
+    after!(aliased, Money, use super::Cents as Money;);
+}
+
+#[test]
+fn a_type_that_was_renamed_since_keeps_its_old_name_beside_the_old_shape() {
+    use prices::{aliased, before, renamed};
+    let sim = Sim::with_faults(0x2EB7_0084, FaultConfig::none());
+    let open = |schema| Db::open(Box::new(sim.disk()), DbConfig::default(), schema).unwrap();
+    let mut db = open(Schema::new().table::<before::Price>());
+    db.transact(|tx| -> Result<(), ()> {
+        tx.put(&before::Price {
+            id: Id::from_raw(1),
+            amount: 700,
+        });
+        Ok(())
+    })
+    .unwrap();
+    db.checkpoint().unwrap();
+    drop(db);
+
+    let schema = Schema::new()
+        .table::<renamed::Price>()
+        .migration::<renamed::Price>("Price");
+    let err = open(schema).migrate_schema().unwrap_err().to_string();
+    assert!(
+        err.contains("with every type spelled as it was there"),
+        "{err}"
+    );
+
+    let schema = Schema::new()
+        .table::<aliased::Price>()
+        .migration::<aliased::Price>("Price");
+    let mut db = open(schema);
+    db.migrate_schema().unwrap();
+    let rows = db.snapshot().unwrap().scan::<aliased::Price>().unwrap();
+    assert_eq!((rows[0].amount, rows[0].paid), (700, false));
 }

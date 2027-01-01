@@ -8034,8 +8034,9 @@ references it by name. Fix: register the table again, at least until that
 data is migrated away; §3 covers registration.
 
 `can't be migrated from version <old> to version <new>`, `gives two answers for
-one row`, `is still at version <old> and this binary writes version <new>` and
-`can't be read on this node yet` are §12's: "A row the migration refuses",
+one row`, `is not the shape that its rows were written in`, `is still at version
+<old> and this binary writes version <new>` and `can't be read on this node yet`
+are §12's: "A row the migration refuses", "An old shape that isn't the old one",
 "Writing rows before the node starts" and "Reading a table that waits for its
 migration".
 
@@ -9770,6 +9771,36 @@ The way on is the one it names: make `migrate` depend on its argument alone, kee
 version's number and fields as they are, and start again. It goes on where it stopped. The
 same holds for a directory that a build on charpente 0.8 or older left half way, where the
 check did not exist yet.
+
+### An old shape that isn't the old one
+
+`#[row_shape]` tells charpente how to read the rows that are already there. If it isn't the
+shape they were written in, they can decode all the same: two `u64` fields in the other order
+give two wrong values, and no error. So the start compares it with the record that the table's
+first write left, and refuses by name:
+
+<!-- pinned -->
+```text
+table "<table>" can't be migrated from version <old> to version <new>: the #[row_shape(version = <old>)] that its migration reads is not the shape that its rows were written in (<hash> compiled, <hash> recorded with the rows), so it could read wrong values out of them and report nothing.
+```
+
+No row was changed, and the build you had still starts. `restore` asks the same before it
+touches the destination. Copy the fields from the `#[table]`
+of that version: the names, the order, and each type spelled as it was there. The comparison is
+of the text, as it is for the table itself. The struct's own name is the exception, so
+`Id<WidgetV1>` stands for the `Id<Widget>` of then. If a type has been renamed since, give it
+its old name where the old shape is, with `use crate::Cents as Money;` or a `type` alias.
+
+What it can't see:
+
+- a field's type whose own `Codec` or meaning changed under the same name. Keep the old type
+  beside the old shape, and name it there as it was named then;
+- a wrong step that isn't the first one to read stored rows. In 1 → 2 → 3 over rows at version
+  1, the shape of version 2 is only ever read from what your own step 1 → 2 wrote;
+- an interrupted migration that a start goes on with. Its record holds the new shape. The start
+  that began it has compared the old one, unless that was a build on charpente 0.8 or older;
+- a hand-written `RowShape`, which gives no fingerprint unless you write one. Use one where the
+  rows were written by a hand-written `Row` that stated a fingerprint of its own.
 
 ### Writing rows before the node starts
 

@@ -689,6 +689,7 @@ impl Schema {
             .push(crate::migration::MigrationStep {
                 from_version: Step::Prev::VERSION,
                 to_version: Step::VERSION,
+                from_fingerprint: Step::Prev::fingerprint(table),
                 apply: crate::migration::migration_step_fn::<Step>,
             });
         self
@@ -3609,11 +3610,13 @@ pub fn gate_status(
 }
 
 /// The steps that bring `table` from version `from` to the schema's own, in
-/// order, or which one it doesn't register.
+/// order. Or why they can't: one isn't registered, or the first reads rows in
+/// another shape than `record` says they have.
 fn chain(
     schema: &Schema,
     table: &str,
     from: u32,
+    record: Option<&crate::migration::SchemaVersion>,
 ) -> Result<Vec<crate::migration::MigrationStep>, String> {
     let (compiled, _) = schema.table_meta(table).expect("a registered table");
     let steps = schema.migrations_for(table);
@@ -3633,6 +3636,18 @@ fn chain(
             })?;
         chain.push(*step);
         cursor = step.to_version;
+    }
+    // A record with a migration in flight holds the fingerprint of the version
+    // that it goes to, and the one of these rows is gone.
+    if let Some(record) = record.filter(|r| r.migrating_to.is_none())
+        && let Some(read_as) = chain[0].from_fingerprint
+        && read_as != record.fingerprint
+    {
+        return Err(foreign_shape_msg(
+            table,
+            (from, record.fingerprint),
+            (compiled, read_as),
+        ));
     }
     Ok(chain)
 }
@@ -3686,6 +3701,22 @@ impl TablePlan {
             format!("row {id}")
         }
     }
+}
+
+fn foreign_shape_msg(
+    table: &str,
+    (from, recorded): (u32, u64),
+    (to, read_as): (u32, u64),
+) -> String {
+    format!(
+        "table \"{table}\" can't be migrated from version {from} to version {to}: the \
+         #[row_shape(version = {from})] that its migration reads is not the shape that its rows \
+         were written in ({read_as:#x} compiled, {recorded:#x} recorded with the rows), so it \
+         could read wrong values out of them and report nothing. No row was changed. Fix: give \
+         the #[row_shape] the fields that the #[table] had at version {from}, with the same \
+         names, in the same order, and with every type spelled as it was there, and start again \
+         (GUIDE §12)"
+    )
 }
 
 fn upgrade_barrier_msg(table: &str, persisted: u32, compiled: u32) -> String {
@@ -3968,20 +3999,22 @@ impl BackupCheck {
             let Some((version, Some(fingerprint))) = self.schema.table_meta(table) else {
                 continue; // FINGERPRINT: None — not a versioned table.
             };
+            let record = self.versions.get(table);
             let status = gate_status(
                 table,
                 (version, fingerprint),
-                self.versions.get(table),
+                record,
                 self.tables.contains(table),
             );
             let refusal = match status {
                 GateStatus::Refuse(why) => Some(why),
-                GateStatus::Migrate { from } => chain(&self.schema, table, from).err(),
+                GateStatus::Migrate { from } => chain(&self.schema, table, from, record).err(),
                 GateStatus::Current | GateStatus::Adopt => None,
             };
             if let Some(why) = refusal {
+                let or = if why.contains("Fix: ") { "Or" } else { "Fix:" };
                 return Err(io::Error::other(Refusal(format!(
-                    "{why}. Fix: run restore with the binary that last archived to this prefix"
+                    "{why}. {or} run restore with the binary that last archived to this prefix"
                 ))));
             }
         }
@@ -5383,7 +5416,7 @@ impl Db {
                 GateStatus::Refuse(msg) => return Err(refuse(msg)),
                 GateStatus::Migrate { from } => from,
             };
-            let steps = chain(schema, table, from).map_err(refuse)?;
+            let steps = chain(schema, table, from, persisted.as_ref()).map_err(refuse)?;
             // `migrate_table` closes out on its first empty batch, and a batch
             // of 0 rows is always empty, so a size of 0 would bump the version
             // over rows it never rewrote.

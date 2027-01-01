@@ -20,14 +20,20 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// The NUL-separated field fold `compute` hashes (see `compute`).
-fn fold(field_idents: &[syn::Ident], field_types: &[Type]) -> String {
+/// The NUL-separated field fold `compute` hashes (see `compute`), with `GAP`
+/// wherever a type names `own`.
+fn fold(own: Option<&syn::Ident>, field_idents: &[syn::Ident], field_types: &[Type]) -> String {
     let mut buf = String::new();
     for (ident, ty) in field_idents.iter().zip(field_types) {
         buf.push_str(&ident.to_string());
         buf.push('\0');
         let mut words = Vec::new();
         render(ty.to_token_stream(), &mut words);
+        for word in &mut words {
+            if own.is_some_and(|own| own == word) {
+                *word = GAP.to_string();
+            }
+        }
         buf.push_str(&words.join(" "));
         buf.push('\0');
     }
@@ -39,7 +45,24 @@ fn fold(field_idents: &[syn::Ident], field_types: &[Type]) -> String {
 /// spacing is the compiler's and is documented as subject to change, and
 /// these hashes are persisted.
 pub(crate) fn compute(field_idents: &[syn::Ident], field_types: &[Type]) -> u64 {
-    fnv1a(fold(field_idents, field_types).as_bytes())
+    fnv1a(fold(None, field_idents, field_types).as_bytes())
+}
+
+/// No token holds one.
+const GAP: char = '\u{1}';
+
+/// The fold of a `#[row_shape]` in pieces, cut wherever a type names the
+/// struct itself. The table that wrote the rows was another struct, named as
+/// the table, so its `id: Id<Widget>` is `id: Id<WidgetV1>` here. Core puts
+/// the table's name into the gaps (`migration::shape_fingerprint`), which
+/// gives the fold that the table's `#[table]` hashed.
+pub(crate) fn fold_around(
+    own: &syn::Ident,
+    field_idents: &[syn::Ident],
+    field_types: &[Type],
+) -> Vec<String> {
+    let fold = fold(Some(own), field_idents, field_types);
+    fold.split(GAP).map(str::to_string).collect()
 }
 
 /// Every token as its own word: an identifier, one punctuation character, a
@@ -159,6 +182,35 @@ mod tests {
         let mut brace_words = Vec::new();
         render(TokenStream::from(brace_group), &mut brace_words);
         assert_eq!(brace_words, vec!["{", "}"]);
+    }
+
+    /// An old shape's fold, with the table's name in its gaps, is the one the
+    /// table hashed. Only the struct's own name is replaced, and only whole.
+    #[test]
+    fn an_old_shape_folds_as_the_table_whose_name_fills_its_gaps() {
+        let idents: Vec<syn::Ident> = vec![parse_quote!(id), parse_quote!(parent), parse_quote!(a)];
+        let table: Vec<Type> = vec![
+            parse_quote!(Id<Note>),
+            parse_quote!(Option<Id<Note>>),
+            parse_quote!(Id<NoteV10>),
+        ];
+        let shape: Vec<Type> = vec![
+            parse_quote!(Id<NoteV1>),
+            parse_quote!(Option<Id<NoteV1>>),
+            parse_quote!(Id<NoteV10>),
+        ];
+        let pieces = fold_around(&parse_quote!(NoteV1), &idents, &shape);
+        assert_eq!(pieces.len(), 3);
+        assert_eq!(
+            fnv1a(pieces.join("Note").as_bytes()),
+            compute(&idents, &table)
+        );
+        // A shape that already spells the table's own name needs no gap.
+        let as_written = fold_around(&parse_quote!(NoteV1), &idents, &table);
+        assert_eq!(
+            fnv1a(as_written.join("Note").as_bytes()),
+            compute(&idents, &table)
+        );
     }
 
     #[test]

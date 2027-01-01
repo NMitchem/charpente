@@ -46,6 +46,7 @@ pub(crate) fn expand(input: DeriveInput, version: u32) -> syn::Result<proc_macro
         emitted_fields.push(quote! { #(#attrs)* #vis #ident: #ty });
     }
 
+    let fold = crate::fingerprint::fold_around(name, &field_idents, &field_types);
     let attrs = &input.attrs;
     let vis = &input.vis;
     Ok(quote! {
@@ -56,6 +57,12 @@ pub(crate) fn expand(input: DeriveInput, version: u32) -> syn::Result<proc_macro
 
         impl ::charpente::core::table::RowShape for #name {
             const VERSION: u32 = #version;
+
+            fn fingerprint(table: &str) -> ::std::option::Option<u64> {
+                ::std::option::Option::Some(
+                    ::charpente::core::migration::shape_fingerprint(&[#(#fold),*], table),
+                )
+            }
 
             fn encode_row(&self, out: &mut ::std::vec::Vec<u8>) {
                 #(::charpente::core::table::Codec::encode(&self.#field_idents, out);)*

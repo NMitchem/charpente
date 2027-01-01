@@ -45,6 +45,9 @@ impl Row for WidgetV1 {
 }
 impl RowShape for WidgetV1 {
     const VERSION: u32 = 1;
+    fn fingerprint(_: &str) -> Option<u64> {
+        <Self as Row>::FINGERPRINT
+    }
     fn encode_row(&self, out: &mut Vec<u8>) {
         Row::encode_row(self, out)
     }
@@ -112,6 +115,9 @@ impl Row for Widget2 {
 }
 impl RowShape for Widget2 {
     const VERSION: u32 = 2;
+    fn fingerprint(_: &str) -> Option<u64> {
+        <Self as Row>::FINGERPRINT
+    }
     fn encode_row(&self, out: &mut Vec<u8>) {
         Row::encode_row(self, out)
     }
@@ -415,6 +421,9 @@ fn a_rejecting_migration_names_the_row_and_leaves_the_store_untouched() {
     }
     impl RowShape for Widget2Rejecting {
         const VERSION: u32 = 2;
+        fn fingerprint(_: &str) -> Option<u64> {
+            <Self as Row>::FINGERPRINT
+        }
         fn encode_row(&self, out: &mut Vec<u8>) {
             Row::encode_row(self, out)
         }
@@ -824,6 +833,9 @@ fn finding2_cross_fingerprint_resume_refuses_by_name() {
     }
     impl RowShape for Widget2A {
         const VERSION: u32 = 2;
+        fn fingerprint(_: &str) -> Option<u64> {
+            <Self as Row>::FINGERPRINT
+        }
         fn encode_row(&self, out: &mut Vec<u8>) {
             Row::encode_row(self, out)
         }
@@ -878,6 +890,9 @@ fn finding2_cross_fingerprint_resume_refuses_by_name() {
     }
     impl RowShape for Widget2B {
         const VERSION: u32 = 2;
+        fn fingerprint(_: &str) -> Option<u64> {
+            <Self as Row>::FINGERPRINT
+        }
         fn encode_row(&self, out: &mut Vec<u8>) {
             Row::encode_row(self, out)
         }
