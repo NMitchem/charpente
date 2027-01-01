@@ -94,12 +94,13 @@ impl Entropy for ProdEntropy {
 /// directory whose own entry was never synced — the shape both users of this
 /// seam must defend against (DESIGN §1).
 ///
-/// **What the model does not show.** It is the POSIX minimum and nothing
-/// else. At a power loss every unsynced byte and every unsynced directory
-/// entry is lost, deterministically and in full: never torn, never a subset
-/// surviving, never reordered. So it finds a missing or misplaced sync, not
-/// a bug that needs some unsynced state to survive while the rest is lost;
-/// the simulator's crash collapse explores those, for the core. And its
+/// **What the model does not show.** It is the POSIX minimum, at its two
+/// ends. At a power loss every unsynced byte is lost, and of the unsynced
+/// changes to directories either all are lost or, where a test asks for it,
+/// none: never torn, never a subset surviving, never reordered. So it finds
+/// a missing or misplaced sync, and a name that is on the disk before its
+/// bytes, not a bug that needs one unsynced change to survive without
+/// another; the simulator's crash collapse explores those, for the core. And its
 /// kernel is honest: a failed sync leaves the state pending and a later sync
 /// makes it durable, so Linux marking pages clean after an fsync error
 /// (DESIGN §2's EIO residual) is not modelled — the same limit as `SimDisk`.
@@ -1313,8 +1314,9 @@ mod tests {
     /// returns `Ok`. A directory's entries survive once a sync of that
     /// directory returns `Ok` — each directory on its own, so a new
     /// subdirectory's entry needs its parent synced. A power loss drops
-    /// everything else, all of it, every time (the seam's doc, `Fs`, says
-    /// what that cannot find). A process restart drops nothing, because the
+    /// everything else, all of it, every time, and
+    /// `power_loss_that_keeps_names` only the bytes (the seam's doc, `Fs`,
+    /// says what those two cannot find). A process restart drops nothing, because the
     /// page cache outlives the process: a fresh `ProdDisk` or `FsObjectStore`
     /// over the same `CrashFs` is that restart. A failed sync makes nothing
     /// durable, the worst case fsyncgate allows; a later sync of the same
@@ -1485,6 +1487,17 @@ mod tests {
             m.calls_left = None;
         }
 
+        /// A filesystem may write a directory back before anyone syncs it, and the bytes of a
+        /// file it names later. Here every directory was, and no file.
+        fn power_loss_that_keeps_names(&self) {
+            for node in &mut self.model().nodes {
+                if let Node::Dir { live, durable } = node {
+                    *durable = live.clone();
+                }
+            }
+            self.power_loss();
+        }
+
         fn fail_next_sync(&self, path: &str) {
             self.model().failing_syncs.push(PathBuf::from(path));
         }
@@ -1497,13 +1510,15 @@ mod tests {
             self.model().calls
         }
 
-        /// What a power loss right now would leave, on a machine of its own.
-        /// This one runs on.
-        fn if_the_power_went_out_now(&self) -> CrashFs {
-            let copy = CrashFs(Arc::new(Mutex::new(self.model().clone())));
-            copy.model().failing_call = None;
-            copy.power_loss();
-            copy
+        /// What a power loss right now could leave, each on a machine of its
+        /// own: nothing unsynced, or every name. This one runs on.
+        fn if_the_power_went_out_now(&self) -> [CrashFs; 2] {
+            [CrashFs::power_loss, CrashFs::power_loss_that_keeps_names].map(|loss| {
+                let copy = CrashFs(Arc::new(Mutex::new(self.model().clone())));
+                copy.model().failing_call = None;
+                loss(&copy);
+                copy
+            })
         }
 
         /// The syncs since the last time this was asked.
@@ -2073,7 +2088,9 @@ mod tests {
     /// root, PUTs under new prefixes, an overwrite — and after it, every
     /// acknowledged PUT holds its bytes, and a key whose PUT was cut holds its
     /// previous value or its new one, never anything else (the atomic PUT).
-    /// Nothing is listed that a GET cannot read.
+    /// So too when the names survive that power loss and only bytes are lost,
+    /// which is what the sync before the rename is for. Nothing is listed that
+    /// a GET cannot read.
     #[test]
     fn every_power_cut_keeps_acked_puts_and_leaves_cut_ones_atomic() {
         let workload = [
@@ -2094,7 +2111,7 @@ mod tests {
             total > 20,
             "the workload makes only {total} filesystem calls — the sweep has nothing to cut"
         );
-        for cut in 0..=total {
+        for (cut, names_survive) in (0..=total).flat_map(|cut| [(cut, false), (cut, true)]) {
             let fs = CrashFs::new();
             fs.power_out_after(cut);
             let s = store(&fs);
@@ -2110,7 +2127,11 @@ mod tests {
                     }
                 }
             }
-            fs.power_loss();
+            if names_survive {
+                fs.power_loss_that_keeps_names();
+            } else {
+                fs.power_loss();
+            }
             let s = store(&fs);
             for (key, (acked, cut_off)) in &expect {
                 let found = match get(&s, key) {
@@ -2124,9 +2145,9 @@ mod tests {
                     .collect();
                 assert!(
                     allowed.contains(&found.as_deref()),
-                    "cut after {cut} of {total} filesystem calls: \"{key}\" holds {found:?} — \
-                     allowed {allowed:?} (an acknowledged PUT must survive, and a cut one is \
-                     atomic)"
+                    "cut after {cut} of {total} filesystem calls, unsynced names survive: \
+                     {names_survive}: \"{key}\" holds {found:?} — allowed {allowed:?} (an \
+                     acknowledged PUT must survive, and a cut one is atomic)"
                 );
             }
             for key in list(&s, "").unwrap() {
@@ -2987,7 +3008,7 @@ mod tests {
 
     /// `FsObjectStore` on a bucket whose machine can lose its power, while the app and so what the
     /// store remembers live on. The power is back before the next operation. After every operation it
-    /// is judged what a power loss right then would leave.
+    /// is judged what a power loss right then could leave.
     struct Judged {
         fs: CrashFs,
         store: FsObjectStore,
@@ -3003,17 +3024,19 @@ mod tests {
 
     impl Judged {
         fn judge(&self) -> Result<(), String> {
-            let left = store(&self.fs.if_the_power_went_out_now());
-            let (_, named) = whole_backup(&left)?;
-            let manifest = read(&left, &manifest_key(ARCHIVE)).map_err(|e| e.to_string())?;
-            if !self.manifests.borrow().contains(&manifest) {
-                return Err("an acknowledged manifest is gone".to_string());
-            }
-            let sent = self.sent.borrow();
-            for key in named {
-                let found = read(&left, &key).map_err(|e| e.to_string())?;
-                if sent.get(&key).is_some_and(|bytes| *bytes != found) {
-                    return Err(format!("\"{key}\" has {} of its bytes", found.len()));
+            for left in self.fs.if_the_power_went_out_now() {
+                let left = store(&left);
+                let (_, named) = whole_backup(&left)?;
+                let manifest = read(&left, &manifest_key(ARCHIVE)).map_err(|e| e.to_string())?;
+                if !self.manifests.borrow().contains(&manifest) {
+                    return Err("an acknowledged manifest is gone".to_string());
+                }
+                let sent = self.sent.borrow();
+                for key in named {
+                    let found = read(&left, &key).map_err(|e| e.to_string())?;
+                    if sent.get(&key).is_some_and(|bytes| *bytes != found) {
+                        return Err(format!("\"{key}\" has {} of its bytes", found.len()));
+                    }
                 }
             }
             Ok(())
@@ -3096,7 +3119,7 @@ mod tests {
             .map_or(Ok(()), Err)
             .and(lived)
             .and_then(|()| {
-                let left = bucket.if_the_power_went_out_now();
+                let [left, _] = bucket.if_the_power_went_out_now();
                 let (m, _) = whole_backup(&store(&left))?;
                 if m.generation < generation + 2 || m.segments.is_empty() {
                     return Err(format!(

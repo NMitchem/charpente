@@ -224,7 +224,10 @@ needs. Giving `Disk` those would change a core trait (23 implementations, and a 
 tree in `SimDisk`'s crash model) to serve one store. The oracle is instead a crash model of
 the filesystem calls `FsObjectStore` makes (`CrashFs`, prod.rs's tests). It is the POSIX
 minimum: a power loss keeps only what a sync took, each directory on its own, and a process
-restart keeps everything. Every durability decision sits above that seam, so the model runs
+restart keeps everything. Since 2027-01-01 the sweeps judge a second power loss too, one
+that keeps every name and only loses the bytes: without it no test noticed a `Put` that
+renamed first and synced the object after, and such a `Put` can replace the manifest by an
+empty file. Every durability decision sits above that seam, so the model runs
 the code production runs. It cuts the power after every call of a workload and pins each
 sync by name.
 
