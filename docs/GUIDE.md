@@ -131,6 +131,10 @@ hand.** Upgrading charpente does not add them, and nothing warns that they are
 missing. An app that is a member of a workspace needs them in the workspace
 root's `Cargo.toml`: Cargo ignores a member's profiles, with a warning.
 
+charpente requires one exact version of `redb`, the one its own suites run on, so
+every app has that store engine and no other. If your app uses `redb` 4.x for
+something of its own, it has to use the same version, or Cargo finds no solution.
+
 ### The fence
 
 `clippy.toml` names the standard-library calls a transaction must never

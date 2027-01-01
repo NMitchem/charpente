@@ -1383,6 +1383,19 @@ store's commit point and left the log's alone: the WAL's durability stays prefix
 persists everything at once. After a crash the store reverts to its last checkpoint and
 recovery replays the WAL from `applied_seq + 1`.
 
+**Every app runs the redb that the suites ran on.** charpente-core requires one version
+exactly (`redb = "=4.3.0"`), and a test holds it equal to `Cargo.lock`'s. A plain `4.3.0` let
+an app take the newest 4.x, so what is measured here (the crash model, the latch census, the
+open-time fsync, every pinned seed) was measured on a store engine that new apps didn't have.
+The price is that an app can't depend on another redb 4.x itself. Apps made meanwhile wrote
+their stores with up to 4.6.0. Both versions write file format 3, and 4.3.0 reads what 4.6.0
+left: of 32,800 crash states of a store that 4.6.0 wrote, each version opened the same ones and
+found the same rows, and went on from what the other had added (2027-01-01).
+`a_store_that_redb_4_6_0_wrote_opens_with_every_row` keeps one such directory. A version that
+can't open every store format an app may hold must never be pinned. Moving the pin is a change
+of its own: redb's IO shape moves with it, so every pinned seed names another universe (59
+tests in 13 targets for 4.6.0).
+
 The sim established two facts about redb: its byte layout is deterministic under identical
 op sequences (raw-fingerprint replay holds), and `Database::drop` is a graceful close that
 durably flushes non-durable commits. So a crash is only a crash if the process dies with

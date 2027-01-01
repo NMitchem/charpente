@@ -5136,3 +5136,108 @@ fn an_intent_row_with_an_unchecked_id_is_refused_at_encode() {
     };
     row.encode_row(&mut Vec::new());
 }
+
+// ---------------------------------------------- the version of the store's engine
+
+/// An app builds charpente with the newest redb that the requirement lets in, and never sees
+/// this workspace's Cargo.lock. So the requirement names one version, the one that the suites run
+/// on: 4.3.0 was tested while new apps got 4.6.0.
+#[test]
+fn an_app_gets_the_redb_that_these_suites_run_on() {
+    let manifest = include_str!("../Cargo.toml");
+    let lock = include_str!("../../../Cargo.lock");
+    let required = manifest.lines().find_map(|l| l.strip_prefix("redb = "));
+    let (_, after) = lock.split_once("name = \"redb\"\nversion = \"").unwrap();
+    let (tested, _) = after.split_once('"').unwrap();
+    assert_eq!(
+        required,
+        Some(format!("\"={tested}\"").as_str()),
+        "contract: an app gets the redb that charpente's suites ran on. \
+         crates/charpente-core/Cargo.toml requires something else than Cargo.lock holds. Fix: \
+         write redb = \"={tested}\" there. To move to another version, change both, walk the \
+         latch census and the open-time fsync again, and re-pin the seeds (DESIGN §4)"
+    );
+}
+
+/// The data directory in `tests/fixtures/redb-4.6.0`, as charpente left it on redb 4.6.0 when it
+/// was killed: 40 rows, a checkpoint after row 30, and a log that no longer reaches back to the
+/// first of them, so a store that this redb rejects can't be built again from it. Apps made
+/// between 2026-10-13 and the release that pinned redb have such stores (4.4.0 to 4.6.0).
+#[test]
+fn a_store_that_redb_4_6_0_wrote_opens_with_every_row() {
+    struct Square {
+        id: Id<Square>,
+        n: u64,
+    }
+    impl Row for Square {
+        type Scope = Unscoped;
+        const TABLE: &'static str = "Square";
+        const INDEXES: &'static [IndexDef<Square>] = &[IndexDef {
+            name: "by_n",
+            key: |row, out| row.n.encode(out),
+        }];
+        fn id(&self) -> Id<Square> {
+            self.id
+        }
+        fn encode_row(&self, out: &mut Vec<u8>) {
+            self.id.encode(out);
+            self.n.encode(out);
+        }
+        fn decode_row(bytes: &[u8]) -> io::Result<Square> {
+            let input = &mut &bytes[..];
+            Ok(Square {
+                id: Id::decode(input)?,
+                n: u64::decode(input)?,
+            })
+        }
+    }
+    macro_rules! file {
+        ($path:literal) => {
+            (
+                $path,
+                &include_bytes!(concat!("fixtures/redb-4.6.0/", $path))[..],
+            )
+        };
+    }
+    let files = [
+        file!("tables.redb"),
+        file!("tables.redb.horizon"),
+        file!("wal/00000000000000000030.log"),
+        file!("wal/00000000000000000035.log"),
+    ];
+    let sim = Sim::with_faults(0x2EB7_0070, FaultConfig::none());
+    for (path, bytes) in files {
+        let file = sim.disk().open(path).unwrap();
+        file.write_at(0, bytes).unwrap();
+        file.sync().unwrap();
+        sim.disk().sync_dir(path).unwrap();
+    }
+    let open = || {
+        let schema = Schema::new().table::<Square>();
+        Db::open(Box::new(sim.disk()), DbConfig::default(), schema).unwrap()
+    };
+    let mut db = open();
+    assert_eq!((db.log_base(), db.last_applied()), (30, Some(39)));
+    for rows in [40, 41] {
+        let snap = db.snapshot().unwrap();
+        let found: Vec<u64> = snap.scan::<Square>().unwrap().iter().map(|r| r.n).collect();
+        assert_eq!(found, (0..rows).map(|k| k * k).collect::<Vec<_>>());
+        for k in 0..rows {
+            let by_n = snap.scan_by::<Square>("by_n", &(k * k)).unwrap();
+            assert_eq!(by_n.iter().map(|r| r.id.raw()).collect::<Vec<_>>(), [k]);
+        }
+        drop(snap);
+        // And it goes on: another row, a checkpoint and a start.
+        db.transact(|tx| -> Result<(), ()> {
+            tx.put(&Square {
+                id: Id::from_raw(40),
+                n: 1600,
+            });
+            Ok(())
+        })
+        .unwrap();
+        db.checkpoint().unwrap();
+        drop(db);
+        db = open();
+    }
+}
