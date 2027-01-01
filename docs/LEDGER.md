@@ -11111,3 +11111,13 @@ Both releases went out without an entry here. This one was put together afterwar
 - **A failure says where.** Its block has an `outage:` line with the host, the call, the time, whether the call landed, how many it refused after it, and the rule for a job in that place. The JSON has the same.
 - **Mutants.** 93 in the functions the change touched, judged by charpente-sim's tests: 90 caught, 3 that do not build, none missed. Two of the 90 timed out at first. A test searched for its seed without an end, and now it stops at 1000.
 - **What it costs.** A one-call app's job dies without ever having landed in 469 of 10,000 runs, where it was 1,160. A failure that needs an outage at call 40 shrinks to a run that still makes 40 calls. And a correct check that excuses a duplicate only on `fault:outbound_lost_reply` goes red until it also names `fault:outbound_outage_landed` (CHANGELOG).
+
+## 2027-01-01 — a verdict's mutation passes that take over finished dependencies: built, and left out
+
+- **What.** Each mutation pass of `charpente verdict` compiles the app's dependencies again, though the verdict's own baseline has them finished. With one job and cargo 1.100, a pass was given a new directory that held those registry crates and nothing of the app. In a trial that took about a quarter off a fresh scaffold's verdict. The finished code was never timed.
+- **The rule, written before the code.** With and without it, every mutant has the same outcome. One that differs ends the work, and it isn't mended.
+- **What differed.** The directory lay under the checkout's own `target/`, and `OUT_DIR` and the test programs with it. Without reuse they lie in the mutant's copy. An app's build script that climbs from `OUT_DIR` to the first `Cargo.toml`, to read a source file there, found the unmutated checkout. Two mutants that no test notices read as caught. With another assertion, two that are caught read as missed. cargo did compile the mutated crate each time, so the check that it did saw nothing.
+- **More of the same kind,** from the same review: a test that skips when `target/debug/<bin>` is absent always skipped, and apps were refused whose dependency writes a file beside the programs, or whose test writes into `target/`.
+- **Found** by an independent review with apps written against it. Three apps, two planted faults, three kills and a changed lockfile had shown no difference in any mutant. None of those apps asks where it is built, so none could.
+- **If it is tried again:** the finished crates have to lie where a pass would have built them, in the copy's own `target/`. An app that climbs from `OUT_DIR` belongs in the first test.
+- **Still on main:** every mutant's copy builds in its own `target/`.
