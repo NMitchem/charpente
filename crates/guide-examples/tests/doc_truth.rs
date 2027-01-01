@@ -94,8 +94,9 @@ use std::path::{Path, PathBuf};
 /// result of a batch that stopped at its first failed run (2026-12-22); 83 with
 /// `launch`'s line about a bucket on the data directory's filesystem
 /// (2026-12-25); 85 with the refusals of a log row whose step is gone and of a
-/// row that isn't under its key (2027-01-01).
-const PINNED_FLOOR: usize = 85;
+/// row that isn't under its key; 86 with the refusal of a data directory that
+/// another process has (2027-01-01).
+const PINNED_FLOOR: usize = 86;
 
 /// Below this a fragment is not evidence — `usage:` or `id: 1.0` would match
 /// almost any corpus. Long enough that a coincidental hit is implausible,

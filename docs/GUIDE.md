@@ -185,6 +185,30 @@ also means a parent the node cannot read stops the start there, under the same
 line, rather than inside your app's first barrier. An empty path is
 refused by name too. `restore --to` follows the same rule.
 
+**One process has a data directory at a time.** Two would each append to the log
+from where they found it, over what the other one has acknowledged since.
+`ProdDisk::new` locks the file `charpente.lock` in the directory, before it reads
+or writes anything else there, and refuses a directory that another process has:
+
+<!-- pinned -->
+```text
+the data directory "<path>" is in use by another process, and two would each lose writes that the other acknowledged. Fix: stop that process and start again. On this machine `lsof "<path>/charpente.lock"` names it; a directory on a network filesystem can also be in use on another one
+```
+
+`launch` prints that after `charpente failed to start: ` and exits 1. It doesn't
+wait, so a deploy that starts the new process before the old one is gone has to
+start it again afterwards, as a supervisor does with a process that failed. The
+lock goes with its process, `kill -9` included: no stale one is ever left, and
+the file may stay. Don't delete it under a running node, which lets a second one
+in. Beside a live node you can run `describe`, `charpente promote` and
+`charpente switchover`. A second node is refused, and so are `restore` into that
+directory and a program of yours that opens it with `ProdDisk`.
+
+The data directory has to be on a filesystem with file locks (`flock`), and is
+refused by name on one without. Over NFS on Linux the lock keeps another machine
+out too, unless the mount keeps locks to itself (`nolock`, `local_lock`). Within
+one process the rule is yours to keep: open one `App` or `Db` on a directory.
+
 ```rust
 use charpente::prod::ProdDisk;
 
@@ -9912,10 +9936,11 @@ or `serve::serve_archiving` for `--archive-to`, never `serve_replicated`, so nei
 happen here; those are `charpente::serve_replicated`-only stops) comes from one of three
 distinct moments, each with its own line on stderr:
 
-- **Before any kernel exists.** The data directory cannot be opened — its parent is missing
-  or the node cannot read it (§1), the path is empty, or it is not a directory you can
-  create: `charpente failed to start: the data directory "<path>" ...` or `charpente failed
-  to start: could not fsync directory "<parent>" ...`, naming the cause and the fix. Or opening
+- **Before any kernel exists.** The data directory cannot be opened — another process has it,
+  its parent is missing or the node cannot read it (§1), the path is empty, or it is not a
+  directory you can create: `charpente failed to start: the data directory "<path>" ...` or
+  `charpente failed to start: could not fsync directory "<parent>" ...`, naming the cause and
+  the fix. Or opening
   `/dev/urandom` (`ProdEntropy::new`) or `build` (`App::open`) fails — a table-gate barrier
   from a schema this binary cannot open, or an ordinary platform IO failure (the store, the
   log): `charpente refused to start: ...`/`charpente failed to start — fix the store/log and
@@ -11912,9 +11937,9 @@ So keep the previous build until the archive has started a new generation.
 ### Stop the node first
 
 Restore discards the destination's store file and its whole `wal/` directory before it
-writes anything, and **nothing detects a process still serving from them** — there is no
-lock, and `restore` cannot tell a live data directory from a dead one. Stop the node, then
-restore.
+writes anything. It refuses a directory that another process has (§1), and touches nothing
+there. A node built with charpente 0.8 or older takes no lock, so **nothing detects one of
+those**: make sure yourself that it is gone.
 
 ### Restoring in place needs `--force`, and `--force` destroys records
 

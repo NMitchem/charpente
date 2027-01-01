@@ -239,6 +239,20 @@ into its parent, and a barrier fsynced only the one directory holding its prefix
 fresh node every write acknowledged before the first checkpoint rested on a `wal` entry that
 the next power loss dropped (§2's barrier).
 
+One process has a data directory at a time: `ProdDisk::new` takes an exclusive `flock` on
+`charpente.lock` in it, before it touches anything else there, and refuses a directory that
+another process has. Everything above assumes one writer. Two processes each append to the
+log from where they found it, so their records lie over each other, and a restart keeps the
+one chain that is whole as far as it goes. Two 0.8.2 nodes each acknowledged 40 writes, in six
+runs: after a restart 40 of the 80 were there twice, and none four times. Up to 0.8.2 nothing
+stopped the second one. The lock is the kernel's, so it ends with its process and is never
+stale, and a start doesn't wait for it. It is on a file because on NFS an exclusive lock
+needs one that is open for writing, and a directory can't be. It is at the production edge
+and not in the `Disk` trait: the sim has one process per disk, and the rest of the core may
+go on assuming it. So its oracles are `prod.rs`'s tests and, with real processes, the edge
+harness. What it can't see: a second `Db` that the same process opens, a mount that keeps
+locks local, and a node built with 0.8.2 or older.
+
 The boundary of what charpente vouches for is the root's parent. `ProdDisk` creates the data
 directory and `FsObjectStore` the bucket root, and neither ever creates a directory above
 it. A root whose parent is missing is refused by name, because an entry created up there

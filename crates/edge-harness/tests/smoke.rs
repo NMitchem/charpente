@@ -7,7 +7,8 @@
 //! failure — that claim stays the simulator's.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use edge_harness::{ChildNode, Http, Scenario, TcpProxy, build_bins, fresh_intent};
@@ -378,4 +379,161 @@ fn a_launch_based_binary_whose_kernel_refuses_exits_nonzero_within_a_bound() {
     );
     let _ = std::fs::remove_dir_all(&scratch);
     let _ = std::fs::remove_file(&stderr_path);
+}
+
+/// Every file under `dir`, and what is in it.
+fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    for entry in std::fs::read_dir(dir).expect("a directory") {
+        let path = entry.expect("an entry").path();
+        if path.is_dir() {
+            out.extend(files(&path));
+        } else {
+            out.insert(path.clone(), std::fs::read(&path).expect("a file"));
+        }
+    }
+    out
+}
+
+/// A node on `addr` over `data`, as `charpente::launch` runs one.
+fn launched(
+    bin: &Path,
+    addr: &str,
+    data: &Path,
+    scenario: &mut Scenario,
+) -> std::io::Result<ChildNode> {
+    let env = [
+        ("OUTBOUND_NODE_ADDR", addr.to_string()),
+        ("OUTBOUND_NODE_DIR", data.display().to_string()),
+        ("FIXTURE_PAY_KEY", "test-key".to_string()),
+    ];
+    ChildNode::spawn_env(bin, &[], &env, addr, scenario)
+}
+
+/// A deploy that starts the new process while the old one still runs, for one: a second process
+/// on a data directory appends to the log from where it found it, over what the first one has
+/// acknowledged since, and after a restart half the writes of both are gone. Whatever it is, it
+/// is refused before it changes a byte, and the first one goes on. The first is stopped
+/// (`SIGSTOP`) meanwhile, so that nothing it does can be taken for the second one's, and a
+/// process that hangs has the directory all the same.
+#[test]
+#[ignore]
+fn a_second_process_on_a_data_directory_is_refused_and_changes_nothing() {
+    let bins = build_bins().expect("build_bins");
+    let root = temp_dir("one-process");
+    std::fs::create_dir_all(&root).expect("scenario root dir");
+    let mut scenario = Scenario::new(&root, "one_process").expect("Scenario::new");
+    let (data, link) = (root.join("data"), root.join("link"));
+    std::os::unix::fs::symlink(&data, &link).expect("a symlink");
+
+    let addr = free_addr();
+    let mut node = launched(&bins.outbound_node, &addr, &data, &mut scenario).expect("first node");
+    let mut http = Http::new(&addr);
+    let mut order = || {
+        let resp = http.post("/orders", "").expect("an order");
+        assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+        resp.as_json_string().expect("an id")
+    };
+    let mut acked: Vec<String> = (0..5).map(|_| order()).collect();
+    node.pause(&mut scenario);
+    let before = files(&data);
+
+    let in_use = |path: &Path| {
+        format!(
+            "the data directory \"{0}\" is in use by another process, and two would each lose \
+             writes that the other acknowledged. Fix: stop that process and start again. On this \
+             machine `lsof \"{0}/charpente.lock\"` names it; a directory on a network filesystem \
+             can also be in use on another one",
+            path.display()
+        )
+    };
+    for path in [&data, &link] {
+        let second = launched(&bins.outbound_node, &free_addr(), path, &mut scenario);
+        let said = second.err().expect("a second process serves").to_string();
+        let line = format!(
+            "exit status: 1\nstderr: charpente failed to start: {}\n",
+            in_use(path)
+        );
+        assert!(said.ends_with(&line), "{said}");
+        assert!(files(&data) == before, "a refused start changed a file");
+    }
+    // The two-disk shape of a replicated node, and an app that calls `serve` itself.
+    for role in [
+        &["--role", "primary", "--repl-listen", &free_addr()][..],
+        &[],
+    ] {
+        let mut args = vec!["--addr".to_string(), free_addr(), "--data-dir".to_string()];
+        args.push(data.display().to_string());
+        args.extend(role.iter().map(|a| a.to_string()));
+        let second = ChildNode::spawn(&bins.node, &args, &mut scenario);
+        let said = second.err().expect("a second process serves").to_string();
+        assert!(said.contains("is in use by another process"), "{said}");
+        assert!(files(&data) == before, "a refused start changed a file");
+    }
+    let verb = |args: &[&str]| {
+        let out = std::process::Command::new(&bins.outbound_node)
+            .args(args)
+            .env("OUTBOUND_NODE_DIR", &data)
+            .output()
+            .expect("run a verb");
+        assert!(files(&data) == before, "{args:?} changed a file");
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let bucket = root.join("bucket").display().to_string();
+    let (code, said) = verb(&["restore", "--from", &bucket, "--prefix", "a", "--force"]);
+    let line = format!(
+        "error: {} — nothing in the destination has been touched\n",
+        in_use(&data)
+    );
+    assert_eq!((code, said), (Some(1), line));
+    // `describe` opens a directory of its own.
+    assert_eq!(verb(&["describe"]), (Some(0), String::new()));
+
+    node.resume(&mut scenario);
+    acked.extend((0..5).map(|_| order()));
+    node.kill9(&mut scenario);
+    let addr = free_addr();
+    let node = launched(&bins.outbound_node, &addr, &link, &mut scenario).expect("the next node");
+    let mut http = Http::new(&addr);
+    for id in &acked {
+        let resp = http.get(&format!("/orders/{id}")).expect("get an order");
+        assert_eq!(resp.status, 200, "order {id} was acknowledged and is gone");
+    }
+    drop(node);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The lock goes with its process, so a supervisor that starts the next node the moment the last
+/// one is dead is never refused, and nobody has a stale lock to remove. A replicated node, which
+/// opens its directory twice.
+#[test]
+#[ignore]
+fn a_killed_node_leaves_no_lock_behind() {
+    let bins = build_bins().expect("build_bins");
+    let root = temp_dir("no-stale-lock");
+    std::fs::create_dir_all(&root).expect("scenario root dir");
+    let mut scenario = Scenario::new(&root, "no_stale_lock").expect("Scenario::new");
+    let mut node: Option<ChildNode> = None;
+    for start in 0..30 {
+        let args = [
+            "--addr".to_string(),
+            free_addr(),
+            "--data-dir".to_string(),
+            root.join("data").display().to_string(),
+            "--repl-listen".to_string(),
+            free_addr(),
+            "--role".to_string(),
+            "primary".to_string(),
+        ];
+        if let Some(mut last) = node.take() {
+            last.kill9(&mut scenario);
+        }
+        let next = ChildNode::spawn(&bins.node, &args, &mut scenario);
+        node = Some(next.unwrap_or_else(|e| panic!("start {start}: {e}")));
+    }
+    drop(node);
+    let _ = std::fs::remove_dir_all(&root);
 }
