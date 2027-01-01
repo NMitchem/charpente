@@ -33,7 +33,7 @@ const USAGE: &str = "usage: charpente describe [--dir PATH] [--format json|human
 // asserts full equality against this copy rather than a substring. Kept in
 // sync by hand: this crate cannot depend on the `invoicing` example crate.
 const GOLDEN: &str = r#"{
-  "charpente_version": "0.8.2",
+  "charpente_version": "0.9.0",
   "tables": [
     {
       "name": "ApiKey",

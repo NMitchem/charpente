@@ -79,11 +79,11 @@ edition = "2024"
 rust-version = "1.99"
 
 [dependencies]
-charpente = "0.8"
+charpente = "0.9"
 serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
-charpente-sim = "0.8"
+charpente-sim = "0.9"
 
 [[test]]
 name = "sim"
@@ -10409,7 +10409,7 @@ memorizing a list:
 
 ```json
 {
-  "charpente_version": "0.8.2",
+  "charpente_version": "0.9.0",
   "tables": [
     {
       "name": "ApiKey",

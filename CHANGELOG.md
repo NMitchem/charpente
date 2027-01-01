@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.0 (unreleased)
 
 **"What to do" is all that most people need.** The rest is for looking things up. Breaking changes, Added, Changed and Fixed are about an app and its data. "Misplaced rows" is for a table that has a field before `id` and got a new version, and some refusals send you there. What changed in `charpente verdict`, `charpente test --mutants` and the simulator has a section of its own at the end.
 
