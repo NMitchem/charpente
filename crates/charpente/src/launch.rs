@@ -1946,23 +1946,18 @@ mod tests {
         let bucket = archived_bucket("partial", 1);
         let dest = tmp_dir("partial-dest");
 
-        // Delete one snapshot batch object: restore verifies the manifest,
-        // the meta and the whole chain first, so this fails only once the
-        // destination has already been discarded and is being rebuilt.
+        // Delete an object of the app's own table: restore verifies the manifest, the
+        // meta, the whole chain and charpente.schema_versions first, so this
+        // fails only once the destination has already been discarded and is
+        // being rebuilt.
         let m = std::fs::read_dir(bucket.join(BUCKET_PREFIX))
             .unwrap()
             .filter_map(Result::ok)
             .map(|e| e.path())
             .find(|p| p.is_dir())
             .expect("the generation directory");
-        let batch = std::fs::read_dir(m.join("snapshot"))
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .find(|p| p.is_dir())
-            .expect("a table's batch directory");
-        let victim = std::fs::read_dir(&batch)
-            .unwrap()
+        let victim = std::fs::read_dir(m.join("snapshot/RestoreItem"))
+            .expect("the table's batch directory")
             .filter_map(Result::ok)
             .map(|e| e.path())
             .next()
