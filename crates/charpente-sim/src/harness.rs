@@ -85,9 +85,9 @@ pub struct HarnessArgs {
     /// sets it: `sim_tests!` reads [`STOP_AT_FAILURE_ENV`].
     pub stop_at_failure: bool,
     /// Where a batch also writes its JSON, as `<dir>/<package>.json`. No flag
-    /// sets it: `sim_tests!` reads [`REPORT_DIR_ENV`]. A `--seed` replay
+    /// sets it: [`main`] reads [`REPORT_DIR_ENV`], and no other caller can. A `--seed` replay
     /// never sets it.
-    pub report_dir: Option<std::path::PathBuf>,
+    pub(crate) report_dir: Option<std::path::PathBuf>,
     /// The app's package name, which names the report file. Set by
     /// [`HarnessArgs::with_package`]; `sim_tests!` passes `CARGO_PKG_NAME`.
     pub package: Option<&'static str>,
@@ -251,7 +251,7 @@ impl HarnessArgs {
     /// `--master-seed` did not set it, and [`REPORT_DIR_ENV`] into
     /// `report_dir`. A `--seed` replay takes none but the first: it runs that
     /// one seed, once per check. A variable set to the empty string is not set.
-    pub fn with_env(
+    pub(crate) fn with_env(
         mut self,
         var: impl Fn(&str) -> Option<std::ffi::OsString>,
     ) -> Result<HarnessArgs, String> {

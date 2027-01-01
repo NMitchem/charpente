@@ -211,6 +211,26 @@ fn about_clippy(message: &Value) -> bool {
         .any(|note| note.starts_with("expected values for `clippy` are:"))
 }
 
+/// The function `sim_tests!` runs a batch with, which writes the batch's report
+/// under the package name it is given and ends the process.
+const HARNESS_MAIN: &str = "charpente_sim::harness::main";
+
+/// Whether a use of `HARNESS_MAIN` is the one `sim_tests!` writes in a test
+/// target. The macro is charpente-sim's when no crate of the app holds the call
+/// it expanded to; one the app defines under that name is not.
+fn runs_the_batch(app: &App, target: &Value, span: &Value) -> bool {
+    let file = app
+        .root
+        .join(span["file_name"].as_str().unwrap_or_default());
+    let mut own = app.packages.iter().chain(&app.check_packages);
+    let of_a_test = |kinds: &Vec<Value>| kinds.iter().any(|k| k == "test");
+    target["kind"].as_array().is_some_and(of_a_test)
+        && !own.any(|p| file.starts_with(&p.dir))
+        && span["expansion"]["macro_decl_name"]
+            .as_str()
+            .is_some_and(|name| name.ends_with("sim_tests!"))
+}
+
 /// Reads one run's `--message-format=json` stdout: each disallowed use, each use
 /// of `unsafe` and each `cfg(clippy)` predicate into `uses`, each error into
 /// `errors`, the artifacts it built for the judged packages (not their build scripts) into
@@ -246,7 +266,9 @@ fn read_run(
                         let (file, line) = site(app, span);
                         // "use of a disallowed method `std::time::SystemTime::now`"
                         let path = text.split('`').nth(1).unwrap_or(text);
-                        uses.push(fence_hole(&file, line, path.to_string()));
+                        if path != HARNESS_MAIN || !runs_the_batch(app, &j["target"], span) {
+                            uses.push(fence_hole(&file, line, path.to_string()));
+                        }
                     }
                     Some(span) if code == "unsafe_code" => {
                         let (file, line) = site(app, span);

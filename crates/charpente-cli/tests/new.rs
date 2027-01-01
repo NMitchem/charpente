@@ -292,12 +292,13 @@ fn a_scaffolded_app_is_fmt_clean_clippy_clean_under_the_fence_and_green_under_th
         "charpente test --sim on the scaffold",
     );
 
-    // The app's fence stands between it and charpente's own production edge:
-    // each entry that names one is an error where the lib uses it.
+    // The app's fence stands between it and charpente's own production edge,
+    // and the harness its sim runs in: each entry that names one is an error
+    // where the lib uses it.
     let edge: Vec<String> = read(&app.join("clippy.toml"))
         .lines()
         .filter_map(|l| l.trim().strip_prefix("{ path = \"")?.split('"').next())
-        .filter(|p| p.starts_with("charpente::"))
+        .filter(|p| p.starts_with("charpente"))
         .map(str::to_string)
         .collect();
     assert!(edge.len() > 10, "the fence lost charpente's edge: {edge:?}");
@@ -312,6 +313,14 @@ fn a_scaffolded_app_is_fmt_clean_clippy_clean_under_the_fence_and_green_under_th
         ));
     }
     std::fs::write(app.join("src/lib.rs"), lib).unwrap();
+    let manifest = read(&app.join("Cargo.toml"));
+    let sim = manifest
+        .lines()
+        .find(|l| l.starts_with("charpente-sim = \""))
+        .unwrap();
+    let with_sim = format!("[dependencies]\n{sim}\n");
+    let manifest = manifest.replacen("[dependencies]\n", &with_sim, 1);
+    std::fs::write(app.join("Cargo.toml"), manifest).unwrap();
     let out = support::without_package_env(Command::new("cargo"))
         .current_dir(&app)
         .env("CARGO_TARGET_DIR", &target)

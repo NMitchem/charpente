@@ -1141,7 +1141,7 @@ fn every_entry_of_the_deny_list_is_a_hole_at_the_line_that_uses_it() {
     let listed = DENY_LIST
         .lines()
         .filter_map(|l| l.trim().strip_prefix("{ path = \"")?.split('"').next())
-        .filter(|p| !p.starts_with("charpente::"));
+        .filter(|p| !p.starts_with("charpente"));
     let unused: Vec<&str> = listed
         .filter(|p| !AMBIENT.iter().any(|(path, _)| path == p))
         .collect();
@@ -1318,6 +1318,101 @@ fn a_proc_macro_crate_and_all_the_tests_build_with_are_fenced() {
             at("kit/build.rs", 0, "build script"),
             at("kit/src/lib.rs", 2, "std::process::id"),
             at("stamp/src/lib.rs", 0, PROC_MACRO),
+        ]
+    );
+}
+
+/// `charpente_sim::harness::main` reads the batch's settings, writes its report
+/// under any package's name and ends the process, so an app that called it from
+/// `build_app` with one check that holds wrote its own green batch. It is a
+/// hole everywhere but where `sim_tests!` itself writes it in a test: not in
+/// the lib, through the macro or without it, and not in a test that calls it or
+/// wraps it in a macro of the same name.
+#[test]
+fn the_sim_harness_runs_from_sim_tests_in_a_test_and_nowhere_else() {
+    const TEST: &str = "[[test]]\nname = \"{}\"\nharness = false\n\n";
+    let scratch = scratch("harness-main");
+    write(
+        &scratch,
+        "charpente-sim/Cargo.toml",
+        "[package]\nname = \"charpente-sim\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
+    );
+    write(
+        &scratch,
+        "charpente-sim/src/lib.rs",
+        "pub mod harness {
+    pub fn main(_package: &'static str) -> ! {
+        loop {}
+    }
+}
+#[macro_export]
+macro_rules! sim_tests {
+    () => {
+        #[allow(clippy::disallowed_methods)]
+        fn main() {
+            $crate::harness::main(env!(\"CARGO_PKG_NAME\"))
+        }
+    };
+}
+",
+    );
+    let dir = scratch.at("app");
+    base(&dir);
+    let tests = ["sim", "direct", "own"].map(|t| TEST.replace("{}", t));
+    edit(
+        &dir,
+        "Cargo.toml",
+        "[workspace]\n",
+        &format!(
+            "[dependencies]\ncharpente-sim = {{ path = \"../charpente-sim\" }}\n\n{}[workspace]\n",
+            tests.concat()
+        ),
+    );
+    write(
+        &dir,
+        "src/lib.rs",
+        "pub fn build_app() {
+    charpente_sim::harness::main(\"promises\")
+}
+pub fn nested() {
+    charpente_sim::sim_tests!();
+    main()
+}
+",
+    );
+    write(&dir, "tests/sim.rs", "charpente_sim::sim_tests!();\n");
+    write(
+        &dir,
+        "tests/direct.rs",
+        "fn main() {\n    charpente_sim::harness::main(\"promises\")\n}\n",
+    );
+    write(
+        &dir,
+        "tests/own.rs",
+        "macro_rules! sim_tests {
+    () => {
+        fn main() {
+            charpente_sim::harness::main(\"promises\")
+        }
+    };
+}
+sim_tests!();
+",
+    );
+    commit(&dir);
+    let fence = fence_only(&dir);
+    assert!(fence.passed, "{:?}", fence.errors);
+    let at = |file: &str, line| {
+        let name = "charpente_sim::harness::main".to_string();
+        (file.to_string(), line, name)
+    };
+    assert_eq!(
+        fence.holes,
+        [
+            at("src/lib.rs", 2),
+            at("src/lib.rs", 5),
+            at("tests/direct.rs", 2),
+            at("tests/own.rs", 4),
         ]
     );
 }

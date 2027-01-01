@@ -141,7 +141,8 @@ make, each with what to use instead: the clocks and timed waits
 working directory (`std::env`), stdin, other processes, `process::exit`, the
 panic hook, and `HashMap` for its hash seed. It also names charpente's own
 production edge: `ProdDisk` and the rest of `charpente::prod`, and the functions
-of `charpente::serve`. `charpente::launch` is not among them. The
+of `charpente::serve`, and `charpente_sim::harness::main`, which only
+`sim_tests!` calls. `charpente::launch` is not among them. The
 `[lints.clippy]` lines above turn each into an error, so a handler that reaches
 for the wall clock is refused at `cargo clippy` by name:
 

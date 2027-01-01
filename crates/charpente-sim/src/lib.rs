@@ -3508,6 +3508,8 @@ fn render_fired(coverage: &BTreeMap<&'static str, u64>) -> String {
 #[macro_export]
 macro_rules! sim_tests {
     ($($name:ident $(require [$($key:expr),* $(,)?])?),+ $(,)?) => {
+        // An app's own clippy.toml names `harness::main`, and this is its one caller.
+        #[allow(clippy::disallowed_methods)]
         fn main() {
             let tests: &[$crate::harness::SimTest] = &[$(
                 $crate::harness::SimTest {
@@ -3516,8 +3518,8 @@ macro_rules! sim_tests {
                     require: &[$($($key),*)?],
                 },
             )+];
-            // Nothing ambient is spelled here: a verdict's fence reads what this
-            // expands to as the app's own code.
+            // Nothing else ambient is spelled here: a verdict's fence reads what
+            // this expands to as the app's own code.
             $crate::harness::main(tests, ::std::env!("CARGO_PKG_NAME"))
         }
     };
