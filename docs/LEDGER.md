@@ -11026,6 +11026,15 @@ plan `565aacab`. No product code changed.
 - **Time.** 670 s for `cargo test`, 153 to 225 s for the script, on a machine that other work kept at a load of 60 to 110 throughout. That shows the suite holds up under load. It is not a figure to quote.
 - **Left out.** The split of CI over four runners (31922e27 on perf/test-suite) has never run on GitHub and is not in.
 
+## 2027-01-01 — one property's universes on several threads: measured, and left out; a property that panics now names its seed
+
+- **What was tried.** A property's universes on several threads, claimed in seed order, so that the failure reported is the one a serial batch stops at (branch feat/parallel-universes, 3f992105). 16 slow properties of charpente's own ran on it, trybuild's cases were split so that most share one build, and `scripts/test.py` gave each program its cores as threads.
+- **It judged the same.** Each of the 16 printed the same counts, give-ups and result on 1 and on 4 threads, and a planted failure gave the same report and seed on 1, 4 and 8.
+- **Why it is left out.** The rule was written before the timing: under 15 s off the whole suite, it does not land. Two alternating pairs through `scripts/test.py`, main at ffdda4fb against main with the change: 154 s against 146 s, and 150 s against 200 s. In the second the machine's load doubled during the run, so it says nothing. 8 s are not worth 600 lines in the runner that judges everything else.
+- **Why the gain is small.** The suites it speeds up are not what the suite waits for. With 4 threads and the clock suite's four readings of one trace merged into one, `archive` took 23 s in place of 51 and `clock` 11 in place of 40. But `demo`, `verdict` and `trybuild` take 90 to 140 s each and spend them on the cargo builds they start. Whoever wants a shorter suite starts there.
+- **What came of it.** `run_universes!` let a panic in a property's body through as it was, without the seed (hard rule 5). It now reports it as the swarm runner does. The test fails on the runner as it was.
+- **The review.** An agent that wrote none of it found nothing that blocks the panic fix, and one test that the fix made weaker: `failure_output_names_seed_and_repro` would have passed on a workload that is merely broken. It now asks for the violation's own words. Of the threads left out it found four faults, which whoever takes them up again starts with: a test of theirs is flaky under load, a later universe that aborts or hangs costs the earlier one's report, and a panic in `adjust` has no repro line.
+
 ## 2027-01-01 — a verdict took a fork of charpente from git for the platform
 
 - **What.** The verdict judges an app with charpente's simulator, so a charpente that isn't charpente's can judge nothing and report green. R66 made one built from a path a hole. The check was "cargo names no source", and a git dependency, a `[patch]` to a git fork and another registry all have one. None was named. Every release from 0.8.0 to 0.8.2 has this.

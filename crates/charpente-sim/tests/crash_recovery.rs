@@ -234,6 +234,16 @@ fn failure_output_names_seed_and_repro() {
     let msg = payload
         .downcast_ref::<String>()
         .expect("panic payload should be the failure report");
+    // A body that panics gets a report too, so the seed alone would not show that this one is the
+    // violation the base seed is pinned for.
+    let mut state = META_TEST_BASE;
+    let violation = (0..400)
+        .find_map(|_| {
+            let seed = charpente_sim::rng::splitmix64(&mut state);
+            crash_workload(&mut Sim::new(seed), false).err()
+        })
+        .expect("naive recovery must fail under the meta-test base seed");
+    assert!(msg.contains(&violation), "missing {violation:?}:\n{msg}");
     assert!(msg.contains("seed:  0x"), "missing seed line:\n{msg}");
     assert!(
         msg.contains("repro: CHARPENTE_SEED=0x") && msg.contains("--test crash_recovery"),

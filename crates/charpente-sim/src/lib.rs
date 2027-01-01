@@ -2773,7 +2773,9 @@ fn run_one(
     f: &impl Fn(&mut Sim) -> Result<(), String>,
 ) -> Outcome {
     let mut sim = Sim::new(seed);
-    if let Err(msg) = f(&mut sim) {
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut sim)))
+        .unwrap_or_else(|payload| Err(panic_message(&*payload)));
+    if let Err(msg) = ran {
         panic!("{}", failure_report(package, file, seed, &msg));
     }
     match sim.gave_up() {
@@ -5645,6 +5647,27 @@ mod tests {
                 }
                 Ok(())
             },
+        );
+    }
+
+    /// An assertion in a property's body ends the batch as an `Err` does: with the seed and the
+    /// command that replays it, from the plain runner too.
+    #[test]
+    fn the_plain_runner_reports_the_seed_of_a_body_that_panics() {
+        let payload = std::panic::catch_unwind(|| {
+            run_universes_from_in("app", "tests/shop.rs", 0x51, 4, |_| {
+                panic!("stock below zero")
+            });
+        })
+        .expect_err("a body that panics must fail the batch");
+        let seed = splitmix64(&mut 0x51);
+        let msg = panic_message(&*payload);
+        assert!(msg.contains("stock below zero"), "{msg}");
+        assert!(
+            msg.contains(&format!(
+                "CHARPENTE_SEED={seed:#x} cargo test -p app --test shop"
+            )),
+            "{msg}"
         );
     }
 
