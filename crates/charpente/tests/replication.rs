@@ -6013,9 +6013,16 @@ struct Price {
     #[index]
     cents: u64,
 }
+thread_local! {
+    /// The price whose migration fails, for a directory that was left half way.
+    static STOPS_AT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
 impl TableMigration for Price {
     type Prev = PriceV1;
     fn migrate(prev: PriceV1) -> Result<Price, MigrationError> {
+        if STOPS_AT.get() == Some(prev.id.raw()) {
+            return Err(MigrationError::Reject("stopped here".to_string()));
+        }
         Ok(Price {
             id: Id::from_raw(prev.id.raw()),
             cents: prev.dollars * 100,
@@ -13565,6 +13572,82 @@ fn a_follower_seeded_before_the_migration_takes_the_rows_as_they_are() {
         [(1, 7, "v2".to_string())],
         "a row that changed its length"
     );
+}
+
+/// The same where the primary was stopped half way through its migration, so what it hands on has
+/// rows of both versions, as a copy of its store or as its log. The follower answers none of them
+/// until the rest has arrived, and no row is migrated twice.
+#[test]
+fn a_follower_seeded_half_way_through_the_migration_reads_no_row_of_either_version() {
+    for (seed, compacted) in [(0x2EB7_0064, true), (0x2EB7_0065, false)] {
+        let sim = Sim::with_faults(seed, FaultConfig::none());
+        let horizon = 100 * 1_000_000_000;
+        let db_cfg = DbConfig {
+            migration_batch_size: 1,
+            ..if compacted {
+                seeding_db_cfg()
+            } else {
+                no_gc_cfg()
+            }
+        };
+        write_old_prices(&sim.host("p"), &db_cfg).unwrap();
+        {
+            let disk = Box::new(sim.host("p").disk());
+            let mut db = Db::open(disk, db_cfg.clone(), priced_in_cents_schema()).unwrap();
+            let plan = db.plan_migration().unwrap();
+            STOPS_AT.set(Some(4));
+            let stopped = db.run_migration(plan).unwrap_err().to_string();
+            STOPS_AT.set(None);
+            assert!(stopped.contains("row 4"), "{stopped}");
+            db.checkpoint().unwrap();
+        }
+        let witnesses = ["f:1".to_string(), "g:1".to_string()];
+        store_witnesses(&sim.host("p").disk(), &witnesses).unwrap();
+        let spawn = |host: &str, cfg| {
+            let (db_cfg, schema) = (db_cfg.clone(), priced_in_cents_schema());
+            spawn_kernel_node_with_schema(&sim, host, cfg, db_cfg, horizon, true, schema).unwrap()
+        };
+        let mut p = spawn("p", primary_cfg("p:1"));
+        let db = p.kernel.as_ref().unwrap().app().db();
+        assert_eq!(db.log_base() > 0, compacted);
+        let at = db.last_applied();
+        let mut f = spawn("f", follower_cfg("f:1", "p:1"));
+        let caught_up = |node: &KNode| {
+            let db = node.kernel.as_ref().map(|kernel| kernel.app().db());
+            db.is_some_and(|db| db.last_applied() >= at)
+        };
+        krun_until(&sim, &mut [&mut p, &mut f], |ns| caught_up(ns[1]), 20_000).unwrap();
+        let db = f.kernel.as_ref().unwrap().app().db();
+        let recorded: Option<SchemaVersion> = db
+            .snapshot()
+            .unwrap()
+            .get(schema_version_id("Price"))
+            .unwrap();
+        assert_eq!(recorded.unwrap().migrating_through, Some((0, 3)));
+        let answers = read_prices(&sim, &mut [&mut p, &mut f], 1);
+        let refused = price_unreadable(FOLLOWS);
+        assert_eq!(answers[..3], [refused.clone(), refused.clone(), refused]);
+        assert_eq!(answers[3], (200, "\"1\"".to_string()));
+
+        let mut g = spawn("g", follower_cfg("g:1", "p:1"));
+        krun_until(
+            &sim,
+            &mut [&mut p, &mut f, &mut g],
+            |ns| ns.iter().all(|node| migrated(node)),
+            CONVERGE_BUDGET,
+        )
+        .unwrap();
+        for node in 0..3 {
+            let mut nodes = [&mut p, &mut f, &mut g];
+            assert_prices_read(&read_prices(&sim, &mut nodes, node));
+            let db = nodes[node].kernel.as_ref().unwrap().app().db();
+            let snap = db.snapshot().unwrap();
+            for k in 1..=PRICES {
+                let price = snap.get(Id::<Price>::from_raw(k)).unwrap().unwrap();
+                assert_eq!(price.cents, 700 * k, "node {node}, price {k}");
+            }
+        }
+    }
 }
 
 /// The same for a pair of nodes under faults, through crashes at any point of the migration, which
