@@ -2399,7 +2399,7 @@ mod misplaced_before_0_9 {
     }
 
     const MISPLACED: &str = "migrating table \"Price\" row 77: read as version 1, it says it is \
-        row 3. Most likely a charpente before 0.9.0 misplaced it. ";
+        row 3. A charpente before 0.9.0 could misplace rows, and most likely did. ";
     const BY_HAND: &str = "see \"Misplaced rows\" in CHANGELOG.md under 0.9.0. If that version's \
         RowShape is written by hand, check first that it has the fields the table had then, in the \
         same order (GUIDE §12)";
@@ -2420,7 +2420,7 @@ mod misplaced_before_0_9 {
                          record 0. Fix: stop the node, copy its data directory, delete t.redb in \
                          the copy and start this build on it, twice if the first start is refused \
                          for unrecovered writes. If it serves, go on with the copy. If it is \
-                         refused too, or a migration of yours gave the row a new id, {BY_HAND}"
+                         refused too, or a migration of yours gave rows new ids, {BY_HAND}"
                     )
                 );
             }

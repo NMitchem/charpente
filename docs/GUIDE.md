@@ -9747,7 +9747,7 @@ isn't the key it is stored under:
 
 <!-- pinned -->
 ```text
-read as version <n>, it says it is row <id>. Most likely a charpente before 0.9.0 misplaced it.
+read as version <n>, it says it is row <id>. A charpente before 0.9.0 could misplace rows, and most likely did.
 ```
 
 The rest of the text is the way out. If the log goes back to its first record, it can still put

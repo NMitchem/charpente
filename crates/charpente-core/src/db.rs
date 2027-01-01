@@ -5514,8 +5514,8 @@ impl Db {
                 "This log can still put every row right, for it goes back to record 0. Fix: stop \
                  the node, copy its data directory, delete {} in the copy and start this build on \
                  it, twice if the first start is refused for unrecovered writes. If it serves, go \
-                 on with the copy. If it is refused too, or a migration of yours gave the row a \
-                 new id,",
+                 on with the copy. If it is refused too, or a migration of yours gave rows new \
+                 ids,",
                 self.cfg.store_path
             )
         } else {
@@ -5523,7 +5523,7 @@ impl Db {
                 .to_string()
         };
         format!(
-            "Most likely a charpente before 0.9.0 misplaced it. {log} see \"Misplaced rows\" in \
+            "A charpente before 0.9.0 could misplace rows, and most likely did. {log} see \"Misplaced rows\" in \
              CHANGELOG.md under 0.9.0. If that version's RowShape is written by hand, check first \
              that it has the fields the table had then, in the same order (GUIDE §12)"
         )
