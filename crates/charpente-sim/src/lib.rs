@@ -2689,7 +2689,7 @@ pub fn run_universes_from_in(
     if let Ok(seed_var) = std::env::var("CHARPENTE_SEED") {
         let seed = parse_seed("CHARPENTE_SEED", &seed_var);
         eprintln!("charpente-sim [{test_file}]: replaying seed {seed:#018x}");
-        let outcome = run_one(package, test_file, seed, &f);
+        let outcome = run_one(package, file, seed, &f);
         eprintln!(
             "charpente-sim [{test_file}]: this universe {}",
             describe_outcome(&outcome)
@@ -2700,7 +2700,7 @@ pub fn run_universes_from_in(
     let mut state = base;
     let mut gave_up = 0u64;
     for _ in 0..universes {
-        if run_one(package, test_file, splitmix64(&mut state), &f).gave_up() {
+        if run_one(package, file, splitmix64(&mut state), &f).gave_up() {
             gave_up += 1;
         }
     }
@@ -2753,15 +2753,28 @@ fn test_name(file: &str) -> &str {
     stem.strip_suffix(".rs").unwrap_or(stem)
 }
 
+/// What picks the test target of `file` on cargo's command line: `" --test archive"` for
+/// `"crates/charpente/tests/archive/while_serving.rs"`, a module of that target. A unit test has no
+/// target to name, so its repro runs the whole package.
+fn test_target(file: &str) -> String {
+    let mut parts = file
+        .split('/')
+        .skip_while(|p| !matches!(*p, "src" | "tests"));
+    match (parts.next(), parts.next()) {
+        (Some("tests"), Some(target)) => format!(" --test {}", test_name(target)),
+        _ => String::new(),
+    }
+}
+
 fn run_one(
     package: &str,
-    test_file: &str,
+    file: &str,
     seed: u64,
     f: &impl Fn(&mut Sim) -> Result<(), String>,
 ) -> Outcome {
     let mut sim = Sim::new(seed);
     if let Err(msg) = f(&mut sim) {
-        panic!("{}", failure_report(package, test_file, seed, &msg));
+        panic!("{}", failure_report(package, file, seed, &msg));
     }
     match sim.gave_up() {
         Some(reason) => Outcome::GaveUp {
@@ -2772,9 +2785,10 @@ fn run_one(
     }
 }
 
-fn failure_report(package: &str, test_file: &str, seed: u64, msg: &str) -> String {
+fn failure_report(package: &str, file: &str, seed: u64, msg: &str) -> String {
+    let (test_file, target) = (test_name(file), test_target(file));
     format!(
-        "\nsim failure in {test_file}: {msg}\n  seed:  {seed:#018x}\n  repro: CHARPENTE_SEED={seed:#x} cargo test -p {package} --test {test_file} -- --nocapture\n"
+        "\nsim failure in {test_file}: {msg}\n  seed:  {seed:#018x}\n  repro: CHARPENTE_SEED={seed:#x} cargo test -p {package}{target} -- --nocapture\n"
     )
 }
 
@@ -3019,7 +3033,7 @@ pub fn run_universes_swarm_with_in(
         eprintln!(
             "charpente-sim [{test_file}]: replaying seed {seed:#018x} — coverage requirements skipped under CHARPENTE_SEED"
         );
-        let end = run_one_swarm_with(package, test_file, seed, &adjust, &f);
+        let end = run_one_swarm_with(package, file, seed, &adjust, &f);
         eprintln!(
             "charpente-sim [{test_file}]: this universe {}",
             describe_outcome(&end.outcome)
@@ -3067,7 +3081,7 @@ pub fn run_universes_swarm_with_in(
     let mut gave_up = 0u64;
     for _ in 0..universes {
         let seed = splitmix64(&mut state);
-        let end = run_one_swarm_with(package, test_file, seed, &adjust, &f);
+        let end = run_one_swarm_with(package, file, seed, &adjust, &f);
         if end.outcome.gave_up() {
             gave_up += 1;
         }
@@ -3422,7 +3436,7 @@ fn run_universe_with_adjust(
 
 fn run_one_swarm_with(
     package: &str,
-    test_file: &str,
+    file: &str,
     seed: u64,
     adjust: &impl Fn(u64, &mut FaultConfig),
     f: &impl Fn(&mut Sim) -> Result<(), String>,
@@ -3431,7 +3445,7 @@ fn run_one_swarm_with(
         Ok(end) => end,
         Err((cfg, coverage, msg)) => panic!(
             "{}",
-            swarm_failure_report(package, test_file, seed, &cfg, &coverage, &msg)
+            swarm_failure_report(package, file, seed, &cfg, &coverage, &msg)
         ),
     }
 }
@@ -3448,14 +3462,15 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 
 fn swarm_failure_report(
     package: &str,
-    test_file: &str,
+    file: &str,
     seed: u64,
     cfg: &FaultConfig,
     coverage: &BTreeMap<&'static str, u64>,
     msg: &str,
 ) -> String {
+    let (test_file, target) = (test_name(file), test_target(file));
     format!(
-        "\nsim failure in {test_file}: {msg}\n  seed:   {seed:#018x}\n  config: {cfg:?}\n  fired:  {}\n  repro:  CHARPENTE_SEED={seed:#x} cargo test -p {package} --test {test_file} -- --nocapture\n",
+        "\nsim failure in {test_file}: {msg}\n  seed:   {seed:#018x}\n  config: {cfg:?}\n  fired:  {}\n  repro:  CHARPENTE_SEED={seed:#x} cargo test -p {package}{target} -- --nocapture\n",
         render_fired(coverage)
     )
 }
@@ -4281,7 +4296,7 @@ mod tests {
     fn failure_report_contains_seed_and_repro() {
         let report = failure_report(
             "charpente-sim",
-            "crash_recovery",
+            "crates/charpente-sim/tests/crash_recovery.rs",
             0xABCD,
             "record 3 corrupt",
         );
@@ -4292,6 +4307,46 @@ mod tests {
             ),
             "{report}"
         );
+    }
+
+    /// `cargo test --test while_serving` is an error when `while_serving` is a module of `archive`.
+    #[test]
+    fn a_repro_names_the_target_and_not_the_module() {
+        let repro = |file: &str| {
+            let report = failure_report("app", file, 0xABCD, "m");
+            let line = report.lines().find(|l| l.contains("repro:")).unwrap();
+            line.split("cargo test ").nth(1).unwrap().to_string()
+        };
+        for (file, command) in [
+            ("tests/sim.rs", "-p app --test sim -- --nocapture"),
+            (
+                "crates/app/tests/sim.rs",
+                "-p app --test sim -- --nocapture",
+            ),
+            (
+                "crates/app/tests/sim/late.rs",
+                "-p app --test sim -- --nocapture",
+            ),
+            (
+                "crates/app/tests/sim/main.rs",
+                "-p app --test sim -- --nocapture",
+            ),
+            ("crates/app/src/lib.rs", "-p app -- --nocapture"),
+            ("crates/app/src/tests/late.rs", "-p app -- --nocapture"),
+        ] {
+            assert_eq!(repro(file), command, "{file}");
+        }
+        let nested = "crates/app/tests/sim/late.rs";
+        let swarm = swarm_failure_report(
+            "app",
+            nested,
+            1,
+            &FaultConfig::none(),
+            &BTreeMap::new(),
+            "m",
+        );
+        assert!(swarm.contains("-p app --test sim -- "), "{swarm}");
+        assert!(swarm.contains("sim failure in late: m"), "{swarm}");
     }
 
     #[test]
