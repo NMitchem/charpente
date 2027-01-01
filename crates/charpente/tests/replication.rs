@@ -121,6 +121,10 @@ impl RowShape for WidgetV1 {
     fn fingerprint(_: &str) -> Option<u64> {
         <Self as Row>::FINGERPRINT
     }
+
+    fn row_id(&self) -> u64 {
+        self.id.raw()
+    }
     fn encode_row(&self, out: &mut Vec<u8>) {
         Row::encode_row(self, out)
     }
@@ -4096,6 +4100,10 @@ impl RowShape for GizmoV1 {
     const VERSION: u32 = 1;
     fn fingerprint(_: &str) -> Option<u64> {
         <Self as Row>::FINGERPRINT
+    }
+
+    fn row_id(&self) -> u64 {
+        self.id.raw()
     }
     fn encode_row(&self, out: &mut Vec<u8>) {
         Row::encode_row(self, out)

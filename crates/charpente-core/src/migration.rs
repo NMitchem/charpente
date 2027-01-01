@@ -41,7 +41,8 @@ pub trait TableMigration: RowShape {
 
 /// Why a step failed. `Decode`: the bytes did not parse under the OLD
 /// version's own codec (corruption — drift is the fingerprint gate's
-/// job). `Reject`: the author's fallible conversion refused a value.
+/// job). `Reject`: the author's fallible conversion refused a value, or the
+/// row's id isn't the key it is stored under (`migration_step_fn`).
 #[derive(Debug)]
 pub enum MigrationError {
     Decode(io::Error),
@@ -65,13 +66,43 @@ pub struct MigrationStep {
     pub to_version: u32,
     /// `RowShape::fingerprint` of the shape the step reads.
     pub from_fingerprint: Option<u64>,
-    pub apply: fn(&[u8]) -> Result<Vec<u8>, MigrationError>,
+    /// The id in a row's bytes at `from_version`.
+    pub row_id: fn(&[u8]) -> io::Result<u64>,
+    /// Takes the row's id too, the key it is stored under.
+    pub apply: fn(u64, &[u8]) -> Result<Vec<u8>, MigrationError>,
 }
 
-/// The erased step fn for one `TableMigration` impl.
-pub fn migration_step_fn<Step: TableMigration>(bytes: &[u8]) -> Result<Vec<u8>, MigrationError> {
+/// The erased `row_id` for the shape one `TableMigration` impl reads.
+pub(crate) fn prev_row_id<Step: TableMigration>(bytes: &[u8]) -> io::Result<u64> {
+    Ok(Step::Prev::decode_row(bytes)?.row_id())
+}
+
+/// The erased step fn for one `TableMigration` impl. The rewritten row goes
+/// back under the key `id` undecoded, so this is where a row that names
+/// another one is stopped, before the step and after it.
+pub fn migration_step_fn<Step: TableMigration>(
+    id: u64,
+    bytes: &[u8],
+) -> Result<Vec<u8>, MigrationError> {
     let prev = Step::Prev::decode_row(bytes).map_err(MigrationError::Decode)?;
+    if prev.row_id() != id {
+        return Err(MigrationError::Reject(format!(
+            "read as version {}, its bytes are row {}'s. Fix: give that version's \
+             #[row_shape] the fields the table had then, in the same order. If it has them, a \
+             charpente before 0.9.0 misplaced the row: CHANGELOG.md says under 0.9.0 how to move it",
+            Step::Prev::VERSION,
+            prev.row_id(),
+        )));
+    }
     let cur = Step::migrate(prev)?;
+    if cur.row_id() != id {
+        return Err(MigrationError::Reject(format!(
+            "its migration to version {} makes it row {}, and a migration keeps every row's id. \
+             Fix: build the new row's id from the old one's, Id::from_raw(prev.id.raw())",
+            Step::VERSION,
+            cur.row_id(),
+        )));
+    }
     let mut out = Vec::new();
     cur.encode_row(&mut out);
     Ok(out)
@@ -321,33 +352,45 @@ mod tests {
     // #[table] generate, written by hand (core cannot use its own macros).
     struct WidgetV1 {
         count: u32,
+        id: u64,
     }
     impl RowShape for WidgetV1 {
         const VERSION: u32 = 1;
+        fn row_id(&self) -> u64 {
+            self.id
+        }
         fn encode_row(&self, out: &mut Vec<u8>) {
             self.count.encode(out);
+            self.id.encode(out);
         }
         fn decode_row(bytes: &[u8]) -> io::Result<WidgetV1> {
             let input = &mut &bytes[..];
             Ok(WidgetV1 {
                 count: u32::decode(input)?,
+                id: u64::decode(input)?,
             })
         }
     }
     struct Widget {
         count: u32,
+        id: u64,
         label: String,
     }
     impl RowShape for Widget {
         const VERSION: u32 = 2;
+        fn row_id(&self) -> u64 {
+            self.id
+        }
         fn encode_row(&self, out: &mut Vec<u8>) {
             self.count.encode(out);
+            self.id.encode(out);
             self.label.encode(out);
         }
         fn decode_row(bytes: &[u8]) -> io::Result<Widget> {
             let input = &mut &bytes[..];
             Ok(Widget {
                 count: u32::decode(input)?,
+                id: u64::decode(input)?,
                 label: String::decode(input)?,
             })
         }
@@ -356,24 +399,54 @@ mod tests {
         type Prev = WidgetV1;
         fn migrate(prev: WidgetV1) -> Result<Widget, MigrationError> {
             Ok(Widget {
+                id: if prev.count == 13 { 13 } else { prev.id },
                 count: prev.count,
                 label: "unlabeled".to_string(),
             })
         }
     }
 
+    fn v1(count: u32, id: u64) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        WidgetV1 { count, id }.encode_row(&mut bytes);
+        bytes
+    }
+
     #[test]
     fn migration_step_fn_decodes_migrates_reencodes() {
-        let mut old = Vec::new();
-        WidgetV1 { count: 7 }.encode_row(&mut old);
-        let new = migration_step_fn::<Widget>(&old).unwrap();
-        let widget = Widget::decode_row(&new).unwrap();
-        assert_eq!((widget.count, widget.label.as_str()), (7, "unlabeled"));
+        let old = v1(7, 4);
+        assert_eq!(prev_row_id::<Widget>(&old).unwrap(), 4);
+        let widget = Widget::decode_row(&migration_step_fn::<Widget>(4, &old).unwrap()).unwrap();
+        assert_eq!(
+            (widget.count, widget.id, widget.label.as_str()),
+            (7, 4, "unlabeled")
+        );
     }
 
     #[test]
     fn migration_step_fn_surfaces_decode_failure() {
-        let err = migration_step_fn::<Widget>(&[]).unwrap_err();
+        let err = migration_step_fn::<Widget>(4, &[]).unwrap_err();
         assert!(matches!(err, MigrationError::Decode(_)), "{err:?}");
+    }
+
+    /// The rewritten row goes back under the key it had, undecoded.
+    #[test]
+    fn a_row_whose_id_is_not_its_key_is_refused_before_the_step_and_after_it() {
+        let why = |id, row: &[u8]| {
+            migration_step_fn::<Widget>(id, row)
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(
+            why(4, &v1(7, 500)),
+            "read as version 1, its bytes are row 500's. Fix: give that version's #[row_shape] \
+             the fields the table had then, in the same order. If it has them, a charpente \
+             before 0.9.0 misplaced the row: CHANGELOG.md says under 0.9.0 how to move it"
+        );
+        assert_eq!(
+            why(4, &v1(13, 4)),
+            "its migration to version 2 makes it row 13, and a migration keeps every row's id. \
+             Fix: build the new row's id from the old one's, Id::from_raw(prev.id.raw())"
+        );
     }
 }

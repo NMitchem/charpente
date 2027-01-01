@@ -613,9 +613,10 @@ fn a_clock_refusal_in_the_outbound_fixtures_tail_is_waited_out() {
                 "--filter",
                 "orders_charge_once",
                 // 0.5.0 added the outage axis, and both seeds draw it. With
-                // it on (the seed as drawn, not this run), 0x37c7… sees eleven
-                // refused calls and one charge Dead, and no charge re-called;
-                // 0x4af3… makes no call, so the axis is inert there. This run
+                // it on (the seed as drawn, not this run), 0x37c7…'s first
+                // call lands and loses its reply, one more is refused, and a
+                // charge is re-called; 0x4af3… makes no call, so the axis is
+                // inert there. This run
                 // turns it off with `--faults-off`. The receipts can rename a
                 // universe in which an order became durable, but with the
                 // outage off 0x37c7… still shows the case it was chosen for,

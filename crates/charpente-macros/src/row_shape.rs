@@ -29,8 +29,28 @@ pub(crate) fn expand(input: DeriveInput, version: u32) -> syn::Result<proc_macro
     let mut field_idents = Vec::new();
     let mut field_types = Vec::new();
     let mut emitted_fields = Vec::new();
+    let mut row_id = None;
     for field in &fields.named {
         let ident = field.ident.as_ref().expect("named fields have idents");
+        if ident == "id" {
+            let ty = match &field.ty {
+                syn::Type::Path(p) => p.path.segments.last().map(|s| s.ident.to_string()),
+                _ => None,
+            };
+            row_id = match ty.as_deref() {
+                Some("Id") => Some(quote! { self.id.raw() }),
+                Some("u64") => Some(quote! { self.id }),
+                _ => {
+                    return Err(Error::new(
+                        field.ty.span(),
+                        format!(
+                            "the `id` field of a #[row_shape] must be `Id<{name_str}>` — replay \
+                             keys the rows of this version by it"
+                        ),
+                    ));
+                }
+            };
+        }
         if field.attrs.iter().any(|a| a.path().is_ident("index")) {
             return Err(Error::new(
                 field.span(),
@@ -47,6 +67,17 @@ pub(crate) fn expand(input: DeriveInput, version: u32) -> syn::Result<proc_macro
     }
 
     let fold = crate::fingerprint::fold_around(name, &field_idents, &field_types);
+    let Some(row_id) = row_id else {
+        return Err(Error::new(
+            input.span(),
+            format!(
+                "missing `id: Id<{name_str}>` field — a #[row_shape] is the struct the #[table] \
+                 was at that version, with all its fields in the same order, and replay keys the \
+                 rows of that version by `id`"
+            ),
+        ));
+    };
+
     let attrs = &input.attrs;
     let vis = &input.vis;
     Ok(quote! {
@@ -62,6 +93,10 @@ pub(crate) fn expand(input: DeriveInput, version: u32) -> syn::Result<proc_macro
                 ::std::option::Option::Some(
                     ::charpente::core::migration::shape_fingerprint(&[#(#fold),*], table),
                 )
+            }
+
+            fn row_id(&self) -> u64 {
+                #row_id
             }
 
             fn encode_row(&self, out: &mut ::std::vec::Vec<u8>) {

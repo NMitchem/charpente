@@ -1350,6 +1350,94 @@ fn row_shape_roundtrips_under_its_own_codec() {
     assert_eq!((back.id, back.count), (4, 9));
 }
 
+/// A table's `id` can be any of its fields.
+#[charpente::row_shape(version = 1)]
+struct PriceV1 {
+    cents: u64,
+    id: Id<PriceV1>,
+}
+
+/// The table in the build before the one that changed it.
+mod price_before {
+    use super::*;
+
+    #[table(global)]
+    pub struct Price {
+        pub cents: u64,
+        pub id: Id<Price>,
+    }
+}
+
+#[table(version = 2, global)]
+struct Price {
+    cents: u64,
+    id: Id<Price>,
+    note: String,
+}
+
+impl charpente::core::migration::TableMigration for Price {
+    type Prev = PriceV1;
+    fn migrate(prev: PriceV1) -> Result<Price, charpente::core::migration::MigrationError> {
+        Ok(Price {
+            cents: prev.cents,
+            id: Id::from_raw(prev.id.raw()),
+            note: String::new(),
+        })
+    }
+}
+
+/// A new version starts on a log that the build before it was killed on, and then goes on, or is
+/// taken back first. Replay can't decode that build's rows as its own and has to find the key of
+/// each. It used to take a row's first 8 bytes, here the price, and one row was left of the three.
+#[test]
+fn a_new_version_keeps_every_row_of_a_table_whose_id_is_not_its_first_field() {
+    let open = |sim: &Sim, schema| Db::open(Box::new(sim.disk()), DbConfig::default(), schema);
+    let old = || Schema::new().table::<price_before::Price>();
+    let new = || Schema::new().table::<Price>().migration::<Price>("Price");
+    for taken_back in [false, true] {
+        let sim = Sim::with_faults(0x1D_1A57, FaultConfig::none());
+        let mut db = open(&sim, old()).unwrap();
+        for id in 1..=4 {
+            let price = price_before::Price {
+                cents: 500,
+                id: Id::from_raw(id),
+            };
+            db.transact(|tx| -> Result<(), ()> {
+                tx.put(&price);
+                Ok(())
+            })
+            .unwrap();
+        }
+        let gone = Id::<price_before::Price>::from_raw(4);
+        db.transact(|tx| -> Result<(), ()> {
+            tx.delete(gone);
+            Ok(())
+        })
+        .unwrap();
+        sim.restart(); // a `kill -9` before the next checkpoint
+        drop(db);
+
+        let refused = open(&sim, new()).unwrap_err().to_string();
+        assert!(refused.contains("unrecovered writes"), "{refused}");
+        if taken_back {
+            let snap = open(&sim, old()).unwrap().snapshot().unwrap();
+            let rows = snap.scan::<price_before::Price>().unwrap();
+            let rows: Vec<_> = rows.iter().map(|p| (p.id.raw(), p.cents)).collect();
+            assert_eq!(rows, [(1, 500), (2, 500), (3, 500)]);
+        }
+        let mut db = open(&sim, new()).unwrap();
+        db.migrate_schema().unwrap();
+        let snap = db.snapshot().unwrap();
+        let rows = snap.scan::<Price>().unwrap();
+        let rows: Vec<_> = rows.iter().map(|p| (p.id.raw(), p.cents)).collect();
+        assert_eq!(rows, [(1, 500), (2, 500), (3, 500)]);
+        for id in 1..=3 {
+            let price = snap.get(Id::<Price>::from_raw(id)).unwrap();
+            assert_eq!(price.map(|p| p.id.raw()), Some(id));
+        }
+    }
+}
+
 /// A batch is one commit point (MANIFESTO §5): a failure anywhere in it must
 /// leave the store exactly where it started, not partway through.
 #[test]
@@ -1673,20 +1761,18 @@ fn an_old_shape_that_the_rows_were_not_written_in_is_refused_by_name() {
         let text = err.to_string();
         let (before, rest) = text.split_once(" (0x").expect("the shape compiled");
         let (_, after) = rest
-            .split_once(" recorded with the rows), ")
+            .split_once(" recorded with the rows). ")
             .expect("and the one recorded");
         assert_eq!(
             before,
-            "table \"Package\" can't be migrated from version 1 to version 2: the \
-             #[row_shape(version = 1)] that its migration reads is not the shape that its rows \
-             were written in",
+            "table \"Package\" has rows of version 1, and the #[row_shape(version = 1)] in this \
+             binary is not the shape that its rows were written in",
             "{wrong}"
         );
         assert_eq!(
             after,
-            "so it could read wrong values out of them and report nothing. No row was changed. \
-             Fix: give the #[row_shape] \
-             the fields that the #[table] had at version 1, with the same names, in the same \
+            "It could take one row for another, or read wrong values, and report nothing. No row \
+             was changed. Fix: give the #[row_shape] the fields that the #[table] had at version 1, with the same names, in the same \
              order, and with every type spelled as it was there, and start again (GUIDE §12)",
             "{wrong}"
         );
@@ -1809,7 +1895,7 @@ fn an_old_shape_is_compared_only_with_rows_that_it_will_read() {
     let mut db = open(&sim, mislaid::schema());
     let err = db.migrate_schema().unwrap_err().to_string();
     assert!(
-        err.contains("the #[row_shape(version = 1)] that its migration reads"),
+        err.contains("the #[row_shape(version = 1)] in this binary"),
         "{err}"
     );
     drop(db);
@@ -1914,4 +2000,89 @@ fn a_type_that_was_renamed_since_keeps_its_old_name_beside_the_old_shape() {
     db.migrate_schema().unwrap();
     let rows = db.snapshot().unwrap().scan::<aliased::Price>().unwrap();
     assert_eq!((rows[0].amount, rows[0].paid), (700, false));
+}
+
+/// Two fields of eight bytes, one of them the id, and an old shape that has them in the other
+/// order. `plain` has the right one, and says `u64` for its id.
+mod labels {
+    use charpente::core::migration::{MigrationError, TableMigration};
+    use charpente::{Id, row_shape, table};
+
+    pub mod before {
+        use charpente::{Id, table};
+        #[table(global)]
+        pub struct Label {
+            pub cents: u64,
+            pub id: Id<Label>,
+        }
+    }
+
+    macro_rules! after {
+        ($module:ident, { $($fields:tt)* }, $prev:ident => $id:expr) => {
+            pub mod $module {
+                use super::*;
+                #[row_shape(version = 1)]
+                pub struct LabelV1 { $($fields)* }
+                #[table(version = 2, global)]
+                pub struct Label { pub id: Id<Label>, pub cents: u64, pub text: String }
+                impl TableMigration for Label {
+                    type Prev = LabelV1;
+                    fn migrate($prev: LabelV1) -> Result<Label, MigrationError> {
+                        Ok(Label { id: Id::from_raw($id), cents: $prev.cents, text: String::new() })
+                    }
+                }
+                pub fn schema() -> charpente::Schema {
+                    charpente::Schema::new().table::<Label>().migration::<Label>("Label")
+                }
+            }
+        };
+    }
+    after!(swapped, { pub id: Id<LabelV1>, pub cents: u64 }, prev => prev.id.raw());
+    after!(plain, { pub cents: u64, pub id: u64 }, prev => prev.id);
+}
+
+/// A start replays the rows that the build before it was killed on, and reads the key of each
+/// through the old shape. It files them before any migration looks at them, and the next start
+/// finds them where they are. So an old shape that isn't theirs is refused there already: this
+/// one reads the price as the key, and would leave one row of three.
+#[test]
+fn an_old_shape_that_is_not_the_rows_own_files_none_of_them() {
+    use labels::{before, plain, swapped};
+    let sim = Sim::with_faults(0x2EB7_0085, FaultConfig::none());
+    let open = |schema| Db::open(Box::new(sim.disk()), DbConfig::default(), schema);
+    let old = || Schema::new().table::<before::Label>();
+    let mut db = open(old()).unwrap();
+    for id in 1..=3 {
+        db.transact(|tx| -> Result<(), ()> {
+            tx.put(&before::Label {
+                cents: 500,
+                id: Id::from_raw(id),
+            });
+            Ok(())
+        })
+        .unwrap();
+    }
+    sim.restart(); // a `kill -9` before the next checkpoint
+    drop(db);
+
+    let refused = open(swapped::schema()).unwrap_err();
+    assert!(Refusal::of(&refused).is_some(), "{refused}");
+    let refused = refused.to_string();
+
+    let snap = open(old()).unwrap().snapshot().unwrap();
+    let rows = snap.scan::<before::Label>().unwrap();
+    let rows: Vec<_> = rows.iter().map(|l| (l.id.raw(), l.cents)).collect();
+    assert_eq!(rows, [(1, 500), (2, 500), (3, 500)], "after: {refused}");
+    assert!(
+        refused.contains("is not the shape that its rows were written in"),
+        "{refused}"
+    );
+    drop(snap);
+
+    // `id: u64` reads the same bytes as `id: Id<Label>`, and `#[row_shape]` takes either.
+    let mut db = open(plain::schema()).unwrap();
+    db.migrate_schema().unwrap();
+    let rows = db.snapshot().unwrap().scan::<plain::Label>().unwrap();
+    let rows: Vec<_> = rows.iter().map(|l| (l.id.raw(), l.cents)).collect();
+    assert_eq!(rows, [(1, 500), (2, 500), (3, 500)]);
 }

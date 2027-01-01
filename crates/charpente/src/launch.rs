@@ -35,6 +35,7 @@ pub const LAUNCH_USAGE: &str = "usage: <app> [describe [--format json|human]]\n 
 /// function selects — the production dir for serving, an ephemeral temp dir
 /// for describe (spec §1.2, ruling 7) — which is why the app hands over a
 /// builder, not a built App.
+#[allow(clippy::disallowed_methods)] // the edge itself: the process's arguments and its exit code
 pub fn launch(
     addr: &str,
     data_dir: &str,
@@ -82,6 +83,7 @@ enum Format {
 /// T3): every named error string here is product surface (CLAUDE.md hard
 /// rule 5) and must be pinned byte-exact by a test, which needs it captured
 /// the same way `out` is.
+#[allow(clippy::disallowed_methods)] // the edge itself: mounts the production disk, entropy, bucket and server
 pub(crate) fn dispatch(
     args: &[String],
     addr: &str,
@@ -361,7 +363,7 @@ pub const RESTORE_USAGE: &str = "usage: <app> restore --from BUCKET --prefix PRE
 --force          discard a destination timeline the archive cannot prove is its own\n\
 \n\
 Stop the node before restoring into its data directory. Restore discards the store file and\n\
-the WAL outright, and nothing detects a process still serving from them.\n\
+the WAL outright, and it refuses a directory that another process is using.\n\
 \n\
 Restore REPLACES a data directory; it never merges into one. Restoring IN PLACE over a node\n\
 that has run since its last restore is the ordinary case, not an edge case, and it needs\n\
@@ -379,6 +381,7 @@ make that exactly-once-observable.";
 /// tables needs the app's `#[table]` types; the CLI links `charpente`, never
 /// the operator's crate, and `charpente restore --dir` therefore builds the
 /// app and execs this, exactly as `charpente describe --dir` does.
+#[allow(clippy::disallowed_methods)] // the edge itself: mounts the directory and bucket it restores between
 fn restore_verb(
     args: &[String],
     data_dir: &str,
@@ -539,6 +542,7 @@ fn restore_verb(
 /// Ephemeral-disk describe (spec §1.2, ruling 7): a temp directory this
 /// function creates and destroys itself — `data_dir` is never touched, so
 /// `describe` is safe to run against a live server's data directory.
+#[allow(clippy::disallowed_methods)] // the edge itself: a scratch directory it makes and removes
 fn describe(
     build: impl Fn(Box<dyn Disk>, Box<dyn Entropy>) -> io::Result<App>,
     format: Format,
@@ -1942,23 +1946,18 @@ mod tests {
         let bucket = archived_bucket("partial", 1);
         let dest = tmp_dir("partial-dest");
 
-        // Delete one snapshot batch object: restore verifies the manifest,
-        // the meta and the whole chain first, so this fails only once the
-        // destination has already been discarded and is being rebuilt.
+        // Delete an object of the app's own table: restore verifies the manifest, the
+        // meta, the whole chain and charpente.schema_versions first, so this
+        // fails only once the destination has already been discarded and is
+        // being rebuilt.
         let m = std::fs::read_dir(bucket.join(BUCKET_PREFIX))
             .unwrap()
             .filter_map(Result::ok)
             .map(|e| e.path())
             .find(|p| p.is_dir())
             .expect("the generation directory");
-        let batch = std::fs::read_dir(m.join("snapshot"))
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .find(|p| p.is_dir())
-            .expect("a table's batch directory");
-        let victim = std::fs::read_dir(&batch)
-            .unwrap()
+        let victim = std::fs::read_dir(m.join("snapshot/RestoreItem"))
+            .expect("the table's batch directory")
             .filter_map(Result::ok)
             .map(|e| e.path())
             .next()
@@ -2091,10 +2090,8 @@ mod tests {
             RESTORE_USAGE.contains("job queue") || RESTORE_USAGE.contains("pending jobs"),
             "the help must say the job queue comes back: {RESTORE_USAGE}"
         );
-        // The one way this verb leaves an operator worse off that nothing in
-        // the code detects: restore discards the store file and the WAL of a
-        // directory a node may still be serving from. No lock exists, so the
-        // help text is the whole mitigation.
+        // A node that is still serving has its directory locked, so restore
+        // refuses it. The help says so before the operator meets the refusal.
         assert!(
             RESTORE_USAGE.contains("Stop the node"),
             "the help must say to stop the node first: {RESTORE_USAGE}"

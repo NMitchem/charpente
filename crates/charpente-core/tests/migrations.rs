@@ -3,16 +3,20 @@
 //! resumability against the uninterrupted twin, the RED-provable drift
 //! meta-test (hard rule 3), multi-step chain determinism, in-flight-target
 //! refusal + rejection-mid-chain, index-rebuild idempotency, and replay
-//! determinism. Fixtures duplicate migration_gate.rs's WidgetV1/WidgetDrifted/
-//! Widget2 (integration test binaries do not share code in this repo —
-//! materialize.rs vs engine.rs precedent) plus a new Widget3 step.
+//! determinism. No row here starts with its id, so a replay that guesses where
+//! it is files rows under wrong keys. Fixtures duplicate migration_gate.rs's
+//! WidgetV1/WidgetDrifted/Widget2 (integration test binaries do not share code
+//! in this repo — materialize.rs vs engine.rs precedent) plus a new Widget3
+//! step.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
-use charpente_core::db::{Db, DbConfig, Refusal, Schema, TableBehindRefusal, Tenant, Tx, TxError};
+use charpente_core::db::{
+    Db, DbConfig, Refusal, Schema, Seeder, TableBehindRefusal, Tenant, Tx, TxError,
+};
 use charpente_core::migration::{MigrationError, SchemaVersion, TableMigration, schema_version_id};
-use charpente_core::table::{Codec, Id, IndexDef, Row, RowShape, Unscoped, View};
+use charpente_core::table::{Codec, Id, IndexDef, Row, RowShape, UNSCOPED, Unscoped, View};
 use charpente_sim::checks::Losses;
 use charpente_sim::{FaultConfig, Sim, run_universes_swarm_with};
 
@@ -30,14 +34,14 @@ impl Row for WidgetV1 {
         self.id
     }
     fn encode_row(&self, out: &mut Vec<u8>) {
-        self.id.encode(out);
         self.count.encode(out);
+        self.id.encode(out);
     }
     fn decode_row(bytes: &[u8]) -> io::Result<WidgetV1> {
         let input = &mut &bytes[..];
         Ok(WidgetV1 {
-            id: Id::decode(input)?,
             count: u32::decode(input)?,
+            id: Id::decode(input)?,
         })
     }
 }
@@ -45,6 +49,10 @@ impl RowShape for WidgetV1 {
     const VERSION: u32 = 1;
     fn fingerprint(_: &str) -> Option<u64> {
         <Self as Row>::FINGERPRINT
+    }
+
+    fn row_id(&self) -> u64 {
+        self.id.raw()
     }
     fn encode_row(&self, out: &mut Vec<u8>) {
         Row::encode_row(self, out)
@@ -69,15 +77,15 @@ impl Row for WidgetDrifted {
         self.id
     }
     fn encode_row(&self, out: &mut Vec<u8>) {
-        self.id.encode(out);
         self.count.encode(out);
+        self.id.encode(out);
         self.extra.encode(out);
     }
     fn decode_row(bytes: &[u8]) -> io::Result<WidgetDrifted> {
         let input = &mut &bytes[..];
         Ok(WidgetDrifted {
-            id: Id::decode(input)?,
             count: u32::decode(input)?,
+            id: Id::decode(input)?,
             extra: bool::decode(input)?,
         })
     }
@@ -98,15 +106,15 @@ impl Row for Widget2 {
         self.id
     }
     fn encode_row(&self, out: &mut Vec<u8>) {
-        self.id.encode(out);
         self.count.encode(out);
+        self.id.encode(out);
         self.label.encode(out);
     }
     fn decode_row(bytes: &[u8]) -> io::Result<Widget2> {
         let input = &mut &bytes[..];
         Ok(Widget2 {
-            id: Id::decode(input)?,
             count: u32::decode(input)?,
+            id: Id::decode(input)?,
             label: String::decode(input)?,
         })
     }
@@ -115,6 +123,10 @@ impl RowShape for Widget2 {
     const VERSION: u32 = 2;
     fn fingerprint(_: &str) -> Option<u64> {
         <Self as Row>::FINGERPRINT
+    }
+
+    fn row_id(&self) -> u64 {
+        self.id.raw()
     }
     fn encode_row(&self, out: &mut Vec<u8>) {
         Row::encode_row(self, out)
@@ -150,16 +162,16 @@ impl Row for Widget3 {
         self.id
     }
     fn encode_row(&self, out: &mut Vec<u8>) {
-        self.id.encode(out);
         self.count.encode(out);
+        self.id.encode(out);
         self.label.encode(out);
         self.tag.encode(out);
     }
     fn decode_row(bytes: &[u8]) -> io::Result<Widget3> {
         let input = &mut &bytes[..];
         Ok(Widget3 {
-            id: Id::decode(input)?,
             count: u32::decode(input)?,
+            id: Id::decode(input)?,
             label: String::decode(input)?,
             tag: u8::decode(input)?,
         })
@@ -169,6 +181,10 @@ impl RowShape for Widget3 {
     const VERSION: u32 = 3;
     fn fingerprint(_: &str) -> Option<u64> {
         <Self as Row>::FINGERPRINT
+    }
+
+    fn row_id(&self) -> u64 {
+        self.id.raw()
     }
     fn encode_row(&self, out: &mut Vec<u8>) {
         Row::encode_row(self, out)
@@ -236,8 +252,14 @@ fn seed_v1(sim: &Sim, rows: u64) {
 /// (e.g. a config with only `write_error` active and no crash axes at all
 /// can still, for an unlucky seed, fail every write attempt across the
 /// whole budget). It also means a durable refusal ended the loop, and the
-/// universe is already given up under that name.
-fn seed_v1_result(sim: &Sim, losses: &mut Losses, rows: u64) -> Result<Option<usize>, String> {
+/// universe is already given up under that name. `killed`: the build stops
+/// before the store has the seed on disk, so the next one replays it.
+fn seed_v1_result(
+    sim: &Sim,
+    losses: &mut Losses,
+    rows: u64,
+    killed: bool,
+) -> Result<Option<usize>, String> {
     for _round in 0..SEED_ROUNDS {
         let attempt: io::Result<(Db, u64)> = (|| {
             let mut db = Db::open(
@@ -261,13 +283,19 @@ fn seed_v1_result(sim: &Sim, losses: &mut Losses, rows: u64) -> Result<Option<us
             let seq = db
                 .last_applied()
                 .expect("the seed's transact committed one record");
-            db.checkpoint()?;
+            if !killed {
+                db.checkpoint()?;
+            }
             Ok((db, seq))
         })();
         match attempt {
             Ok((db, seq)) => {
                 let label = format!("the seed: {rows} WidgetV1 rows in one transact");
-                return Ok(Some(losses.acked(&db, seq, label)));
+                let ack = losses.acked(&db, seq, label);
+                if killed {
+                    sim.restart();
+                }
+                return Ok(Some(ack));
             }
             Err(e) => {
                 let msg = e.to_string();
@@ -715,7 +743,7 @@ fn a_durable_refusal_while_seeding_gives_up_at_once_by_name() {
     charpente_sim::sample_extended_fields(SEED, &mut cfg);
     let mut sim = Sim::with_faults(SEED, cfg);
     let twin = migrated_twin(20);
-    if let Err(e) = migration_universe(&mut sim, &twin) {
+    if let Err(e) = migration_universe(&mut sim, &twin, false) {
         panic!("seed {SEED:#x}: {e}");
     }
     assert_eq!(
@@ -786,7 +814,7 @@ fn a_migration_universe_whose_budget_runs_out_gives_up_by_name() {
         let result = if scoped {
             scoped_migration_universe(&mut sim, 4, &scopes, &scoped_twin)
         } else {
-            migration_universe(&mut sim, &twin)
+            migration_universe(&mut sim, &twin, false)
         };
         result.unwrap_or_else(|e| panic!("seed {seed:#x}: an exhausted budget is no failure: {e}"));
         assert_eq!(
@@ -808,6 +836,10 @@ fn a_migration_universe_whose_budget_runs_out_gives_up_by_name() {
 /// twin: 116 and 127.
 const PLAIN_GAVE_UP_CEILING: u64 = 12;
 const PLAIN_COMPLETED_FLOOR: u64 = 116;
+/// Every universe of the killed build that reaches version 2 meets the barrier,
+/// which is how a replay of version 1's rows ends.
+const KILLED_REPLAYED_FLOOR: u64 = 127;
+const KILLED_GAVE_UP_CEILING: u64 = 1;
 const SCOPED_GAVE_UP_CEILING: u64 = 1;
 const SCOPED_COMPLETED_FLOOR: u64 = 127;
 
@@ -835,10 +867,27 @@ fn migration_survives_the_fault_matrix_and_equals_the_uninterrupted_twin() {
         0x2EB7_2000,
         128,
         |_seed: u64, _cfg: &mut FaultConfig| {},
-        |sim: &mut Sim| migration_universe(sim, &twin),
+        |sim: &mut Sim| migration_universe(sim, &twin, false),
         require: ["migrations:resumed-to-completion"],
         floor: [("migrations:resumed-to-completion", PLAIN_COMPLETED_FLOOR)],
         ceiling: [("run:skipped", PLAIN_GAVE_UP_CEILING)]
+    );
+}
+
+/// The same after the build of version 1 was killed with its rows in the log
+/// alone. Version 2 replays them without decoding them as its own, so this is
+/// where a row filed under another row's key shows.
+#[test]
+fn a_new_version_keeps_every_row_it_replays_from_a_killed_build() {
+    let twin = migrated_twin(20);
+    run_universes_swarm_with!(
+        0x2EB7_6000,
+        128,
+        |_seed: u64, _cfg: &mut FaultConfig| {},
+        |sim: &mut Sim| migration_universe(sim, &twin, true),
+        require: ["migrations:resumed-to-completion"],
+        floor: [("migrations:barrier-remedied", KILLED_REPLAYED_FLOOR)],
+        ceiling: [("run:skipped", KILLED_GAVE_UP_CEILING)]
     );
 }
 
@@ -850,11 +899,15 @@ const SEED_NEVER_COMPLETED: &str = "seeding the v1 store never completed: every 
 const MIGRATE_NEVER_COMPLETED: &str = "open-and-migrate never completed: every one of 128 rounds met fault fallout or the upgrade barrier, so \
      there was no migrated store to compare";
 
-/// One universe of the property above: seed the v1 store, open and migrate it
+/// One universe of the two properties above: seed the v1 store, open and migrate it
 /// under the fault matrix, and compare the migrated store with `twin`.
-fn migration_universe(sim: &mut Sim, twin: &[(u64, u32, String)]) -> Result<(), String> {
+fn migration_universe(
+    sim: &mut Sim,
+    twin: &[(u64, u32, String)],
+    killed: bool,
+) -> Result<(), String> {
     let mut losses = Losses::new(sim);
-    let Some(seed) = seed_v1_result(sim, &mut losses, 20)? else {
+    let Some(seed) = seed_v1_result(sim, &mut losses, 20, killed)? else {
         sim.cover("migrations:inconclusive");
         sim.give_up(SEED_NEVER_COMPLETED, "");
         return Ok(());
@@ -1034,14 +1087,14 @@ fn in_flight_target_refusal_and_rejection_mid_chain_are_pinned_verbatim() {
             self.id
         }
         fn encode_row(&self, out: &mut Vec<u8>) {
-            self.id.encode(out);
             self.count.encode(out);
+            self.id.encode(out);
         }
         fn decode_row(bytes: &[u8]) -> io::Result<Widget2Rejecting> {
             let input = &mut &bytes[..];
             Ok(Widget2Rejecting {
-                id: Id::decode(input)?,
                 count: u32::decode(input)?,
+                id: Id::decode(input)?,
             })
         }
     }
@@ -1049,6 +1102,10 @@ fn in_flight_target_refusal_and_rejection_mid_chain_are_pinned_verbatim() {
         const VERSION: u32 = 2;
         fn fingerprint(_: &str) -> Option<u64> {
             <Self as Row>::FINGERPRINT
+        }
+
+        fn row_id(&self) -> u64 {
+            self.id.raw()
         }
         fn encode_row(&self, out: &mut Vec<u8>) {
             Row::encode_row(self, out)
@@ -1092,14 +1149,14 @@ fn in_flight_target_refusal_and_rejection_mid_chain_are_pinned_verbatim() {
             self.id
         }
         fn encode_row(&self, out: &mut Vec<u8>) {
-            self.id.encode(out);
             self.count.encode(out);
+            self.id.encode(out);
         }
         fn decode_row(bytes: &[u8]) -> io::Result<Widget2OtherFingerprint> {
             let input = &mut &bytes[..];
             Ok(Widget2OtherFingerprint {
-                id: Id::decode(input)?,
                 count: u32::decode(input)?,
+                id: Id::decode(input)?,
             })
         }
     }
@@ -1107,6 +1164,10 @@ fn in_flight_target_refusal_and_rejection_mid_chain_are_pinned_verbatim() {
         const VERSION: u32 = 2;
         fn fingerprint(_: &str) -> Option<u64> {
             <Self as Row>::FINGERPRINT
+        }
+
+        fn row_id(&self) -> u64 {
+            self.id.raw()
         }
         fn encode_row(&self, out: &mut Vec<u8>) {
             Row::encode_row(self, out)
@@ -1334,14 +1395,14 @@ fn migrated_index_rebuilds_and_survives_a_replayed_close_out() {
             self.id
         }
         fn encode_row(&self, out: &mut Vec<u8>) {
-            self.id.encode(out);
             self.count.encode(out);
+            self.id.encode(out);
         }
         fn decode_row(bytes: &[u8]) -> io::Result<WidgetIndexedV1> {
             let input = &mut &bytes[..];
             Ok(WidgetIndexedV1 {
-                id: Id::decode(input)?,
                 count: u32::decode(input)?,
+                id: Id::decode(input)?,
             })
         }
     }
@@ -1349,6 +1410,10 @@ fn migrated_index_rebuilds_and_survives_a_replayed_close_out() {
         const VERSION: u32 = 1;
         fn fingerprint(_: &str) -> Option<u64> {
             <Self as Row>::FINGERPRINT
+        }
+
+        fn row_id(&self) -> u64 {
+            self.id.raw()
         }
         fn encode_row(&self, out: &mut Vec<u8>) {
             Row::encode_row(self, out)
@@ -1376,15 +1441,15 @@ fn migrated_index_rebuilds_and_survives_a_replayed_close_out() {
             self.id
         }
         fn encode_row(&self, out: &mut Vec<u8>) {
-            self.id.encode(out);
             self.count.encode(out);
+            self.id.encode(out);
             self.label.encode(out);
         }
         fn decode_row(bytes: &[u8]) -> io::Result<WidgetIndexedV2> {
             let input = &mut &bytes[..];
             Ok(WidgetIndexedV2 {
-                id: Id::decode(input)?,
                 count: u32::decode(input)?,
+                id: Id::decode(input)?,
                 label: String::decode(input)?,
             })
         }
@@ -1393,6 +1458,10 @@ fn migrated_index_rebuilds_and_survives_a_replayed_close_out() {
         const VERSION: u32 = 2;
         fn fingerprint(_: &str) -> Option<u64> {
             <Self as Row>::FINGERPRINT
+        }
+
+        fn row_id(&self) -> u64 {
+            self.id.raw()
         }
         fn encode_row(&self, out: &mut Vec<u8>) {
             Row::encode_row(self, out)
@@ -1482,7 +1551,7 @@ fn migration_workload_replays_identically() {
     // retry/remedy pattern.
     charpente_sim::checks::replays_identically(0x2EB7_0015, |sim: &mut Sim| {
         let mut losses = Losses::new(sim);
-        if seed_v1_result(sim, &mut losses, 6)?.is_none() {
+        if seed_v1_result(sim, &mut losses, 6, false)?.is_none() {
             return Err("64 restart rounds without a successful seed".to_string());
         }
         let Some(db) = open_and_migrate_with_remedy(sim, &mut losses, cfg())? else {
@@ -1531,14 +1600,14 @@ impl Row for ScopedWidgetV1 {
         self.id
     }
     fn encode_row(&self, out: &mut Vec<u8>) {
-        self.id.encode(out);
         self.count.encode(out);
+        self.id.encode(out);
     }
     fn decode_row(bytes: &[u8]) -> io::Result<ScopedWidgetV1> {
         let input = &mut &bytes[..];
         Ok(ScopedWidgetV1 {
-            id: Id::decode(input)?,
             count: u32::decode(input)?,
+            id: Id::decode(input)?,
         })
     }
 }
@@ -1546,6 +1615,10 @@ impl RowShape for ScopedWidgetV1 {
     const VERSION: u32 = 1;
     fn fingerprint(_: &str) -> Option<u64> {
         <Self as Row>::FINGERPRINT
+    }
+
+    fn row_id(&self) -> u64 {
+        self.id.raw()
     }
     fn encode_row(&self, out: &mut Vec<u8>) {
         Row::encode_row(self, out)
@@ -1573,15 +1646,15 @@ impl Row for ScopedWidgetV2 {
         self.id
     }
     fn encode_row(&self, out: &mut Vec<u8>) {
-        self.id.encode(out);
         self.count.encode(out);
+        self.id.encode(out);
         self.label.encode(out);
     }
     fn decode_row(bytes: &[u8]) -> io::Result<ScopedWidgetV2> {
         let input = &mut &bytes[..];
         Ok(ScopedWidgetV2 {
-            id: Id::decode(input)?,
             count: u32::decode(input)?,
+            id: Id::decode(input)?,
             label: String::decode(input)?,
         })
     }
@@ -1590,6 +1663,10 @@ impl RowShape for ScopedWidgetV2 {
     const VERSION: u32 = 2;
     fn fingerprint(_: &str) -> Option<u64> {
         <Self as Row>::FINGERPRINT
+    }
+
+    fn row_id(&self) -> u64 {
+        self.id.raw()
     }
     fn encode_row(&self, out: &mut Vec<u8>) {
         Row::encode_row(self, out)
@@ -2163,6 +2240,8 @@ fn migrate_schema_records_each_schema_version_as_an_unscoped_put() {
 thread_local! {
     /// The step and the count that `migrate` rejects: `(to_version, count)`.
     static REJECTED: std::cell::Cell<Option<(u32, u64)>> = const { std::cell::Cell::new(None) };
+    /// The step to this version gives the `Late` row with this count another id.
+    static RENUMBERED: std::cell::Cell<Option<(u32, u64)>> = const { std::cell::Cell::new(None) };
     /// How many more rows a `migrate` that isn't a pure function accepts.
     static PATIENCE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
@@ -2187,8 +2266,8 @@ impl<const LATE: bool, const V: u32> Row for Item<LATE, V> {
         self.id
     }
     fn encode_row(&self, out: &mut Vec<u8>) {
-        self.id.encode(out);
         out.extend_from_slice(&self.count.to_le_bytes());
+        self.id.encode(out);
         out.resize(out.len() + V as usize, 0xEE);
     }
     fn decode_row(bytes: &[u8]) -> io::Result<Self> {
@@ -2200,13 +2279,16 @@ impl<const LATE: bool, const V: u32> Row for Item<LATE, V> {
         }
         let input = &mut &bytes[..];
         Ok(Item {
-            id: Id::decode(input)?,
             count: u64::decode(input)?,
+            id: Id::decode(input)?,
         })
     }
 }
 impl<const LATE: bool, const V: u32> RowShape for Item<LATE, V> {
     const VERSION: u32 = V;
+    fn row_id(&self) -> u64 {
+        self.id.raw()
+    }
     fn fingerprint(_: &str) -> Option<u64> {
         <Self as Row>::FINGERPRINT
     }
@@ -2227,8 +2309,9 @@ impl<const LATE: bool, const V: u32> Item<LATE, V> {
                 self.count
             )));
         }
+        let moved = LATE && RENUMBERED.get() == Some((TO, self.count));
         Ok(Item {
-            id: Id::from_raw(self.id.raw()),
+            id: Id::from_raw(self.id.raw() + if moved { 1000 } else { 0 }),
             count: self.count,
         })
     }
@@ -2351,6 +2434,80 @@ fn a_refused_migration_leaves_the_directory_to_the_build_before_it() {
         db.migrate_schema().unwrap();
         assert_eq!(items::<3>(&db).unwrap(), every_item(10), "{case}");
     }
+}
+
+/// A row that is stored under another one's key, as releases before 0.9.0 could leave one, and a
+/// step that gives a row another id. The start names the key before it has written anything, and
+/// the build before it can put the row back.
+#[test]
+fn a_row_that_is_not_under_its_own_key_is_refused_before_the_first_write() {
+    let bytes = |id: u64| {
+        let (id, count) = (Id::from_raw(id), id * 10);
+        let mut row = Vec::new();
+        Row::encode_row(&Item::<true, 1> { id, count }, &mut row);
+        row
+    };
+    let sim = Sim::with_faults(0x2EB7_0054, FaultConfig::none());
+    let cfg = DbConfig {
+        migration_batch_size: 2,
+        ..cfg()
+    };
+    let open = |schema| Db::open(Box::new(sim.disk()), cfg.clone(), schema).unwrap();
+    let rows = |keys: &[u64]| -> Vec<(u64, u64, Vec<u8>)> {
+        let row = |(id, &key)| (UNSCOPED, key, bytes(id as u64));
+        keys.iter().enumerate().map(row).collect()
+    };
+    let keys: Vec<u64> = (0..10).collect();
+    let mut seeder = Seeder::new(Box::new(sim.disk()), cfg.clone(), items_v3()).unwrap();
+    seeder.older_rows("Early", &rows(&keys)).unwrap();
+    let misplaced = [&keys[..9], &[500]].concat();
+    seeder.older_rows("Late", &rows(&misplaced)).unwrap();
+    drop(seeder.finish(0, 0, 0, 0).unwrap());
+
+    let refused = |reason: &str| {
+        let mut db = open(items_v3());
+        let before = db.last_applied();
+        let err = db.migrate_schema().unwrap_err();
+        assert!(Refusal::of(&err).is_some(), "{err}");
+        assert!(err.to_string().contains(reason), "{err}");
+        assert_eq!(db.last_applied(), before, "a record was written: {err}");
+        err.to_string()
+    };
+    let text = refused("refuses 1 of its rows (row 500: read as version 1, its bytes are row 9's.");
+    assert!(
+        text.ends_with(
+            "No row was changed, so a build that could open this directory before still can. Fix: \
+             make the table's TableMigration take these rows, or change them with the build that \
+             wrote them, and start again. Where a row's text names a fix of its own, use that one \
+             (GUIDE §12)"
+        ),
+        "{text}"
+    );
+
+    let mut db = open(items_v1());
+    db.transact(|tx| -> Result<(), ()> {
+        tx.delete(Id::<Item<true, 1>>::from_raw(500));
+        tx.put(&Item::<true, 1> {
+            id: Id::from_raw(9),
+            count: 90,
+        });
+        Ok(())
+    })
+    .unwrap();
+    db.checkpoint().unwrap();
+    drop(db);
+
+    for step in [2, 3] {
+        RENUMBERED.set(Some((step, 90)));
+        refused(&format!(
+            "row 9: its migration to version {step} makes it row 1009"
+        ));
+        RENUMBERED.set(None);
+        assert_eq!(items::<1>(&open(items_v1())).unwrap(), every_item(10));
+    }
+    let mut db = open(items_v3());
+    db.migrate_schema().unwrap();
+    assert_eq!(items::<3>(&db).unwrap(), every_item(10));
 }
 
 /// The same under faults: whatever a start is killed by, on its way to a row that its migration
@@ -2514,19 +2671,22 @@ impl<const V: u32> Row for Blob<V> {
         self.id
     }
     fn encode_row(&self, out: &mut Vec<u8>) {
-        self.id.encode(out);
         self.body.encode(out);
+        self.id.encode(out);
     }
     fn decode_row(bytes: &[u8]) -> io::Result<Self> {
         let input = &mut &bytes[..];
         Ok(Blob {
-            id: Id::decode(input)?,
             body: Vec::decode(input)?,
+            id: Id::decode(input)?,
         })
     }
 }
 impl<const V: u32> RowShape for Blob<V> {
     const VERSION: u32 = V;
+    fn row_id(&self) -> u64 {
+        self.id.raw()
+    }
     fn fingerprint(_: &str) -> Option<u64> {
         <Self as Row>::FINGERPRINT
     }

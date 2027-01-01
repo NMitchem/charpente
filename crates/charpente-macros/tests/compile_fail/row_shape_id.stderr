@@ -1,0 +1,11 @@
+error: missing `id: Id<NoId>` field — a #[row_shape] is the struct the #[table] was at that version, with all its fields in the same order, and replay keys the rows of that version by `id`
+ --> tests/compile_fail/row_shape_id.rs:5:1
+  |
+5 | struct NoId {
+  | ^^^^^^
+
+error: the `id` field of a #[row_shape] must be `Id<TextId>` — replay keys the rows of this version by it
+  --> tests/compile_fail/row_shape_id.rs:12:9
+   |
+12 |     id: String,
+   |         ^^^^^^

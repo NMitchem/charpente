@@ -23,6 +23,7 @@ pub mod rng;
 
 use std::collections::BTreeMap;
 use std::io;
+use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -145,14 +146,27 @@ pub struct FaultConfig {
     /// the largest jump. Virtual time does not move; only that host's wall
     /// reading does.
     pub clock_downtime: (f64, Duration),
-    /// A provider outage: (start, length) in virtual time since the universe
-    /// began, during which every call to one host is refused
-    /// (`fault:outbound_outage`). A length of zero is off. The host is chosen
-    /// at the universe's first outbound call, from the hosts the app
-    /// declares (the first `Sim::outbound` call's), in name order. It reads
-    /// virtual time, never rolls, and ignores `Sim::quiesce_outbound_faults`,
-    /// so it outlives a tail.
-    pub outbound_outage: (Duration, Duration),
+    /// A provider outage on one host, opened by one of the calls to it
+    /// ([`Outage`]); `None` is off. The host is chosen at the universe's first
+    /// outbound call, from the hosts the app declares (the first
+    /// `Sim::outbound` call's), in name order. It never rolls, and it ignores
+    /// `Sim::quiesce_outbound_faults`, so it can open in a tail and outlives
+    /// one.
+    pub outbound_outage: Option<Outage>,
+}
+
+/// A provider outage on one host. It opens at the host's `call`-th outbound
+/// call of the universe, counted from 1 across every process and retry, and
+/// every later call that starts within `length` of that one is refused
+/// (`fault:outbound_outage`).
+#[derive(Clone, Debug)]
+pub struct Outage {
+    pub call: NonZeroU32,
+    /// Whether the opening call reaches the host. If so, the model handles it
+    /// and its reply is lost (`fault:outbound_outage_landed`). If not, it is
+    /// refused like the rest.
+    pub lands: bool,
+    pub length: Duration,
 }
 
 const CORRUPTION_SCOPE_DEFAULT: &str = "wal/";
@@ -187,7 +201,7 @@ impl Default for FaultConfig {
             clock_skew: 0,
             clock_step_back: (0.0, Duration::ZERO),
             clock_downtime: (0.0, Duration::ZERO),
-            outbound_outage: (Duration::ZERO, Duration::ZERO),
+            outbound_outage: None,
         }
     }
 }
@@ -222,7 +236,7 @@ impl FaultConfig {
             clock_skew: 0,
             clock_step_back: (0.0, Duration::ZERO),
             clock_downtime: (0.0, Duration::ZERO),
-            outbound_outage: (Duration::ZERO, Duration::ZERO),
+            outbound_outage: None,
         }
     }
 
@@ -312,7 +326,7 @@ impl FaultConfig {
             clock_skew: 0,
             clock_step_back: (0.0, Duration::ZERO),
             clock_downtime: (0.0, Duration::ZERO),
-            outbound_outage: (Duration::ZERO, Duration::ZERO),
+            outbound_outage: None,
         };
         cfg.validate(); // a sampler that produces an invalid config is a harness bug
         cfg
@@ -368,12 +382,10 @@ impl FaultConfig {
         }
         assert!(
             self.outbound_outage
-                .0
-                .checked_add(self.outbound_outage.1)
-                .is_some_and(|end| u64::try_from(end.as_nanos()).is_ok()),
-            "FaultConfig.outbound_outage {:?} — its end (start + length) exceeds u64 nanoseconds \
-             (584 years); shorten the window",
-            self.outbound_outage
+                .as_ref()
+                .is_none_or(|outage| !outage.length.is_zero()),
+            "FaultConfig.outbound_outage has a length of 0ns — it would refuse no later call; use \
+             None for no outage"
         );
         assert!(
             self.crash_apply + self.crash_torn <= 1.0,
@@ -540,22 +552,29 @@ fn sample_clock_fields(seed: u64, cfg: &mut FaultConfig) {
 
 /// The provider-outage axis, on in a quarter of runs from its own keyed
 /// stream, so no existing field moves (`the_outage_axis_moves_no_existing_draw`).
-/// Called by `app_config` only. The start is uniform in the first two seconds of
-/// virtual time; the length is 60 s or 300 s (the default retry policy
-/// survives them) or 1800 s or 4 h (it is exhausted). The host is drawn later,
-/// at the first outbound call, from `keyed_stream(seed, "outbound_outage_host")`.
+/// Called by `app_config` only. No run knows how many calls its app will make,
+/// so half of the outages open at the host's first call, which every app that
+/// calls the host makes, and the rest at a call uniform below a reach of 1, 2,
+/// 4, … 64, each equally likely. The opening call lands half the time. The
+/// length is 60 s or 300 s (the default retry policy survives them) or 1800 s
+/// or 4 h (it is exhausted). The host is drawn later, at the first outbound
+/// call, from `keyed_stream(seed, "outbound_outage_host")`.
 fn sample_outage_field(seed: u64, cfg: &mut FaultConfig) {
     const LENGTHS: [u64; 4] = [60, 300, 1800, 4 * 3600];
     let mut r = keyed_stream(seed, "outbound_outage");
-    cfg.outbound_outage = if r.chance(0.25) {
-        let start = r.between(0, 2_000_000_000);
-        (
-            Duration::from_nanos(start),
-            Duration::from_secs(LENGTHS[r.below(4) as usize]),
-        )
-    } else {
-        (Duration::ZERO, Duration::ZERO)
-    };
+    cfg.outbound_outage = r.chance(0.25).then(|| {
+        let call = if r.chance(0.5) {
+            1
+        } else {
+            let reach = 1 << r.below(7);
+            1 + r.below(reach) as u32
+        };
+        Outage {
+            call: NonZeroU32::new(call).expect("a draw starts at call 1"),
+            lands: r.chance(0.5),
+            length: Duration::from_secs(LENGTHS[r.below(4) as usize]),
+        }
+    });
 }
 
 // A frozen copy of `sample_extended_fields` as of f21b491e, before the
@@ -1811,14 +1830,15 @@ impl Sim {
     /// fault-free tail's outbound half, beside `quiesce_disk_faults`. No
     /// per-call roll fires after this: no call started after it is refused,
     /// lost, throttled, slowed or loses its reply by chance, and each skipped
-    /// roll draws nothing. A drawn `outbound_outage` is not a roll: it ends
-    /// at its own drawn time, not here, and refuses its host's calls until
-    /// then. A universe that never calls this is unchanged.
-    /// Latency stays, since it is not a fault, and a
-    /// request already in flight keeps the fate it drew. For an outbound
-    /// settle check (`checks::outbound_settles_by_horizon`): from here, with
-    /// no outage in its window, every call reaches its remote and its reply
-    /// comes back, so every outbound job settles or retries to Dead.
+    /// roll draws nothing. A drawn `outbound_outage` is not a roll: it opens
+    /// at its drawn call, which can come after this, and refuses its host's
+    /// calls for its drawn length. A universe that never calls this is
+    /// unchanged. Latency stays, since it is not a fault, and a request
+    /// already in flight keeps the fate it drew. For an outbound settle check
+    /// (`checks::outbound_settles_by_horizon`): from here a call outside an
+    /// outage reaches its remote and its reply comes back, one inside an
+    /// outage is refused, and only the call an outage opens on can land and
+    /// lose its reply. So every outbound job settles or retries to Dead.
     pub fn quiesce_outbound_faults(&self) {
         self.world.lock().outbound.quiet = true;
     }
@@ -2678,6 +2698,7 @@ pub fn run_universes_in(
 }
 
 #[doc(hidden)]
+#[allow(clippy::disallowed_methods)] // the runner's own edge: the seed a repro line sets
 pub fn run_universes_from_in(
     package: &str,
     file: &str,
@@ -3018,6 +3039,7 @@ macro_rules! run_universes_swarm_with {
 
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::disallowed_methods)] // the runner's own edge: the seed a repro line sets
 pub fn run_universes_swarm_with_in(
     package: &str,
     file: &str,
@@ -3261,6 +3283,8 @@ pub(crate) struct UniverseFailure {
     /// Whether the run's check read fault state itself before it failed
     /// (`UniverseEnd::read_fault_state`).
     pub read_fault_state: bool,
+    /// The provider outage that opened in the run, if one did.
+    pub outage: Option<outbound::OpenOutage>,
 }
 
 /// The config one run of `charpente test --sim` runs under: `run_universe`'s
@@ -3314,6 +3338,7 @@ pub(crate) fn run_app_universe(
             follows_seed,
             excused: sim.excused(),
             read_fault_state: sim.world.read_fault_state(),
+            outage: sim.world.lock().outbound.outage.clone(),
         }
     };
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut sim))) {
@@ -3366,7 +3391,6 @@ pub(crate) fn axis_on(cfg: &FaultConfig, field: &str) -> bool {
     let never_fires = match field {
         "clock_step_back" => cfg.clock_step_back.0 == 0.0,
         "clock_downtime" => cfg.clock_downtime.0 == 0.0,
-        "outbound_outage" => cfg.outbound_outage.1.is_zero(),
         _ => false,
     };
     let mut off = cfg.clone();
@@ -3406,7 +3430,7 @@ fn turn_off(cfg: &mut FaultConfig, field: &str) {
         "clock_skew" => cfg.clock_skew = 0,
         "clock_step_back" => cfg.clock_step_back = (0.0, Duration::ZERO),
         "clock_downtime" => cfg.clock_downtime = (0.0, Duration::ZERO),
-        "outbound_outage" => cfg.outbound_outage = NONE,
+        "outbound_outage" => cfg.outbound_outage = None,
         _ => panic!("faults_off names \"{field}\", which is no FaultConfig fault axis"),
     }
 }
@@ -3506,6 +3530,8 @@ fn render_fired(coverage: &BTreeMap<&'static str, u64>) -> String {
 #[macro_export]
 macro_rules! sim_tests {
     ($($name:ident $(require [$($key:expr),* $(,)?])?),+ $(,)?) => {
+        // An app's own clippy.toml names `harness::main`, and this is its one caller.
+        #[allow(clippy::disallowed_methods)]
         fn main() {
             let tests: &[$crate::harness::SimTest] = &[$(
                 $crate::harness::SimTest {
@@ -3514,23 +3540,9 @@ macro_rules! sim_tests {
                     require: &[$($($key),*)?],
                 },
             )+];
-            // The environment is read once, here and nowhere else
-            // (`HarnessArgs::with_env`): `charpente test --mutants` turns
-            // shrinking off through it, and can pin the master seed and run
-            // a quick pass.
-            let args = match $crate::harness::HarnessArgs::parse(::std::env::args().skip(1))
-                .and_then(|args| args.with_env(|name| ::std::env::var_os(name)))
-                .map(|args| args.with_package(::std::env!("CARGO_PKG_NAME")))
-            {
-                Ok(args) => args,
-                Err(usage) => {
-                    ::std::eprintln!("{usage}");
-                    ::std::process::exit(2);
-                }
-            };
-            // Not `.lock()`: the app's runs may print, and would wait for it.
-            let code = $crate::harness::run(tests, &args, &mut ::std::io::stdout());
-            ::std::process::exit(code);
+            // Nothing else ambient is spelled here: a verdict's fence reads what
+            // this expands to as the app's own code.
+            $crate::harness::main(tests, ::std::env!("CARGO_PKG_NAME"))
         }
     };
 }
@@ -4847,13 +4859,18 @@ mod tests {
     }
 
     /// The outage axis samples from its own keyed stream after everything
-    /// else, so every other field is the same with and without it, and it is
-    /// on in a quarter of seeds with one of the four lengths.
+    /// else, so every other field is the same with and without it. It is on
+    /// exactly where that stream's first draw says, a quarter of seeds: an app
+    /// with no host makes no call, but the shrinker turns off every axis that
+    /// is on, so its failures' repro lines rest on which seeds those are. Half
+    /// of the outages open at call 1, and the rest at a call drawn by
+    /// doublings up to 64, which is call 1 again for 28.3% of them.
     #[test]
     fn the_outage_axis_moves_no_existing_draw() {
-        let mut on = 0u32;
+        let (mut on, mut first, mut lands) = (0u32, 0u32, 0u32);
+        let mut calls = std::collections::BTreeSet::new();
         let mut lengths = std::collections::BTreeSet::new();
-        for seed in 0..1_000u64 {
+        for seed in 0..10_000u64 {
             let mut s = seed;
             let cfg_seed = splitmix64(&mut s);
             let mut without = FaultConfig::swarm(&mut Rng::new(cfg_seed));
@@ -4862,24 +4879,33 @@ mod tests {
             let mut with = without.clone();
             sample_outage_field(seed, &mut with);
             with.validate();
-            let (start, len) = with.outbound_outage;
-            if !len.is_zero() {
+            assert_eq!(
+                with.outbound_outage.is_some(),
+                keyed_stream(seed, "outbound_outage").chance(0.25),
+                "seed {seed}"
+            );
+            if let Some(outage) = with.outbound_outage.take() {
                 on += 1;
-                lengths.insert(len.as_secs());
-                assert!(
-                    start <= Duration::from_secs(2),
-                    "seed {seed}: start {start:?}"
-                );
-            } else {
-                assert!(start.is_zero(), "seed {seed}: off carries a start");
+                first += u32::from(outage.call.get() == 1);
+                lands += u32::from(outage.lands);
+                calls.insert(outage.call.get());
+                lengths.insert(outage.length.as_secs());
             }
-            with.outbound_outage = (Duration::ZERO, Duration::ZERO);
             assert_eq!(format!("{with:?}"), format!("{without:?}"), "seed {seed}");
         }
-        assert!(
-            (200..=300).contains(&on),
-            "outage was on in {on} of 1000 seeds"
-        );
+        for (what, got, of, share) in [
+            ("the axis is on", on, 10_000, 0.25),
+            ("an outage opens at call 1", first, on, 0.5 + 0.5 * 0.2835),
+            ("the opening call lands", lands, on, 0.5),
+        ] {
+            let (got, of) = (f64::from(got), f64::from(of));
+            let sd = (of * share * (1.0 - share)).sqrt();
+            assert!(
+                (got - of * share).abs() < 6.0 * sd,
+                "{what} in {got} of {of}, and the draw says {share}"
+            );
+        }
+        assert_eq!((calls.first(), calls.last()), (Some(&1), Some(&64)));
         assert_eq!(
             lengths.into_iter().collect::<Vec<_>>(),
             [60, 300, 1800, 14_400],
@@ -4888,17 +4914,29 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "shorten the window")]
-    fn an_outage_window_past_u64_nanoseconds_is_refused() {
+    #[should_panic(
+        expected = "FaultConfig.outbound_outage has a length of 0ns — it would refuse no later \
+                    call; use None for no outage"
+    )]
+    fn an_outage_of_no_length_is_refused() {
         let mut cfg = FaultConfig::none();
-        cfg.outbound_outage = (Duration::from_nanos(u64::MAX), Duration::from_nanos(1));
+        cfg.outbound_outage = outage(1, Duration::ZERO);
         cfg.validate();
     }
 
-    /// The pick and the window draw from no per-call stream: with every
-    /// per-call fault and latency on, two declared hosts and the window set
-    /// after every call (its host may be either), each call's result,
-    /// delivery time and the coverage equal the outage-off run.
+    fn outage(call: u32, length: Duration) -> Option<Outage> {
+        Some(Outage {
+            call: NonZeroU32::new(call).unwrap(),
+            lands: true,
+            length,
+        })
+    }
+
+    /// The outage draws from no per-call stream. With every per-call fault and
+    /// latency on and two declared hosts, one that opens at a call never made
+    /// changes nothing: each call's result, delivery time and the coverage
+    /// equal the outage-off run. One that opens at its host's fifth call, and
+    /// lands it, changes that host's calls in its ten seconds and no other.
     #[test]
     fn the_outage_pick_draws_from_no_per_call_stream() {
         use crate::outbound::{Remote, from_fn};
@@ -4907,8 +4945,8 @@ mod tests {
         };
         fn run(
             seed: u64,
-            outage: (Duration, Duration),
-        ) -> (Vec<String>, Vec<u64>, BTreeMap<&'static str, u64>) {
+            outage: Option<Outage>,
+        ) -> (BTreeMap<u64, String>, Vec<u64>, BTreeMap<&'static str, u64>) {
             let mut cfg = FaultConfig::none();
             cfg.outbound_refused = 0.2;
             cfg.outbound_lost_request = 0.2;
@@ -4929,7 +4967,13 @@ mod tests {
             sim.remote("a.test", model(from_fn(ok)));
             sim.remote("b.test", model(from_fn(ok)));
             let ob = sim.outbound(&["a.test", "b.test"]).unwrap();
-            let mut results = Vec::new();
+            let mut results = BTreeMap::new();
+            let mut take = || {
+                while let Some((t, r)) = ob.poll() {
+                    let r = r.map(|r| r.status).map_err(|e| e.kind());
+                    results.insert(t, format!("{r:?}"));
+                }
+            };
             for n in 0..40u8 {
                 let host = if n % 2 == 0 { "a.test" } else { "b.test" };
                 ob.start(
@@ -4945,34 +4989,38 @@ mod tests {
                 )
                 .unwrap();
                 sim.clock().sleep(Duration::from_secs(1));
-                while let Some((t, r)) = ob.poll() {
-                    results.push(format!(
-                        "{t}:{:?}",
-                        r.map(|r| r.status).map_err(|e| e.kind())
-                    ));
-                }
+                take();
             }
             sim.clock().sleep(Duration::from_secs(1000));
-            while let Some((t, r)) = ob.poll() {
-                results.push(format!(
-                    "{t}:{:?}",
-                    r.map(|r| r.status).map_err(|e| e.kind())
-                ));
-            }
+            take();
             let at = sim.outbound_deliveries().iter().map(|d| d.at).collect();
             (results, at, sim.coverage())
         }
+        let mut hosts = std::collections::BTreeSet::new();
         for seed in 0..20u64 {
-            let off = run(seed, (Duration::ZERO, Duration::ZERO));
-            // The calls end by 40 s; the window opens at 5000 s.
-            let on = run(seed, (Duration::from_secs(5000), Duration::from_secs(60)));
-            assert_eq!(on, off, "seed {seed}");
+            let off = run(seed, None);
+            // Each host gets 20 calls.
+            let never = run(seed, outage(21, Duration::from_secs(60)));
+            assert_eq!(never, off, "seed {seed}");
+            // Call n starts at n seconds, a.test's the even ones, so a fifth
+            // call is the one at 8 s or at 9 s.
+            let (on, ..) = run(seed, outage(5, Duration::from_secs(10)));
+            let moved: Vec<u64> = (0..40).filter(|n| on.get(n) != off.0.get(n)).collect();
+            let host = moved[0] % 2;
+            hosts.insert(host);
+            assert!(
+                moved
+                    .iter()
+                    .all(|n| n % 2 == host && (8 + host..18 + host).contains(n)),
+                "seed {seed}: the outage moved calls {moved:?}"
+            );
         }
+        assert_eq!(hosts.len(), 2, "both hosts are picked");
     }
 
     /// A world whose first handle declared no host gives the outage nothing to
-    /// pick: inside its window a call to a modelled host is answered and no
-    /// call is covered as an outage.
+    /// pick: the call it would open at is answered and no call is covered as
+    /// an outage.
     #[test]
     fn an_outage_over_no_declared_host_refuses_no_call() {
         use crate::outbound::{Remote, from_fn};
@@ -4983,7 +5031,7 @@ mod tests {
             f
         }
         let mut cfg = FaultConfig::none();
-        cfg.outbound_outage = (Duration::ZERO, Duration::from_secs(60));
+        cfg.outbound_outage = outage(1, Duration::from_secs(60));
         let sim = Sim::with_faults(1, cfg);
         sim.remote(
             "a.test",
@@ -5011,8 +5059,9 @@ mod tests {
         while let Some((_, r)) = ob.poll() {
             results.push(r.map(|r| r.status).map_err(|e| e.kind()));
         }
-        assert_eq!(results, [Ok(200)], "the call inside the window");
+        assert_eq!(results, [Ok(200)], "the first call is answered");
         assert_eq!(sim.coverage().get("fault:outbound_outage"), None);
+        assert_eq!(sim.coverage().get("fault:outbound_outage_landed"), None);
     }
 
     /// The axis is app-only: neither `FaultConfig::swarm` nor
@@ -5027,13 +5076,13 @@ mod tests {
             let mut cfg = FaultConfig::swarm(&mut Rng::new(splitmix64(&mut s)));
             sample_extended_fields(seed, &mut cfg);
             assert!(
-                cfg.outbound_outage.1.is_zero(),
+                cfg.outbound_outage.is_none(),
                 "seed {seed}: a platform config"
             );
             let app = app_config(seed, &[]);
-            app_on += u32::from(!app.outbound_outage.1.is_zero());
+            app_on += u32::from(app.outbound_outage.is_some());
             let off = app_config(seed, &["outbound_outage"]);
-            assert!(off.outbound_outage.1.is_zero(), "seed {seed}");
+            assert!(off.outbound_outage.is_none(), "seed {seed}");
         }
         assert!(
             app_on > 0,
@@ -5074,7 +5123,7 @@ mod tests {
             cfg.clock_skew = 0;
             cfg.clock_step_back = (0.0, Duration::ZERO);
             cfg.clock_downtime = (0.0, Duration::ZERO);
-            cfg.outbound_outage = (Duration::ZERO, Duration::ZERO);
+            cfg.outbound_outage = None;
             format!("{cfg:?}")
         };
         let app = |seed: u64, faults_off: &[&'static str]| -> Seen {
@@ -5146,7 +5195,7 @@ mod tests {
             cfg.clock_skew = 0;
             cfg.clock_step_back = (0.0, Duration::ZERO);
             cfg.clock_downtime = (0.0, Duration::ZERO);
-            cfg.outbound_outage = (Duration::ZERO, Duration::ZERO);
+            cfg.outbound_outage = None;
             format!("{cfg:?}")
         };
         let mut fired: BTreeMap<&'static str, u64> = BTreeMap::new();
@@ -5447,7 +5496,7 @@ mod tests {
             clock_skew: 1,
             clock_step_back: (0.1, ms),
             clock_downtime: (0.1, ms),
-            outbound_outage: (ms, ms),
+            outbound_outage: outage(1, ms),
         };
         for axis in FAULT_AXES {
             assert!(
@@ -5468,9 +5517,6 @@ mod tests {
         cfg.clock_downtime = (0.0, Duration::from_secs(3 * 86_400));
         assert!(!axis_on(&cfg, "clock_step_back"));
         assert!(!axis_on(&cfg, "clock_downtime"));
-        // An outage of length 0 cannot fire, whatever its start.
-        cfg.outbound_outage = (Duration::from_secs(1), Duration::ZERO);
-        assert!(!axis_on(&cfg, "outbound_outage"));
     }
 
     #[test]

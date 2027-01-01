@@ -39,7 +39,8 @@ fn drive(
     reply: Msg,
     check_request: impl FnOnce(&Msg),
 ) -> std::process::Output {
-    let net = ProdNet;
+    #[allow(clippy::disallowed_methods)] // the scripted node listens for real
+    let net = ProdNet::new();
     let listener = net.listen("127.0.0.1:0").expect("loopback listen");
     let addr = listener.local_addr();
 

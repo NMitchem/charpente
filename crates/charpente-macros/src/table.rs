@@ -215,6 +215,10 @@ pub(crate) fn expand(
             fn fingerprint(_: &str) -> ::std::option::Option<u64> {
                 <Self as ::charpente::core::table::Row>::FINGERPRINT
             }
+
+            fn row_id(&self) -> u64 {
+                self.id.raw()
+            }
             fn encode_row(&self, out: &mut ::std::vec::Vec<u8>) {
                 <Self as ::charpente::core::table::Row>::encode_row(self, out)
             }

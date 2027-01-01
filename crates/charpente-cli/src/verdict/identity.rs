@@ -72,6 +72,7 @@ fn run_in(dir: &Path, program: &str, args: &[&str]) -> Result<String, String> {
 /// in, dotfiles out) instead of listing through git. `platform` says the
 /// package is one of charpente's own crates from a path, whose refusal names
 /// that checkout rather than the app.
+#[allow(clippy::disallowed_methods)] // edge tooling lists the files it hashes
 pub fn package_files(pkg: &Package, platform: bool) -> Result<Vec<PathBuf>, String> {
     Ok(listed_files(pkg, platform)?
         .into_iter()
@@ -241,6 +242,7 @@ fn git(dir: &Path, args: &[&std::ffi::OsStr]) -> Result<Vec<u8>, String> {
 /// file read as the source they are, and the paths are read as bytes. A
 /// difference of mode alone, staged or not, changes no line, so `--numstat`
 /// counts none for it.
+#[allow(clippy::disallowed_methods)] // edge tooling looks at the files git names
 fn commit_of(
     dir: &Path,
     top: &Path,
@@ -382,6 +384,7 @@ fn workspace_paths(app: &App, top: &Path) -> Vec<PathBuf> {
     files
 }
 
+#[allow(clippy::disallowed_methods)] // edge tooling looks for the files it hashes
 pub fn identify(app: &App, out: &Path, master_seed: u64) -> Result<Identity, String> {
     let lock = app.root.join("Cargo.lock");
     if !lock.is_file() {

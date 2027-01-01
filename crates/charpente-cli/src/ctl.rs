@@ -196,7 +196,8 @@ pub fn run(args: &[String]) -> i32 {
         }
     };
 
-    let net = ProdNet;
+    #[allow(clippy::disallowed_methods)] // edge tooling dials the node it controls
+    let net = ProdNet::new();
     let conn = match net.connect(cmd.addr()) {
         Ok(conn) => conn,
         Err(e) => {
@@ -217,6 +218,7 @@ pub fn run(args: &[String]) -> i32 {
         return 2;
     }
 
+    #[allow(clippy::disallowed_methods)] // edge tooling waits for a real node
     let clock = ProdClock::new();
     let reply = match poll_reply(&*conn, &clock) {
         Ok(msg) => msg,

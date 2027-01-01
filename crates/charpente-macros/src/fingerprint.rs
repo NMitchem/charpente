@@ -29,8 +29,14 @@ fn fold(own: Option<&syn::Ident>, field_idents: &[syn::Ident], field_types: &[Ty
         buf.push('\0');
         let mut words = Vec::new();
         render(ty.to_token_stream(), &mut words);
-        for word in &mut words {
-            if own.is_some_and(|own| own == word) {
+        if let Some(own) = own {
+            // `#[row_shape]` takes `id: u64` too, for the table's `Id<Widget>`.
+            if ident == "id" && words == ["u64"] {
+                words = ["Id", "<", &own.to_string(), ">"]
+                    .map(str::to_string)
+                    .into();
+            }
+            for word in words.iter_mut().filter(|word| own == word) {
                 *word = GAP.to_string();
             }
         }
@@ -199,8 +205,13 @@ mod tests {
             parse_quote!(Option<Id<NoteV1>>),
             parse_quote!(Id<NoteV10>),
         ];
+        let bare: Vec<Type> = [parse_quote!(u64)]
+            .into_iter()
+            .chain(shape[1..].to_vec())
+            .collect();
         let pieces = fold_around(&parse_quote!(NoteV1), &idents, &shape);
         assert_eq!(pieces.len(), 3);
+        assert_eq!(pieces, fold_around(&parse_quote!(NoteV1), &idents, &bare));
         assert_eq!(
             fnv1a(pieces.join("Note").as_bytes()),
             compute(&idents, &table)

@@ -270,6 +270,7 @@ fn acked_counter_survives_rounds(sim: &mut Sim) -> Result<(), String> {
     acked_implies_durable(sim, ROUNDS, drive, verify)
 }
 
+#[allow(clippy::disallowed_methods)] // the meta-test's switch is a variable
 fn sometimes_fails(sim: &mut Sim) -> Result<(), String> {
     if std::env::var_os("CHARPENTE_FIXTURE_FAIL").is_none() {
         return Ok(());

@@ -48,6 +48,10 @@ impl RowShape for WidgetV1 {
     fn fingerprint(_: &str) -> Option<u64> {
         <Self as Row>::FINGERPRINT
     }
+
+    fn row_id(&self) -> u64 {
+        self.id.raw()
+    }
     fn encode_row(&self, out: &mut Vec<u8>) {
         Row::encode_row(self, out)
     }
@@ -117,6 +121,10 @@ impl RowShape for Widget2 {
     const VERSION: u32 = 2;
     fn fingerprint(_: &str) -> Option<u64> {
         <Self as Row>::FINGERPRINT
+    }
+
+    fn row_id(&self) -> u64 {
+        self.id.raw()
     }
     fn encode_row(&self, out: &mut Vec<u8>) {
         Row::encode_row(self, out)
@@ -424,6 +432,10 @@ fn a_rejecting_migration_names_the_row_and_leaves_the_store_untouched() {
         fn fingerprint(_: &str) -> Option<u64> {
             <Self as Row>::FINGERPRINT
         }
+
+        fn row_id(&self) -> u64 {
+            self.id.raw()
+        }
         fn encode_row(&self, out: &mut Vec<u8>) {
             Row::encode_row(self, out)
         }
@@ -644,6 +656,104 @@ fn replaying_an_uncheckpointed_downgrade_tail_refuses_to_open() {
     );
 }
 
+/// A Put in the log has no id beside it, and only the shape its version had says where in the row
+/// it is. Without that shape, or with one that can't read the row, the start is refused before the
+/// row is stored, so the build that wrote it still finds every row.
+#[test]
+fn a_row_that_the_build_cannot_key_is_refused_and_not_stored() {
+    /// `WidgetV1`, declared with a field it never had.
+    struct WidgetV1Wrong(WidgetV1);
+    impl RowShape for WidgetV1Wrong {
+        const VERSION: u32 = 1;
+        fn row_id(&self) -> u64 {
+            self.0.id.raw()
+        }
+        fn encode_row(&self, out: &mut Vec<u8>) {
+            Row::encode_row(&self.0, out);
+            String::new().encode(out);
+        }
+        fn decode_row(bytes: &[u8]) -> io::Result<WidgetV1Wrong> {
+            let input = &mut &bytes[..];
+            let (id, count) = (Id::decode(input)?, u32::decode(input)?);
+            String::decode(input)?;
+            Ok(WidgetV1Wrong(WidgetV1 { id, count }))
+        }
+    }
+    struct Widget2Wrong(Widget2);
+    impl RowShape for Widget2Wrong {
+        const VERSION: u32 = 2;
+        fn row_id(&self) -> u64 {
+            self.0.id.raw()
+        }
+        fn encode_row(&self, out: &mut Vec<u8>) {
+            Row::encode_row(&self.0, out)
+        }
+        fn decode_row(bytes: &[u8]) -> io::Result<Widget2Wrong> {
+            <Widget2 as Row>::decode_row(bytes).map(Widget2Wrong)
+        }
+    }
+    impl TableMigration for Widget2Wrong {
+        type Prev = WidgetV1Wrong;
+        fn migrate(prev: WidgetV1Wrong) -> Result<Widget2Wrong, MigrationError> {
+            Widget2::migrate(prev.0).map(Widget2Wrong)
+        }
+    }
+
+    let sim = Sim::with_faults(0x2EB7_0024, FaultConfig::none());
+    let v1 = || {
+        Db::open(
+            Box::new(sim.disk()),
+            cfg(),
+            Schema::new().table::<WidgetV1>(),
+        )
+        .unwrap()
+    };
+    let mut db = v1();
+    for i in 0..3 {
+        let widget = WidgetV1 {
+            id: Id::from_raw(i),
+            count: 5,
+        };
+        db.transact(|tx| -> Result<(), ()> {
+            tx.put(&widget);
+            Ok(())
+        })
+        .unwrap();
+    }
+    sim.restart(); // the store reverts to nothing; the log survives
+    drop(db);
+    let cases = [
+        (
+            Schema::new().table::<Widget2>(),
+            "the log holds a row that table \"Widget\" took at version 1, and this binary \
+             registers no migration from that version, so it can't tell which row it is. Fix: \
+             keep that version's #[row_shape] and Schema::migration::<Step>(\"Widget\") in the \
+             build (GUIDE §12)",
+        ),
+        (
+            Schema::new()
+                .table::<Widget2>()
+                .migration::<Widget2Wrong>("Widget"),
+            "the log holds a row that table \"Widget\" took at version 1, and the #[row_shape] \
+             this binary has for that version can't read it: row decode: needed 4 bytes \
+             for u32, 0 left — schema drift or corruption. Fix: give the struct the fields the \
+             table had at version 1, in the same order (GUIDE §12)",
+        ),
+    ];
+    for (schema, refusal) in cases {
+        let err = Db::open(Box::new(sim.disk()), cfg(), schema).unwrap_err();
+        assert_eq!(err.to_string(), refusal);
+        assert!(Refusal::of(&err).is_some(), "no restart clears it: {err}");
+    }
+    let rows: Vec<WidgetV1> = v1().snapshot().unwrap().scan().unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|r| (r.id.raw(), r.count))
+            .collect::<Vec<_>>(),
+        [(0, 5), (1, 5), (2, 5)]
+    );
+}
+
 /// The fingerprint-drift comparison inside replay itself (`check_replay_version`,
 /// distinct from `check_schema_gate`'s post-replay walk that
 /// `same_version_fingerprint_drift_refuses_to_open` above exercises): same
@@ -836,6 +946,10 @@ fn finding2_cross_fingerprint_resume_refuses_by_name() {
         fn fingerprint(_: &str) -> Option<u64> {
             <Self as Row>::FINGERPRINT
         }
+
+        fn row_id(&self) -> u64 {
+            self.id.raw()
+        }
         fn encode_row(&self, out: &mut Vec<u8>) {
             Row::encode_row(self, out)
         }
@@ -892,6 +1006,10 @@ fn finding2_cross_fingerprint_resume_refuses_by_name() {
         const VERSION: u32 = 2;
         fn fingerprint(_: &str) -> Option<u64> {
             <Self as Row>::FINGERPRINT
+        }
+
+        fn row_id(&self) -> u64 {
+            self.id.raw()
         }
         fn encode_row(&self, out: &mut Vec<u8>) {
             Row::encode_row(self, out)

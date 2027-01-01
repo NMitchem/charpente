@@ -239,6 +239,20 @@ into its parent, and a barrier fsynced only the one directory holding its prefix
 fresh node every write acknowledged before the first checkpoint rested on a `wal` entry that
 the next power loss dropped (§2's barrier).
 
+One process has a data directory at a time: `ProdDisk::new` takes an exclusive `flock` on
+`charpente.lock` in it, before it touches anything else there, and refuses a directory that
+another process has. Everything above assumes one writer. Two processes each append to the
+log from where they found it, so their records lie over each other, and a restart keeps the
+one chain that is whole as far as it goes. Two 0.8.2 nodes each acknowledged 40 writes, in six
+runs: after a restart 40 of the 80 were there twice, and none four times. Up to 0.8.2 nothing
+stopped the second one. The lock is the kernel's, so it ends with its process and is never
+stale, and a start doesn't wait for it. It is on a file because on NFS an exclusive lock
+needs one that is open for writing, and a directory can't be. It is at the production edge
+and not in the `Disk` trait: the sim has one process per disk, and the rest of the core may
+go on assuming it. So its oracles are `prod.rs`'s tests and, with real processes, the edge
+harness. What it can't see: a second `Db` that the same process opens, a mount that keeps
+locks local, and a node built with 0.8.2 or older.
+
 The boundary of what charpente vouches for is the root's parent. `ProdDisk` creates the data
 directory and `FsObjectStore` the bucket root, and neither ever creates a directory above
 it. A root whose parent is missing is refused by name, because an entry created up there
@@ -1235,11 +1249,18 @@ runs it only at promote, resuming any in-flight watermark the dead primary left.
 ordinary follower never runs it and receives the rewrite only through shipped `MigratePut`
 records (below).
 
-Ordinary WAL-tail records for a table below its compiled version replay decode-free. A
-row's id (or, for a scoped table, its `(scope, id)` composite) is a version-independent
-leading prefix, so no foreign-version decode is needed, and a scoped table's
-below-compiled Put/Delete carries its scope through this path the same way its
-compiled-version replay does. The authoritative decision runs once replay completes. It
+Ordinary WAL-tail records for a table below its compiled version are stored as they are. A
+Put names the table and the scope and not the row's id, and `id` can be any of a struct's
+fields. So replay reads the id with the shape the record was written at, which the
+table's migration step from that version declares (`RowShape::row_id`). That is the rule
+above and no exception to it. Without that step, or with a shape that can't read the row,
+the start is refused before the row is stored, and so is a `restore` before it writes. Up
+to 0.8.2 replay took a row's first 8 bytes for its id, so where another field came first,
+rows went under wrong keys and over each other. An id in the record itself would say it
+without the step, but only for records written from then on, and no older release could
+read such a log. A scoped table's below-compiled Put/Delete carries its scope through this
+path the same way its compiled-version replay does. The authoritative decision runs once
+replay completes. It
 admits a table whose history reached the compiled version or is a resumable in-flight
 migration, and refuses everything else by name. Eight named refusals cover the space:
 fingerprint drift under an unchanged version; version downgrade; the upgrade barrier
@@ -1248,8 +1269,11 @@ variant (an interrupted migration aimed at a version other than the compiled one
 in-flight-target-fingerprint variant (an interrupted migration to the compiled version
 begun by a binary whose target shape differs, caught without a new field because the
 persisted `fingerprint` field already carries the original target's shape); a missing
-migration chain link; an old shape that is not the recorded one (below); and a
-migration-transform failure (a rejecting `TableMigration::migrate`). Two checkpoints, one on clean shutdown and one at open after a
+migration chain link, for the table or for one record of the log; an old shape that is not
+the recorded one (below); and a migration-transform failure (a rejecting
+`TableMigration::migrate`, or a row that names another id than the key it is stored under,
+before the step or after it: the rewrite goes back under the same key undecoded). Two
+checkpoints, one on clean shutdown and one at open after a
 replay, reduce the barrier's remedy to "run the previous binary once to a clean shutdown,
 then upgrade", with no new operator verb.
 
@@ -1257,7 +1281,7 @@ then upgrade", with no new operator verb.
 `plan_migration` takes every table that is behind, checks its gate and its chain, and runs
 every step over every row it is due for, one batch at a time, keeping nothing. Whatever can
 refuse a migration does it there, before the first record: a missing step, a rejected row, a
-row whose new form is larger than a log record holds. `run_migration` then writes, and takes
+row that isn't under its own key, one whose new form is larger than a log record holds. `run_migration` then writes, and takes
 a plan only if no record was written since it was made. A refusal half way would leave a
 directory with an interrupted migration, which the previous binary refuses, so no build could
 start on it. `promote` plans before its durable role flip, for the same reason. What is left
@@ -1271,11 +1295,14 @@ refused too ("Migrations: replication", below).
 **The old shape is checked against the record.** The first step of a chain decodes stored
 rows through a `#[row_shape]` that somebody wrote later, by hand. A wrong one can decode them
 with no error. `charpente.schema_versions` holds the fingerprint of the shape they were written
-in, so a start compares `RowShape::fingerprint` with it before it tries a row, and a restore
-before it replaces anything (`chain`, which both ask). The old shape is a struct of
-another name than the table, and names itself in `id: Id<WidgetV1>` where the table had
-`id: Id<Widget>`. So the macro emits the fold in pieces, cut at the struct's own name, and core
-fills in the table's. Nothing new is stored, and data written by any release has the record.
+in, so `check_shape` compares `RowShape::fingerprint` with it wherever a row is about to be read
+through an old shape: in `chain`, for the rows a start migrates and a restore brings back, and
+in `older_row_id`, for the key of a row in the log. Replay can't leave it to the migration. It
+files those rows before any migration is planned, the start may then be refused for another
+reason, and the next start, of whichever build, finds them where they were filed. The old shape
+is a struct of another name than the table, and names itself in `id: Id<WidgetV1>`, or says
+`id: u64`, where the table had `id: Id<Widget>`. So the macro emits the fold in pieces, cut at
+the struct's own name, and core fills in the table's. Nothing new is stored, and data written by any release has the record.
 Unchecked: a type that changed under its own name, as everywhere in the fingerprint; the later
 steps of a chain, which read only what the step before them wrote; and a migration in flight,
 whose record holds the target's fingerprint. Its first start compared the old one, unless a
@@ -2386,7 +2413,7 @@ Charpente treats the coding agent as the primary developer persona:
   (docs/GUIDE.md §14). Transport is SSE only, and no WebSocket client ships.
 - **`charpente new` (v0, implemented; `crates/charpente-cli/src/new.rs`).** The scaffold a
   stranger starts from has seven files: the GUIDE §1 manifest byte for byte, hard rule 1's
-  standard-library fence as the app's own `clippy.toml`, one table/route/job/event, a
+  fence, over std and charpente's own production edge, as the app's own `clippy.toml`, one table/route/job/event, a
   one-line `launch` main, and four sim properties driven through `charpente_sim::drive`,
   the second of which is DEMO.md's outbox oracle. An acked note's missing row, job or
   event is excused only where `Recovered::excuse_absence` says recovery cut its request's
@@ -2477,12 +2504,15 @@ Charpente treats the coding agent as the primary developer persona:
   fault since then. Each of these readers, and `Sim::coverage`, marks the run, so a check
   that reads one is a `faultread` hole the verdict names. `charpente_sim::drive`'s
   `Drive::recover` tail is free of per-call faults, while a drawn provider outage runs to
-  its end. The tail runs on past its horizon until every outbound job is Done, Dead or not
+  its end. That outage opens at one of the app's own calls to the drawn host, and not at an
+  instant, so it meets work due at once and work due days out alike. It can open in the tail,
+  and half the time the call it opens on is applied and only its reply is lost: the case a
+  re-issue from `on_dead` has to get right. The tail runs on past its horizon until every outbound job is Done, Dead or not
   yet due at the greater of the clock's reading and the kernel's held wall. A re-issue is
   the dead job's effect still owed, so the tail waits for it however late it is due; a
   delayed job is new work, and the tail does not wait for it. Each extension runs as far as
   the largest, over the rows still due, of this sum: the longer of the row's wait (to its
-  due time, or none once it is due) and the drawn outage's remaining length, plus its job's
+  due time, or none once it is due) and the open outage's remaining length, plus its job's
   declared timeout, plus 1 s. That way a retry's wait or an outage costs a wake-up.
   `TAIL_SETTLE_CAP` (256) extensions with work still due fail the run by name.
   `Drive` acks each request its faulted phase answered with a success in a `Losses` and
@@ -2500,7 +2530,7 @@ Charpente treats the coding agent as the primary developer persona:
   runners hold the same rule: a test in which every universe gave up fails.
 - **`charpente verdict` (v0, implemented; `crates/charpente-cli/src/verdict/`).** The run a
   change is accepted on, by someone who does not read it: from a commit, it forces the
-  fence from outside the app in dev and release, runs the full-count sim batch as the
+  fence and the `unsafe_code` lint from outside the app in dev and release, runs the full-count sim batch as the
   baseline, mutates the files cargo-mutants walks for the app's lib and bin targets, hashes
   the release binaries and the inputs, and writes one record of what it judged, how, and
   every hole, green only when `verdict.toml` argues each one; `--check` re-runs a record on

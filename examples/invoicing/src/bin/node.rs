@@ -127,6 +127,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
     })
 }
 
+#[allow(clippy::disallowed_methods)] // the process's own edge: mounts the production disk
 fn build(data_dir: &str) -> std::io::Result<charpente::http::App> {
     invoicing::build_app(
         Box::new(ProdDisk::new(data_dir)?),
@@ -134,6 +135,7 @@ fn build(data_dir: &str) -> std::io::Result<charpente::http::App> {
     )
 }
 
+#[allow(clippy::disallowed_methods)] // the process's own edge: arguments, servers and the exit code
 fn main() -> std::io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let parsed = match parse(&args) {

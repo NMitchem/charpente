@@ -35,9 +35,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::outbound::OpenOutage;
 use crate::rng::splitmix64;
 use crate::{
-    Excused, FAULT_AXES, FaultConfig, Outcome, Sim, UniverseEnd, UniverseFailure,
+    Excused, FAULT_AXES, FaultConfig, Outage, Outcome, Sim, UniverseEnd, UniverseFailure,
     ambient_base_seed, axis_on, run_app_universe,
 };
 
@@ -85,9 +86,9 @@ pub struct HarnessArgs {
     /// sets it: `sim_tests!` reads [`STOP_AT_FAILURE_ENV`].
     pub stop_at_failure: bool,
     /// Where a batch also writes its JSON, as `<dir>/<package>.json`. No flag
-    /// sets it: `sim_tests!` reads [`REPORT_DIR_ENV`]. A `--seed` replay
+    /// sets it: [`main`] reads [`REPORT_DIR_ENV`], and no other caller can. A `--seed` replay
     /// never sets it.
-    pub report_dir: Option<std::path::PathBuf>,
+    pub(crate) report_dir: Option<std::path::PathBuf>,
     /// The app's package name, which names the report file. Set by
     /// [`HarnessArgs::with_package`]; `sim_tests!` passes `CARGO_PKG_NAME`.
     pub package: Option<&'static str>,
@@ -244,14 +245,14 @@ impl HarnessArgs {
     }
 
     /// The harness's environment variables, each read through `var`
-    /// (`sim_tests!` passes `std::env::var_os`, so they are read there and
+    /// ([`main`] passes `std::env::var_os`, so they are read there and
     /// nowhere else): [`NO_SHRINK_ENV`] into `no_shrink`,
     /// [`STOP_AT_FAILURE_ENV`] into `stop_at_failure`, [`FIRST_RUNS_ENV`]
     /// into `first_runs`, and [`MASTER_SEED_ENV`] into `master_seed` when
     /// `--master-seed` did not set it, and [`REPORT_DIR_ENV`] into
     /// `report_dir`. A `--seed` replay takes none but the first: it runs that
     /// one seed, once per check. A variable set to the empty string is not set.
-    pub fn with_env(
+    pub(crate) fn with_env(
         mut self,
         var: impl Fn(&str) -> Option<std::ffi::OsString>,
     ) -> Result<HarnessArgs, String> {
@@ -318,8 +319,8 @@ fn hex(name: &str, raw: &str) -> Result<u64, String> {
 // The harness runs outside the deterministic boundary — it orchestrates
 // universes, each of which is its own sealed, seed-determined world.
 // Querying the host's core count to size the (later) thread pool isn't
-// ambient nondeterminism the way a core-code wall-clock read would be, and
-// it's not on the clippy.toml deny-list.
+// ambient nondeterminism the way a core-code wall-clock read would be.
+#[allow(clippy::disallowed_methods)]
 fn default_jobs() -> usize {
     std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
@@ -346,6 +347,8 @@ pub struct Failure {
     pub message: String,
     /// The inputs this run drew, by name, in draw order.
     pub drawn: Vec<(&'static str, String)>,
+    /// The provider outage that opened in this run, if one did.
+    pub(crate) outage: Option<OpenOutage>,
     /// What a `--seed` run was replayed with, so its repro passes them back.
     pub(crate) inputs: Option<Vec<u64>>,
     pub(crate) faults_off: Vec<&'static str>,
@@ -371,6 +374,7 @@ pub(crate) struct Shrunk {
     pub drawn: Vec<(&'static str, String)>,
     pub message: String,
     pub coverage: BTreeMap<&'static str, u64>,
+    pub outage: Option<OpenOutage>,
     /// The seed's config with `faults_off` turned off.
     pub config: FaultConfig,
     /// Candidate runs replayed, kept or not; at most `SHRINK_BUDGET`.
@@ -512,6 +516,7 @@ impl<'a> Shrinker<'a> {
                 drawn: first.drawn.clone(),
                 message: first.message.clone(),
                 coverage: first.coverage.clone(),
+                outage: first.outage.clone(),
                 config: first.config.clone(),
                 replays: 0,
                 replay_inputs: false,
@@ -556,6 +561,7 @@ impl<'a> Shrinker<'a> {
             drawn: failed.drawn,
             message: failed.message,
             coverage: failed.coverage,
+            outage: failed.outage,
             config: failed.config,
             replays: self.best.replays,
             smaller: true,
@@ -1077,6 +1083,28 @@ impl CheckTally {
     }
 }
 
+/// What `sim_tests!` runs: a batch of `tests` from the process's arguments and
+/// environment, ending the process with its exit code. The environment is read
+/// once, here and nowhere else ([`HarnessArgs::with_env`]): `charpente test
+/// --mutants` turns shrinking off through it, and can pin the master seed and
+/// run a quick pass.
+// The harness's own edge: an app's `main` calls nothing ambient itself.
+#[allow(clippy::disallowed_methods)]
+pub fn main(tests: &[SimTest], package: &'static str) -> ! {
+    let args = HarnessArgs::parse(std::env::args().skip(1))
+        .and_then(|args| args.with_env(|name| std::env::var_os(name)))
+        .map(|args| args.with_package(package));
+    let code = match args {
+        // Not `.lock()`: the app's runs may print, and would wait for it.
+        Ok(args) => run(tests, &args, &mut std::io::stdout()),
+        Err(usage) => {
+            eprintln!("{usage}");
+            2
+        }
+    };
+    std::process::exit(code)
+}
+
 /// Runs the tests `args.filter` selects (all of them if unset) and writes a
 /// human report to `out`. A filter that is a test's whole name selects that
 /// test alone, so a repro's `--filter {check}` replays one check even when
@@ -1319,6 +1347,7 @@ impl Failure {
             coverage: failed.coverage.clone(),
             message: failed.message.clone(),
             drawn: failed.drawn.clone(),
+            outage: failed.outage.clone(),
             inputs: None,
             faults_off: Vec::new(),
             shrunk: None,
@@ -1786,6 +1815,14 @@ fn render_json(batch: &Batch) -> String {
         config_json(shown.config, &mut out);
         out.push_str(",\"fired\":");
         coverage_json(shown.coverage, &mut out);
+        out.push_str(",\"outage\":");
+        match shown.outage {
+            None => out.push_str("null"),
+            Some(open) => out.push_str(&format!(
+                "{{\"host\":\"{}\",\"at_ns\":{},\"refused\":{}}}",
+                open.host, open.at, open.refused
+            )),
+        }
         out.push_str(",\"message\":\"");
         json_escape(shown.message, &mut out);
         out.push_str("\",\"inputs\":[");
@@ -1919,14 +1956,20 @@ fn config_json(cfg: &FaultConfig, out: &mut String) {
     out.push_str(&format!(
         ",\"clock_skew\":{},\"clock_step_back\":{{\"chance\":{},\"max_ns\":{}}},\
          \"clock_downtime\":{{\"chance\":{},\"max_ns\":{}}},\
-         \"outbound_outage\":{{\"start_ns\":{},\"length_ns\":{}}}}}",
+         \"outbound_outage\":{}}}",
         cfg.clock_skew,
         cfg.clock_step_back.0,
         cfg.clock_step_back.1.as_nanos(),
         cfg.clock_downtime.0,
         cfg.clock_downtime.1.as_nanos(),
-        cfg.outbound_outage.0.as_nanos(),
-        cfg.outbound_outage.1.as_nanos(),
+        cfg.outbound_outage
+            .as_ref()
+            .map_or("null".to_string(), |o| format!(
+                "{{\"call\":{},\"lands\":{},\"length_ns\":{}}}",
+                o.call,
+                o.lands,
+                o.length.as_nanos()
+            )),
     ));
 }
 
@@ -2275,6 +2318,7 @@ struct FailureRun<'a> {
     message: &'a str,
     config: &'a FaultConfig,
     coverage: &'a BTreeMap<&'static str, u64>,
+    outage: Option<&'a OpenOutage>,
     drawn: &'a [(&'static str, String)],
     inputs: Option<&'a [u64]>,
     faults_off: &'a [&'static str],
@@ -2286,6 +2330,7 @@ fn failure_run(f: &Failure) -> FailureRun<'_> {
             message: &s.message,
             config: &s.config,
             coverage: &s.coverage,
+            outage: s.outage.as_ref(),
             drawn: &s.drawn,
             inputs: s.replay_inputs.then_some(&s.choices[..]),
             faults_off: &s.faults_off,
@@ -2294,6 +2339,7 @@ fn failure_run(f: &Failure) -> FailureRun<'_> {
             message: &f.message,
             config: &f.config,
             coverage: &f.coverage,
+            outage: f.outage.as_ref(),
             drawn: &f.drawn,
             inputs: f.inputs.as_deref(),
             faults_off: &f.faults_off,
@@ -2316,6 +2362,9 @@ fn human_failure_block(f: &Failure) -> String {
         f.seed,
         crate::render_fired(shown.coverage),
     );
+    if let (Some(drawn), Some(open)) = (&shown.config.outbound_outage, shown.outage) {
+        block.push_str(&format!("  outage: {}\n", outage_line(drawn, open)));
+    }
     if !shown.drawn.is_empty() {
         let inputs: Vec<String> = shown
             .drawn
@@ -2325,10 +2374,6 @@ fn human_failure_block(f: &Failure) -> String {
         block.push_str(&format!("  inputs: {}\n", inputs.join(", ")));
     }
     if let Some(s) = &f.shrunk {
-        let count = |n: usize, noun: &str| match n {
-            1 => format!("1 {noun}"),
-            _ => format!("{n} {noun}s"),
-        };
         let replays = count(s.replays as usize, "replay");
         if s.smaller {
             // What shrank, in words. A shrink that kept the draw count and
@@ -2389,6 +2434,38 @@ fn human_failure_block(f: &Failure) -> String {
         repro(f.test, f.seed, shown.inputs, shown.faults_off)
     ));
     block
+}
+
+fn count(n: usize, noun: &str) -> String {
+    match n {
+        1 => format!("1 {noun}"),
+        _ => format!("{n} {noun}s"),
+    }
+}
+
+/// What a provider outage did to a failing run: which call it opened on, what
+/// became of that call, how many it refused after it, and the rule for a job in
+/// that position. `fired:` counts refusals, and a count does not say which
+/// call is in doubt.
+fn outage_line(drawn: &Outage, open: &OpenOutage) -> String {
+    let (host, call, length) = (open.host, drawn.call, drawn.length.as_secs_f64());
+    let at = open.at as f64 / 1e9;
+    let refused = open.refused as usize;
+    if drawn.lands {
+        format!(
+            "{host}'s call {call}, {at:.3} s into the run, reached it and its reply was lost; it \
+             then refused {} in {length} s. That call may have been applied: send its work again \
+             only under the same key (GUIDE §8, \"Reading a failure\")",
+            count(refused, "call")
+        )
+    } else {
+        format!(
+            "{host} refused its call {call}, {at:.3} s into the run, and {} in {length} s. A job \
+             can run out of attempts in an outage: do what it still owes in on_dead (GUIDE §8, \
+             \"Reading a failure\")",
+            count(refused, "more call")
+        )
+    }
 }
 
 /// Whether two failure messages are one failure: equal once every run of
@@ -2464,6 +2541,7 @@ mod tests {
     // ---------------------------------------------------------- arg parsing
 
     #[test]
+    #[allow(clippy::disallowed_methods)] // the machine's count is the default under test
     fn defaults_with_no_flags() {
         let args = parse(&[]).unwrap();
         assert_eq!(args.runs, 256);
@@ -2602,7 +2680,7 @@ mod tests {
             clock_skew: 41_207_118_532,
             clock_step_back: (0.0, Duration::ZERO),
             clock_downtime: (0.5, Duration::from_secs(3 * 86_400)),
-            outbound_outage: (Duration::ZERO, Duration::ZERO),
+            outbound_outage: None,
         };
         let mut failure = Failure {
             test: "receipts_exactly_once",
@@ -2615,6 +2693,7 @@ mod tests {
                 ("key", "77".into()),
                 ("order", "[1, 0]".into()),
             ],
+            outage: None,
             inputs: None,
             faults_off: Vec::new(),
             shrunk: Some(Shrunk {
@@ -2623,6 +2702,7 @@ mod tests {
                 drawn: vec![("key", "3".into()), ("order", "[1, 0]".into())],
                 message: "exactly-once violated: hits 2, done 1 for key 3".to_string(),
                 coverage: BTreeMap::from([("fault:dir-entry", 3), ("restart", 7)]),
+                outage: None,
                 config,
                 replays: 87,
                 replay_inputs: true,
@@ -2654,6 +2734,7 @@ mod tests {
             drawn: failure.drawn.clone(),
             message: failure.message.clone(),
             coverage: failure.coverage.clone(),
+            outage: None,
             config: first.config,
             replays: 41,
             replay_inputs: false,
@@ -2686,6 +2767,7 @@ mod tests {
             coverage: BTreeMap::new(),
             message: first.to_string(),
             drawn: drawn(from),
+            outage: None,
             inputs: None,
             faults_off: Vec::new(),
             shrunk: Some(Shrunk {
@@ -2694,6 +2776,7 @@ mod tests {
                 drawn: drawn(to),
                 message: shrunk.to_string(),
                 coverage: BTreeMap::new(),
+                outage: None,
                 config: FaultConfig::none(),
                 replays: 10,
                 replay_inputs: false,
@@ -3035,7 +3118,7 @@ mod tests {
             clock_skew: -73_000_000_000,
             clock_step_back: (0.012, Duration::from_secs(120)),
             clock_downtime: (0.5, Duration::from_secs(3 * 86_400)),
-            outbound_outage: (Duration::ZERO, Duration::ZERO),
+            outbound_outage: None,
         };
         let mut json = String::new();
         config_json(&cfg, &mut json);
@@ -3051,6 +3134,70 @@ mod tests {
             );
         }
         assert!(json.contains("\"dir_entry_loss\":0.477"), "{json}");
+        assert!(json.ends_with(",\"outbound_outage\":null}"), "{json}");
+    }
+
+    /// A failing run in which an outage opened says which call it opened on,
+    /// what became of that call, how many it refused after it and the rule
+    /// that follows, and `--format json` carries the same facts. A run whose
+    /// outage waited for a call the app never made says nothing. Each seed is
+    /// the first to draw its case, and the JSON's config shows it.
+    #[test]
+    fn a_failure_names_the_outage_that_opened_in_it() {
+        fn five_calls_then_fails(sim: &mut Sim) -> Result<(), String> {
+            use charpente_core::io::{Clock as _, HttpMethod, IdempotencyKey, Outbound as _};
+            sim.remote("pay.test", crate::outbound::Recorder::new());
+            let outbound = sim.outbound(&["pay.test"]).unwrap();
+            for n in 1..=5u8 {
+                sim.clock().sleep(Duration::from_millis(1500));
+                let call = crate::OutboundCall {
+                    host: "pay.test",
+                    method: HttpMethod::Post,
+                    path: "/charge".into(),
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                    key: IdempotencyKey::from_bytes([n; 16]),
+                };
+                outbound.start(n.into(), call).unwrap();
+            }
+            Err("toy failure after five calls".into())
+        }
+        let check = sim_test("solo", five_calls_then_fails);
+        for (seed, drawn, opened, want) in [
+            (
+                0x12,
+                r#""outbound_outage":{"call":3,"lands":true,"length_ns":14400000000000}}"#,
+                r#""outage":{"host":"pay.test","at_ns":4500000000,"refused":2}"#,
+                Some(
+                    "pay.test's call 3, 4.500 s into the run, reached it and its reply was lost; \
+                     it then refused 2 calls in 14400 s. That call may have been applied: send \
+                     its work again only under the same key (GUIDE §8, \"Reading a failure\")",
+                ),
+            ),
+            (
+                0x1e,
+                r#""outbound_outage":{"call":3,"lands":false,"length_ns":1800000000000}}"#,
+                r#""outage":{"host":"pay.test","at_ns":4500000000,"refused":2}"#,
+                Some(
+                    "pay.test refused its call 3, 4.500 s into the run, and 2 more calls in 1800 \
+                     s. A job can run out of attempts in an outage: do what it still owes in \
+                     on_dead (GUIDE §8, \"Reading a failure\")",
+                ),
+            ),
+            (
+                0xc,
+                r#""outbound_outage":{"call":10,"lands":true,"length_ns":60000000000}}"#,
+                r#""outage":null"#,
+                None,
+            ),
+        ] {
+            let batch = run_single_seed(&[&check], seed, None, &[]);
+            let json = render_json(&batch);
+            assert!(json.contains(drawn), "seed {seed:#x} draws {drawn}: {json}");
+            assert!(json.contains(opened), "seed {seed:#x}, {opened}: {json}");
+            let block = human_failure_block(&batch.report.failures[0]);
+            assert_eq!(line(&block, "  outage: "), want, "seed {seed:#x}");
+        }
     }
 
     #[test]
@@ -4464,13 +4611,15 @@ mod tests {
                 .collect()
         };
         // A fault-heavy run: the first master seed whose run has 15 axes on.
-        let (master, seed) = (0u64..)
+        // Bounded, so an `axis_on` that never says yes fails here and does not
+        // search forever.
+        let (master, seed) = (0u64..1000)
             .map(|m| {
                 let mut s = m;
                 (m, splitmix64(&mut s))
             })
             .find(|&(_, s)| on(s).len() >= 15)
-            .unwrap();
+            .expect("a run with 15 axes on among 1000 master seeds");
         let axes = on(seed);
         let tests = [sim_test("always_fails", always_fails)];
         let master = format!("{master:#x}");
@@ -4804,6 +4953,7 @@ mod tests {
             coverage: first.coverage.clone(),
             message: first.message.clone(),
             drawn: first.drawn.clone(),
+            outage: None,
             inputs: None,
             faults_off: Vec::new(),
             shrunk: Some(shrunk),
