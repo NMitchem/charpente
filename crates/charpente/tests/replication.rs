@@ -1302,78 +1302,49 @@ fn commit_scoped(sim: &Sim, node: &mut Node, i: u64) -> Result<(), String> {
 /// `scan_raw`, which catches a follower-only collapse; this catches the case
 /// that check cannot see — a scope the seed path drops on both sides, or a
 /// tenant that lands whole under another's key.
-fn follower_kept_its_tenants(sim: &Sim, f: &Node) -> Result<(), String> {
-    let fdb = f.db.as_ref().ok_or("f has no db")?;
-    // Every read here is fault-classified before it is allowed to fail the
-    // universe. These `f:`-tagged reads used to propagate with `?`, so an
-    // INJECTED read error surfaced as "f: table store (redb): I/O error:
-    // injected read error" — a fault reported as a tenancy violation, which is
-    // a false RED. `converged_read`'s siblings have always been classified by
-    // `assert_converged`'s retry loop (`Err(e) if is_fault_fallout(&e) =>
-    // continue`); this oracle sits outside that loop and was never given the
-    // same treatment. It takes `sim` precisely so it can give up instead
-    // (docs/LEDGER.md 2026-09-07, surfaced at base 0x2EB1_0002 once the WAL
-    // open-path barrier reshuffled this pinned base's universes).
-    macro_rules! fallible {
-        ($e:expr, $what:literal) => {
-            match $e {
-                Ok(v) => v,
-                Err(e) if is_fault_fallout(&e.to_string()) => {
-                    sim.give_up(
-                        concat!("follower tenant oracle: ", $what, " hit fault fallout"),
-                        e,
-                    );
-                    return Ok(());
-                }
-                Err(e) => return Err(format!("f: {e}")),
-            }
-        };
-    }
-    let snap = fallible!(fdb.snapshot(), "snapshot");
-    let mut seen_any = false;
-    for tenant in SEED_TENANTS {
-        let rows = fallible!(snap.scan_scoped::<SeedLedger>(tenant), "tenant scan");
-        for row in &rows {
-            seen_any = true;
-            if row.marker / SEED_MARKER_STRIDE != tenant {
-                return Err(format!(
-                    "follower's tenant {tenant} holds id {} marked for tenant {}",
-                    row.id.raw(),
-                    row.marker / SEED_MARKER_STRIDE
-                ));
-            }
-        }
-        // The index carries the scope prefix too (spec §5's worst failure
-        // mode is a forgotten index prefix, and the seed rebuilds indexes).
-        for bucket in 0..3u32 {
-            for row in fallible!(
-                snap.scan_by_scoped::<SeedLedger>(tenant, "bucket", &bucket),
-                "tenant index scan"
-            ) {
+fn follower_kept_its_tenants(sim: &Sim, f: &mut Node) -> Result<(), String> {
+    let multi_tenant = retry_read_reopen(sim, f, recover_node, |f| {
+        let fdb = f.db.as_ref().ok_or("f has no db")?;
+        let snap = fdb.snapshot().map_err(|e| format!("f: {e}"))?;
+        let mut populated = 0;
+        for tenant in SEED_TENANTS {
+            let rows = snap
+                .scan_scoped::<SeedLedger>(tenant)
+                .map_err(|e| format!("f: {e}"))?;
+            populated += usize::from(!rows.is_empty());
+            for row in &rows {
                 if row.marker / SEED_MARKER_STRIDE != tenant {
                     return Err(format!(
-                        "follower's tenant {tenant} index bucket {bucket} returned id {} marked \
-                         for tenant {}",
+                        "follower's tenant {tenant} holds id {} marked for tenant {}",
                         row.id.raw(),
                         row.marker / SEED_MARKER_STRIDE
                     ));
                 }
             }
+            // The index carries the scope prefix too (spec §5's worst failure
+            // mode is a forgotten index prefix, and the seed rebuilds indexes).
+            for bucket in 0..3u32 {
+                for row in snap
+                    .scan_by_scoped::<SeedLedger>(tenant, "bucket", &bucket)
+                    .map_err(|e| format!("f: {e}"))?
+                {
+                    if row.marker / SEED_MARKER_STRIDE != tenant {
+                        return Err(format!(
+                            "follower's tenant {tenant} index bucket {bucket} returned id {} \
+                             marked for tenant {}",
+                            row.id.raw(),
+                            row.marker / SEED_MARKER_STRIDE
+                        ));
+                    }
+                }
+            }
         }
-    }
-    if seen_any {
-        // Both tenants present at once is what makes the collapse expressible;
-        // a universe whose faults left the ledger empty proves nothing here.
-        let populated = SEED_TENANTS
-            .iter()
-            .filter(|&&t| {
-                snap.scan_scoped::<SeedLedger>(t)
-                    .is_ok_and(|rows| !rows.is_empty())
-            })
-            .count();
-        if populated > 1 {
-            sim.cover("tenant:seeded-multi-tenant");
-        }
+        Ok(populated > 1)
+    })?;
+    // Both tenants present at once is what makes the collapse expressible;
+    // a universe whose faults left the ledger empty proves nothing here.
+    if multi_tenant {
+        sim.cover("tenant:seeded-multi-tenant");
     }
     Ok(())
 }
@@ -1507,7 +1478,7 @@ fn seeding_universe(sim: &mut Sim) -> Result<(), String> {
         return Err("a seeded follower's WAL base must be above 0".to_string());
     }
     assert_converged(sim, &mut p, &mut f)?;
-    follower_kept_its_tenants(sim, &f)
+    follower_kept_its_tenants(sim, &mut f)
 }
 
 /// Sim-found bug, seed 0xcaef83b2feb5edf5 (this file's seeding property):
@@ -13414,7 +13385,10 @@ fn resend_failover_universe(sim: &mut Sim) -> Result<(), String> {
             "{INCONCLUSIVE}: the joining follower replayed p's log from 0, so it was not seeded"
         ));
     }
-    let (before, record) = held_of_keyed_write(&f)?;
+    // The test's own looks at f's store ask again when an injected fault meets
+    // them: a fault there says nothing about what f holds.
+    let held = |f: &mut KNode| retry_read_reopen(sim, f, recover_kernel_node, held_of_keyed_write);
+    let (before, record) = held(&mut f)?;
     if (before, record) != (0, false) && (before, record) != (1, true) {
         return Err(format!(
             "f holds {before} bump(s) for widget {RESENT_SLOT} and {} the intent record of \
@@ -13425,12 +13399,14 @@ fn resend_failover_universe(sim: &mut Sim) -> Result<(), String> {
     }
 
     let again = send_keyed(sim, &mut [&mut f])?;
-    let (after, _) = held_of_keyed_write(&f)?;
+    // The re-send met the faults. What follows only looks, and looks in quiet.
+    sim.quiesce_disk_faults();
+    let (after, _) = held(&mut f)?;
     let kernel = f.kernel.as_mut().ok_or("f has no kernel")?;
     let wall = kernel.wall_for_sim();
     let copy = kernel.app_mut_for_tests().handle_at(keyed_widget(), wall);
     let replayed = copy.headers.get("idempotent-replayed").map(String::as_str);
-    let (last, _) = held_of_keyed_write(&f)?;
+    let (last, _) = held(&mut f)?;
 
     if by_reseed && !record {
         // The window needs a commit acked and not shipped; here f had caught
@@ -13594,6 +13570,25 @@ fn a_resend_after_failover_is_answered_from_the_record_the_follower_holds() {
             "repl:resend-replayed-by-reseed",
             "repl:resend-in-loss-window",
         ]
+    );
+}
+
+/// Seed 0xf3e202c378f9bf39: an injected read error met the test's first look at the promoted
+/// follower, and was reported as what the follower holds.
+#[test]
+fn a_read_error_in_the_look_at_the_promoted_follower_is_asked_again() {
+    let seed = 0xf3e2_02c3_78f9_bf39;
+    let mut state = seed;
+    let cfg_seed = charpente_sim::rng::splitmix64(&mut state);
+    let mut cfg = FaultConfig::swarm(&mut charpente_sim::rng::Rng::new(cfg_seed));
+    charpente_sim::sample_extended_fields(seed, &mut cfg);
+    resend_axes(seed, &mut cfg);
+    let mut sim = Sim::with_faults(seed, cfg);
+    resend_failover_universe(&mut sim).unwrap();
+    let coverage = sim.coverage();
+    assert!(
+        coverage.contains_key("repl:resend-replayed-by-reseed"),
+        "the universe has to reach its verdict: {coverage:?}"
     );
 }
 
