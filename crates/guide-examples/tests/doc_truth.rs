@@ -93,8 +93,8 @@ use std::path::{Path, PathBuf};
 /// `restore`'s refusal of a table this binary dropped (2026-12-23); 82 with the
 /// result of a batch that stopped at its first failed run (2026-12-22); 83 with
 /// `launch`'s line about a bucket on the data directory's filesystem
-/// (2026-12-25).
-const PINNED_FLOOR: usize = 83;
+/// (2026-12-25); 84 with a failure's `outage:` line (2027-01-01).
+const PINNED_FLOOR: usize = 84;
 
 /// Below this a fragment is not evidence — `usage:` or `id: 1.0` would match
 /// almost any corpus. Long enough that a coincidental hit is implausible,

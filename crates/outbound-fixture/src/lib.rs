@@ -114,12 +114,10 @@ pub fn create_order(tx: &mut Tx) -> Result<Id<Order>, ApiError> {
 }
 
 /// `POST /orders`, with the order's receipt enqueued in the same transaction,
-/// due 2 s later. The sim's outage axis opens its window in the first two
-/// seconds of virtual time, and the sim places its orders at once, so a
-/// receipt sent at once made its first call before the window opened in 211
-/// of the 247 universes that drew one (1000 runs, master seed
-/// 0xae8b2f56ca4150bc), and was answered there unless another fault failed
-/// it. Due 2 s later, its first call lands inside the window in 240 of 246.
+/// due 2 s later. The delay dates from a sim outage that opened at an instant
+/// in the first two seconds. One opens at a call now, and a receipt sent at
+/// once goes Dead about as often, so the delay does nothing for the sim, and
+/// it stays because dropping it would move every recorded batch.
 #[route(POST "/receipted-orders", public)]
 pub fn create_receipted_order(tx: &mut Tx) -> Result<Id<Order>, ApiError> {
     let id = place_order(tx)?;

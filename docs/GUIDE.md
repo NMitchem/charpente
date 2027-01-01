@@ -4429,8 +4429,9 @@ let snap = recovered.kernel.app().db().snapshot().map_err(|e| e.to_string())?;
 3. **A tail free of per-call faults; a drawn provider outage runs to its
    end.** `recover` power-cycles (`sim.restart()`), quiesces the disk and
    clock faults, and the outbound faults when the app declares hosts. A drawn
-   `outbound_outage` is not a roll, so it refuses its host until its own end.
-   It waits out a clock refusal, boots, and runs the kernel to `tail` past the
+   `outbound_outage` is not a roll. It opens at its drawn call, which can be
+   one the tail makes, and refuses its host until its own end. `recover`
+   waits out a clock refusal, boots, and runs the kernel to `tail` past the
    instant it booted, so due jobs, retries and cron drain, then on until the
    app's outbound work settles (below). A remote model's own switches, such
    as `modelled_remote`'s `calm`, stay in your code: flip them between the two
@@ -4464,31 +4465,31 @@ the store and the wall time the kernel judges due times by: the greater of the
 clock's reading and the kernel's held wall, which the kernel's open seeds from
 the store's recorded time, so it can sit up to the 60 s clock tolerance above
 the clock. It stops when every Pending outbound row is not yet due: no attempt
-made, and a due time after that wall time, as a delayed job (§6) is. A
-re-issue (§6, "Re-issuing a dead job") is the dead job's effect still owed,
-while a delayed job is new work, so the tail waits for a re-issue however late
-it is due, and a check that the effect happened holds whether the hook
-re-issues at once or an hour on. Any other Pending outbound
-row extends the tail: the kernel runs again, as far as the most, over those
-rows, of the row's wait (to
-its due time; none once it is due) or the drawn outage's remaining length,
-whichever is longer, plus its job's declared timeout plus 1 s, and the store
-is read again. Idle virtual time costs a wake-up, so a retry's wait costs at
-most one extension and so does a drawn outage, however long: through a 4 h
+made, and a due time after that wall time, as a delayed job (§6) is. A re-issue
+(§6, "Re-issuing a dead job") is the dead job's effect still owed, while a
+delayed job is new work, so the tail waits for a re-issue however late it is
+due, and a check that the effect happened holds whether the hook re-issues at
+once or an hour on. Any other Pending outbound row extends the tail: the kernel
+runs again, as far as the most, over those rows, of the row's wait (to its due
+time; none once it is due) or the open outage's remaining length, whichever is
+longer, plus its job's declared timeout plus 1 s, and the store is read again.
+Idle virtual time costs a wake-up, so a retry's wait costs at most one
+extension and so does an open outage, however long. One that opens during an
+extension costs a second, since the first was sized without it. Through a 4 h
 outage a `retry(max = 12)` job takes two extensions, not 17 hours of work, and
-no app sizes `tail` to its retry policy. An `on_dead` hook that enqueues a fresh job
-on every Dead, or re-issues at once, makes a chain that ends when the outage
-ends: through a 4 h outage two such chains on the default policy take one
-extension, and one on `crates/outbound-fixture`'s `ChargeOrder` policy (eight
-attempts in 63.5 s) takes two. A hook that re-issues an hour on takes one
-extension more, to the first link due after the outage ends. The extensions stop at
-`charpente_sim::drive::TAIL_SETTLE_CAP`, 256, with work still Pending, and the
-run fails by name (below). No extension runs past the year 2262: a retry whose
-doubling backoff grew past it stays Pending, and once one extension has run to
-that limit the run fails at once, by its own text naming the job's due time
-(below), rather than at the end of the u64 nanosecond range, where the kernel
-stops on its daily sweep's overflow. An app with no host has no outbound row,
-so it is never extended. `recovered.extensions` counts the extensions, and
+no app sizes `tail` to its retry policy. An `on_dead` hook that enqueues a
+fresh job on every Dead, or re-issues at once, makes a chain that ends when the
+outage ends: through a 4 h outage two such chains on the default policy take
+one extension, and one on `crates/outbound-fixture`'s `ChargeOrder` policy
+(eight attempts in 63.5 s) takes two. A hook that re-issues an hour on takes
+one extension more, to the first link due after the outage ends. The extensions
+stop at `charpente_sim::drive::TAIL_SETTLE_CAP`, 256, with work still Pending,
+and the run fails by name (below). No extension runs past the year 2262: a
+retry whose doubling backoff grew past it stays Pending, and once one extension
+has run to that limit the run fails at once, by its own text naming the job's
+due time (below), rather than at the end of the u64 nanosecond range, where the
+kernel stops on its daily sweep's overflow. An app with no host has no outbound
+row, so it is never extended. `recovered.extensions` counts the extensions, and
 `recovered.wall` is the wall time the tail stopped at.
 
 **The platform's rules, checked after the tail.** Once the tail settles,
@@ -4589,23 +4590,34 @@ that the job's Dead path ran, as `crates/outbound-fixture`'s sim does:
 the key, naming it, so a Dead path that the sim never exercised cannot read
 as tested. The tail extends only for outbound work, so a pure `on_dead` job
 whose retries outlast `tail` is bounded by `tail` as before: size `tail` to
-its policy before you require its `dead:` key. An outbound job on the default
-policy reaches Dead under the outage axis, which `charpente test --sim` draws
-in a quarter of runs, half
-of them long enough to exhaust the policy ("The outside world: remote
-models", below), but only where its calls land inside the window. The window
-opens in the first two seconds of virtual time, so a job called at once is
-often answered before it opens: the fixture enqueues its receipt 2 s after the
-order (`enqueue_after`), and measured `dead:SendReceipt` in 486 of 4096 runs,
-against 35 of 500 when the receipt was sent at once. Two consequences follow.
-The window has ended by 2 s + 4 h of virtual time in every run, so work due
-after that, such as a renewal a day out, never meets an outage. And a call
-lands before the window opens only when it is made in the run's first two
-seconds, ahead of the drawn start, so "a call landed, then the host went away"
-is rare. A sim cannot place the window today: PLAN.md's after-launch row "An
-outage a sim can place" holds that open question. Measure a required key's
-rate before you rely on it, and write the rate beside the `require`, as the
-fixture does: a fresh `cargo test` batch is 256 runs.
+its policy before you require its `dead:` key. An outbound job reaches Dead
+under the outage axis, which `charpente test --sim` draws in a quarter of runs
+("The outside world: remote models", below). The outage opens at one of the
+app's own calls, so it meets a job called at once and one due days out alike,
+and you write nothing to place it.
+
+The key's rate falls with the number of hosts the app declares, because the
+outage picks one of them, and with the length of the retry policy, because the
+outage must outlast it. For an app that makes one call to each host in a run:
+
+| Hosts | The job gives up within 30 minutes (the default policy does) | It gives up within 4 hours (`retry(max = 8, backoff = "30s")` does) |
+|---|---|---|
+| 1 | 8.0% of runs. A 256-run batch misses it 5 times in 10 billion | 4.0%. 3 times in 100,000 |
+| 2 | 4.0%. 3 times in 100,000 | 2.0%. 6 times in 1,000 |
+| 3 | 2.7%. Once in 1,000 | 1.3%. 3 times in 100 |
+
+A job whose policy runs past 4 hours never reaches Dead this way. An app with
+several hosts, or a patient policy, has two ways to make the key safe to
+require. Make more calls to each host in a run: with four calls a rate above is
+1.2 times as high, and with 64 it is 1.6 times. Or raise `--runs`: twice the
+runs square the chance of a miss. A plain `cargo test` and `charpente verdict`
+run 256, so there only the first helps. `crates/outbound-fixture`, which makes
+about six calls to its one host, measured `dead:SendReceipt` in 394 of 4096
+runs. Measure a required key's rate before you rely on it, and write the rate
+beside the `require`, as the fixture does.
+
+To require that some run lost an applied call's reply to an outage, name
+`fault:outbound_outage_landed`.
 
 **A re-sent write is answered once.** A request that went unanswered may
 have landed, so `Drive`'s re-send is the second delivery a production
@@ -4699,14 +4711,15 @@ then. Its errors fail the run:
 Drive::recover: the tail ran 256 extensions past its horizon and outbound job <id> ("<name>") is still Pending at attempt <a> — an outbound job settles, retries to Dead, or waits for a later due time; this one did none of them within the cap of 256, so fix the model of the host it calls, or give the job, and the chain its on_dead hook makes, a retry policy that ends
 ```
 
-A drawn outage costs one extension however long it lasts, so the outage is
-never what reaches the cap. A job still retrying after 256 extensions has a
-remote that never answers it in time and a policy that has not run out (a model
-that never answers, or a `max` in the thousands), or an `on_dead` hook that
-starts a new link on every Dead against such a remote, so the chain never
-ends. Fix the model, or give the job, and the chain its hook makes, a policy
-that ends. A named job at attempt 0 was due and never dispatched, so it is a
-row the kernel lost, not the app's: report it with the run's seed.
+A drawn outage costs one extension however long it lasts, or two when it opens
+during one, so the outage is never what reaches the cap. A job still retrying
+after 256 extensions has a remote that never answers it in time and a policy
+that has not run out (a model that never answers, or a `max` in the thousands),
+or an `on_dead` hook that starts a new link on every Dead against such a
+remote, so the chain never ends. Fix the model, or give the job, and the chain
+its hook makes, a policy that ends. A named job at attempt 0 was due and never
+dispatched, so it is a row the kernel lost, not the app's: report it with the
+run's seed.
 
 - The limit: an extension has run to the year 2262, its reach meeting or
   passing the limit, and an outbound job is still Pending and due. The text
@@ -4782,27 +4795,31 @@ An outbound workload's tail needs the outbound half as well: the tail is free
 of per-call faults, and a drawn provider outage runs to its end.
 `sim.quiesce_outbound_faults()` ends the five outbound fault axes for the rest
 of the run: no call started after it is refused, lost, throttled or slowed, or
-loses its reply by chance. A drawn `outbound_outage` is not a roll and runs to
-its own end, so calls to its host are refused after the quiesce until then.
-Each skipped roll draws nothing, so a run that never calls it replays exactly
-as before. Latency stays, since it is not a fault, and a request already in
-flight keeps the fate it drew. Call both, then run until the outbound work
-settles. Outside an outage's window every call reaches its remote and its
-reply comes back, so an outbound job that is due settles or retries to Dead,
-and inside one its calls are refused until its retries run out or the window
-ends. `Drive::recover` runs on until then, at most 256 extensions past
-`tail` ("The tail settles outbound work", above). A hand driver runs its tail
-past the last backoff and deadline of every job, and of every chain its
-`on_dead` hooks make, or loops as `recover` does. Then
-`outbound_settles_by_horizon(snap, at)` (below) checks that every outbound job
-due at `at`, the wall time the tail ended at, is Done or Dead, and
-`mark_dead_coverage` marks the Dead rows' `dead:<job>` keys. A hand driver
-reads `at` with `sim.clock().wall()` after its last run, and calls
+loses its reply by chance. A drawn `outbound_outage` is not a roll. It opens at
+its drawn call, which can come after the quiesce, and refuses its host's calls
+until its own end. Each skipped roll draws nothing, so a run that never calls
+it replays exactly as before. Latency stays, since it is not a fault, and a
+request already in flight keeps the fate it drew. Call both, then run until the
+outbound work settles. Outside an outage's window every call reaches its remote
+and its reply comes back, so an outbound job that is due settles or retries to
+Dead, and inside one its calls are refused until its retries run out or the
+window ends. One reply can still be lost after the quiesce: the call an outage
+opens on reaches its remote half the time, and then no reply comes back
+(`fault:outbound_outage_landed`). So a check that excuses a duplicate where
+`fault:outbound_lost_reply` fired must excuse it there too, and a hand-sized
+tail allows one deadline more than the retries alone need. `Drive::recover`
+runs on until then, at most 256 extensions past `tail` ("The tail settles
+outbound work", above). A hand driver runs its tail past the last backoff and
+deadline of every job, and of every chain its `on_dead` hooks make, or loops as
+`recover` does. Then `outbound_settles_by_horizon(snap, at)` (below) checks
+that every outbound job due at `at`, the wall time the tail ended at, is Done
+or Dead, and `mark_dead_coverage` marks the Dead rows' `dead:<job>` keys. A
+hand driver reads `at` with `sim.clock().wall()` after its last run, and calls
 `mark_dead_coverage(sim, kernel.app())` itself. Read from the clock, `at` can
 sit below the wall the kernel holds, by up to the 60 s clock tolerance, when
 the tail opened over a store whose recorded time was ahead of the clock (after
-a clock refusal was waited out) and virtual time did not pass it, so a lost
-row due in that gap passes. `Drive::recover` judges at the greater of the two.
+a clock refusal was waited out) and virtual time did not pass it, so a lost row
+due in that gap passes. `Drive::recover` judges at the greater of the two.
 
 A realtime workload's settle phase has the same need for a different fault. The
 subscriber-stall rate is the one fault axis the sim does not inject itself: a
@@ -5956,18 +5973,25 @@ refused:
 | `outbound_lost_reply` | the call, applied | silence, then its deadline: the ambiguous case | `fault:outbound_lost_reply` |
 | `outbound_throttle` | nothing (overloaded) | a 429 or 503 | `fault:outbound_throttle` |
 | `outbound_latency` `(min, max)` and `outbound_slow` | the call, late | a reply late, or past the deadline (the LLM tail) | `fault:outbound_slow`; latency has none |
-| `outbound_outage` `(start, length)` | nothing | every call to one host refused for the window, `ConnectionRefused`, through the tail's quiesce | `fault:outbound_outage` |
+| `outbound_outage` `Option<Outage>`, the opening call when it `lands` | the call, applied | silence, then its deadline | `fault:outbound_outage_landed` |
+| `outbound_outage`, the opening call when it does not land, and every later call to the host for `length` | nothing | `ConnectionRefused`, through the tail's quiesce | `fault:outbound_outage` |
 
-`outbound_outage` is a window of virtual time, not a roll: it reads the
-sim's clock, draws nothing per call, and `quiesce_outbound_faults` does not
-end it, so an outage outlives the tail's quiesce and runs to its drawn end,
-and `Drive::recover`'s tail runs on until the jobs it refuses settle or go
+`outbound_outage` is a provider that goes away. `Outage { call, lands, length }`
+opens at one host's `call`-th call of the run, counted from 1 across every
+process and retry, and refuses every later call that starts within `length` of
+it. Where `lands` is set the opening call reaches the remote and only its reply
+is lost, so its job is refused from then on with its effect already applied.
+That is the case the key rule is for (§6, "Re-issuing a dead job"). The outage
+is not a roll: it draws nothing per call, and `quiesce_outbound_faults` neither
+ends it nor keeps it from opening, so it can open in the tail, days into the
+run, and `Drive::recover`'s tail runs on until the jobs it refuses settle or go
 Dead. That is how a job reaches Dead in a sim, and `mark_dead_coverage` marks
 `dead:<job>` for each one it reaches. The host is the one the universe's
 first outbound call picks, from the hosts the app declares (the list given to
-`sim.outbound`) in name order. The window is refused as `outbound_refused` is, and takes its place
-in the precedence. A length of zero is off, and an app with no hosts makes
-no call, so the axis is inert there.
+`sim.outbound`) in name order. The outage takes `outbound_refused`'s place in
+the precedence, and outranks every other axis. `None` is off, a length of zero
+is refused by name, and an app with no hosts makes no call, so the axis is
+inert there.
 
 `outbound_latency` is a one-way range, drawn once for the request and once
 for the reply, and a throttle answers after twice the request's draw.
@@ -6000,11 +6024,18 @@ from its own stream (`outbound_outage`) after the clock axes, and a
 
 | Field | App-harness sample |
 |---|---|
-| `outbound_outage` | on with chance 0.25; the start uniform in the first 2 s of virtual time; the length one of 60 s, 300 s, 1800 s or 4 h. The default policy (5 attempts, a 30 s doubling backoff, a 30 s timeout) survives the first two and is exhausted by the last two |
+| `outbound_outage` | on with chance 0.25. Half of them open at the host's first call, and the rest at a call drawn up to a reach of 1, 2, 4, … or 64, each equally likely. The opening call lands with chance 0.5. The length is one of 60 s, 300 s, 1800 s or 4 h. The default policy (5 attempts, a 30 s doubling backoff, a 30 s timeout) survives the first two and is exhausted by the last two |
 
-So no outage reaches work due after 2 s + 4 h of virtual time, and a call that
-lands before the window opens is rare ("Coverage for a Dead path" above, and
-PLAN.md's after-launch row "An outage a sim can place").
+An app that makes this many calls to the picked host meets a drawn outage in
+this share of runs:
+
+| Calls in the run | 1 | 2 | 4 | 8 | 16 | 32 | 64 |
+|---|---|---|---|---|---|---|---|
+| Met | 64.2% | 71.2% | 78.1% | 84.8% | 91.1% | 96.4% | 100% |
+
+An app that makes more than 64 calls to a host on its first day meets no outage
+on its second. "Coverage for a Dead path" (above) turns these shares into the
+rate of a required `dead:<job>`.
 
 ### Calling the outside world in a sim
 
@@ -6289,8 +6320,11 @@ charpente test --sim [--runs N] [--seed 0x…] [--master-seed 0x…] \
   `<dir>/<package>.json` when `CHARPENTE_SIM_REPORT_DIR=<dir>` is set (set by
   `charpente verdict`); stdout is unchanged, a `--seed` replay writes nothing,
   and a write that fails exits 2. Each of `failures` lists every failing run, in seed order, as
-  `{check, seed, config, fired, message, inputs, faults_off, first_message,
-  not_shrunk, replays, repro}`, with `config` carrying every fault axis. A
+  `{check, seed, config, fired, outage, message, inputs, faults_off,
+  first_message, not_shrunk, replays, repro}`, with `config` carrying every
+  fault axis and `outage` the provider outage that opened in the run, as
+  `{host, at_ns, refused}` (the opening call's virtual time and the calls
+  refused after it), or `null`. A
   check's first failure is the one a batch shrinks: its `inputs` are
   `{name, value}` pairs of the shrunk run, `message` is the shrunk run's,
   `first_message` appears only when the shrunk run's message differs from the
@@ -6447,6 +6481,8 @@ in order:
   finding was attributed to `dir_entry_loss: 0.477` by three separate
   readers, none of whom could have known whether that axis fired, because
   the failure path discarded coverage entirely — docs/LEDGER.md 2026-09-07.)
+- `outage`, which this run did not have, comes after `fired:` when a provider
+  outage opened in the run (below).
 - `inputs` is every `sim.input()` draw the run made, by name, in draw order
   ("Drawing inputs" above). A run that drew nothing has no `inputs:` line.
 - `shrunk` says what shrinking changed, and then how many runs it replayed
@@ -6481,6 +6517,27 @@ in order:
   the failure message already did that work. Replaying it prints the same
   block without `shrunk:` and `before shrinking:`, since a replay is one run and shrinks
   nothing.
+
+A run in which a provider outage opened ("The outside world: remote models",
+above) says which call it opened on, when, what became of that call and how many
+it refused after it. `fired:` counts refusals, and a count does not say which
+call is in doubt. The line has two forms:
+
+<!-- pinned -->
+```text
+  outage: <host>'s call <n>, <t> s into the run, reached it and its reply was lost; it then refused <k> calls in <length> s. That call may have been applied: send its work again only under the same key (GUIDE §8, "Reading a failure")
+  outage: <host> refused its call <n>, <t> s into the run, and <k> more calls in <length> s. A job can run out of attempts in an outage: do what it still owes in on_dead (GUIDE §8, "Reading a failure")
+```
+
+In the first, the remote handled that call and the app does not know it. A job
+refused from then on goes Dead with its effect done. So "charged twice" means
+the work went out again under another key: re-issue it from `on_dead` under the
+dead job's (`tx.reissue_after`, §6 "Re-issuing a dead job"), or send an id of
+the effect itself, such as the invoice's, as the key. And a hook that reads Dead
+as "never charged" tells a charged customer the wrong thing. In the second, no
+call that the outage refused was applied. If the check says that something never
+happened, the job may have died owing it: `on_dead` is where the app settles
+that, or puts on record that nothing is owed.
 
 The check's other failures in the batch print no block: its check line counts
 them (`64 tested: 16 failed`), and `--format json` lists each one, unshrunk,
@@ -6546,6 +6603,13 @@ passes shrinks the run and still fails. They do not search every smaller run,
 so a smaller one that fails the check can still exist. A shrink that spends its
 budget (below) ends where the budget ran out, which can be short of a local
 minimum.
+
+A provider outage is turned off whole or left as it was drawn. It opens at the
+host's nth call, so it moves with every input and every fault that changes how
+many calls come before it. A failure that needs an outage at call 40 shrinks to
+a run that still makes 40 calls, and an axis that only caused retries can stay
+on. Half of the drawn outages open at call 1 and keep nothing extra. The
+block's `outage:` line says which call it was.
 
 A candidate is kept when the same check fails, with any message. One that
 passes or gives up is not kept, so a clock axis whose removal turns the failure

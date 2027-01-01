@@ -28,7 +28,7 @@ use charpente_sim::checks::{
 use charpente_sim::drive::{Drive, Phase, TAIL_SETTLE_CAP};
 use charpente_sim::outbound::Remote;
 use charpente_sim::rng::Rng;
-use charpente_sim::{Excused, FaultConfig, Sim, SimDisk};
+use charpente_sim::{Excused, FaultConfig, Outage, Sim, SimDisk};
 
 #[table(global)]
 struct Note {
@@ -1216,6 +1216,15 @@ fn a_timed_job_never_runs_before_its_due_time_in_true_time() {
     );
 }
 
+/// An outage that opens at its host's `call`-th call and refuses it.
+fn refuses(call: u32, length: Duration) -> Option<Outage> {
+    Some(Outage {
+        call: call.try_into().unwrap(),
+        lands: false,
+        length,
+    })
+}
+
 /// An outage refuses every call to its one host for its whole window, whether
 /// or not the tail has quiesced the outbound faults, and the host answers
 /// again when the window ends. Two hosts, so the one that is refused is the
@@ -1240,8 +1249,9 @@ fn an_outage_refuses_every_call_to_its_host_through_the_quiesce() {
         body: Vec::new(),
     };
     let mut cfg = FaultConfig::none();
-    // Window: [10 s, 70 s) of virtual time.
-    cfg.outbound_outage = (Duration::from_secs(10), Duration::from_secs(60));
+    // Each host is called once before 20 s, so the drawn one's second call,
+    // at 20 s, opens the window: [20 s, 80 s) of virtual time.
+    cfg.outbound_outage = refuses(2, Duration::from_secs(60));
     let sim = Sim::with_faults(0xD7_0A01, cfg);
     sim.remote("a.test", charpente_sim::outbound::from_fn(ok));
     sim.remote("b.test", charpente_sim::outbound::from_fn(ok));
@@ -1286,12 +1296,12 @@ fn an_outage_refuses_every_call_to_its_host_through_the_quiesce() {
     assert_eq!(sim.coverage().get("fault:outbound_outage"), Some(&3));
 }
 
-/// The window is [start, start + length): a call at exactly the start is
-/// refused, and one at exactly the end is answered.
+/// The window is [start, start + length), where its start is its opening
+/// call's: that call is refused, and one at exactly the end is answered.
 #[test]
 fn an_outage_window_is_closed_at_its_start_and_open_at_its_end() {
     let mut cfg = FaultConfig::none();
-    cfg.outbound_outage = (Duration::from_secs(10), Duration::from_secs(60));
+    cfg.outbound_outage = refuses(2, Duration::from_secs(60));
     let sim = Sim::with_faults(0xD7_0A02, cfg);
     sim.remote(
         "a.test",
@@ -1352,11 +1362,11 @@ fn an_outage_window_is_closed_at_its_start_and_open_at_its_end() {
 
 const HOUR: Duration = Duration::from_secs(3600);
 
-/// No per-call fault, and every call to the app's one host refused from the
-/// universe's start for `length`.
+/// No per-call fault, and every call to the app's one host refused from its
+/// first for `length`.
 fn outage(length: Duration) -> FaultConfig {
     FaultConfig {
-        outbound_outage: (Duration::ZERO, length),
+        outbound_outage: refuses(1, length),
         ..FaultConfig::none()
     }
 }
@@ -2216,7 +2226,7 @@ fn a_tail_whose_reach_meets_the_limit_exactly_fails_after_one_extension() {
     let sim = Sim::with_faults(
         0xD7_0B05,
         FaultConfig {
-            outbound_outage: (Duration::ZERO, Duration::from_nanos(end)),
+            outbound_outage: refuses(1, Duration::from_nanos(end)),
             ..FaultConfig::none()
         },
     );
@@ -3755,4 +3765,305 @@ fn succeeded_is_any_2xx_and_nothing_else() {
     );
     let got: Vec<bool> = (0..NOTES.len()).map(|i| recovered.succeeded(i)).collect();
     assert_eq!(got, [false, false, true, true, true, true, true, true]);
+}
+
+// --------------------------------------------- an outage a day into the run
+//
+// The app whose bug no run met while an outage opened in the first 2 s of
+// virtual time and lasted at most 4 h (the placed-outage spec,
+// docs/superpowers/specs/2027-01-01-placed-outage-design.md): a renewal due a
+// day after its plan, so nothing is called until the second day. It runs
+// through the app harness, which draws the outage as `charpente test --sim`
+// does.
+mod day_out {
+    use std::collections::BTreeMap;
+
+    use charpente::Dead;
+    use charpente_sim::harness::{self, HarnessArgs, SimTest};
+    use charpente_sim::outbound::{Idempotent, Recorder};
+
+    use super::*;
+
+    const DAY: Duration = Duration::from_secs(86_400);
+
+    #[table(global)]
+    struct Plan {
+        id: Id<Plan>,
+    }
+
+    /// A renewal on the default policy, whose call carries the platform's
+    /// key, with `$again` as what its `on_dead` does.
+    macro_rules! renewal {
+        ($name:ident, |$tx:ident, $job:ident, $dead:ident| $again:expr) => {
+            #[job(global, on_dead, outbound = "pay.test")]
+            struct $name {
+                plan: u64,
+            }
+
+            impl $name {
+                fn call(&self, _tx: &Tx, key: &IdempotencyKey) -> Result<Option<Call>, JobError> {
+                    Ok(Some(
+                        Call::post("/renew")
+                            .header("idempotency-key", key.as_str())
+                            .form(&[("plan", self.plan.to_string())]),
+                    ))
+                }
+
+                fn settle(self, _tx: &mut Tx, reply: Reply) -> Result<(), JobError> {
+                    settled("pay.test", &reply)
+                }
+
+                fn on_dead(self, $tx: &mut Tx, $dead: Dead<Self>) -> Result<(), JobError> {
+                    let $job = self;
+                    $again;
+                    Ok(())
+                }
+            }
+        };
+    }
+
+    // Right: the dead job's effect goes out again under the dead job's key.
+    renewal!(Kept, |tx, _job, dead| tx.reissue_after(HOUR, dead));
+    // The planted bug: a new job carries a new key, so a charge that landed
+    // before its job died is applied twice.
+    renewal!(Fresh, |tx, job, _dead| tx
+        .enqueue_after(HOUR, Fresh { plan: job.plan }));
+
+    #[route(POST "/kept/:id", public)]
+    fn kept(tx: &mut Tx, id: Id<Plan>) -> Result<Id<Plan>, ApiError> {
+        tx.put(&Plan { id });
+        tx.enqueue_after(DAY, Kept { plan: id.raw() });
+        Ok(id)
+    }
+
+    #[route(POST "/fresh/:id", public)]
+    fn fresh(tx: &mut Tx, id: Id<Plan>) -> Result<Id<Plan>, ApiError> {
+        tx.put(&Plan { id });
+        tx.enqueue_after(DAY, Fresh { plan: id.raw() });
+        Ok(id)
+    }
+
+    fn app(sim: &Sim) -> io::Result<App> {
+        Ok(App::open(
+            Box::new(sim.disk()),
+            Schema::new().table::<Plan>(),
+            Box::new(sim.entropy()),
+            AppConfig::default(),
+        )?
+        .mount(routes![kept, fresh])
+        .mount_jobs(jobs![Kept, Fresh])
+        .outbound(Host::new("pay.test")))
+    }
+
+    /// Posts `plans` plans to `path`, runs two days on, and holds that
+    /// pay.test applied no plan's renewal twice. Marks `day-out:died` once in
+    /// a run that took a renewal to Dead.
+    fn charged_once(sim: &mut Sim, path: &str, plans: u64) -> Result<(), String> {
+        sim.remote(
+            "pay.test",
+            Idempotent::header("idempotency-key", Recorder::new()),
+        );
+        let requests: Vec<(Duration, Request)> = (1..=plans)
+            .map(|i| {
+                (
+                    Duration::from_millis(i),
+                    Request::new(Method::Post, format!("/{path}/{i}")),
+                )
+            })
+            .collect();
+        let drive = Drive::new(sim, app);
+        let phase = drive.faulted_phase(&requests, Duration::from_secs(2))?;
+        let Some(recovered) = drive.recover(&phase, 2 * DAY)? else {
+            return Ok(());
+        };
+        let snap = recovered.kernel.app().db().snapshot();
+        let rows = snap
+            .and_then(|s| s.scan::<JobRow>())
+            .map_err(|e| e.to_string())?;
+        if rows.iter().any(|row| row.status == JobStatus::Dead) {
+            sim.cover("day-out:died");
+        }
+        let mut applied: BTreeMap<Vec<u8>, u32> = BTreeMap::new();
+        sim.with_remote("pay.test", |m: &Idempotent<Recorder>| {
+            for call in m.inner().calls() {
+                *applied.entry(call.body.clone()).or_insert(0) += 1;
+            }
+        });
+        match applied.iter().find(|(_, n)| **n > 1) {
+            Some((plan, n)) => Err(format!(
+                "double charge: pay.test applied the renewal of {} {n} times",
+                String::from_utf8_lossy(plan)
+            )),
+            None => Ok(()),
+        }
+    }
+
+    fn reissued_renewals_charge_once(sim: &mut Sim) -> Result<(), String> {
+        let plans = sim.input().between("plans", 1, 4);
+        charged_once(sim, "kept", plans)
+    }
+
+    fn fresh_renewals_charge_once(sim: &mut Sim) -> Result<(), String> {
+        let plans = sim.input().between("plans", 1, 4);
+        charged_once(sim, "fresh", plans)
+    }
+
+    fn one_reissued_renewal_charges_once(sim: &mut Sim) -> Result<(), String> {
+        charged_once(sim, "kept", 1)
+    }
+
+    fn check(name: &'static str, run: fn(&mut Sim) -> Result<(), String>) -> SimTest {
+        SimTest {
+            name,
+            run,
+            require: &[],
+        }
+    }
+
+    fn batch(checks: &[SimTest], args: &str) -> String {
+        let args = HarnessArgs::parse(args.split(' ').map(str::to_string)).unwrap();
+        let mut out = Vec::new();
+        harness::run(checks, &args, &mut out);
+        String::from_utf8(out).unwrap()
+    }
+
+    /// The number `text` holds right after `before`; 0 when it is not there.
+    fn number_after(text: &str, before: &str) -> u64 {
+        let rest = text.split_once(before).map_or("", |(_, rest)| rest);
+        let digits = rest.split(|c: char| !c.is_ascii_digit()).next();
+        digits.and_then(|d| d.parse().ok()).unwrap_or(0)
+    }
+
+    /// A job that died may have been applied, so its effect goes out again
+    /// only under its own key. `Kept` does that and no run faults it; `Fresh`
+    /// enqueues a new job, and runs in which the charge landed, its reply was
+    /// lost and the host then stayed away past the last attempt catch it.
+    /// Under this seed 56 of 1020 tested runs do. The floor is five standard
+    /// deviations below that, so only a draw that reaches the case less often
+    /// goes red, not one whose universes were renamed.
+    #[test]
+    fn a_second_key_after_dead_is_caught_a_day_out() {
+        let out = batch(
+            &[
+                check(
+                    "reissued_renewals_charge_once",
+                    reissued_renewals_charge_once,
+                ),
+                check("fresh_renewals_charge_once", fresh_renewals_charge_once),
+            ],
+            "--runs 1024 --master-seed 0x1",
+        );
+        assert!(
+            out.contains("check reissued_renewals_charge_once ... ok  ("),
+            "a re-issue under the dead job's key is right:\n{out}"
+        );
+        let failed = number_after(&out, "distinct inputs: ");
+        assert!(
+            failed >= 20,
+            "{failed} runs caught the second key, and the floor is 20:\n{out}"
+        );
+        assert!(
+            out.contains("sim failure in fresh_renewals_charge_once: double charge: pay.test"),
+            "{out}"
+        );
+        // The site, in the shrunk run: one plan's renewal, whose first call
+        // opened the outage.
+        assert!(
+            out.contains(
+                "\n  outage: pay.test's call 1, 86400.001 s into the run, reached it and its \
+                 reply was lost; it then refused 4 calls in 1800 s. That call may have been \
+                 applied: "
+            ),
+            "{out}"
+        );
+    }
+
+    /// An outage can open after the quiesce, on a call the tail makes, a day
+    /// into the run, and the tail runs on until the renewal it refuses has
+    /// settled. Fault-free but for that outage, so the seed only names the
+    /// universe. The renewal's first call is answered 503. Its second, 30 s on,
+    /// lands and opens a 4 h outage.
+    #[test]
+    fn an_outage_that_opens_in_the_tail_is_run_to_its_end() {
+        let sim = Sim::with_faults(
+            0xD7_0C01,
+            FaultConfig {
+                outbound_outage: Some(Outage {
+                    call: 2.try_into().unwrap(),
+                    lands: true,
+                    length: 4 * HOUR,
+                }),
+                ..FaultConfig::none()
+            },
+        );
+        let mut calls = 0;
+        sim.remote(
+            "pay.test",
+            charpente_sim::outbound::from_fn(move |_: &OutboundCall| {
+                calls += 1;
+                OutboundReply {
+                    status: if calls == 1 { 503 } else { 200 },
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                }
+            }),
+        );
+        let drive = Drive::new(&sim, app);
+        let phase = drive
+            .faulted_phase(
+                &[(Duration::ZERO, Request::new(Method::Post, "/kept/1"))],
+                Duration::from_secs(1),
+            )
+            .unwrap();
+        let recovered = drive
+            .recover(&phase, DAY + Duration::from_secs(10))
+            .unwrap()
+            .expect("the fault-free tail boots");
+        let snap = recovered.kernel.app().db().snapshot().unwrap();
+        // Call times from the first, in seconds. The job's other three, to 480,
+        // are refused, and it dies. Each re-issue, due 3600 after a death,
+        // makes five calls in 450: those due at 4 080, 8 130 and 12 180 die
+        // inside the outage, which ends at 14 430, and the one due at 16 230
+        // is answered.
+        let dead = ("Kept".to_string(), JobStatus::Dead, 5);
+        let done = ("Kept".to_string(), JobStatus::Done, 0);
+        assert_eq!(
+            outbound_rows(&snap),
+            [dead.clone(), dead.clone(), dead.clone(), dead, done]
+        );
+        let delivered = sim.outbound_deliveries();
+        let at: Vec<u64> = delivered
+            .iter()
+            .map(|d| (Duration::from_nanos(d.at) - DAY).as_secs())
+            .collect();
+        assert_eq!(at, [0, 30, 16_230], "the calls that reached pay.test");
+        assert!(delivered.iter().all(|d| d.key == delivered[0].key));
+        // The tail's own run ends 10 s after the first call. The first
+        // extension was sized for the second call's own deadline, before that
+        // call opened the outage. The second reaches the outage's end, and the
+        // third the last re-issue.
+        assert_eq!(recovered.extensions, 3);
+    }
+
+    /// An app that makes one call in a run can `require` its job's Dead path.
+    /// Its one renewal goes Dead in about 8% of runs, which a 256-run batch
+    /// misses 5 times in 10 billion. outbound-fixture cannot hold this, since
+    /// it makes six calls a run. The floor, 5.1%, is five standard deviations
+    /// below the draw's 8% over these runs, and three above the 3.7% of a
+    /// draw that does not favour a host's first call.
+    #[test]
+    fn one_call_reaches_dead_often_enough_to_require() {
+        let out = batch(
+            &[check(
+                "one_reissued_renewal_charges_once",
+                one_reissued_renewal_charges_once,
+            )],
+            "--runs 2048 --master-seed 0x1 --format json",
+        );
+        let died = number_after(&out, "\"day-out:died\":");
+        assert!(
+            died >= 104,
+            "the renewal went Dead in {died} of 2048 runs, and the floor is 104:\n{out}"
+        );
+    }
 }

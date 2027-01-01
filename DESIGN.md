@@ -2425,12 +2425,15 @@ Charpente treats the coding agent as the primary developer persona:
   fault since then. Each of these readers, and `Sim::coverage`, marks the run, so a check
   that reads one is a `faultread` hole the verdict names. `charpente_sim::drive`'s
   `Drive::recover` tail is free of per-call faults, while a drawn provider outage runs to
-  its end. The tail runs on past its horizon until every outbound job is Done, Dead or not
+  its end. That outage opens at one of the app's own calls to the drawn host, and not at an
+  instant, so it meets work due at once and work due days out alike. It can open in the tail,
+  and half the time the call it opens on is applied and only its reply is lost: the case a
+  re-issue from `on_dead` has to get right. The tail runs on past its horizon until every outbound job is Done, Dead or not
   yet due at the greater of the clock's reading and the kernel's held wall. A re-issue is
   the dead job's effect still owed, so the tail waits for it however late it is due; a
   delayed job is new work, and the tail does not wait for it. Each extension runs as far as
   the largest, over the rows still due, of this sum: the longer of the row's wait (to its
-  due time, or none once it is due) and the drawn outage's remaining length, plus its job's
+  due time, or none once it is due) and the open outage's remaining length, plus its job's
   declared timeout, plus 1 s. That way a retry's wait or an outage costs a wake-up.
   `TAIL_SETTLE_CAP` (256) extensions with work still due fail the run by name.
   `Drive` acks each request its faulted phase answered with a success in a `Losses` and

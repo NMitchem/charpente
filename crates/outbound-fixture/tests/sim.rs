@@ -23,14 +23,14 @@ use charpente_sim::checks::{
 use charpente_sim::outbound::{Idempotent, Recorder};
 use outbound_fixture::{ChargeOrder, Order, SendReceipt};
 
-// `re-called` is what makes "once" a claim: measured in 355 of 1024 universes
+// `re-called` is what makes "once" a claim: measured in 313 of 1024 universes
 // (master seed 0x222517d092c8c3b7), so 64 universes miss it all with
-// probability about 1e-12 (1e-9 at a one-sided 1e-6 lower bound on the rate).
+// probability about 7e-11 (2e-8 at a one-sided 1e-6 lower bound on the rate).
 // `dead:SendReceipt` is the receipt's Dead path, reached under a drawn
 // provider outage that outlasts the default retry policy (0.5.0 spec §7.3 a):
-// measured in 486 of 4096 universes (master seed 0x98622018132ac497), so 256
+// measured in 394 of 4096 universes (master seed 0x98622018132ac497), so 256
 // universes, a fresh `cargo test` batch, miss it all with probability about
-// 1e-14 (6e-12 at a one-sided 1e-6 lower bound on the rate, 9.6%).
+// 6e-12 (2e-9 at a one-sided 1e-6 lower bound on the rate, 7.5%).
 charpente_sim::sim_tests! {
     orders_charge_once require [
         "outbound:checked",

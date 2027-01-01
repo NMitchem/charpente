@@ -11090,3 +11090,24 @@ Both releases went out without an entry here. This one was put together afterwar
   - A published crate's function or macro does what it likes. Only `Cargo.lock` shows the crate.
   - A number made from an address, and a `static` that outlives a run in its process.
 - **At the version bump:** `examples/double-charge` builds against the published `=0.8.2`, whose `sim_tests!` still makes those calls, so its `clippy.toml` stays the old one until its pin moves. Then it takes the scaffold's.
+
+## 2027-01-01 — a provider outage opens at one of the app's calls, and half the time that call is applied
+
+- **What.** `charpente test --sim` draws a provider outage in a quarter of its runs. It opened at an instant in the first 2 s of virtual time and lasted at most 4 h, so work due a day out never met one. It now opens at a drawn call to its host, `FaultConfig::outbound_outage: Option<Outage { call, lands, length }>`. Spec: `docs/superpowers/specs/2027-01-01-placed-outage-design.md`. PLAN's row "An outage a sim can place" and stage 3's item 1 are closed.
+- **The opening call may land,** which the row did not ask for. With every opening call refused, the planted bug below is found in no run: the tail has no other fault that applies a call and hides the answer.
+- **Half of the outages open at the host's first call,** which the spec's first draft did not do. Its independent review ran three correct apps that make one call to a host in a run and `require` their job's `dead:` key. Under the draft's draw a 256-run batch missed the key in up to 3% of batches, with nothing wrong in the app.
+- **The marks were fixed before the new draw was measured.** Each is from one batch of 1,000,000 runs on master seed `0x20270101`, the miss computed from the rate:
+
+  | App (one order, one call to each host) | Runs that reached Dead | A 256-run batch misses it | The mark |
+  |---|---|---|---|
+  | one host, the default policy | 80,583 (8.06%) | 4.6e-10 | under 1e-4 |
+  | one host, `retry(max = 8, backoff = "30s")` | 40,470 (4.05%) | 2.6e-5 | under 1e-4 |
+  | three hosts, one job each | 26,844 (2.68%) | 9.4e-4 | under 1e-3 |
+
+  The third is met narrowly. Three standard errors of that batch reach 1.07e-3. What the draw alone gives, 0.25 × 1/3 × 64.2% × 1/2 = 2.67%, is a miss of 9.7e-4. GUIDE §8 has the rate by hosts and by policy.
+- **Red first.** `day_out::a_second_key_after_dead_is_caught_a_day_out` (`crates/charpente-sim/tests/drive.rs`): a renewal due a day after its plan, whose `on_dead` enqueues a new job and so a new key. On the old code 0 of 1020 tested runs fail, and now 56 do, on master seed `0x1` (the mark was 37). The same app with `tx.reissue_after` fails in 0 of 1017 on both. `day_out::one_call_reaches_dead_often_enough_to_require` holds the one-call rate: 8 of 2048 runs on the old code, 159 now, 69 under the draft's draw, and the floor is 104.
+- **A run that draws no outage did not move.** Each of the 1,477 such seeds in a 2,000-run batch of outbound-fixture, and the 1,477 of `modelled_remote`, was replayed alone by the binaries of both trees, and every JSON report is byte-identical. As a control, 190 and 193 of 200 outage seeds differ. sim-fixture's and invoicing's batches are byte-identical in both formats. merge-fixture's is in the human format, and in JSON once the config's changed field and the new `"outage":null` are set aside. The demo's pinned batch and README's quote of it did not move either.
+- **Recorded rates that moved:** `dead:SendReceipt` in 394 of 4096 runs (was 486), `outbound-fixture:re-called` in 313 of 1024 (its comment said 355, and the old tree gives 320), a lost reply in 222 of 4096 `modelled_remote` runs (was 251), and its guard's mutant in 215 of 244 runs (was 230).
+- **A failure says where.** Its block has an `outage:` line with the host, the call, the time, whether the call landed, how many it refused after it, and the rule for a job in that place. The JSON has the same.
+- **Mutants.** 93 in the functions the change touched, judged by charpente-sim's tests: 90 caught, 3 that do not build, none missed. Two of the 90 timed out at first. A test searched for its seed without an end, and now it stops at 1000.
+- **What it costs.** A one-call app's job dies without ever having landed in 469 of 10,000 runs, where it was 1,160. A failure that needs an outage at call 40 shrinks to a run that still makes 40 calls. And a correct check that excuses a duplicate only on `fault:outbound_lost_reply` goes red until it also names `fault:outbound_outage_landed` (CHANGELOG).
