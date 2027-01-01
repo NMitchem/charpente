@@ -2334,7 +2334,7 @@ Charpente treats the coding agent as the primary developer persona:
   (docs/GUIDE.md §14). Transport is SSE only, and no WebSocket client ships.
 - **`charpente new` (v0, implemented; `crates/charpente-cli/src/new.rs`).** The scaffold a
   stranger starts from has seven files: the GUIDE §1 manifest byte for byte, hard rule 1's
-  standard-library fence as the app's own `clippy.toml`, one table/route/job/event, a
+  fence, over std and charpente's own production edge, as the app's own `clippy.toml`, one table/route/job/event, a
   one-line `launch` main, and four sim properties driven through `charpente_sim::drive`,
   the second of which is DEMO.md's outbox oracle. An acked note's missing row, job or
   event is excused only where `Recovered::excuse_absence` says recovery cut its request's
@@ -2448,7 +2448,7 @@ Charpente treats the coding agent as the primary developer persona:
   runners hold the same rule: a test in which every universe gave up fails.
 - **`charpente verdict` (v0, implemented; `crates/charpente-cli/src/verdict/`).** The run a
   change is accepted on, by someone who does not read it: from a commit, it forces the
-  fence from outside the app in dev and release, runs the full-count sim batch as the
+  fence and the `unsafe_code` lint from outside the app in dev and release, runs the full-count sim batch as the
   baseline, mutates the files cargo-mutants walks for the app's lib and bin targets, hashes
   the release binaries and the inputs, and writes one record of what it judged, how, and
   every hole, green only when `verdict.toml` argues each one; `--check` re-runs a record on

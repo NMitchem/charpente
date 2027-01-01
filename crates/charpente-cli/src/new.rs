@@ -123,7 +123,9 @@ pub fn run(args: &[String]) -> i32 {
         return 2;
     }
     let root = Path::new(name);
-    if root.exists() {
+    #[allow(clippy::disallowed_methods)] // edge tooling never writes over a directory
+    let taken = root.exists();
+    if taken {
         eprintln!(
             "error: `{}` already exists — `charpente new` never writes into an existing \
              directory; pick another name or remove it",

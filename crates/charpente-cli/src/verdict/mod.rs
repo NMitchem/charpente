@@ -7,6 +7,7 @@ mod check;
 mod fence;
 mod holes;
 mod identity;
+#[allow(clippy::disallowed_methods)] // edge tooling reads cargo's copies of the crates
 mod published;
 mod record;
 
@@ -168,8 +169,8 @@ fn passes(name: &str) -> bool {
 /// `program` under the verdict's fixed environment: what `PASSED_ENV` names,
 /// as the verdict inherited it, and nothing else. Every process the verdict
 /// starts is made here; each caller sets what the verdict sets itself.
+#[allow(clippy::disallowed_methods)] // edge tooling: the verdict's one spawn site
 pub(crate) fn spawn(program: &str) -> Command {
-    #[allow(clippy::disallowed_methods)] // edge tooling: the verdict's one spawn site
     let mut c = Command::new(program);
     c.env_clear()
         .envs(std::env::vars_os().filter(|(k, _)| k.to_str().is_some_and(passes)));
@@ -177,6 +178,7 @@ pub(crate) fn spawn(program: &str) -> Command {
 }
 
 /// Every variable of the verdict's own environment that `spawn` drops, sorted.
+#[allow(clippy::disallowed_methods)] // edge tooling names what it dropped
 fn dropped() -> Vec<String> {
     let mut names: Vec<String> = std::env::vars_os()
         .map(|(k, _)| k.to_string_lossy().into_owned())
@@ -293,6 +295,7 @@ fn recheck(file: &Path, flags: &Flags) -> i32 {
             recorded.identity.master_seed
         )));
     };
+    #[allow(clippy::disallowed_methods)] // edge tooling: an absolute record path
     let record_path = match std::path::absolute(file) {
         Ok(p) => p,
         Err(e) => {
@@ -374,6 +377,7 @@ fn fresh(flags: &Flags) -> i32 {
         eprintln!("{e}");
         2
     };
+    #[allow(clippy::disallowed_methods)] // edge tooling: an absolute --out
     let given = match flags.out.as_deref().map(std::path::absolute).transpose() {
         Ok(given) => given,
         Err(e) => {
@@ -1711,6 +1715,7 @@ mod tests {
             .filter_map(|r| r.iter().position(|b| *b == b'=').map(|i| &r[..i]))
             .map(|k| String::from_utf8_lossy(k).into_owned())
             .collect();
+        #[allow(clippy::disallowed_methods)] // what a spawned process would inherit
         let mut want: BTreeSet<String> = std::env::vars_os()
             .filter_map(|(k, _)| k.into_string().ok())
             .filter(|k| passes(k))

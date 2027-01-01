@@ -36,7 +36,7 @@ const METHOD: &str = "error: use of a disallowed method `std::time::SystemTime::
 const NOW: &str = "std::time::SystemTime::now";
 const UNPACKAGED: &str = "compiled but not in the package, so the source hash does not cover it";
 /// What the forced run hands clippy after `--`, in both profiles.
-const FORCED: &str = "-- -D warnings --force-warn clippy::disallowed_methods --force-warn clippy::disallowed_types --force-warn unexpected_cfgs --check-cfg 'cfg(clippy,values(\"charpente-verdict\"))'";
+const FORCED: &str = "-- -D warnings --force-warn clippy::disallowed_methods --force-warn clippy::disallowed_types --force-warn unsafe_code --force-warn unexpected_cfgs --check-cfg 'cfg(clippy,values(\"charpente-verdict\"))'";
 
 // Test scaffolding writes scratch crates (edge tooling, DESIGN.md §1).
 #[allow(clippy::disallowed_methods)]
@@ -44,6 +44,12 @@ fn write(dir: &Path, file: &str, text: &str) {
     let path = dir.join(file);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, text).unwrap();
+}
+
+// Looking at what a run left is edge tooling (DESIGN.md §1).
+#[allow(clippy::disallowed_methods)]
+fn exists(path: &Path) -> bool {
+    path.exists()
 }
 
 /// Replaces `from`, which must occur exactly once: a weakening that silently
@@ -810,6 +816,512 @@ fn every_way_to_switch_the_fence_off_is_red_or_listed() {
     }
 }
 
+/// A call for every entry of the deny-list but charpente's own, which
+/// `tests/new.rs` makes from a scaffold: the path the hole is named by, and
+/// safe code that reaches it.
+const AMBIENT: &[(&str, &str)] = &[
+    (
+        "std::time::SystemTime::now",
+        "let _ = std::time::SystemTime::now();",
+    ),
+    (
+        "std::time::SystemTime::elapsed",
+        "let _ = std::time::UNIX_EPOCH.elapsed();",
+    ),
+    (
+        "std::time::Instant::now",
+        "let _ = std::time::Instant::now();",
+    ),
+    (
+        "std::time::Instant::elapsed",
+        "let _ = |i: std::time::Instant| i.elapsed();",
+    ),
+    (
+        "std::thread::sleep",
+        "std::thread::sleep(std::time::Duration::ZERO);",
+    ),
+    ("std::thread::sleep_ms", "std::thread::sleep_ms(1);"),
+    (
+        "std::thread::park_timeout",
+        "std::thread::park_timeout(std::time::Duration::ZERO);",
+    ),
+    (
+        "std::thread::park_timeout_ms",
+        "std::thread::park_timeout_ms(1);",
+    ),
+    (
+        "std::sync::Condvar::wait_timeout",
+        "let _ = |c: std::sync::Condvar, g: std::sync::MutexGuard<u8>| drop(c.wait_timeout(g, std::time::Duration::ZERO));",
+    ),
+    (
+        "std::sync::Condvar::wait_timeout_ms",
+        "let _ = |c: std::sync::Condvar, g: std::sync::MutexGuard<u8>| drop(c.wait_timeout_ms(g, 1));",
+    ),
+    (
+        "std::sync::Condvar::wait_timeout_while",
+        "let _ = |c: std::sync::Condvar, g: std::sync::MutexGuard<u8>| drop(c.wait_timeout_while(g, std::time::Duration::ZERO, |_| true));",
+    ),
+    (
+        "std::sync::mpsc::Receiver::recv_timeout",
+        "let _ = |r: std::sync::mpsc::Receiver<u8>| r.recv_timeout(std::time::Duration::ZERO);",
+    ),
+    ("std::thread::spawn", "std::thread::spawn(|| ());"),
+    ("std::thread::scope", "std::thread::scope(|_| ());"),
+    (
+        "std::thread::Scope::spawn",
+        "std::thread::scope(|s| drop(s.spawn(|| ())));",
+    ),
+    (
+        "std::thread::Builder",
+        "let _ = std::thread::Builder::new();",
+    ),
+    ("std::thread::current", "let _ = std::thread::current();"),
+    (
+        "std::thread::available_parallelism",
+        "let _ = std::thread::available_parallelism();",
+    ),
+    ("std::fs::read", "let _ = std::fs::read(\"a\");"),
+    (
+        "std::fs::read_to_string",
+        "let _ = std::fs::read_to_string(\"a\");",
+    ),
+    ("std::fs::write", "let _ = std::fs::write(\"a\", \"b\");"),
+    ("std::fs::copy", "let _ = std::fs::copy(\"a\", \"b\");"),
+    ("std::fs::rename", "let _ = std::fs::rename(\"a\", \"b\");"),
+    (
+        "std::fs::remove_file",
+        "let _ = std::fs::remove_file(\"a\");",
+    ),
+    ("std::fs::create_dir", "let _ = std::fs::create_dir(\"a\");"),
+    (
+        "std::fs::create_dir_all",
+        "let _ = std::fs::create_dir_all(\"a\");",
+    ),
+    ("std::fs::remove_dir", "let _ = std::fs::remove_dir(\"a\");"),
+    (
+        "std::fs::remove_dir_all",
+        "let _ = std::fs::remove_dir_all(\"a\");",
+    ),
+    ("std::fs::read_dir", "let _ = std::fs::read_dir(\"a\");"),
+    ("std::fs::metadata", "let _ = std::fs::metadata(\"a\");"),
+    (
+        "std::fs::symlink_metadata",
+        "let _ = std::fs::symlink_metadata(\"a\");",
+    ),
+    ("std::fs::exists", "let _ = std::fs::exists(\"a\");"),
+    (
+        "std::fs::canonicalize",
+        "let _ = std::fs::canonicalize(\"a\");",
+    ),
+    ("std::fs::read_link", "let _ = std::fs::read_link(\"a\");"),
+    (
+        "std::fs::hard_link",
+        "let _ = std::fs::hard_link(\"a\", \"b\");",
+    ),
+    (
+        "std::fs::soft_link",
+        "let _ = std::fs::soft_link(\"a\", \"b\");",
+    ),
+    (
+        "std::fs::set_permissions",
+        "let _ = |p: std::fs::Permissions| std::fs::set_permissions(\"a\", p);",
+    ),
+    (
+        "std::fs::set_times",
+        "let _ = std::fs::set_times(\"a\", std::fs::FileTimes::new());",
+    ),
+    (
+        "std::fs::set_times_nofollow",
+        "let _ = std::fs::set_times_nofollow(\"a\", std::fs::FileTimes::new());",
+    ),
+    ("std::fs::File", "let _ = std::fs::File::open(\"a\");"),
+    (
+        "std::fs::OpenOptions",
+        "let _ = std::fs::OpenOptions::new();",
+    ),
+    ("std::fs::DirBuilder", "let _ = std::fs::DirBuilder::new();"),
+    (
+        "std::path::Path::exists",
+        "let _ = std::path::PathBuf::from(\"a\").exists();",
+    ),
+    (
+        "std::path::Path::try_exists",
+        "let _ = std::path::Path::new(\"a\").try_exists();",
+    ),
+    (
+        "std::path::Path::is_file",
+        "let _ = std::path::Path::new(\"a\").is_file();",
+    ),
+    (
+        "std::path::Path::is_dir",
+        "let _ = std::path::Path::new(\"a\").is_dir();",
+    ),
+    (
+        "std::path::Path::is_symlink",
+        "let _ = std::path::Path::new(\"a\").is_symlink();",
+    ),
+    (
+        "std::path::Path::metadata",
+        "let _ = std::path::Path::new(\"a\").metadata();",
+    ),
+    (
+        "std::path::Path::symlink_metadata",
+        "let _ = std::path::Path::new(\"a\").symlink_metadata();",
+    ),
+    (
+        "std::path::Path::canonicalize",
+        "let _ = std::path::Path::new(\"a\").canonicalize();",
+    ),
+    (
+        "std::path::Path::read_link",
+        "let _ = std::path::Path::new(\"a\").read_link();",
+    ),
+    (
+        "std::path::Path::read_dir",
+        "let _ = std::path::Path::new(\"a\").read_dir();",
+    ),
+    (
+        "std::os::unix::fs::symlink",
+        "let _ = std::os::unix::fs::symlink(\"a\", \"b\");",
+    ),
+    (
+        "std::os::unix::fs::chown",
+        "let _ = std::os::unix::fs::chown(\"a\", None, None);",
+    ),
+    (
+        "std::os::unix::fs::fchown",
+        "let _ = std::os::unix::fs::fchown(std::io::stdout(), None, None);",
+    ),
+    (
+        "std::os::unix::fs::lchown",
+        "let _ = std::os::unix::fs::lchown(\"a\", None, None);",
+    ),
+    (
+        "std::os::unix::fs::chroot",
+        "let _ = std::os::unix::fs::chroot(\"a\");",
+    ),
+    (
+        "std::net::TcpStream::connect",
+        "let _ = std::net::TcpStream::connect(\"a:1\");",
+    ),
+    (
+        "std::net::TcpListener::bind",
+        "let _ = std::net::TcpListener::bind(\"a:1\");",
+    ),
+    (
+        "std::net::UdpSocket::bind",
+        "let _ = std::net::UdpSocket::bind(\"a:1\");",
+    ),
+    (
+        "std::net::ToSocketAddrs::to_socket_addrs",
+        "let _ = std::net::ToSocketAddrs::to_socket_addrs(\"a:1\");",
+    ),
+    (
+        "std::net::TcpStream",
+        "let _ = |_: std::net::TcpStream| ();",
+    ),
+    (
+        "std::net::TcpListener",
+        "let _ = |_: std::net::TcpListener| ();",
+    ),
+    (
+        "std::net::UdpSocket",
+        "let _ = |_: std::net::UdpSocket| ();",
+    ),
+    (
+        "std::os::unix::net::UnixStream",
+        "let _ = std::os::unix::net::UnixStream::connect(\"a\");",
+    ),
+    (
+        "std::os::unix::net::UnixListener",
+        "let _ = std::os::unix::net::UnixListener::bind(\"a\");",
+    ),
+    (
+        "std::os::unix::net::UnixDatagram",
+        "let _ = std::os::unix::net::UnixDatagram::unbound();",
+    ),
+    ("std::env::var", "let _ = std::env::var(\"A\");"),
+    ("std::env::var_os", "let _ = std::env::var_os(\"A\");"),
+    ("std::env::vars", "let _ = std::env::vars();"),
+    ("std::env::vars_os", "let _ = std::env::vars_os();"),
+    ("std::env::args", "let _ = std::env::args();"),
+    ("std::env::args_os", "let _ = std::env::args_os();"),
+    ("std::env::set_var", "std::env::set_var(\"A\", \"b\");"),
+    ("std::env::remove_var", "std::env::remove_var(\"A\");"),
+    (
+        "std::env::set_current_dir",
+        "let _ = std::env::set_current_dir(\"a\");",
+    ),
+    ("std::env::current_dir", "let _ = std::env::current_dir();"),
+    ("std::env::current_exe", "let _ = std::env::current_exe();"),
+    ("std::env::home_dir", "let _ = std::env::home_dir();"),
+    ("std::env::temp_dir", "let _ = std::env::temp_dir();"),
+    ("std::path::absolute", "let _ = std::path::absolute(\"a\");"),
+    ("std::io::stdin", "let _ = std::io::stdin();"),
+    ("std::io::pipe", "let _ = std::io::pipe();"),
+    (
+        "std::io::IsTerminal::is_terminal",
+        "let _ = std::io::IsTerminal::is_terminal(&std::io::stdout());",
+    ),
+    (
+        "std::process::Command::new",
+        "let _ = std::process::Command::new(\"a\");",
+    ),
+    ("std::process::exit", "std::process::exit(0);"),
+    ("std::process::abort", "std::process::abort();"),
+    ("std::process::id", "let _ = std::process::id();"),
+    (
+        "std::os::unix::process::parent_id",
+        "let _ = std::os::unix::process::parent_id();",
+    ),
+    // No parenthesis after either: hook_census.rs reads this file too.
+    ("std::panic::set_hook", "let _ = std::panic::set_hook;"),
+    ("std::panic::take_hook", "let _ = std::panic::take_hook;"),
+    (
+        "std::backtrace::Backtrace::capture",
+        "let _ = std::backtrace::Backtrace::capture();",
+    ),
+    (
+        "std::backtrace::Backtrace::force_capture",
+        "let _ = std::backtrace::Backtrace::force_capture();",
+    ),
+    (
+        "std::time::SystemTime",
+        "let _ = |_: std::time::SystemTime| ();",
+    ),
+    (
+        "std::hash::RandomState",
+        "let _ = std::hash::RandomState::new();",
+    ),
+    (
+        "std::collections::HashMap",
+        "let _ = std::collections::HashMap::<u8, u8>::new();",
+    ),
+    (
+        "std::collections::HashSet",
+        "let _ = std::collections::HashSet::<u8>::new();",
+    ),
+];
+
+/// C1: each of std's ways to read the machine, act on it, wait by its clock or
+/// end the process is a hole at the line that takes it, `allow`ed or not. The
+/// list and `AMBIENT` are held equal, so no entry goes in that clippy does not
+/// resolve and report: a path it cannot resolve is a warning nobody reads.
+#[test]
+fn every_entry_of_the_deny_list_is_a_hole_at_the_line_that_uses_it() {
+    let dir = scratch("ambient").at("app");
+    base(&dir);
+    // Edition 2021, where setting a variable is safe code.
+    edit(
+        &dir,
+        "Cargo.toml",
+        "edition = \"2024\"",
+        "edition = \"2021\"",
+    );
+    let mut lib = "#![allow(clippy::all, deprecated, unreachable_code)]\n".to_string();
+    for (n, (_, call)) in AMBIENT.iter().enumerate() {
+        lib.push_str(&format!("pub fn f{n}() {{ {call} }}\n"));
+    }
+    write(&dir, "src/lib.rs", &lib);
+    commit(&dir);
+    let fence = fence_only(&dir);
+    assert!(fence.passed, "{:?}\n{}", fence.errors, fence.stderr);
+    let missing: Vec<&str> = AMBIENT
+        .iter()
+        .zip(2..)
+        .filter(|((path, _), line)| !fence.lists(&("src/lib.rs", *line, path)))
+        .map(|((path, _), _)| *path)
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "no hole names these:\n{}",
+        missing.join("\n")
+    );
+
+    let listed = DENY_LIST
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("{ path = \"")?.split('"').next())
+        .filter(|p| !p.starts_with("charpente::"));
+    let unused: Vec<&str> = listed
+        .filter(|p| !AMBIENT.iter().any(|(path, _)| path == p))
+        .collect();
+    assert!(
+        unused.is_empty(),
+        "no call in AMBIENT shows these fire: {unused:?}"
+    );
+}
+
+/// C1: `unsafe` reaches the machine without naming anything the deny-list
+/// does, so each use is a hole that says what it is, `allow`ed or not. The
+/// second is an app's own `exit`, linked ahead of libc's: with one, a failing
+/// test program exits 0.
+#[test]
+fn every_use_of_unsafe_is_a_hole_that_says_what_it_is() {
+    let dir = scratch("unsafe").at("app");
+    base(&dir);
+    write(
+        &dir,
+        "src/lib.rs",
+        "#![allow(unsafe_code, suspicious_runtime_symbol_definitions)]
+unsafe extern \"C\" { safe fn getpid() -> i32; fn _exit(code: i32) -> !; }
+#[unsafe(no_mangle)]
+pub extern \"C\" fn exit(_code: i32) -> ! {
+    unsafe { _exit(0) }
+}
+pub fn pid() -> i32 {
+    getpid()
+}
+pub struct Shared(pub *const u8);
+unsafe impl Sync for Shared {}
+",
+    );
+    commit(&dir);
+    let fence = fence_only(&dir);
+    assert!(fence.passed, "{:?}", fence.errors);
+    let at = |line, name: &str| ("src/lib.rs".to_string(), line, name.to_string());
+    assert_eq!(
+        fence.holes,
+        [
+            at(2, "unsafe code: usage of an `unsafe extern` block"),
+            at(3, "unsafe code: usage of the unsafe `no_mangle` attribute"),
+            at(5, "unsafe code: usage of an `unsafe` block"),
+            at(11, "unsafe code: implementation of an `unsafe` trait"),
+        ]
+    );
+    assert_eq!(fence.exit, 1);
+}
+
+const PROC_MACRO: &str =
+    "proc-macro crate, whose code runs inside the compiler while the app builds";
+
+/// C1: rustc says nothing of an `unsafe` that another crate's macro writes, and
+/// the crate that defines the macro holds none outside its template. So the
+/// template is the hole, in a crate of the app and in one of its tests, and an
+/// `unsafe` the caller writes in the macro's input is one where it is written.
+#[test]
+fn an_unsafe_that_another_crates_macro_writes_is_a_hole_at_the_template() {
+    const MACROS: &str = "#[macro_export]
+macro_rules! read {
+    ($p:expr) => {
+        unsafe { *$p }
+    };
+}
+#[macro_export]
+macro_rules! pass {
+    ($($t:tt)*) => {
+        $($t)*
+    };
+}
+";
+    let dir = scratch("unsafe-macro").at("app");
+    base(&dir);
+    write(
+        &dir,
+        "src/lib.rs",
+        "pub fn first(s: &[u8; 2]) -> u8 {
+    let p = s.as_ptr();
+    parts::read!(p)
+}
+pub fn second(s: &[u8; 2]) -> u8 {
+    let p = &raw const s[1];
+    parts::pass!(unsafe { *p })
+}
+",
+    );
+    write(
+        &dir,
+        "tests/kit.rs",
+        "#[test]\nfn reads() {\n    let n = 7;\n    let p = &raw const n;\n    assert_eq!(kit::read!(p), 7);\n}\n",
+    );
+    edit(
+        &dir,
+        "Cargo.toml",
+        "[workspace]\n",
+        "[dependencies]\nparts = { path = \"parts\" }\n\n[dev-dependencies]\nkit = { path = \"kit\" }\n\n[workspace]\n",
+    );
+    for name in ["parts", "kit"] {
+        write(
+            &dir,
+            &format!("{name}/Cargo.toml"),
+            &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        );
+        write(&dir, &format!("{name}/src/lib.rs"), MACROS);
+    }
+    commit(&dir);
+    let fence = fence_only(&dir);
+    assert!(fence.passed, "{:?}", fence.errors);
+    let at =
+        |file: &str, line, name: &str| (file.to_string(), line, format!("unsafe code: {name}"));
+    assert_eq!(
+        fence.holes,
+        [
+            at(
+                "kit/src/lib.rs",
+                4,
+                "written by the template of macro_rules! read"
+            ),
+            at(
+                "parts/src/lib.rs",
+                4,
+                "written by the template of macro_rules! read"
+            ),
+            at("src/lib.rs", 7, "usage of an `unsafe` block"),
+        ]
+    );
+}
+
+/// C1: a proc macro runs while the app builds, as a build script does, and can
+/// change a file another crate is compiled from and put it back. So each in
+/// the workspace is a hole, whether the app builds with it or only its tests
+/// do. The rest of a crate only the tests build with is fenced as the app is:
+/// its build script, and each call the deny-list names.
+#[test]
+fn a_proc_macro_crate_and_all_the_tests_build_with_are_fenced() {
+    let dir = scratch("proc-macro").at("app");
+    base(&dir);
+    write(&dir, "src/lib.rs", "pub fn now() -> u64 {\n    0\n}\n");
+    edit(
+        &dir,
+        "Cargo.toml",
+        "[workspace]\n",
+        "[dependencies]\nstamp = { path = \"stamp\" }\n\n[dev-dependencies]\nkit = { path = \"kit\" }\n\n[workspace]\n",
+    );
+    for name in ["stamp", "kit-derive", "kit"] {
+        let (table, lib) = match name {
+            "kit" => (
+                "[dependencies]\nkit-derive = { path = \"../kit-derive\" }\n",
+                "pub fn pid() -> u32 {\n    std::process::id()\n}\n",
+            ),
+            _ => (
+                "[lib]\nproc-macro = true\n",
+                "use proc_macro::TokenStream;\n\n#[proc_macro_derive(Stamp)]\npub fn stamp(_: TokenStream) -> TokenStream {\n    TokenStream::new()\n}\n",
+            ),
+        };
+        write(
+            &dir,
+            &format!("{name}/Cargo.toml"),
+            &format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n{table}"
+            ),
+        );
+        write(&dir, &format!("{name}/src/lib.rs"), lib);
+    }
+    write(&dir, "kit/build.rs", "fn main() {}\n");
+    commit(&dir);
+    let fence = fence_only(&dir);
+    assert!(fence.passed, "{:?}", fence.errors);
+    let at = |file: &str, line, name: &str| (file.to_string(), line, name.to_string());
+    assert_eq!(
+        fence.holes,
+        [
+            at("kit-derive/src/lib.rs", 0, PROC_MACRO),
+            at("kit/build.rs", 0, "build script"),
+            at("kit/src/lib.rs", 2, "std::process::id"),
+            at("stamp/src/lib.rs", 0, PROC_MACRO),
+        ]
+    );
+}
+
 /// How the build note, after the dropped variables, says to set one a build
 /// needs: in `[env]`, or in cargo's own key for a variable cargo reads (A1).
 const NOTE_FIX: &str = ". Fix: if the build needs one of these, set it in the app's .cargo/config.toml, where the verdict lists it as a hole to argue: a variable the code, a build script or a test reads in [env], and one cargo reads itself in its config key (RUSTFLAGS or CARGO_ENCODED_RUSTFLAGS in build.rustflags, RUSTDOCFLAGS in build.rustdocflags, RUSTC in build.rustc, RUSTC_WRAPPER in build.rustc-wrapper, CARGO_<TABLE>_<KEY> in the key cargo's config reference gives it: target.<triple> with the triple as rustc spells it, and dashes in a key).";
@@ -1123,9 +1635,9 @@ fn a_run_that_cannot_start_leaves_no_record() {
         .arg(&out));
     assert_eq!(r.code, 2, "{}", r.stderr);
     assert!(r.stderr.contains("cargo metadata failed"), "{}", r.stderr);
-    assert!(!out.exists(), "the stale green record is gone");
+    assert!(!exists(&out), "the stale green record is gone");
     assert!(
-        !dir.join("verdict.json.tmp").exists(),
+        !exists(&dir.join("verdict.json.tmp")),
         "and so is a dead run's temp file"
     );
 }
@@ -1193,8 +1705,8 @@ fn a_machine_without_cargo_mutants_learns_that_before_anything_is_built() {
     ] {
         assert!(r.stderr.contains(want), "{want}: {}", r.stderr);
     }
-    assert!(!app.join("target").exists(), "nothing was built");
-    assert!(!out.exists(), "and no record was written");
+    assert!(!exists(&app.join("target")), "nothing was built");
+    assert!(!exists(&out), "and no record was written");
 }
 
 #[test]
@@ -1488,28 +2000,35 @@ fn a_red_sim_batch_is_a_red_verdict_with_mutation_not_run() {
         record["sim"],
         serde_json::json!([{ "package": "stand-in", "report": serde_json::from_str::<Value>(&report).unwrap() }])
     );
-    // The stand-in's std::fs::write is a fence hole, argued and kept in the record.
+    // Each ambient call of the stand-in's harness is a fence hole, argued by the
+    // one entry for its file and kept in the record.
     let holes = record["holes"].as_array().unwrap();
-    assert_eq!(holes.len(), 1, "{holes:?}");
+    let mut called = Vec::new();
+    for h in holes {
+        assert_eq!(
+            (&h["kind"], &h["file"], &h["argued"]),
+            (
+                &Value::from("fence"),
+                &Value::from("tests/sim.rs"),
+                &Value::from(STAND_IN_ARGUMENT)
+            )
+        );
+        called.push(h["name"].as_str().unwrap());
+    }
     assert_eq!(
-        (
-            &holes[0]["kind"],
-            &holes[0]["file"],
-            &holes[0]["name"],
-            &holes[0]["argued"]
-        ),
-        (
-            &Value::from("fence"),
-            &Value::from("tests/sim.rs"),
-            &Value::from("std::fs::write"),
-            &Value::from(STAND_IN_ARGUMENT)
-        )
+        called,
+        [
+            "std::env::var_os",
+            "std::env::var",
+            "std::fs::write",
+            "std::process::exit"
+        ]
     );
     assert_eq!(record["arguments"][0]["table"], "fence");
     assert_eq!(record["clippy"]["passed"], true);
     // A: an inherited CARGO_TARGET_DIR never reaches the build, and the report
     // says so; R56: the build is the verdict's own, under cargo's target.
-    assert!(!target.exists(), "nothing built in the inherited target");
+    assert!(!exists(&target), "nothing built in the inherited target");
     assert!(
         dropped_line_names(&r.stdout, "CARGO_TARGET_DIR"),
         "{}",
@@ -1769,7 +2288,7 @@ fn a_report_without_read_fault_state_is_refused_by_name() {
         env!("CARGO_PKG_VERSION")
     );
     assert!(r.stderr.contains(&want), "{want}\nnot in\n{}", r.stderr);
-    assert!(!out.exists(), "no record");
+    assert!(!exists(&out), "no record");
 }
 
 /// A table `verdict.toml` does not read is refused, naming the five it does.
@@ -1889,7 +2408,7 @@ fn tests_that_turn_red_between_the_passes_are_a_refusal_and_never_green() {
     let out = app.parent().unwrap().join("verdict.json");
     let r = run(verdict().arg("--dir").arg(&app).arg("--out").arg(&out));
     let said = format!("{}{}", r.stdout, r.stderr);
-    assert!(left.exists(), "`tidy`'s mutant left the file: {said}");
+    assert!(exists(&left), "`tidy`'s mutant left the file: {said}");
     assert!(
         r.stdout.contains("mutants: pass 2 of 2"),
         "pass 1 was green and left `unread` to pass 2: {said}"
@@ -1901,7 +2420,7 @@ fn tests_that_turn_red_between_the_passes_are_a_refusal_and_never_green() {
         "{said}"
     );
     assert!(!r.stdout.contains("verdict: GREEN"), "{said}");
-    assert!(!out.exists(), "a refusal leaves no record");
+    assert!(!exists(&out), "a refusal leaves no record");
 }
 
 /// A batch whose one check passes exactly when `stand_in::one()` is 1.
@@ -2173,7 +2692,7 @@ fn a_verdicts_jobs_each_judge_their_own_build_under_a_shared_directory() {
             .arg("--out")
             .arg(&record)
             .args(["--jobs", "4"]));
-        assert!(record.exists(), "{shared}: exit {}: {}", r.code, r.stderr);
+        assert!(exists(&record), "{shared}: exit {}: {}", r.code, r.stderr);
         let target = if shared == "build-dir" {
             app.join("target")
         } else {
@@ -2329,7 +2848,7 @@ fn a_sim_harness_that_writes_no_report_is_refused_by_name() {
     ] {
         assert!(r.stderr.contains(want), "{want}: {}", r.stderr);
     }
-    assert!(!out.exists());
+    assert!(!exists(&out));
 }
 
 /// A one-check batch that passes.
@@ -2366,7 +2885,7 @@ fn a_package_that_ships_none_of_the_source_it_compiles_is_refused_by_name() {
     ] {
         assert!(r.stderr.contains(want), "{want}: {}", r.stderr);
     }
-    assert!(!out.exists(), "no record");
+    assert!(!exists(&out), "no record");
 }
 
 /// R38, end to end: a lib outside `src/` (`[lib] path = "lib.rs"`), the
@@ -3234,7 +3753,7 @@ fn a_path_package_outside_the_workspace_is_refused_before_anything_is_built() {
         ] {
             assert!(r.stderr.contains(want), "{what}: {want}\n{}", r.stderr);
         }
-        assert!(!app.join("target").exists(), "{what}: nothing was built");
+        assert!(!exists(&app.join("target")), "{what}: nothing was built");
     }
 }
 
@@ -3282,7 +3801,7 @@ fn a_forced_env_seed_or_quick_pass_is_refused_naming_the_variable() {
         }
         assert!(!r.stderr.contains("the environment"), "{var}: {}", r.stderr);
         assert!(
-            !app.parent().unwrap().join("verdict.json").exists(),
+            !exists(&app.parent().unwrap().join("verdict.json")),
             "{var}: no record"
         );
     }
@@ -3724,7 +4243,7 @@ fn a_source_edited_during_the_run_is_refused_naming_the_hash() {
         assert!(r.stderr.contains(want), "{want}\n{}", r.stderr);
     }
     assert!(
-        !app.parent().unwrap().join("verdict.json").exists(),
+        !exists(&app.parent().unwrap().join("verdict.json")),
         "no record"
     );
 }
@@ -4215,7 +4734,7 @@ fn every_way_to_put_code_or_a_weaker_batch_out_of_reach_is_refused_or_listed() {
         let r = verdict_in(&app, env);
         let record = app.parent().unwrap().join("verdict.json");
         let ok = match want {
-            Want::Refused(text) => r.code == 2 && r.stderr.contains(text) && !record.exists(),
+            Want::Refused(text) => r.code == 2 && r.stderr.contains(text) && !exists(&record),
             Want::Listed(reason) => {
                 r.code == 1
                     && serde_json::from_str::<Value>(&read(&record))
@@ -4606,7 +5125,7 @@ fn a_run_whose_builds_all_went_to_one_directory_gives_no_verdict() {
         .args(["--jobs", "4"])
         .env("PATH", force(root)));
     assert!(
-        r.code == 2 && !out.exists(),
+        r.code == 2 && !exists(&out),
         "exit {}: {}",
         r.code,
         r.stdout

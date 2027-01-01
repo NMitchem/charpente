@@ -31,6 +31,8 @@ pub struct Package {
     pub gated_bins: Vec<GatedBin>,
     /// Absolute paths of the package's build scripts, as cargo resolved them.
     pub build_scripts: Vec<PathBuf>,
+    /// The root file of the package's lib when it is a crate of proc macros.
+    pub proc_macros: Vec<PathBuf>,
 }
 
 /// How cargo names crates.io, whichever protocol it uses to reach it.
@@ -139,9 +141,11 @@ fn package_of(p: &serde_json::Value) -> Option<Package> {
             })
         })
         .collect();
-    let build_scripts = of_kind("custom-build")
-        .filter_map(|t| Some(PathBuf::from(t.get("src_path")?.as_str()?)))
-        .collect();
+    let sources = |kind| {
+        of_kind(kind)
+            .filter_map(|t| Some(PathBuf::from(t.get("src_path")?.as_str()?)))
+            .collect()
+    };
     #[allow(clippy::disallowed_methods)] // edge tooling reads the manifest it names
     let text = std::fs::read_to_string(manifest).unwrap_or_default();
     Some(Package {
@@ -151,7 +155,8 @@ fn package_of(p: &serde_json::Value) -> Option<Package> {
         has_sim_harness: crate::mutants::has_sim_harness(&text),
         bins,
         gated_bins,
-        build_scripts,
+        build_scripts: sources("custom-build"),
+        proc_macros: sources("proc-macro"),
     })
 }
 
@@ -257,7 +262,9 @@ pub fn resolve(dir: &Path) -> Result<App, String> {
     let root = PathBuf::from(flat["workspace_root"].as_str().unwrap_or_default());
     let target_dir = PathBuf::from(flat["target_directory"].as_str().unwrap_or_default());
     let lock = root.join("Cargo.lock");
-    if !lock.is_file() {
+    #[allow(clippy::disallowed_methods)] // edge tooling looks for the lock it pins
+    let locked = lock.is_file();
+    if !locked {
         return Err(format!(
             "charpente verdict: no Cargo.lock at {}, so the dependencies a verdict judged are not pinned. Fix: run `cargo generate-lockfile` there and commit it.",
             lock.display()

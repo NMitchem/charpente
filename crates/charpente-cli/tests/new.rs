@@ -62,6 +62,12 @@ fn no_name_is_a_usage_error() {
     assert!(err.contains("usage: charpente new <name>"), "{err}");
 }
 
+// Looking at what a run left is edge tooling (DESIGN.md §1).
+#[allow(clippy::disallowed_methods)]
+fn exists(path: &Path) -> bool {
+    path.exists()
+}
+
 #[test]
 fn a_name_cargo_would_reject_is_refused_with_the_rule_and_an_example() {
     let dir = scratch("bad-name");
@@ -72,7 +78,7 @@ fn a_name_cargo_would_reject_is_refused_with_the_rule_and_an_example() {
         "{err}"
     );
     assert!(
-        !dir.join("123app").exists(),
+        !exists(&dir.join("123app")),
         "a refused name must write nothing"
     );
 }
@@ -102,7 +108,7 @@ fn a_reserved_crate_or_build_dir_name_is_refused_because_the_scaffold_cannot_bui
         "{err}"
     );
     assert!(
-        !dir.join("deps").exists(),
+        !exists(&dir.join("deps")),
         "a refused name must write nothing"
     );
 }
@@ -118,7 +124,7 @@ fn a_second_positional_argument_is_a_usage_error() {
     );
     assert!(err.contains("usage: charpente new <name>"), "{err}");
     assert!(
-        !dir.join("foo").exists(),
+        !exists(&dir.join("foo")),
         "a refused invocation must write nothing"
     );
 }
@@ -138,7 +144,7 @@ fn an_existing_path_is_never_written_into() {
         "{err}"
     );
     assert_eq!(read(&dir.join("taken/keep.txt")), "untouched");
-    assert!(!dir.join("taken/Cargo.toml").exists());
+    assert!(!exists(&dir.join("taken/Cargo.toml")));
 }
 
 const SEVEN: [&str; 7] = [
@@ -285,6 +291,41 @@ fn a_scaffolded_app_is_fmt_clean_clippy_clean_under_the_fence_and_green_under_th
             .args(["test", "--sim", "--runs", "64"]),
         "charpente test --sim on the scaffold",
     );
+
+    // The app's fence stands between it and charpente's own production edge:
+    // each entry that names one is an error where the lib uses it.
+    let edge: Vec<String> = read(&app.join("clippy.toml"))
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("{ path = \"")?.split('"').next())
+        .filter(|p| p.starts_with("charpente::"))
+        .map(str::to_string)
+        .collect();
+    assert!(edge.len() > 10, "the fence lost charpente's edge: {edge:?}");
+    let mut lib = read(&app.join("src/lib.rs"));
+    for (n, path) in edge.iter().enumerate() {
+        let used = match path.rsplit("::").next().unwrap() {
+            "new" if path.contains("Disk") || path.contains("Store") => format!("{path}(\"a\")"),
+            // A type is named where one is written, which a unit struct's value is not.
+            "ProdNet" => format!("|_: {path}| ()"),
+            _ => path.clone(),
+        };
+        lib.push_str(&format!(
+            "\npub fn edge_{n}() {{\n    let _ = {used};\n}}\n"
+        ));
+    }
+    std::fs::write(app.join("src/lib.rs"), lib).unwrap();
+    let out = support::without_package_env(Command::new("cargo"))
+        .current_dir(&app)
+        .env("CARGO_TARGET_DIR", &target)
+        .args(["clippy", "--lib"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    for path in &edge {
+        let want = ["method", "type"].map(|w| format!("error: use of a disallowed {w} `{path}`"));
+        assert!(want.iter().any(|w| err.contains(w)), "{path}:\n{err}");
+    }
 }
 
 /// README's "Use", red half: delete the scaffold's `tx.enqueue` and

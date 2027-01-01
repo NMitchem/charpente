@@ -16,6 +16,7 @@ use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 
 use charpente::core::io::Net;
+#[allow(clippy::disallowed_types)] // the scripted node listens for real
 use charpente::prod::ProdNet;
 use charpente::repl::MAX_MESSAGE_BYTES;
 use charpente::repl::protocol::{Msg, decode, encode};

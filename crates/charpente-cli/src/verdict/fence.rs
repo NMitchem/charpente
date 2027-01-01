@@ -1,8 +1,8 @@
 //! The fence: clippy run with charpente's deny-list and lint levels forced
 //! from outside the app, in both profiles the verdict builds, listing every
-//! disallowed use it sees at the line that makes it, every compiled file the
-//! package does not ship, every build script, and every cargo config key the
-//! verdict does not allow.
+//! disallowed use and every use of `unsafe` it sees at the line that makes it,
+//! every compiled file the package does not ship, every build script and
+//! proc-macro crate, and every cargo config key the verdict does not allow.
 
 use super::app::App;
 use super::holes::{Hole, HoleKind};
@@ -29,13 +29,40 @@ pub fn out_dir_name(package: &str) -> String {
     format!("written by {package}'s build script, so the source hash does not cover it")
 }
 
+/// The name of a hole for a workspace crate of proc macros.
+pub const PROC_MACRO: &str =
+    "proc-macro crate, whose code runs inside the compiler while the app builds";
+
+/// What the name of a hole for a use of `unsafe` starts with; rustc's own words
+/// for the use follow.
+const UNSAFE: &str = "unsafe code: ";
+
 /// The lints whose every report is a use of something the deny-list names.
 const DISALLOWED: &[&str] = &["clippy::disallowed_methods", "clippy::disallowed_types"];
 
+/// What closes the fence hole named `name`, when there is more to say than the
+/// name does: the deny-list's own reason for a path it lists, since an app's
+/// own copy of the list may be older and say nothing.
+pub fn fix(name: &str) -> Option<String> {
+    if name.starts_with(UNSAFE) {
+        return Some("unsafe code reaches the machine with no name the deny-list could hold, so write it in safe Rust".into());
+    }
+    if name == PROC_MACRO {
+        return Some("a proc macro can change what any crate of the build is compiled from, so use macro_rules!, or a published macro crate that Cargo.lock pins".into());
+    }
+    let list: toml::Table = DENY_LIST.parse().expect("the template is valid TOML");
+    ["disallowed-methods", "disallowed-types"]
+        .iter()
+        .filter_map(|lint| list.get(*lint)?.as_array())
+        .flatten()
+        .find(|entry| entry.get("path").and_then(toml::Value::as_str) == Some(name))
+        .and_then(|entry| Some(entry.get("reason")?.as_str()?.to_string()))
+}
+
 /// What the forced run hands clippy-driver. `--force-warn` reports every
-/// disallowed use whatever an attribute, a `[lints]` table or a rustflag says,
-/// and `-D warnings` cannot raise it, so the run's exit says only whether the
-/// code compiles. clippy-driver always sets `cfg(clippy)`, so code under
+/// disallowed use, and every use of `unsafe`, whatever an attribute, a
+/// `[lints]` table or a rustflag says, and `-D warnings` cannot raise it, so the
+/// run's exit says only whether the code compiles. clippy-driver always sets `cfg(clippy)`, so code under
 /// `cfg(not(clippy))` is never linted: declaring `clippy` with a value no
 /// predicate spells makes rustc report each such predicate as an unexpected cfg.
 const FORCED: &[&str] = &[
@@ -45,6 +72,8 @@ const FORCED: &[&str] = &[
     "clippy::disallowed_methods",
     "--force-warn",
     "clippy::disallowed_types",
+    "--force-warn",
+    "unsafe_code",
     "--force-warn",
     "unexpected_cfgs",
     "--check-cfg",
@@ -85,9 +114,9 @@ pub struct Clippy {
     pub errors: Vec<String>,
 }
 
-/// What the forced runs saw: clippy's result, each disallowed use and each
-/// `cfg(clippy)` predicate as a hole, and every source file rustc read for the
-/// judged packages, canonical.
+/// What the forced runs saw: clippy's result, each disallowed use, each use of
+/// `unsafe` and each `cfg(clippy)` predicate as a hole, and every source file
+/// rustc read for the judged packages, canonical.
 #[derive(Debug)]
 pub struct Forced {
     pub clippy: Clippy,
@@ -107,6 +136,33 @@ pub struct Forced {
 pub struct Sources {
     pub packaged: BTreeSet<PathBuf>,
     pub units: BTreeSet<PathBuf>,
+}
+
+/// Each `macro_rules!` in `tokens`, at any depth, whose body writes `unsafe`:
+/// its name and the line of the first. rustc reports no `unsafe` that a macro
+/// of another crate writes, and the crate that defines the macro holds none
+/// outside the template.
+fn unsafe_templates(tokens: proc_macro2::TokenStream, out: &mut Vec<(String, u32)>) {
+    use proc_macro2::TokenTree::{self, Group, Ident, Punct};
+    fn first(tokens: proc_macro2::TokenStream) -> Option<usize> {
+        tokens.into_iter().find_map(|t| match t {
+            Ident(i) => (i == "unsafe").then(|| i.span().start().line),
+            Group(g) => first(g.stream()),
+            _ => None,
+        })
+    }
+    let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+    for (n, t) in tokens.iter().enumerate() {
+        let Group(g) = t else { continue };
+        match &tokens[..n] {
+            [.., Ident(m), Punct(_), Ident(name)] if m == "macro_rules" => {
+                if let Some(line) = first(g.stream()) {
+                    out.push((name.to_string(), line as u32));
+                }
+            }
+            _ => unsafe_templates(g.stream(), out),
+        }
+    }
 }
 
 fn fence_hole(file: &str, line: u32, name: String) -> Hole {
@@ -155,9 +211,9 @@ fn about_clippy(message: &Value) -> bool {
         .any(|note| note.starts_with("expected values for `clippy` are:"))
 }
 
-/// Reads one run's `--message-format=json` stdout: each disallowed use and each
-/// `cfg(clippy)` predicate into `uses`, each error into `errors`, the
-/// artifacts it built for the judged packages (not their build scripts) into
+/// Reads one run's `--message-format=json` stdout: each disallowed use, each use
+/// of `unsafe` and each `cfg(clippy)` predicate into `uses`, each error into
+/// `errors`, the artifacts it built for the judged packages (not their build scripts) into
 /// `artifacts`, each marked when it is a non-test lib or bin unit, and each
 /// judged package's build-script `OUT_DIR` into `out_dirs`. Lines that are
 /// not cargo's JSON are not clippy's and are skipped.
@@ -191,6 +247,11 @@ fn read_run(
                         // "use of a disallowed method `std::time::SystemTime::now`"
                         let path = text.split('`').nth(1).unwrap_or(text);
                         uses.push(fence_hole(&file, line, path.to_string()));
+                    }
+                    Some(span) if code == "unsafe_code" => {
+                        let (file, line) = site(app, span);
+                        // "usage of an `unsafe` block": rustc's words say which use it is.
+                        uses.push(fence_hole(&file, line, format!("{UNSAFE}{text}")));
                     }
                     Some(span) if code == "unexpected_cfgs" && about_clippy(m) => {
                         let (file, line) = site(app, span);
@@ -254,6 +315,7 @@ fn dep_info_sources(text: &str) -> Vec<String> {
 
 /// The dep-info rustc wrote beside an artifact: `libname-hash.rmeta` has
 /// `name-hash.d` next to it.
+#[allow(clippy::disallowed_methods)] // edge tooling looks beside what rustc built
 fn dep_info_of(artifact: &Path) -> Result<PathBuf, String> {
     let stem = artifact
         .file_stem()
@@ -288,9 +350,9 @@ fn sort_holes(holes: &mut Vec<Hole>) {
     holes.dedup();
 }
 
-/// clippy over the judged packages, dev and release, each `--all-targets` with
-/// default features: the builds the verdict judges. charpente's deny-list and
-/// the lint levels come from outside (`CLIPPY_CONF_DIR`, `FORCED`), so neither
+/// clippy over the judged packages and the workspace crates their tests build
+/// with, dev and release, each `--all-targets` with default features: the builds
+/// the verdict judges. charpente's deny-list and the lint levels come from outside (`CLIPPY_CONF_DIR`, `FORCED`), so neither
 /// the app's clippy.toml, its `[lints]` tables, nor any attribute can hide a
 /// use. It builds in the verdict's own target directory (`builds::own_dir`).
 /// `Err` means clippy could not run; code that does not compile is
@@ -326,7 +388,7 @@ pub fn forced_clippy(app: &App, scratch: &Path) -> Result<Forced, String> {
             "--locked",
             "--no-deps",
         ]);
-        for p in &app.packages {
+        for p in app.packages.iter().chain(&app.check_packages) {
             args.extend(["-p", &p.name]);
         }
         args.push("--");
@@ -495,7 +557,9 @@ fn read_config(
     out: &mut Configs,
 ) -> Result<(), String> {
     let real = real(path);
-    if !real.is_file() || !seen.insert(real.clone()) {
+    #[allow(clippy::disallowed_methods)] // edge tooling looks for the config cargo reads
+    let found = real.is_file();
+    if !found || !seen.insert(real.clone()) {
         return Ok(());
     }
     #[allow(clippy::disallowed_methods)] // edge tooling reads the config cargo reads
@@ -573,6 +637,7 @@ pub fn read_configs(app: &App, top: &Path, home: Option<PathBuf>) -> Result<Conf
 /// and `$CARGO_HOME` (default `~/.cargo`).
 pub fn configs(app: &App) -> Result<Configs, String> {
     let top = super::identity::work_tree(&app.dir)?;
+    #[allow(clippy::disallowed_methods)] // edge tooling finds the config cargo reads
     let home = std::env::var_os("CARGO_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")));
@@ -581,9 +646,11 @@ pub fn configs(app: &App) -> Result<Configs, String> {
 
 /// The fence stage: the forced clippy runs' uses and `cfg(clippy)` predicates,
 /// every file they compiled that no judged package ships (a build script's
-/// output named under `$OUT_DIR`, once for both profiles), each build script,
-/// each manifest check-cfg naming clippy, and each key the app's own cargo
-/// configs set that the verdict does not allow; sorted by file, line and name. The forced deny-list lands in
+/// output named under `$OUT_DIR`, once for both profiles), each build script
+/// and proc-macro crate of the app and of its tests, each `macro_rules!` of
+/// theirs whose template writes `unsafe`, each manifest check-cfg naming clippy,
+/// and each key the app's own cargo configs set that the verdict does not allow;
+/// sorted by file, line and name. The forced deny-list lands in
 /// `<scratch>/clippy`, and the builds in `builds::own_dir`.
 pub fn check(app: &App, scratch: &Path) -> Result<(Vec<Hole>, Clippy, Sources), String> {
     let mut holes = Vec::new();
@@ -592,14 +659,16 @@ pub fn check(app: &App, scratch: &Path) -> Result<(Vec<Hole>, Clippy, Sources), 
         for f in package_files(pkg, false)? {
             packaged.insert(real(&pkg.dir.join(f)));
         }
+    }
+    for pkg in app.packages.iter().chain(&app.check_packages) {
         // A build script's `cargo::rustc-env=CLIPPY_CONF_DIR=…` reaches the
-        // compiler for this package, and it can spell that line any way it likes.
-        for script in &pkg.build_scripts {
-            holes.push(fence_hole(
-                &super::relative(&app.root, script),
-                0,
-                "build script".into(),
-            ));
+        // compiler for this package, and it can spell that line any way it
+        // likes. A proc macro runs as the compiler, and either can write a file
+        // that another crate is compiled from.
+        let scripts = pkg.build_scripts.iter().map(|s| (s, "build script"));
+        let macros = pkg.proc_macros.iter().map(|m| (m, PROC_MACRO));
+        for (src, name) in scripts.chain(macros) {
+            holes.push(fence_hole(&super::relative(&app.root, src), 0, name.into()));
         }
         holes.extend(check_cfg_holes(app, &pkg.dir.join("Cargo.toml"), "lints")?);
     }
@@ -611,6 +680,27 @@ pub fn check(app: &App, scratch: &Path) -> Result<(Vec<Hole>, Clippy, Sources), 
     holes.extend(configs(app)?.holes);
     let forced = forced_clippy(app, scratch)?;
     holes.extend(forced.uses);
+    // What a judged package compiled, but for a build script's output, which is
+    // a hole whole; and the Rust files of a crate only the tests build with.
+    let in_out_dir = |f: &Path| forced.out_dirs.iter().any(|(d, _)| f.starts_with(d));
+    let mut written: BTreeSet<PathBuf> = forced.compiled.iter().cloned().collect();
+    written.retain(|f| !in_out_dir(f));
+    for pkg in &app.check_packages {
+        let files = package_files(pkg, false)?.into_iter();
+        let rust = files.filter(|f| f.extension().is_some_and(|e| e == "rs"));
+        written.extend(rust.map(|f| real(&pkg.dir.join(f))));
+    }
+    for f in &written {
+        // Data that code includes holds no macro, whether or not it reads as text.
+        #[allow(clippy::disallowed_methods)] // edge tooling reads the source it judges
+        let text = std::fs::read_to_string(f).unwrap_or_default();
+        let mut found = Vec::new();
+        unsafe_templates(text.parse().unwrap_or_default(), &mut found);
+        holes.extend(found.into_iter().map(|(name, line)| {
+            let name = format!("{UNSAFE}written by the template of macro_rules! {name}");
+            fence_hole(&super::relative(&app.root, f), line, name)
+        }));
+    }
     for f in forced.compiled.difference(&packaged) {
         let hole = match forced.out_dirs.iter().find(|(d, _)| f.starts_with(d)) {
             Some((d, package)) => fence_hole(
@@ -650,6 +740,7 @@ mod tests {
                 bins: Vec::new(),
                 gated_bins: Vec::new(),
                 build_scripts: Vec::new(),
+                proc_macros: Vec::new(),
             }],
             check_packages: Vec::new(),
             platform: Vec::new(),
