@@ -171,12 +171,11 @@ pub struct Delivered {
 }
 
 enum Fate {
-    /// Reaches the remote at `deliver_at`; its reply returns at `reply_at`
-    /// unless `reply_lost`.
+    /// Reaches the remote at `deliver_at`; its reply returns at `reply_at`, or
+    /// never (`None`, a lost reply).
     Delivered {
         deliver_at: u64,
-        reply_at: u64,
-        reply_lost: bool,
+        reply_at: Option<u64>,
     },
     /// Never reaches the remote; completes at `at` with `result` (a refusal or
     /// a throttle), or never (`at == None`, a lost request).
@@ -408,8 +407,7 @@ impl Outbound for SimOutbound {
             }
             Fate::Delivered {
                 deliver_at: now + up,
-                reply_at: now + up + think.unwrap_or(0) + down,
-                reply_lost,
+                reply_at: (!reply_lost).then(|| now + up + think.unwrap_or(0) + down),
             }
         };
         let id = outbound.next_flight;
@@ -477,14 +475,7 @@ impl Outbound for SimOutbound {
 
 fn completes_at(f: &Flight) -> Option<u64> {
     match f.fate {
-        Fate::Delivered {
-            reply_at,
-            reply_lost: false,
-            ..
-        } => Some(reply_at),
-        Fate::Delivered {
-            reply_lost: true, ..
-        } => None,
+        Fate::Delivered { reply_at, .. } => reply_at,
         Fate::Short { at, .. } => at,
     }
 }
