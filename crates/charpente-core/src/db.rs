@@ -658,6 +658,7 @@ impl Schema {
             .push(crate::migration::MigrationStep {
                 from_version: Step::Prev::VERSION,
                 to_version: Step::VERSION,
+                row_id: crate::migration::prev_row_id::<Step>,
                 apply: crate::migration::migration_step_fn::<Step>,
             });
         self
@@ -3354,12 +3355,11 @@ impl StateMachine for TableMachine {
                         let resolved = resolve_effect_scope(table, ops.scoped, *scope, "Put")?;
                         // A below-compiled-version ordinary record (a full
                         // rebuild-from-WAL replaying history that predates a
-                        // version bump) is applied DECODE-FREE: its bytes are at
+                        // version bump) is applied as it is: its bytes are at
                         // the old version, and decoding them under the compiled
                         // type is the very misdecode the upgrade barrier exists
-                        // to prevent (spec §2's organizing rule). The id is a
-                        // version-independent prefix — every row encodes its id
-                        // first, u64 LE — so put_raw needs no decode. A later
+                        // to prevent (spec §2's organizing rule). Its key comes
+                        // from the old version's own shape. A later
                         // MigratePut overwrites the row and the close-out
                         // rebuilds indexes; if the table never reaches compiled
                         // the post-replay barrier fires (saw_below).
@@ -3367,7 +3367,7 @@ impl StateMachine for TableMachine {
                             // `put_raw` carries the resolved scope, so a scoped
                             // table's pre-migration history replays under its
                             // own scope even decode-free.
-                            let id = row_id_prefix(row)?;
+                            let id = older_row_id(schema, table, versions[table].0, row)?;
                             saw_below.insert(table.clone());
                             unindexed.add(schema, table);
                             w.put_raw(table, ops.scoped.then_some(resolved), id, row)?;
@@ -3705,19 +3705,28 @@ fn recorded_versions(store: &Store, schema: &Schema) -> io::Result<BTreeMap<Stri
     Ok(versions)
 }
 
-/// The row id is a version-independent prefix: every `#[table]`/`#[row_shape]`
-/// struct encodes `self.id` first, as a u64 LE. So the primary key is
-/// recoverable from raw bytes without decoding under any version.
-fn row_id_prefix(row: &[u8]) -> io::Result<u64> {
-    if row.len() < 8 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "row too short to carry an 8-byte id prefix",
-        ));
-    }
-    Ok(u64::from_le_bytes(
-        row[..8].try_into().expect("len checked"),
-    ))
+/// The id of a row written at `version`, an older one than this binary's, read
+/// with the shape that the step from that version declares. A Put carries no id
+/// of its own, and nothing else knows where in the bytes it is: an `id` can be
+/// any of a struct's fields. So a version without a step is refused, before the
+/// row is stored under a key that is another row's.
+fn older_row_id(schema: &Schema, table: &str, version: u32, row: &[u8]) -> io::Result<u64> {
+    let mut steps = schema.migrations_for(table).iter();
+    let Some(step) = steps.find(|s| s.from_version == version) else {
+        return Err(io::Error::other(Refusal(format!(
+            "the log holds a row that table \"{table}\" took at version {version}, and this \
+             binary registers no migration from that version, so it can't tell which row it is. \
+             Fix: keep that version's #[row_shape] and \
+             Schema::migration::<Step>(\"{table}\") in the build (GUIDE §12)"
+        ))));
+    };
+    (step.row_id)(row).map_err(|e| {
+        io::Error::other(Refusal(format!(
+            "the log holds a row that table \"{table}\" took at version {version}, and the \
+             #[row_shape] this binary has for that version can't read it: {e}. Fix: give the \
+             struct the fields the table had at version {version}, in the same order (GUIDE §12)"
+        )))
+    })
 }
 
 fn check_replay_version(
@@ -3822,11 +3831,22 @@ impl BackupCheck {
 
     /// One record of the log.
     pub fn record(&mut self, payload: &[u8]) -> io::Result<()> {
-        for effect in decode_record(payload)? {
-            let (table, scope) = match &effect {
+        let effects = decode_record(payload)?;
+        // First, as in replay: a table's first write comes with its version.
+        for effect in &effects {
+            if let Effect::Put { table, row, .. } = effect
+                && table == crate::migration::SchemaVersion::TABLE
+            {
+                self.version(row)?;
+            }
+        }
+        for effect in &effects {
+            let (table, scope) = match effect {
                 Effect::Put { table, scope, row } => {
-                    if table == crate::migration::SchemaVersion::TABLE {
-                        self.version(row)?;
+                    if let Some(at) = self.versions.get(table)
+                        && self.is_older(table)
+                    {
+                        older_row_id(&self.schema, table, at.version, row)?;
                     }
                     (table, scope)
                 }
@@ -5338,7 +5358,7 @@ impl Db {
                     // over the same row's bytes — a restart re-runs the same
                     // step and fails the same way, so this is a Refusal, not
                     // a platform IO failure a retry could clear.
-                    bytes = (step.apply)(&bytes).map_err(|e| {
+                    bytes = (step.apply)(id, &bytes).map_err(|e| {
                         io::Error::other(Refusal(format!(
                             "migrating table \"{table}\" row {id}: {e}"
                         )))
@@ -7421,16 +7441,22 @@ mod tests {
         use crate::table::{Codec, IndexDef, RowShape};
 
         struct WidgetV1 {
+            id: u64,
             count: u32,
         }
         impl RowShape for WidgetV1 {
             const VERSION: u32 = 1;
+            fn row_id(&self) -> u64 {
+                self.id
+            }
             fn encode_row(&self, out: &mut Vec<u8>) {
+                self.id.encode(out);
                 self.count.encode(out);
             }
             fn decode_row(bytes: &[u8]) -> io::Result<WidgetV1> {
                 let input = &mut &bytes[..];
                 Ok(WidgetV1 {
+                    id: u64::decode(input)?,
                     count: u32::decode(input)?,
                 })
             }
@@ -7441,6 +7467,9 @@ mod tests {
         }
         impl RowShape for Widget {
             const VERSION: u32 = 2;
+            fn row_id(&self) -> u64 {
+                self.id.raw()
+            }
             fn encode_row(&self, out: &mut Vec<u8>) {
                 self.id.encode(out);
                 self.count.encode(out);
@@ -7478,7 +7507,7 @@ mod tests {
             type Prev = WidgetV1;
             fn migrate(prev: WidgetV1) -> Result<Widget, MigrationError> {
                 Ok(Widget {
-                    id: Id::from_raw(0),
+                    id: Id::from_raw(prev.id),
                     count: prev.count,
                 })
             }
@@ -7498,8 +7527,9 @@ mod tests {
             let steps = schema.migrations_for("Widget");
             assert_eq!((steps[0].from_version, steps[0].to_version), (1, 2));
             let mut old = Vec::new();
-            WidgetV1 { count: 3 }.encode_row(&mut old);
-            let new = (steps[0].apply)(&old).unwrap();
+            WidgetV1 { id: 6, count: 3 }.encode_row(&mut old);
+            assert_eq!((steps[0].row_id)(&old).unwrap(), 6);
+            let new = (steps[0].apply)(6, &old).unwrap();
             assert_eq!(<Widget as Row>::decode_row(&new).unwrap().count, 3);
         }
 
@@ -7525,6 +7555,9 @@ mod tests {
             }
             impl RowShape for WidgetV2Drifted {
                 const VERSION: u32 = 2;
+                fn row_id(&self) -> u64 {
+                    self.id.raw()
+                }
                 fn encode_row(&self, out: &mut Vec<u8>) {
                     self.id.encode(out);
                     self.count.encode(out);

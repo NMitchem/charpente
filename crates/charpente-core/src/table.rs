@@ -305,6 +305,9 @@ pub struct IndexDef<R> {
 /// implement both, delegating one to the other.
 pub trait RowShape: Sized {
     const VERSION: u32;
+    /// The row's id, which replay keys a row of a superseded version by: `id`
+    /// can be any of a struct's fields, so the bytes alone don't say where it is.
+    fn row_id(&self) -> u64;
     fn encode_row(&self, out: &mut Vec<u8>);
     fn decode_row(bytes: &[u8]) -> io::Result<Self>;
 }

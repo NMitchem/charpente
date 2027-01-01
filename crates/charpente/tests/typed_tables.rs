@@ -1349,6 +1349,94 @@ fn row_shape_roundtrips_under_its_own_codec() {
     assert_eq!((back.id, back.count), (4, 9));
 }
 
+/// A table's `id` can be any of its fields.
+#[charpente::row_shape(version = 1)]
+struct PriceV1 {
+    cents: u64,
+    id: Id<PriceV1>,
+}
+
+/// The table in the build before the one that changed it.
+mod price_before {
+    use super::*;
+
+    #[table(global)]
+    pub struct Price {
+        pub cents: u64,
+        pub id: Id<Price>,
+    }
+}
+
+#[table(version = 2, global)]
+struct Price {
+    cents: u64,
+    id: Id<Price>,
+    note: String,
+}
+
+impl charpente::core::migration::TableMigration for Price {
+    type Prev = PriceV1;
+    fn migrate(prev: PriceV1) -> Result<Price, charpente::core::migration::MigrationError> {
+        Ok(Price {
+            cents: prev.cents,
+            id: Id::from_raw(prev.id.raw()),
+            note: String::new(),
+        })
+    }
+}
+
+/// A new version starts on a log that the build before it was killed on, and then goes on, or is
+/// taken back first. Replay can't decode that build's rows as its own and has to find the key of
+/// each. It used to take a row's first 8 bytes, here the price, and one row was left of the three.
+#[test]
+fn a_new_version_keeps_every_row_of_a_table_whose_id_is_not_its_first_field() {
+    let open = |sim: &Sim, schema| Db::open(Box::new(sim.disk()), DbConfig::default(), schema);
+    let old = || Schema::new().table::<price_before::Price>();
+    let new = || Schema::new().table::<Price>().migration::<Price>("Price");
+    for taken_back in [false, true] {
+        let sim = Sim::with_faults(0x1D_1A57, FaultConfig::none());
+        let mut db = open(&sim, old()).unwrap();
+        for id in 1..=4 {
+            let price = price_before::Price {
+                cents: 500,
+                id: Id::from_raw(id),
+            };
+            db.transact(|tx| -> Result<(), ()> {
+                tx.put(&price);
+                Ok(())
+            })
+            .unwrap();
+        }
+        let gone = Id::<price_before::Price>::from_raw(4);
+        db.transact(|tx| -> Result<(), ()> {
+            tx.delete(gone);
+            Ok(())
+        })
+        .unwrap();
+        sim.restart(); // a `kill -9` before the next checkpoint
+        drop(db);
+
+        let refused = open(&sim, new()).unwrap_err().to_string();
+        assert!(refused.contains("unrecovered writes"), "{refused}");
+        if taken_back {
+            let snap = open(&sim, old()).unwrap().snapshot().unwrap();
+            let rows = snap.scan::<price_before::Price>().unwrap();
+            let rows: Vec<_> = rows.iter().map(|p| (p.id.raw(), p.cents)).collect();
+            assert_eq!(rows, [(1, 500), (2, 500), (3, 500)]);
+        }
+        let mut db = open(&sim, new()).unwrap();
+        db.migrate_schema().unwrap();
+        let snap = db.snapshot().unwrap();
+        let rows = snap.scan::<Price>().unwrap();
+        let rows: Vec<_> = rows.iter().map(|p| (p.id.raw(), p.cents)).collect();
+        assert_eq!(rows, [(1, 500), (2, 500), (3, 500)]);
+        for id in 1..=3 {
+            let price = snap.get(Id::<Price>::from_raw(id)).unwrap();
+            assert_eq!(price.map(|p| p.id.raw()), Some(id));
+        }
+    }
+}
+
 /// A batch is one commit point (MANIFESTO §5): a failure anywhere in it must
 /// leave the store exactly where it started, not partway through.
 #[test]

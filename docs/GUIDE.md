@@ -9600,7 +9600,9 @@ Every `#[table]` struct has an implicit version, `1`, until you write
 compile** unless you also keep the old shape in code — under a different name, marked
 `#[row_shape(version = N-1)]` (codec only: no table identity, no `#[index]`, never
 registered as a table itself) — and `impl TableMigration` describing how to get from
-the old shape to the new one. The macro also computes a structural fingerprint of each
+the old shape to the new one. **Copy the old struct as it was, with its fields in the same
+order**: the old rows are read by it, and so is the `id` of each one that the log still holds.
+`id` can be any of the fields. The macro also computes a structural fingerprint of each
 version's field names and types; if the fields change shape without a version bump,
 the fingerprint catches it at the next startup — a compile-time check plus a runtime
 backstop for the one hole compile-time checking cannot close (nothing forces you to
@@ -9709,6 +9711,37 @@ indexes. Existing rows come back with `label` populated by whatever `migrate` co
 — here, `""` — with no manual backfill and no window where old- and new-shape rows are
 both visible to the app. A table with no rows yet has nothing to migrate: its first
 write simply adopts the compiled version directly.
+
+A migration keeps every row's id. One that changes it is refused, and so is a row whose `id`
+isn't the key it is stored under, which is what a `#[row_shape]` with its fields in another
+order looks like:
+
+<!-- pinned -->
+```text
+read as version <n>, its bytes are row <id>'s. Fix: give that version's #[row_shape] the
+fields the table had then, in the same order. If it has them, a charpente before 0.9.0
+misplaced the row: CHANGELOG.md says under 0.9.0 how to move it
+```
+
+This compares a row with its key, so it can't see a wrong order in rows that only the log
+holds: those are keyed by what your `#[row_shape]` says.
+
+### When a migration step can go
+
+The log holds each row as the build of its day wrote it, and only the `#[row_shape]` of that
+version says which row it is. So a start, a follower or a `restore` that meets such a row
+without the step is refused, and stores nothing under a guessed key:
+
+<!-- pinned -->
+```text
+the log holds a row that table "<table>" took at version <n>, and this binary registers no
+migration from that version, so it can't tell which row it is. Fix: keep that version's
+#[row_shape] and Schema::migration::<Step>("<table>") in the build (GUIDE §12)
+```
+
+Delete a step once every node has been restarted after the migration, and the archive, if you
+have one, has begun a new generation since (§15). If you were early, put the struct, the
+`TableMigration` and the `Schema::migration` line back and start again. Nothing was lost.
 
 ### Removing a table
 
@@ -11860,9 +11893,9 @@ A migration that the backup ends in the middle of is finished only by the versio
 it, so there even a newer binary is refused, in the same way.
 
 **Deleting an old migration step** from your source has the same effect as an older binary: a
-backup that ends before that step is refused, with the version it needs. A bucket keeps the old
-rows until the archive starts a new generation, but the log after them holds the migration, so
-once the deployed app has migrated and archived, the step can go.
+backup that ends before that step is refused, with the version it needs, and so is one whose
+log holds a row from before it (§12). A bucket keeps the old rows until the archive starts a
+new generation, so keep the step until then.
 
 **A deploy that drops a table** leaves its rows in the bucket until the next generation, and a
 binary without the table has nowhere to put them:

@@ -6,8 +6,8 @@ use charpente_core::migration::{MigrationError, SchemaVersion, TableMigration};
 use charpente_core::table::{RowShape, UNSCOPED, Unscoped, View};
 use std::marker::PhantomData;
 
-/// A row that begins with its shape's version, after the id, so that bytes of one version never
-/// pass for another.
+/// A row that begins with its shape's version, so that bytes of one version never pass for
+/// another, and ends with its id.
 struct Item<const V: u32, S> {
     id: u64,
     count: u32,
@@ -52,14 +52,13 @@ impl<const V: u32, S: Tenancy> Row for Item<V, S> {
         Id::from_raw(self.id)
     }
     fn encode_row(&self, out: &mut Vec<u8>) {
-        self.id.encode(out);
         V.encode(out);
         self.count.encode(out);
         self.past.encode(out);
+        self.id.encode(out);
     }
     fn decode_row(bytes: &[u8]) -> io::Result<Self> {
         let input = &mut &bytes[..];
-        let id = u64::decode(input)?;
         let stored = u32::decode(input)?;
         if stored != V {
             return Err(io::Error::other(format!(
@@ -67,9 +66,9 @@ impl<const V: u32, S: Tenancy> Row for Item<V, S> {
             )));
         }
         Ok(Item {
-            id,
             count: u32::decode(input)?,
             past: String::decode(input)?,
+            id: u64::decode(input)?,
             of: PhantomData,
         })
     }
@@ -77,6 +76,9 @@ impl<const V: u32, S: Tenancy> Row for Item<V, S> {
 
 impl<const V: u32, S: Tenancy> RowShape for Item<V, S> {
     const VERSION: u32 = V;
+    fn row_id(&self) -> u64 {
+        self.id
+    }
     fn encode_row(&self, out: &mut Vec<u8>) {
         Row::encode_row(self, out)
     }
@@ -510,8 +512,8 @@ fn a_backup_from_before_a_table_had_tenants_is_refused_by_name() {
 }
 
 /// Version 3 of the app once every deployed copy is at version 2, and the step from 1 is deleted from
-/// its source. It can't take in a backup that ends before that step. One whose own log takes it is
-/// fine, wherever its snapshot is.
+/// its source. It can't take in a backup that ends before that step, or whose log has a row from
+/// before it: only the step says which row that is. One whose own log takes the step is fine.
 #[test]
 fn a_backup_from_before_the_oldest_migration_is_refused_by_name() {
     let without_the_first_step = || {
@@ -521,9 +523,13 @@ fn a_backup_from_before_the_oldest_migration_is_refused_by_name() {
             .table::<Item<3, ConvOrg>>()
             .migration::<Item<3, ConvOrg>>("OrgItem")
     };
-    for bucket in version_1_backups() {
+    const NO_STEP: [&str; 2] = ["registers no migration from that version", "Fix: keep that"];
+    let needles = [
+        ["no registered migration from version 1", "last archived"],
+        NO_STEP,
+    ];
+    for (bucket, needles) in version_1_backups().into_iter().zip(needles) {
         for dst in directories() {
-            let needles = ["no registered migration from version 1", "last archived"];
             assert_refused(&bucket, without_the_first_step(), &dst, &needles);
         }
     }
@@ -542,6 +548,24 @@ fn a_backup_from_before_the_oldest_migration_is_refused_by_name() {
     let dst = fresh_sim();
     restore_as(&bucket, &dst, without_the_first_step(), false).unwrap();
     assert_holds(&dst, 3, &model, "the log has the first step");
+
+    let (sim, bucket, mut model) = (fresh_sim(), Bucket::default(), Model::new());
+    let mut db = open(&sim, 1);
+    for n in 0..2 {
+        commit::<1>(&mut db, &mut model, n);
+        let mut arc = Archive::open(cadence(0), &mut db).unwrap();
+        settle(&mut arc, &db, &bucket);
+    }
+    db.checkpoint().unwrap();
+    drop(db);
+    let mut db = open(&sim, 2);
+    db.migrate_schema().unwrap();
+    let mut arc = Archive::open(cadence(0), &mut db).unwrap();
+    settle(&mut arc, &db, &bucket);
+    for dst in directories() {
+        assert_refused(&bucket, without_the_first_step(), &dst, &NO_STEP);
+    }
+    assert_restores(&bucket, 3, 3, db.last_applied().unwrap(), &model);
 }
 
 /// Rows from before charpente recorded versions are at version 1, as they are when an app starts.

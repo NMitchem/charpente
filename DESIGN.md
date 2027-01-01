@@ -1234,11 +1234,18 @@ runs it only at promote, resuming any in-flight watermark the dead primary left.
 ordinary follower never runs it and receives the rewrite only through shipped `MigratePut`
 records (below).
 
-Ordinary WAL-tail records for a table below its compiled version replay decode-free. A
-row's id (or, for a scoped table, its `(scope, id)` composite) is a version-independent
-leading prefix, so no foreign-version decode is needed, and a scoped table's
-below-compiled Put/Delete carries its scope through this path the same way its
-compiled-version replay does. The authoritative decision runs once replay completes. It
+Ordinary WAL-tail records for a table below its compiled version are stored as they are. A
+Put names the table and the scope and not the row's id, and `id` can be any of a struct's
+fields. So replay reads the id with the shape the record was written at, which the
+table's migration step from that version declares (`RowShape::row_id`). That is the rule
+above and no exception to it. Without that step, or with a shape that can't read the row,
+the start is refused before the row is stored, and so is a `restore` before it writes. Up
+to 0.8.2 replay took a row's first 8 bytes for its id, so where another field came first,
+rows went under wrong keys and over each other. An id in the record itself would say it
+without the step, but only for records written from then on, and no older release could
+read such a log. A scoped table's below-compiled Put/Delete carries its scope through this
+path the same way its compiled-version replay does. The authoritative decision runs once
+replay completes. It
 admits a table whose history reached the compiled version or is a resumable in-flight
 migration, and refuses everything else by name. Seven named refusals cover the space:
 fingerprint drift under an unchanged version; version downgrade; the upgrade barrier
@@ -1247,8 +1254,10 @@ variant (an interrupted migration aimed at a version other than the compiled one
 in-flight-target-fingerprint variant (an interrupted migration to the compiled version
 begun by a binary whose target shape differs, caught without a new field because the
 persisted `fingerprint` field already carries the original target's shape); a missing
-migration chain link; and a migration-transform failure (a rejecting
-`TableMigration::migrate`). Two checkpoints, one on clean shutdown and one at open after a
+migration chain link, for the table or for one record of the log; and a
+migration-transform failure (a rejecting `TableMigration::migrate`, or a row that names
+another id than the key it is stored under, before the step or after it: the rewrite goes
+back under the same key undecoded). Two checkpoints, one on clean shutdown and one at open after a
 replay, reduce the barrier's remedy to "run the previous binary once to a clean shutdown,
 then upgrade", with no new operator verb.
 

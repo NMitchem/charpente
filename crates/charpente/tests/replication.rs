@@ -118,6 +118,9 @@ impl Row for WidgetV1 {
 }
 impl RowShape for WidgetV1 {
     const VERSION: u32 = 1;
+    fn row_id(&self) -> u64 {
+        self.id.raw()
+    }
     fn encode_row(&self, out: &mut Vec<u8>) {
         Row::encode_row(self, out)
     }
@@ -4088,6 +4091,9 @@ impl Row for GizmoV1 {
 }
 impl RowShape for GizmoV1 {
     const VERSION: u32 = 1;
+    fn row_id(&self) -> u64 {
+        self.id.raw()
+    }
     fn encode_row(&self, out: &mut Vec<u8>) {
         Row::encode_row(self, out)
     }
