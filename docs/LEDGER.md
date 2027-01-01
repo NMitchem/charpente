@@ -11062,3 +11062,11 @@ plan `565aacab`. No product code changed.
 - **Two verdicts of one checkout** cleared each other's builds and reports. One of two started together blamed a crate that `tar` couldn't unpack. A lock for the whole run now refuses the second and names the first.
 - **Still open.** A git dependency's checkout can be edited the same way, and isn't compared, so a verdict judges the edit while it is there. An edit made after the first comparison and undone before the last one passes both.
 - **Also fixed: a print that hung the simulator.** `sim_tests!` held stdout's lock for the batch. `crates/charpente-sim/tests/prints.rs` is red on the old macro after 60 s.
+
+## 2027-01-01 — 0.8.1 and 0.8.2, recorded late
+
+Both releases went out without an entry here. This one was put together afterwards, from git, CHANGELOG and crates.io. The test runs behind each release are not in it, because nothing here recorded them.
+
+- **0.8.1, 2026-12-24.** All six crates are on crates.io (`charpente` at 20:16 UTC). The `.cargo_vcs_info.json` in each downloaded crate names `885c8e28`, where the tag `v0.8.1` is, and none is marked dirty. CHANGELOG's "What to do" under 0.8.1 is for anybody coming from 0.8.0 or older: the first start builds every index again.
+- **0.8.2, 2026-12-26.** All six crates are on crates.io (`charpente` at 21:42 UTC) and name `3be7eccc`, where the tag `v0.8.2` is. It fixes where `charpente verdict` and `charpente test --mutants` build when a cargo config sets a build directory.
+- **Neither is yanked,** read from the crates.io index on 2027-01-01.
