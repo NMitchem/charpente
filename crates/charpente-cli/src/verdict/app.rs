@@ -86,6 +86,8 @@ pub struct App {
     pub foreign: Vec<Foreign>,
     /// Every crate it builds from a registry, charpente's own among them.
     pub published: Vec<Published>,
+    /// Whether it builds a crate from git, whose checkout nothing compares.
+    pub from_git: bool,
 }
 
 fn package_of(p: &serde_json::Value) -> Option<Package> {
@@ -439,6 +441,9 @@ pub fn resolve(dir: &Path) -> Result<App, String> {
         platform: build(&platform_ids),
         foreign,
         published,
+        from_git: reached
+            .iter()
+            .any(|id| field(id, "source").starts_with("git+")),
     })
 }
 

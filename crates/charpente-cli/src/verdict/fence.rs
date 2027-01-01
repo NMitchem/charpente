@@ -655,6 +655,7 @@ mod tests {
             platform: Vec::new(),
             foreign: Vec::new(),
             published: Vec::new(),
+            from_git: false,
         }
     }
 

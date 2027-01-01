@@ -1488,6 +1488,61 @@ fn what_an_older_charpente_built_from_an_edited_copy_is_not_kept() {
     assert_eq!(hash(), published);
 }
 
+/// Nothing compares a git dependency's checkout, so what a run built from one isn't kept: an edit
+/// is judged while it is there, and never after it is undone.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test edits cargo's checkout
+fn what_was_built_from_an_edited_git_checkout_is_not_kept() {
+    let app = stand_in("git-checkout", Some(RED_REPORT), 1);
+    let root = app.parent().unwrap().to_path_buf();
+    let helper = root.join("helper");
+    let manifest = "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+    write(&helper, "Cargo.toml", manifest);
+    write(&helper, "src/lib.rs", "pub const N: u8 = 1;\n");
+    commit_tree(&helper);
+    let main = "fn main() {\n    println!(\"{} {}\", stand_in::one(), helper::N);\n}\n";
+    write(&app, "src/main.rs", main);
+    let url = format!("file://{}", helper.display());
+    depend(&app, &root, &format!("helper = {{ git = \"{url}\" }}"));
+    let hash = || {
+        let (r, record) = judged_at_home(&app, &root);
+        let record = record.unwrap_or_else(|| panic!("{}", r.stderr));
+        record["identity"]["binaries"][0]["sha256"].clone()
+    };
+    let published = hash();
+    let only = |dir: PathBuf| {
+        let mut entries = std::fs::read_dir(dir).unwrap();
+        entries.next().unwrap().unwrap().path()
+    };
+    let lib = only(only(root.join("home/git/checkouts"))).join("src/lib.rs");
+    std::fs::write(&lib, "pub const N: u8 = 2;\n").unwrap();
+    // cargo reads a checkout again only in an empty directory.
+    std::fs::remove_dir_all(app.join("target")).unwrap();
+    assert_ne!(hash(), published, "the edit is built");
+    std::fs::write(&lib, "pub const N: u8 = 1;\n").unwrap();
+    assert_eq!(hash(), published);
+}
+
+/// Two verdicts of one checkout would clear each other's builds, so the second names the first.
+#[test]
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)] // the test stands in for a run
+fn a_second_verdict_of_a_checkout_is_refused_while_one_runs() {
+    let app = stand_in("two-at-once", Some(RED_REPORT), 1);
+    let scratch = app.join("target/charpente/stand-in");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let running = std::fs::File::create(scratch.join("verdict.lock")).unwrap();
+    running.lock().unwrap();
+    let out = app.parent().unwrap().join("verdict.json");
+    let judge = || run(verdict().arg("--dir").arg(&app).arg("--out").arg(&out));
+    let r = judge();
+    assert_eq!(r.code, 2, "{}", r.stderr);
+    let says = "charpente verdict: another verdict is running in ";
+    assert!(r.stderr.contains(says), "{}", r.stderr);
+    assert!(!out.exists());
+    drop(running);
+    assert_eq!(judge().code, 1);
+}
+
 /// Task 2's red arm of the full-count baseline: a sim batch that fails is a
 /// red record, with no mutation run and both reasons named, and the report the
 /// batch wrote is in the record whole.

@@ -7093,7 +7093,12 @@ which the checksum in `Cargo.lock` names, before the first build and after the
 last. One that differs ends the run with exit 2, naming the file. The fix is to
 delete the two paths it names, and cargo downloads the crate again. Two kinds of
 dependency are not compared: one from git, and one from a source replacement,
-which leaves no download there. The verdict needs `tar` for this.
+which leaves no download there. An app with either builds everything again in
+each verdict, so that nothing built from an edit outlives it. The verdict needs
+`tar` for this.
+
+One verdict at a time runs in a checkout. A second one is refused while the
+first runs, because each would clear the other's builds.
 
 The verdict judges what cargo builds with default features, in the dev profile
 (what the sim and the tests run) and the release profile (what the binaries

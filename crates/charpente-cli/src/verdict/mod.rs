@@ -467,10 +467,12 @@ pub fn judge(app: &App, master_seed: u64, opts: &RunOpts) -> Result<Record, i32>
     let arguments = holes::read_arguments(&app.dir).map_err(fail)?;
     let configs = fence::configs(app).map_err(fail)?;
     let scratch = scratch_dir(app);
+    let _alone = alone(&scratch).map_err(fail)?;
     let build = builds::own_dir(&app.root, &scratch);
     // cargo keeps what it compiles from an edited copy of a crate, and calls it
     // fresh once the edit is undone. So nothing is built before the check, and
-    // `build` is kept only from a run whose last check passed: this file says so.
+    // `build` is kept only from a run whose last check passed and left no crate
+    // out: this file says so.
     let stand_ins = published::check(&app.published, &scratch).map_err(fail)?;
     let checked = build.join("charpente-checked");
     #[allow(clippy::disallowed_methods)] // edge tooling owns this directory
@@ -609,14 +611,16 @@ pub fn judge(app: &App, master_seed: u64, opts: &RunOpts) -> Result<Record, i32>
     // only bytes that held still from the first stage to the last.
     let after = identity::identify(app, &opts.out, master_seed).map_err(fail)?;
     moved(&identity, &after).map_err(fail)?;
-    published::check(&app.published, &scratch).map_err(fail)?;
-    #[allow(clippy::disallowed_methods)] // edge tooling owns this directory
-    std::fs::write(&checked, "").map_err(|e| {
-        fail(format!(
-            "charpente verdict: cannot write {}: {e}. Fix: make it writable and rerun.",
-            checked.display()
-        ))
-    })?;
+    let uncompared = published::check(&app.published, &scratch).map_err(fail)?;
+    if uncompared.is_empty() && !app.from_git {
+        #[allow(clippy::disallowed_methods)] // edge tooling owns this directory
+        std::fs::write(&checked, "").map_err(|e| {
+            fail(format!(
+                "charpente verdict: cannot write {}: {e}. Fix: make it writable and rerun.",
+                checked.display()
+            ))
+        })?;
+    }
     // Every check a batch ran, which a `[[fault_read]]` entry must name.
     let sim_checks: Option<BTreeSet<String>> = (!sim.is_empty()).then(|| {
         sim.iter()
@@ -653,6 +657,29 @@ pub fn judge(app: &App, master_seed: u64, opts: &RunOpts) -> Result<Record, i32>
     };
     record.result = record::decide(&record, &stale);
     Ok(record)
+}
+
+/// Holds `scratch` for one run. Two at once would clear each other's builds and
+/// reports there. The lock goes with the process, so a killed run leaves none.
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)] // edge tooling owns this directory
+fn alone(scratch: &Path) -> Result<std::fs::File, String> {
+    let path = scratch.join("verdict.lock");
+    let cannot = |e: std::io::Error| {
+        format!(
+            "charpente verdict: cannot lock {}: {e}. Fix: make it writable and rerun.",
+            path.display()
+        )
+    };
+    std::fs::create_dir_all(scratch).map_err(cannot)?;
+    let lock = std::fs::File::create(&path).map_err(cannot)?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(std::fs::TryLockError::WouldBlock) => Err(format!(
+            "charpente verdict: another verdict is running in {}, and two would clear each other's builds. Fix: wait for it to end, or give this one a CARGO_TARGET_DIR of its own.",
+            scratch.display()
+        )),
+        Err(std::fs::TryLockError::Error(e)) => Err(cannot(e)),
+    }
 }
 
 /// R58: the refusal when a hashed input differs between the identity a run

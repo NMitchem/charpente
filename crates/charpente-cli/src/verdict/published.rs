@@ -8,6 +8,7 @@ use super::app::Published;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Refuses when a file of `crates` differs from the download that
 /// `Cargo.lock`'s checksum names, which it unpacks under `scratch`. Answers
@@ -15,16 +16,43 @@ use std::path::{Path, PathBuf};
 /// registry (a vendored directory, a local registry).
 pub fn check<'a>(crates: &'a [Published], scratch: &Path) -> Result<Vec<&'a Published>, String> {
     let scratch = scratch.join("published");
+    super::clear(&scratch)?;
+    let next = AtomicUsize::new(0);
+    let worker = || {
+        let mut done = Vec::new();
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(c) = crates.get(i) else { return done };
+            // A directory of its own: two registries can hold one name and version.
+            let compared = download(c).map(|d| compare(c, &d, &scratch.join(i.to_string())));
+            done.push((i, compared));
+        }
+    };
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    #[allow(clippy::disallowed_methods)] // edge tooling: each crate by itself
+    let mut done: Vec<(usize, Option<Result<(), String>>)> = std::thread::scope(|s| {
+        let running: Vec<_> = (0..workers).map(|_| s.spawn(worker)).collect();
+        let joined = running.into_iter().map(|w| w.join().expect("compares"));
+        joined.flatten().collect()
+    });
+    // In the crates' order, so the refusal doesn't depend on who was first.
+    done.sort_by_key(|(i, _)| *i);
+    super::clear(&scratch)?;
     let mut stand_ins = Vec::new();
-    for c in crates {
-        match download(c) {
-            Some(download) => compare(c, &download, &scratch)?,
-            None => stand_ins.push(c),
+    for (i, compared) in done {
+        match compared {
+            Some(compared) => compared?,
+            None => stand_ins.push(&crates[i]),
         }
     }
-    super::clear(&scratch)?;
     Ok(stand_ins)
 }
+
+/// macOS's tar takes a file named `._x` for the metadata of `x` unless told.
+const TAR: &[&str] = match cfg!(target_os = "macos") {
+    true => &["/usr/bin/tar", "--no-mac-metadata", "--options", "!mac-ext"],
+    false => &["tar"],
+};
 
 /// cargo unpacks registry/cache/REGISTRY/NAME-VERSION.crate to
 /// registry/src/REGISTRY/NAME-VERSION.
@@ -60,7 +88,8 @@ fn compare(c: &Published, download: &Path, scratch: &Path) -> Result<(), String>
         )));
     }
     super::clear(scratch)?;
-    let unpacked = super::spawn("tar")
+    let unpacked = super::spawn(TAR[0])
+        .args(&TAR[1..])
         .arg("-xzf")
         .arg(download)
         .arg("-C")
@@ -83,7 +112,14 @@ fn compare(c: &Published, download: &Path, scratch: &Path) -> Result<(), String>
     let all = published.keys().chain(built.keys());
     match all.into_iter().find(|f| published.get(*f) != built.get(*f)) {
         None => Ok(()),
-        Some(f) => Err(refusal(format!("{} differs", c.dir.join(f).display()))),
+        Some(f) => {
+            let how = match (published.get(f), built.get(f)) {
+                (None, _) => "is not in the download",
+                (_, None) => "is missing",
+                _ => "differs",
+            };
+            Err(refusal(format!("{} {how}", c.dir.join(f).display())))
+        }
     }
 }
 
@@ -137,7 +173,9 @@ mod tests {
         std::fs::write(dir.join("Cargo.toml"), "[package]\n").unwrap();
         std::fs::write(dir.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
         let download = cache.join("charpente-sim-0.8.2.crate");
+        // Without it macOS's tar packs the files' metadata beside them.
         let tar = Command::new("tar")
+            .env("COPYFILE_DISABLE", "1")
             .arg("-czf")
             .arg(&download)
             .arg("-C")
@@ -164,7 +202,8 @@ mod tests {
         let what = err.strip_prefix(
             "charpente verdict: charpente-sim 0.8.2 is not as its registry published it: ",
         );
-        let (what, rest) = what.expect("names the crate").split_once(". ").unwrap();
+        let what = what.unwrap_or_else(|| panic!("{err}"));
+        let (what, rest) = what.split_once(". ").unwrap();
         assert!(
             rest.contains(&format!("Fix: delete {} and ", c.dir.display())),
             "{rest}"
@@ -177,28 +216,64 @@ mod tests {
     fn an_unpacked_copy_is_compared_file_by_file_with_its_download() {
         let (home, c) = fetched("edited");
         assert_eq!(refused(&home, &c), None);
-        let differs = |file: &str| {
+        let says = |what: &str| {
             Some(format!(
-                "HOME/registry/src/index.crates.io-0/charpente-sim-0.8.2/{file} differs"
+                "HOME/registry/src/index.crates.io-0/charpente-sim-0.8.2/{what}"
             ))
         };
         // cargo builds a build.rs that it finds, with no line in the manifest.
         std::fs::write(c.dir.join("build.rs"), "fn main() {}\n").unwrap();
-        assert_eq!(refused(&home, &c), differs("build.rs"));
+        assert_eq!(refused(&home, &c), says("build.rs is not in the download"));
         std::fs::remove_file(c.dir.join("build.rs")).unwrap();
         assert_eq!(refused(&home, &c), None);
         std::fs::write(c.dir.join("src/lib.rs"), "pub fn g() {}\n").unwrap();
-        assert_eq!(refused(&home, &c), differs("src/lib.rs"));
+        assert_eq!(refused(&home, &c), says("src/lib.rs differs"));
         std::fs::remove_file(c.dir.join("src/lib.rs")).unwrap();
-        assert_eq!(refused(&home, &c), differs("src/lib.rs"));
+        assert_eq!(refused(&home, &c), says("src/lib.rs is missing"));
         // The file behind a link can change after the comparison.
         #[cfg(unix)]
         {
             std::fs::write(home.join("elsewhere.rs"), "pub fn f() {}\n").unwrap();
             std::os::unix::fs::symlink(home.join("elsewhere.rs"), c.dir.join("src/lib.rs"))
                 .unwrap();
-            assert_eq!(refused(&home, &c), differs("src/lib.rs"));
+            assert_eq!(refused(&home, &c), says("src/lib.rs differs"));
         }
+    }
+
+    /// cargo packs a file named `._x` as it is. macOS's tar doesn't pack one at
+    /// all, so this download is written by hand.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // the test writes a download of its own
+    fn a_file_that_looks_like_macos_metadata_is_compared_as_it_is() {
+        let (home, mut c) = fetched("metadata");
+        let text = "pub fn g() {}\n";
+        let mut tar = vec![0u8; 512];
+        let mut put = |at: usize, field: &str| {
+            tar[at..at + field.len()].copy_from_slice(field.as_bytes());
+        };
+        put(0, "charpente-sim-0.8.2/src/._other.rs");
+        put(100, "0000644\0");
+        put(124, &format!("{:011o}\0", text.len()));
+        put(136, "00000000000\0");
+        put(148, "        0");
+        put(257, "ustar\x0000");
+        let sum: u32 = tar.iter().map(|b| u32::from(*b)).sum();
+        tar[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        tar.extend(text.as_bytes());
+        tar.resize(512 * 4, 0);
+        let plain = home.join("registry/cache/index.crates.io-0/charpente-sim-0.8.2.crate");
+        std::fs::write(&plain, tar).unwrap();
+        let zipped = Command::new("gzip")
+            .arg("-nc")
+            .arg(&plain)
+            .output()
+            .unwrap();
+        c.checksum = Some(format!("{:x}", Sha256::digest(&zipped.stdout)));
+        std::fs::write(&plain, zipped.stdout).unwrap();
+        std::fs::remove_dir_all(&c.dir).unwrap();
+        std::fs::create_dir_all(c.dir.join("src")).unwrap();
+        std::fs::write(c.dir.join("src/._other.rs"), text).unwrap();
+        assert_eq!(refused(&home, &c), None);
     }
 
     #[test]
