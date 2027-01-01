@@ -453,6 +453,7 @@ fn outside_workspace_refusal(
         ));
     }
     let pkg = if opts.test_packages_defaulted {
+        #[allow(clippy::disallowed_methods)] // edge tooling: an absolute --dir
         let here = std::path::absolute(&opts.dir).ok();
         let at_dir = packages.iter().find(|p| {
             let parent = p
@@ -936,6 +937,7 @@ pub(crate) fn execute(opts: &Opts, args: &[String]) -> Result<Executed, i32> {
 /// reads it from its own working directory, and cargo-mutants runs from
 /// `--dir`, where a relative `<dir>/target/…` would name `<dir>/<dir>/target/…`
 /// (outbound-effects final review, carry 16).
+#[allow(clippy::disallowed_methods)] // edge tooling: an absolute path for two programs
 fn output_dir(opts: &Opts) -> std::io::Result<PathBuf> {
     match &opts.out_dir {
         Some(dir) => std::path::absolute(dir),
@@ -1487,13 +1489,15 @@ fn read_pass(
             #[allow(clippy::disallowed_methods)]
             std::fs::read_to_string(path.parent()?.join(rel)).ok()
         });
-    if let Some(line) = baseline_log.as_deref().and_then(|log| {
+    #[allow(clippy::disallowed_methods)] // edge tooling names the temp dir the tool used
+    let full = baseline_log.as_deref().and_then(|log| {
         out_of_disk_line(
             log,
             &std::env::temp_dir(),
             std::env::var("TMPDIR").ok().as_deref(),
         )
-    }) {
+    });
+    if let Some(line) = full {
         writeln!(err, "{line}").expect("failed printing to stderr");
         return Err(2);
     }
@@ -2871,6 +2875,7 @@ mod tests {
     /// still runs (in a directory that does not exist, so it fails to start),
     /// and an explicit --timeout wins over both.
     #[test]
+    #[allow(clippy::disallowed_methods)] // names a directory that does not exist
     fn a_given_baseline_replaces_only_the_full_count_timing_run() {
         let mut opts = parse(&[
             "--dir".to_string(),
@@ -3766,6 +3771,7 @@ mod tests {
 
     /// An app workspace `<tmp>/<tag>` with members `api` and `worker`, as
     /// `cargo metadata` reports it. Returns `(<tmp>/<tag>, meta)`.
+    #[allow(clippy::disallowed_methods)] // names a scratch directory
     fn two_crate_app(tag: &str) -> (std::path::PathBuf, serde_json::Value) {
         let t = std::env::temp_dir().join(format!(
             "charpente-mutants-outside-{}-{tag}",

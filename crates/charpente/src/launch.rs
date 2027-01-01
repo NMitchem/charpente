@@ -35,6 +35,7 @@ pub const LAUNCH_USAGE: &str = "usage: <app> [describe [--format json|human]]\n 
 /// function selects — the production dir for serving, an ephemeral temp dir
 /// for describe (spec §1.2, ruling 7) — which is why the app hands over a
 /// builder, not a built App.
+#[allow(clippy::disallowed_methods)] // the edge itself: the process's arguments and its exit code
 pub fn launch(
     addr: &str,
     data_dir: &str,
@@ -82,6 +83,7 @@ enum Format {
 /// T3): every named error string here is product surface (CLAUDE.md hard
 /// rule 5) and must be pinned byte-exact by a test, which needs it captured
 /// the same way `out` is.
+#[allow(clippy::disallowed_methods)] // the edge itself: mounts the production disk, entropy, bucket and server
 pub(crate) fn dispatch(
     args: &[String],
     addr: &str,
@@ -379,6 +381,7 @@ make that exactly-once-observable.";
 /// tables needs the app's `#[table]` types; the CLI links `charpente`, never
 /// the operator's crate, and `charpente restore --dir` therefore builds the
 /// app and execs this, exactly as `charpente describe --dir` does.
+#[allow(clippy::disallowed_methods)] // the edge itself: mounts the directory and bucket it restores between
 fn restore_verb(
     args: &[String],
     data_dir: &str,
@@ -539,6 +542,7 @@ fn restore_verb(
 /// Ephemeral-disk describe (spec §1.2, ruling 7): a temp directory this
 /// function creates and destroys itself — `data_dir` is never touched, so
 /// `describe` is safe to run against a live server's data directory.
+#[allow(clippy::disallowed_methods)] // the edge itself: a scratch directory it makes and removes
 fn describe(
     build: impl Fn(Box<dyn Disk>, Box<dyn Entropy>) -> io::Result<App>,
     format: Format,

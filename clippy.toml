@@ -9,12 +9,25 @@
 # dependency.
 
 disallowed-methods = [
+    # The machine's clock and scheduler.
     { path = "std::time::SystemTime::now", reason = "ambient wall clock — use the Clock trait (DESIGN.md §1)" },
+    { path = "std::time::SystemTime::elapsed", reason = "ambient wall clock — use the Clock trait (DESIGN.md §1)" },
     { path = "std::time::Instant::now", reason = "ambient monotonic clock — use the Clock trait (DESIGN.md §1)" },
+    { path = "std::time::Instant::elapsed", reason = "ambient monotonic clock — use the Clock trait (DESIGN.md §1)" },
     { path = "std::thread::sleep", reason = "ambient time — use Clock::sleep (DESIGN.md §1)" },
+    { path = "std::thread::sleep_ms", reason = "ambient time — use Clock::sleep (DESIGN.md §1)" },
+    { path = "std::thread::park_timeout", reason = "ambient time — use Clock::sleep (DESIGN.md §1)" },
+    { path = "std::thread::park_timeout_ms", reason = "ambient time — use Clock::sleep (DESIGN.md §1)" },
+    { path = "std::sync::Condvar::wait_timeout", reason = "ambient time — a timed wait ends by the machine's clock; use Clock::sleep (DESIGN.md §1)" },
+    { path = "std::sync::Condvar::wait_timeout_ms", reason = "ambient time — a timed wait ends by the machine's clock; use Clock::sleep (DESIGN.md §1)" },
+    { path = "std::sync::Condvar::wait_timeout_while", reason = "ambient time — a timed wait ends by the machine's clock; use Clock::sleep (DESIGN.md §1)" },
+    { path = "std::sync::mpsc::Receiver::recv_timeout", reason = "ambient time — a timed wait ends by the machine's clock; use Clock::sleep (DESIGN.md §1)" },
     { path = "std::thread::spawn", reason = "ambient task spawning — scheduling goes through the deterministic executor (DESIGN.md §1)" },
     { path = "std::thread::scope", reason = "ambient task spawning — scheduling goes through the deterministic executor (DESIGN.md §1)" },
     { path = "std::thread::Scope::spawn", reason = "ambient task spawning — scheduling goes through the deterministic executor (DESIGN.md §1)" },
+    { path = "std::thread::current", reason = "ambient identity, another one in each run — key on the app's own data (DESIGN.md §1)" },
+    { path = "std::thread::available_parallelism", reason = "ambient machine state — read it at the edge (main.rs) and pass the value in (DESIGN.md §1)" },
+    # The filesystem.
     { path = "std::fs::read", reason = "ambient filesystem — use the Disk trait (DESIGN.md §1)" },
     { path = "std::fs::read_to_string", reason = "ambient filesystem — use the Disk trait (DESIGN.md §1)" },
     { path = "std::fs::write", reason = "ambient filesystem — use the Disk trait (DESIGN.md §1)" },
@@ -27,13 +40,90 @@ disallowed-methods = [
     { path = "std::fs::remove_dir_all", reason = "ambient filesystem — use the Disk trait (DESIGN.md §1)" },
     { path = "std::fs::read_dir", reason = "ambient filesystem — use the Disk trait (DESIGN.md §1)" },
     { path = "std::fs::metadata", reason = "ambient filesystem — use the Disk trait (DESIGN.md §1)" },
+    { path = "std::fs::symlink_metadata", reason = "ambient filesystem — use the Disk trait (DESIGN.md §1)" },
+    { path = "std::fs::exists", reason = "ambient filesystem — use the Disk trait (DESIGN.md §1)" },
+    { path = "std::fs::canonicalize", reason = "ambient filesystem — use the Disk trait (DESIGN.md §1)" },
+    { path = "std::fs::read_link", reason = "ambient filesystem — use the Disk trait (DESIGN.md §1)" },
+    { path = "std::fs::hard_link", reason = "ambient filesystem — use the Disk trait (DESIGN.md §1)" },
+    { path = "std::fs::soft_link", reason = "ambient filesystem — use the Disk trait (DESIGN.md §1)" },
+    { path = "std::fs::set_permissions", reason = "ambient filesystem — use the Disk trait (DESIGN.md §1)" },
+    { path = "std::fs::set_times", reason = "ambient filesystem — use the Disk trait (DESIGN.md §1)" },
+    { path = "std::fs::set_times_nofollow", reason = "ambient filesystem — use the Disk trait (DESIGN.md §1)" },
+    { path = "std::path::Path::exists", reason = "ambient filesystem — use the Disk trait (DESIGN.md §1)" },
+    { path = "std::path::Path::try_exists", reason = "ambient filesystem — use the Disk trait (DESIGN.md §1)" },
+    { path = "std::path::Path::is_file", reason = "ambient filesystem — use the Disk trait (DESIGN.md §1)" },
+    { path = "std::path::Path::is_dir", reason = "ambient filesystem — use the Disk trait (DESIGN.md §1)" },
+    { path = "std::path::Path::is_symlink", reason = "ambient filesystem — use the Disk trait (DESIGN.md §1)" },
+    { path = "std::path::Path::metadata", reason = "ambient filesystem — use the Disk trait (DESIGN.md §1)" },
+    { path = "std::path::Path::symlink_metadata", reason = "ambient filesystem — use the Disk trait (DESIGN.md §1)" },
+    { path = "std::path::Path::canonicalize", reason = "ambient filesystem — use the Disk trait (DESIGN.md §1)" },
+    { path = "std::path::Path::read_link", reason = "ambient filesystem — use the Disk trait (DESIGN.md §1)" },
+    { path = "std::path::Path::read_dir", reason = "ambient filesystem — use the Disk trait (DESIGN.md §1)" },
+    { path = "std::os::unix::fs::symlink", reason = "ambient filesystem — use the Disk trait (DESIGN.md §1)" },
+    { path = "std::os::unix::fs::chown", reason = "ambient filesystem — use the Disk trait (DESIGN.md §1)" },
+    { path = "std::os::unix::fs::fchown", reason = "ambient filesystem — use the Disk trait (DESIGN.md §1)" },
+    { path = "std::os::unix::fs::lchown", reason = "ambient filesystem — use the Disk trait (DESIGN.md §1)" },
+    { path = "std::os::unix::fs::chroot", reason = "ambient filesystem — use the Disk trait (DESIGN.md §1)" },
+    # The network.
+    { path = "std::net::TcpStream::connect", reason = "ambient network — use the Net trait (DESIGN.md §1)" },
+    { path = "std::net::TcpListener::bind", reason = "ambient network — use the Net trait (DESIGN.md §1)" },
+    { path = "std::net::UdpSocket::bind", reason = "ambient network — use the Net trait (DESIGN.md §1)" },
+    { path = "std::net::ToSocketAddrs::to_socket_addrs", reason = "ambient name resolution — use the Net trait (DESIGN.md §1)" },
+    # What the process was started with, and where it runs.
+    { path = "std::env::var", reason = "ambient environment — read it at the edge (main.rs) and pass the value in (DESIGN.md §1)" },
+    { path = "std::env::var_os", reason = "ambient environment — read it at the edge (main.rs) and pass the value in (DESIGN.md §1)" },
+    { path = "std::env::vars", reason = "ambient environment — read it at the edge (main.rs) and pass the value in (DESIGN.md §1)" },
+    { path = "std::env::vars_os", reason = "ambient environment — read it at the edge (main.rs) and pass the value in (DESIGN.md §1)" },
+    { path = "std::env::args", reason = "ambient environment — read it at the edge (main.rs) and pass the value in (DESIGN.md §1)" },
+    { path = "std::env::args_os", reason = "ambient environment — read it at the edge (main.rs) and pass the value in (DESIGN.md §1)" },
+    { path = "std::env::set_var", reason = "changes what the whole process reads, other runs included — pass the value as an argument (DESIGN.md §1)" },
+    { path = "std::env::remove_var", reason = "changes what the whole process reads, other runs included — pass the value as an argument (DESIGN.md §1)" },
+    { path = "std::env::set_current_dir", reason = "changes what the whole process reads, other runs included — pass the value as an argument (DESIGN.md §1)" },
+    { path = "std::env::current_dir", reason = "ambient machine state — read it at the edge (main.rs) and pass the value in (DESIGN.md §1)" },
+    { path = "std::env::current_exe", reason = "ambient machine state — read it at the edge (main.rs) and pass the value in (DESIGN.md §1)" },
+    { path = "std::env::home_dir", reason = "ambient machine state — read it at the edge (main.rs) and pass the value in (DESIGN.md §1)" },
+    { path = "std::env::temp_dir", reason = "ambient machine state — read it at the edge (main.rs) and pass the value in (DESIGN.md §1)" },
+    { path = "std::path::absolute", reason = "ambient machine state — read it at the edge (main.rs) and pass the value in (DESIGN.md §1)" },
+    { path = "std::io::stdin", reason = "ambient machine state — read it at the edge (main.rs) and pass the value in (DESIGN.md §1)" },
+    { path = "std::io::IsTerminal::is_terminal", reason = "ambient machine state — read it at the edge (main.rs) and pass the value in (DESIGN.md §1)" },
+    { path = "std::io::pipe", reason = "ambient IO — an operating-system pipe is outside the Disk and Net traits; keep the bytes in memory (DESIGN.md §1)" },
+    # Other processes, this one's end, and what it prints when it panics.
+    { path = "std::process::Command::new", reason = "ambient process spawning — edge tooling only; nothing inside the deterministic boundary spawns a process (DESIGN.md §1)" },
+    { path = "std::process::exit", reason = "ends the process, and with it every run under way in it — return an error, or an exit code from main (DESIGN.md §1)" },
+    { path = "std::process::abort", reason = "ends the process, and with it every run under way in it — return an error, or an exit code from main (DESIGN.md §1)" },
+    { path = "std::process::id", reason = "ambient identity, another one in each run — key on the app's own data (DESIGN.md §1)" },
+    { path = "std::os::unix::process::parent_id", reason = "ambient identity, another one in each run — key on the app's own data (DESIGN.md §1)" },
+    # The process-global panic hook has NO installer. The one there was — a filter that
+    # muted redb 4.1.0's benign open-time assert trace (F1, 2026-09-09) — went when redb
+    # 4.3.0 started returning Err for those states. An installer — above all one inside
+    # the deterministic boundary — can mute a genuine panic on a parallel sim worker, so a
+    # new one is a design change argued in review, not an allow.
+    # crates/guide-examples/tests/hook_census.rs holds zero where a file-level allow hides
+    # these entries.
+    { path = "std::panic::set_hook", reason = "the process-global panic hook has no installer: an installed hook can mute a real panic on another sim worker, or read what it carries — let the panic reach charpente (DESIGN.md §1)" },
+    { path = "std::panic::take_hook", reason = "pairs with set_hook — taking the hook is the first half of installing one, and the process-global panic hook has no installer (DESIGN.md §1)" },
+    { path = "std::backtrace::Backtrace::capture", reason = "ambient machine state — a backtrace reads the running stack and RUST_BACKTRACE; say what failed in the error (DESIGN.md §1)" },
+    { path = "std::backtrace::Backtrace::force_capture", reason = "ambient machine state — a backtrace reads the running stack and RUST_BACKTRACE; say what failed in the error (DESIGN.md §1)" },
+    # charpente's own production edge, which main.rs mounts. `launch` is not here:
+    # every main.rs calls it, and it returns only when the app stops serving.
+    { path = "charpente::prod::ProdClock::new", reason = "charpente's production edge — only main.rs mounts it; anywhere else take the trait as an argument, as build_app does (DESIGN.md §1)" },
+    { path = "charpente::prod::ProdEntropy::new", reason = "charpente's production edge — only main.rs mounts it; anywhere else take the trait as an argument, as build_app does (DESIGN.md §1)" },
+    { path = "charpente::prod::ProdDisk::new", reason = "charpente's production edge — only main.rs mounts it; anywhere else take the trait as an argument, as build_app does (DESIGN.md §1)" },
+    { path = "charpente::prod::ProdNet::new", reason = "charpente's production edge — only main.rs mounts it; anywhere else take the trait as an argument, as build_app does (DESIGN.md §1)" },
+    { path = "charpente::prod::FsObjectStore::new", reason = "charpente's production edge — only main.rs mounts it; anywhere else take the trait as an argument, as build_app does (DESIGN.md §1)" },
+    { path = "charpente::serve::serve", reason = "charpente's production edge — only main.rs mounts it; anywhere else take the trait as an argument, as build_app does (DESIGN.md §1)" },
+    { path = "charpente::serve::serve_with", reason = "charpente's production edge — only main.rs mounts it; anywhere else take the trait as an argument, as build_app does (DESIGN.md §1)" },
+    { path = "charpente::serve::serve_archiving", reason = "charpente's production edge — only main.rs mounts it; anywhere else take the trait as an argument, as build_app does (DESIGN.md §1)" },
+    { path = "charpente::serve::serve_replicated", reason = "charpente's production edge — only main.rs mounts it; anywhere else take the trait as an argument, as build_app does (DESIGN.md §1)" },
+    { path = "charpente::serve::backup", reason = "charpente's production edge — only main.rs mounts it; anywhere else take the trait as an argument, as build_app does (DESIGN.md §1)" },
+    { path = "charpente::serve::archive", reason = "charpente's production edge — only main.rs mounts it; anywhere else take the trait as an argument, as build_app does (DESIGN.md §1)" },
+    # `sim_tests!` writes the one call a test needs, and allows it there itself.
+    { path = "charpente_sim::harness::main", reason = "only sim_tests! runs the harness, which writes the batch's report and ends the process — register the check there (GUIDE §8)" },
+    # The platform's own: the store, tokio, the HTTP client and rsa.
     { path = "redb::Database::create", reason = "opens the filesystem directly, bypassing the Disk boundary — mount redb with table::Store::open (create_with_backend)" },
     { path = "redb::Database::open", reason = "opens the filesystem directly, bypassing the Disk boundary — mount redb with table::Store::open (create_with_backend)" },
     { path = "redb::Builder::create", reason = "opens the filesystem directly, bypassing the Disk boundary — mount redb with table::Store::open (create_with_backend)" },
     { path = "redb::Builder::open", reason = "opens the filesystem directly, bypassing the Disk boundary — mount redb with table::Store::open (create_with_backend)" },
-    { path = "std::net::TcpStream::connect", reason = "ambient network — use the Net trait (DESIGN.md §1)" },
-    { path = "std::net::TcpListener::bind", reason = "ambient network — use the Net trait (DESIGN.md §1)" },
-    { path = "std::net::UdpSocket::bind", reason = "ambient network — use the Net trait (DESIGN.md §1)" },
     { path = "tokio::spawn", reason = "ambient task spawning — edge modules only; core scheduling goes through the deterministic executor (DESIGN.md §1)" },
     { path = "tokio::task::spawn_blocking", reason = "ambient task spawning — edge modules only (DESIGN.md §1)" },
     { path = "tokio::time::sleep", reason = "ambient time — use Clock::sleep (DESIGN.md §1)" },
@@ -65,17 +155,7 @@ disallowed-methods = [
     # the fence fires the moment that feature is turned on.
     { path = "tokio::runtime::Runtime::new", reason = "ambient task spawning and IO driver — edge modules only; core scheduling goes through the deterministic executor (DESIGN.md §1)", allow-invalid = true },
     { path = "tokio::runtime::Builder::new_multi_thread", reason = "ambient task spawning and IO driver — edge modules only; core scheduling goes through the deterministic executor (DESIGN.md §1)", allow-invalid = true },
-    { path = "std::process::Command::new", reason = "ambient process spawning — edge tooling only (charpente-cli); nothing inside the deterministic boundary spawns processes (DESIGN.md §1)" },
     { path = "std::process::Command::spawn", reason = "ambient process spawning — edge tooling only (charpente-cli); nothing inside the deterministic boundary spawns processes (DESIGN.md §1)" },
-    # The process-global panic hook has NO installer. The one there was — a filter that
-    # muted redb 4.1.0's benign open-time assert trace (F1, 2026-09-09) — went when redb
-    # 4.3.0 started returning Err for those states. An installer — above all one inside
-    # the deterministic boundary — can mute a genuine panic on a parallel sim worker, so a
-    # new one is a design change argued in review, not an allow.
-    # crates/guide-examples/tests/hook_census.rs holds zero where a file-level allow hides
-    # these entries.
-    { path = "std::panic::set_hook", reason = "the process-global panic hook has no installer: an installed hook can mute a real panic on another sim worker; a new one is a design change — argue it in review and update tests/hook_census.rs with it" },
-    { path = "std::panic::take_hook", reason = "pairs with set_hook — taking the hook is the first half of installing one, and the process-global panic hook has no installer" },
     # rsa (auth T5, OIDC RS256 verification) pulls rand/rand_core/getrandom
     # transitively and unconditionally via num-bigint-dig's mandatory "prime"
     # feature — no combination of rsa's own feature flags disables it. The
@@ -101,6 +181,11 @@ disallowed-types = [
     { path = "std::net::UdpSocket", reason = "ambient network — use the Net trait (DESIGN.md §1)" },
     { path = "std::time::SystemTime", reason = "ambient wall clock — use the Clock trait (DESIGN.md §1)" },
     { path = "std::thread::Builder", reason = "ambient task spawning — scheduling goes through the deterministic executor (DESIGN.md §1)" },
+    { path = "std::fs::DirBuilder", reason = "ambient filesystem — use the Disk trait (DESIGN.md §1)" },
+    { path = "std::os::unix::net::UnixStream", reason = "ambient network — use the Net trait (DESIGN.md §1)" },
+    { path = "std::os::unix::net::UnixListener", reason = "ambient network — use the Net trait (DESIGN.md §1)" },
+    { path = "std::os::unix::net::UnixDatagram", reason = "ambient network — use the Net trait (DESIGN.md §1)" },
+    { path = "std::hash::RandomState", reason = "an ambient hash seed — use BTreeMap, or a hasher with a fixed seed (DESIGN.md §1)" },
     { path = "tokio::net::TcpListener", reason = "ambient network — Net trait, or edge modules only (DESIGN.md §1)" },
     { path = "tokio::net::TcpStream", reason = "ambient network — Net trait, or edge modules only (DESIGN.md §1)" },
     { path = "tokio::net::TcpSocket", reason = "ambient network — Net trait, or edge modules only (DESIGN.md §1)" },

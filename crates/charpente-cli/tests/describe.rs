@@ -890,6 +890,7 @@ fn dir_with_no_cargo_toml_exits_two_with_the_cargo_error_verbatim() {
     // it nor any of its parents is inside a cargo workspace — cargo's own
     // "could not find `Cargo.toml`" is the oracle here, forwarded verbatim,
     // never wrapped in our own text.
+    #[allow(clippy::disallowed_methods)] // a directory outside any workspace
     let dir = std::env::temp_dir();
     let out = charpente()
         .args(["describe", "--dir", dir.to_str().unwrap()])

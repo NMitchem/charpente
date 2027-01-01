@@ -5,6 +5,10 @@
 # This app builds charpente's own crates from this workspace, so each is a
 # hole of the verdict's (R66): no oracle of a verdict of this app judges them.
 
+[[fence]]
+at = "crates/sim-fixture/tests/sim.rs"
+why = "sometimes_fails reads CHARPENTE_FIXTURE_FAIL, the switch the CLI's own tests turn a red batch on with; a verdict's fixed environment never passes it, so the check passes there"
+
 [[file]]
 path = "crates/charpente"
 why = "charpente itself, from this checkout: judged by its own suites (cargo test -p charpente) and the mutation runs scripts/mutants.sh makes, not by this app's verdict"

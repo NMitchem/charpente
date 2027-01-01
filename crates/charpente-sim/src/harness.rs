@@ -85,9 +85,9 @@ pub struct HarnessArgs {
     /// sets it: `sim_tests!` reads [`STOP_AT_FAILURE_ENV`].
     pub stop_at_failure: bool,
     /// Where a batch also writes its JSON, as `<dir>/<package>.json`. No flag
-    /// sets it: `sim_tests!` reads [`REPORT_DIR_ENV`]. A `--seed` replay
+    /// sets it: [`main`] reads [`REPORT_DIR_ENV`], and no other caller can. A `--seed` replay
     /// never sets it.
-    pub report_dir: Option<std::path::PathBuf>,
+    pub(crate) report_dir: Option<std::path::PathBuf>,
     /// The app's package name, which names the report file. Set by
     /// [`HarnessArgs::with_package`]; `sim_tests!` passes `CARGO_PKG_NAME`.
     pub package: Option<&'static str>,
@@ -244,14 +244,14 @@ impl HarnessArgs {
     }
 
     /// The harness's environment variables, each read through `var`
-    /// (`sim_tests!` passes `std::env::var_os`, so they are read there and
+    /// ([`main`] passes `std::env::var_os`, so they are read there and
     /// nowhere else): [`NO_SHRINK_ENV`] into `no_shrink`,
     /// [`STOP_AT_FAILURE_ENV`] into `stop_at_failure`, [`FIRST_RUNS_ENV`]
     /// into `first_runs`, and [`MASTER_SEED_ENV`] into `master_seed` when
     /// `--master-seed` did not set it, and [`REPORT_DIR_ENV`] into
     /// `report_dir`. A `--seed` replay takes none but the first: it runs that
     /// one seed, once per check. A variable set to the empty string is not set.
-    pub fn with_env(
+    pub(crate) fn with_env(
         mut self,
         var: impl Fn(&str) -> Option<std::ffi::OsString>,
     ) -> Result<HarnessArgs, String> {
@@ -318,8 +318,8 @@ fn hex(name: &str, raw: &str) -> Result<u64, String> {
 // The harness runs outside the deterministic boundary — it orchestrates
 // universes, each of which is its own sealed, seed-determined world.
 // Querying the host's core count to size the (later) thread pool isn't
-// ambient nondeterminism the way a core-code wall-clock read would be, and
-// it's not on the clippy.toml deny-list.
+// ambient nondeterminism the way a core-code wall-clock read would be.
+#[allow(clippy::disallowed_methods)]
 fn default_jobs() -> usize {
     std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
@@ -1075,6 +1075,28 @@ impl CheckTally {
             fired: self.fired,
         }
     }
+}
+
+/// What `sim_tests!` runs: a batch of `tests` from the process's arguments and
+/// environment, ending the process with its exit code. The environment is read
+/// once, here and nowhere else ([`HarnessArgs::with_env`]): `charpente test
+/// --mutants` turns shrinking off through it, and can pin the master seed and
+/// run a quick pass.
+// The harness's own edge: an app's `main` calls nothing ambient itself.
+#[allow(clippy::disallowed_methods)]
+pub fn main(tests: &[SimTest], package: &'static str) -> ! {
+    let args = HarnessArgs::parse(std::env::args().skip(1))
+        .and_then(|args| args.with_env(|name| std::env::var_os(name)))
+        .map(|args| args.with_package(package));
+    let code = match args {
+        // Not `.lock()`: the app's runs may print, and would wait for it.
+        Ok(args) => run(tests, &args, &mut std::io::stdout()),
+        Err(usage) => {
+            eprintln!("{usage}");
+            2
+        }
+    };
+    std::process::exit(code)
 }
 
 /// Runs the tests `args.filter` selects (all of them if unset) and writes a
@@ -2464,6 +2486,7 @@ mod tests {
     // ---------------------------------------------------------- arg parsing
 
     #[test]
+    #[allow(clippy::disallowed_methods)] // the machine's count is the default under test
     fn defaults_with_no_flags() {
         let args = parse(&[]).unwrap();
         assert_eq!(args.runs, 256);

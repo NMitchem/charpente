@@ -310,6 +310,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
 
 // -------------------------------------------------------------------- main
 
+#[allow(clippy::disallowed_methods)] // the process's own edge: mounts the production disk
 fn build(args: &Args) -> std::io::Result<App> {
     let disk = Box::new(ProdDisk::new(&args.data_dir)?);
     let entropy = Box::new(ProdEntropy::new()?);
@@ -337,6 +338,7 @@ fn build(args: &Args) -> std::io::Result<App> {
     ]))
 }
 
+#[allow(clippy::disallowed_methods)] // the process's own edge: arguments, servers and the exit code
 fn main() -> std::io::Result<()> {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let args = match parse(&raw) {

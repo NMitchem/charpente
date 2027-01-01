@@ -20,6 +20,7 @@ mod scratch;
 mod sim;
 mod verdict;
 
+#[allow(clippy::disallowed_methods)] // the tool's own edge: its arguments and its exit code
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match (

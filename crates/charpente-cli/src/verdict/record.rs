@@ -1,7 +1,7 @@
 //! The record a verdict writes: what it judged, how, every hole and whether
 //! it is argued, and the one decision that makes the whole green or red.
 
-use super::fence::{Clippy, Machine};
+use super::fence::{self, Clippy, Machine};
 use super::holes::{self, Hole, HoleKind};
 use super::identity::Identity;
 use serde::{Deserialize, Serialize};
@@ -149,10 +149,11 @@ pub fn decide(r: &Record, stale: &[String]) -> Outcome {
             // A read of fault state is closed only by the closers named here,
             // each one a `sim_tests!` app can use, so the reason names them.
             let how = match h.kind {
+                HoleKind::Fence => fence::fix(&h.name).map_or(String::new(), |f| format!(": {f}")),
                 HoleKind::FaultRead => {
-                    ": the check reads fault state itself, so move that read into the check's require: list, or let the platform answer it (excuse_absence for an absence of an acked write, durable_refusal or boot_through_fallout for a refused boot, clock_fallout for a clock refusal, durable_jobs_or_give_up for a call that reached a remote with no durable job)"
+                    ": the check reads fault state itself, so move that read into the check's require: list, or let the platform answer it (excuse_absence for an absence of an acked write, durable_refusal or boot_through_fallout for a refused boot, clock_fallout for a clock refusal, durable_jobs_or_give_up for a call that reached a remote with no durable job)".into()
                 }
-                _ => "",
+                _ => String::new(),
             };
             reasons.push(format!(
                 "{} {}:{} {}: unargued: argue it in verdict.toml with {} and a why, or close it{how}",
@@ -442,6 +443,30 @@ pub(crate) mod tests {
                 vec![format!(
                     "fence .cargo/config.toml:0 build.rustc-wrapper: {}",
                     unargued(r#"[[fence]] at = ".cargo/config.toml""#)
+                )],
+            ),
+            (
+                "an unargued use of what the deny-list names",
+                Box::new(|r| r.holes.push(hole(HoleKind::Fence, "src/a.rs", 5, "std::env::var", None))),
+                vec![format!(
+                    "fence src/a.rs:5 std::env::var: {}: ambient environment — read it at the edge (main.rs) and pass the value in (DESIGN.md §1)",
+                    unargued(r#"[[fence]] at = "src/a.rs""#)
+                )],
+            ),
+            (
+                "an unargued use of unsafe",
+                Box::new(|r| r.holes.push(hole(HoleKind::Fence, "src/a.rs", 6, "unsafe code: usage of an `unsafe` block", None))),
+                vec![format!(
+                    "fence src/a.rs:6 unsafe code: usage of an `unsafe` block: {}: unsafe code reaches the machine with no name the deny-list could hold, so write it in safe Rust",
+                    unargued(r#"[[fence]] at = "src/a.rs""#)
+                )],
+            ),
+            (
+                "an unargued proc-macro crate",
+                Box::new(|r| r.holes.push(hole(HoleKind::Fence, "stamp/src/lib.rs", 0, fence::PROC_MACRO, None))),
+                vec![format!(
+                    "fence stamp/src/lib.rs:0 proc-macro crate, whose code runs inside the compiler while the app builds: {}: a proc macro can change what any crate of the build is compiled from, so use macro_rules!, or a published macro crate that Cargo.lock pins",
+                    unargued(r#"[[fence]] at = "stamp/src/lib.rs""#)
                 )],
             ),
             (

@@ -134,10 +134,17 @@ root's `Cargo.toml`: Cargo ignores a member's profiles, with a warning.
 ### The fence
 
 `clippy.toml` names the standard-library calls a transaction must never
-make — `SystemTime::now`, `Instant::now`, `thread::spawn`, the `std::fs`
-functions, `TcpStream::connect`, `HashMap` — with the trait to use instead.
-The `[lints.clippy]` lines above turn each into an error, so a handler that
-reaches for the wall clock is refused at `cargo clippy` by name:
+make, each with what to use instead: the clocks and timed waits
+(`SystemTime::now`, `Instant::now`, `thread::sleep`), threads, the filesystem
+(the `std::fs` functions, and the `Path` methods that look at the disk, such as
+`exists`), the network and name lookups, the environment, the arguments and the
+working directory (`std::env`), stdin, other processes, `process::exit`, the
+panic hook, and `HashMap` for its hash seed. It also names charpente's own
+production edge: `ProdDisk` and the rest of `charpente::prod`, and the functions
+of `charpente::serve`, and `charpente_sim::harness::main`, which only
+`sim_tests!` calls. `charpente::launch` is not among them. The
+`[lints.clippy]` lines above turn each into an error, so a handler that reaches
+for the wall clock is refused at `cargo clippy` by name:
 
 ```text
 error: use of a disallowed method `std::time::SystemTime::now`
@@ -156,9 +163,13 @@ cannot do" are the shipped equivalent.
 
 It is the platform's own fence (its CLAUDE.md hard rule 1) minus the entries
 that guard platform internals, and a test keeps it a subset. Where a real
-edge needs ambient IO — the production `Disk` your `main` mounts — the
-sanctioned form is `#[allow(clippy::disallowed_methods)]` on that one
-statement with a rationale comment, never at file level.
+edge needs ambient IO — the production `Disk` your `main` mounts, or a port it
+reads from the environment — the sanctioned form is
+`#[allow(clippy::disallowed_methods)]` on that one statement, or on that one
+function, with a rationale comment, never at file level. The examples in this
+guide carry it where they mount the edge themselves. The scaffold's one-line
+`main.rs` needs none, and its `verdict.toml` already argues that file to
+`charpente verdict` (§8), so settings read there make no new hole.
 
 ### The data directory
 
@@ -190,6 +201,7 @@ use charpente::prod::ProdDisk;
 
 /// Opens the app's one data directory, creating it if it doesn't exist yet
 /// (its parent must).
+#[allow(clippy::disallowed_methods)] // the app's edge (§1, "The fence")
 fn open_data_dir(path: &str) -> std::io::Result<ProdDisk> {
     ProdDisk::new(path)
 }
@@ -501,6 +513,7 @@ struct Counter {
     hits: u64,
 }
 
+#[allow(clippy::disallowed_methods)] // the app's edge (§1, "The fence")
 fn open(data_dir: &str) -> std::io::Result<Db> {
     let disk = ProdDisk::new(data_dir)?;
     let schema = Schema::new().table::<Counter>();
@@ -941,6 +954,7 @@ fn get_note(tx: &mut Tx, id: Id<Note>) -> Result<String, ApiError> {
     Ok(tx.get(id)?.ok_or(ApiError::NotFound)?.text)
 }
 
+#[allow(clippy::disallowed_methods)] // the app's edge (§1, "The fence")
 fn build_app(data_dir: &str) -> std::io::Result<App> {
     Ok(App::open(
         Box::new(ProdDisk::new(data_dir)?),
@@ -1103,6 +1117,7 @@ fn get_note(tx: &mut Tx, id: Id<Note>) -> Result<NoteView, ApiError> {
     Ok(tx.get(id)?.ok_or(ApiError::NotFound)?.into())
 }
 
+#[allow(clippy::disallowed_methods)] // the app's edge (§1, "The fence")
 fn build_app(data_dir: &str) -> std::io::Result<App> {
     Ok(App::open(
         Box::new(ProdDisk::new(data_dir)?),
@@ -1336,6 +1351,7 @@ fn revoke_key(tx: &mut Tx, id: Id<ApiKey>, ctx: &Ctx) -> Result<&'static str, Ap
     }
 }
 
+#[allow(clippy::disallowed_methods)] // the app's edge (§1, "The fence")
 fn build_app(data_dir: &str) -> std::io::Result<App> {
     Ok(App::open(
         Box::new(ProdDisk::new(data_dir)?),
@@ -2038,6 +2054,7 @@ fn get_note(tx: &mut Tx, id: Id<Note>) -> Result<String, ApiError> {
     Ok(tx.get(id)?.ok_or(ApiError::NotFound)?.text)
 }
 
+#[allow(clippy::disallowed_methods)] // the app's edge (§1, "The fence")
 fn main() -> std::io::Result<()> {
     let app = App::open(
         Box::new(ProdDisk::new("./data")?),
@@ -2080,6 +2097,7 @@ its flags.
 use charpente::http::App;
 use charpente::serve::{OutboundOptions, Server, serve_with};
 
+#[allow(clippy::disallowed_methods)] // the app's edge (§1, "The fence")
 fn serve_against_a_local_fake(app: App) -> std::io::Result<Server> {
     serve_with(
         "127.0.0.1:8080",
@@ -2534,6 +2552,7 @@ impl CountUp {
     }
 }
 
+#[allow(clippy::disallowed_methods)] // the app's edge (§1, "The fence")
 fn build_app(data_dir: &str) -> std::io::Result<App> {
     Ok(App::open(
         Box::new(ProdDisk::new(data_dir)?),
@@ -3413,6 +3432,7 @@ impl SendDigest {
     }
 }
 
+#[allow(clippy::disallowed_methods)] // the app's edge (§1, "The fence")
 fn build_app(data_dir: &str) -> std::io::Result<App> {
     Ok(App::open(
         Box::new(ProdDisk::new(data_dir)?),
@@ -3448,6 +3468,7 @@ impl Tick {
 }
 
 // "cron schedule \"nightly\" scheduled twice — schedule each name once"
+#[allow(clippy::disallowed_methods)] // the app's edge (§1, "The fence")
 fn build_app(data_dir: &str) -> std::io::Result<App> {
     Ok(App::open(
         Box::new(ProdDisk::new(data_dir)?),
@@ -3541,6 +3562,7 @@ impl MaintenanceSweep {
     }
 }
 
+#[allow(clippy::disallowed_methods)] // the app's edge (§1, "The fence")
 fn build_app(data_dir: &str) -> std::io::Result<App> {
     Ok(App::open(
         Box::new(ProdDisk::new(data_dir)?),
@@ -3865,6 +3887,7 @@ fn get_note(tx: &mut Tx, id: Id<Note>) -> Result<String, ApiError> {
     Ok(tx.get(id)?.ok_or(ApiError::NotFound)?.text)
 }
 
+#[allow(clippy::disallowed_methods)] // the app's edge (§1, "The fence")
 fn main() -> std::io::Result<()> {
     let app = App::open(
         Box::new(ProdDisk::new("./data")?),
@@ -7128,13 +7151,21 @@ default is built, judged and hashed like any other. The run, in order:
    toolchain too, so a `rust-toolchain.toml` cannot select one toolchain for
    the record and another for the build.
 2. **The fence, forced from outside the app.** clippy runs over the judged
-   packages in both profiles with charpente's deny-list, through
+   packages, and the workspace members only their tests build with, in both
+   profiles with charpente's deny-list, through
    `CLIPPY_CONF_DIR` at a copy of its own rather than the app's `clippy.toml`,
-   and with `--force-warn` for `clippy::disallowed_methods` and
-   `clippy::disallowed_types`, which no `allow`, `[lints]` table or rustflag
-   can lower. So every deny-listed call is reported at the line that makes it,
-   whatever the app says, and so is each `cfg(clippy)` predicate, since code
-   under `cfg(not(clippy))` is never linted. The cargo configs are read by
+   and with `--force-warn` for `clippy::disallowed_methods`,
+   `clippy::disallowed_types` and `unsafe_code`, which no `allow`, `[lints]`
+   table or rustflag can lower. So every deny-listed call ("The fence", §1) is
+   reported at the line that makes it, whatever the app says, and so is each
+   `cfg(clippy)` predicate, since code under `cfg(not(clippy))` is never linted.
+   So is each use of `unsafe`, in rustc's words
+   (``unsafe code: usage of an `unsafe` block``): a block, an `unsafe extern`
+   block, an `unsafe impl`, an attribute such as `no_mangle`, or a
+   `global_asm!`, since foreign code and a symbol of the app's own can do what
+   the list names without naming it. rustc reports no `unsafe` that another
+   crate's macro writes, so a `macro_rules!` of the app's whose template writes
+   one is a hole at the template. The cargo configs are read by
    allowlist: a config may set `[net]`, `[http]`, `[registries]`,
    `[registry]`, `[term]` and `[cargo-new]`, which say how cargo fetches,
    prints and scaffolds, and every other key a config in the app's git work tree sets is a
@@ -7151,8 +7182,20 @@ default is built, judged and hashed like any other. The run, in order:
    out of the record), and the report prints them, but they are never red,
    never refused, and never compared by `--check`. A re-check on a clean
    machine is what catches a machine config that changes results. Each build
-   script is listed too, since it can set the compiler's environment. A compile
-   error, or a warning under `-D warnings`, fails clippy.
+   script is listed too, since it can set the compiler's environment, and so is
+   each workspace member that is a proc-macro crate, since its code runs inside
+   the compiler: either can change a file that another crate is compiled from
+   and put it back. A compile error, or a warning under `-D warnings`, fails
+   clippy.
+
+   **What the fence does not see.** What a published crate does when the app
+   calls it: a clock, a random number or a process started through one is no
+   hole, nor is an `unsafe` that its macro writes, and `Cargo.lock` is what
+   shows that the app has it. The examples in doc
+   comments, which the tests compile and run and clippy never reads. A number
+   made from an address, and what a `static` keeps from one sim run to the next
+   in the same process. What the app prints is not listed either, since nothing
+   in a verdict reads it.
 3. **The sim batch, as the baseline.** One `cargo test --no-fail-fast` over the
    judged packages at the full count, with shrinking off. Each `sim_tests!`
    harness writes its batch's JSON ("Reading a batch" above) where the verdict
@@ -7362,10 +7405,13 @@ workspace-root-relative, as cargo-mutants spells files; a file outside the root
   charpente's crates that doesn't come from crates.io (its directory, or its
   source if it has one, line 0).
 - `fence`: one of step 2's findings: a deny-listed call, named by the path
-  clippy reports, a `cfg(clippy)` predicate, a manifest `check-cfg` list that
+  clippy reports, a use of `unsafe`, named `unsafe code: ` and what it is, a
+  `cfg(clippy)` predicate, a manifest `check-cfg` list that
   names `clippy`, a cargo config key outside the allowed tables (its dotted
-  path, at the config file) or a build script. A file rustc compiled that `cargo package` does not ship is one too,
-  since the source hash does not cover it. One a build script wrote under its
+  path, at the config file), a build script or a proc-macro crate (at its root
+  file, line 0). An unargued one's reason ends with what to use instead. A file
+  rustc compiled that `cargo package` does not ship is one too, since the source
+  hash does not cover it. One a build script wrote under its
   `OUT_DIR` is named `$OUT_DIR/<path>`, once for both profiles, with the
   package whose script wrote it, so its argument holds on any machine.
 - `faultread`: a sim check that read fault state itself in any of its runs
@@ -8194,6 +8240,7 @@ use charpente::repl::role::Role;
 use charpente::repl::ReplConfig;
 use charpente::serve;
 
+#[allow(clippy::disallowed_methods)] // the app's edge (§1, "The fence")
 fn run_primary(app: App) -> std::io::Result<()> {
     let cfg = ReplConfig {
         listen: Some("0.0.0.0:9090".to_string()),
@@ -8208,6 +8255,7 @@ fn run_primary(app: App) -> std::io::Result<()> {
     );
 }
 
+#[allow(clippy::disallowed_methods)] // the app's edge (§1, "The fence")
 fn run_follower(app: App) -> std::io::Result<()> {
     let cfg = ReplConfig {
         listen: Some("0.0.0.0:9091".to_string()),
@@ -8224,6 +8272,7 @@ fn run_follower(app: App) -> std::io::Result<()> {
     );
 }
 
+#[allow(clippy::disallowed_methods)] // the app's edge (§1, "The fence")
 fn run_backup(app: App) -> std::io::Result<()> {
     let cfg = ReplConfig {
         listen: Some("0.0.0.0:9092".to_string()),
@@ -8779,6 +8828,7 @@ struct NoteAdded {
     note: WireU64,
 }
 
+#[allow(clippy::disallowed_methods)] // the app's edge (§1, "The fence")
 fn build_app(data_dir: &str) -> std::io::Result<App> {
     Ok(App::open(
         Box::new(ProdDisk::new(data_dir)?),
@@ -9676,6 +9726,7 @@ impl TableMigration for Widget {
     }
 }
 
+#[allow(clippy::disallowed_methods)] // the app's edge (§1, "The fence")
 fn open(data_dir: &str) -> std::io::Result<Db> {
     let disk = ProdDisk::new(data_dir)?;
     let schema = Schema::new()
@@ -11366,6 +11417,7 @@ use charpente::http::App;
 use charpente::prod::FsObjectStore;
 use charpente::serve::{OutboundOptions, serve_archiving};
 
+#[allow(clippy::disallowed_methods)] // the app's edge (§1, "The fence")
 fn serve_and_back_up(app: App) -> std::io::Result<()> {
     let cfg = ArchiveConfig {
         prefix: "node-a".to_string(),
@@ -11391,6 +11443,7 @@ use charpente::http::App;
 use charpente::prod::FsObjectStore;
 use charpente::serve;
 
+#[allow(clippy::disallowed_methods)] // the app's edge (§1, "The fence")
 fn run_archive(app: App) -> std::io::Result<()> {
     let cfg = ArchiveConfig {
         // The key prefix this archive owns inside the bucket.

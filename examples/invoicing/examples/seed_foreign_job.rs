@@ -46,6 +46,7 @@ impl Job for FakeSendReceipt {
     type Scope = Unscoped;
 }
 
+#[allow(clippy::disallowed_methods)] // the process's own edge: writes a real data directory
 fn main() -> std::io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let data_dir = args

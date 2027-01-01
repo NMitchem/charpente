@@ -7566,6 +7566,7 @@ fn a_bare_subscribe_on_a_primary_starts_between_the_changes_that_arrived_around_
 #[test]
 #[ignore]
 fn last_id_trim_rate_scan() {
+    #[allow(clippy::disallowed_methods)] // a by-hand scan's settings
     let p = |k: &str, d: &str| std::env::var(k).unwrap_or(d.to_string());
     let raw = p("SCAN_BASE", "0");
     let base = match raw.strip_prefix("0x") {
