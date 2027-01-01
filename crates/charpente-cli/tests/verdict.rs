@@ -1252,9 +1252,6 @@ fn each_usage_error_names_the_flag_and_the_fix() {
     }
 }
 
-/// Task 2's red arm of the full-count baseline: a sim batch that fails is a
-/// red record, with no mutation run and both reasons named, and the report the
-/// batch wrote is in the record whole.
 /// A fork of charpente can hold a simulator that injects nothing and checks that pass. From a path
 /// it was a hole. From git it was nothing at all: cargo names a source for it, and the record read
 /// as if the platform had come from crates.io.
@@ -1318,6 +1315,9 @@ fn charpente_from_anywhere_but_crates_io_is_a_hole_until_argued() {
     assert!(!red.iter().any(|r| r.contains(&source)), "{red:?}");
 }
 
+/// Task 2's red arm of the full-count baseline: a sim batch that fails is a
+/// red record, with no mutation run and both reasons named, and the report the
+/// batch wrote is in the record whole.
 #[test]
 #[allow(clippy::disallowed_methods)] // test scaffolding reads the binary it hashes
 fn a_red_sim_batch_is_a_red_verdict_with_mutation_not_run() {

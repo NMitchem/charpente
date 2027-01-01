@@ -826,10 +826,11 @@ const OBJECT_OWED: &str = "an object is durable only once every directory from t
 /// refused by name when the store is built and again on every PUT, as
 /// `ProdDisk` refuses a data directory.
 ///
-/// What it can't notice: somebody else puts copies in the place of
-/// directories while this store runs, and doesn't fsync them. A power loss
-/// soon after can then take a copy, with what this store has PUT in it
-/// since. Charpente never does that: it removes no directory of a bucket.
+/// What it can't notice: somebody else removes a directory while this store
+/// runs and makes it again, as a copy, by hand, or through a second store's
+/// PUT that then fails, and doesn't fsync it. A power loss soon after can
+/// then take it, with what this store has PUT in it since. Charpente never
+/// does that alone: it removes no directory of a bucket.
 ///
 /// A GET and a LIST sync before they return (DESIGN §2's "readable is not
 /// durable", one layer up): a GET fsyncs the object and its directories as a

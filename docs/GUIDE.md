@@ -7071,7 +7071,9 @@ argues: this repo's fixtures argue charpente's crates, which charpente's own
 suites judge. One that comes from git or another registry is the same hole,
 named by its source (line 0, `<name>, not from crates.io (commit <sha>), so no
 oracle of this verdict judges it`), which `[[file]] path = "<source>"` argues:
-a fork can ship a simulator that injects nothing. Every other package the app builds from a path must be a member
+a fork can ship a simulator that injects nothing. A fork under another package
+name (`charpente = { package = "…" }`) is an ordinary dependency here, and no
+hole names it. Every other package the app builds from a path must be a member
 of its workspace: a sibling outside it, a directory its `exclude` names, or a
 `[patch]` that points a registry crate at a checkout would be in no hash,
 skipped by the fence's clippy and never mutated, so each is refused by name
@@ -11321,9 +11323,9 @@ directory "<data directory>". If that is lost, both are, and the app answers mor
 copy is made. Point --archive-to at another disk or another machine
 ```
 
-It also prints when the bucket's disk isn't mounted and the bucket would land underneath. No such
-line doesn't mean two disks: partitions and the volumes of one disk are filesystems of their own. An
-app that calls `serve_archiving` itself gets no line.
+It also prints when the bucket's disk isn't mounted and the directory underneath is on the data
+directory's filesystem. No such line doesn't mean two disks: partitions and the volumes of one disk
+are filesystems of their own. An app that calls `serve_archiving` itself gets no line.
 
 **What the bucket needs.** Room for two generations, because the old one goes only after the new
 one is complete. A generation is a snapshot of every table and the log since. That log is limited
@@ -11679,6 +11681,9 @@ It doesn't catch:
 - a directory underneath that has a mark of its own, from that case or because the app once
   started without the disk;
 - a disk mounted below the bucket root, for one prefix;
+- a directory of the bucket that somebody removes and makes again while the app runs. The archive
+  has synced the old one and takes the new one for it, so a power loss soon after can take what it
+  uploads there. Stop the app before you move, copy or restore parts of its bucket;
 - an `ObjectStore` of your own that writes to a mounted disk.
 
 The first three need a directory underneath that takes the writes. Keep the bucket one level
