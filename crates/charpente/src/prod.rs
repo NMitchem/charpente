@@ -5,9 +5,10 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use charpente_core::io::{
@@ -385,13 +386,21 @@ fn sync_file_named(file: &dyn File, path: &Path, owed: &str) -> io::Result<()> {
     })
 }
 
-/// Removes `dir` when it is an empty directory, durably, and answers
-/// whether it did: `restore` takes back a destination it created when a
-/// refusal leaves it empty. The emptiness is checked twice, here and by
-/// `rmdir` itself. Durably, because `ProdDisk::new` fsynced the directory's
-/// entry into its parent when it created it, and an unsynced removal would
-/// let a power loss bring back a directory the operator never had.
+/// Removes `dir`, durably, when it is an empty directory or holds only the
+/// lock file a `ProdDisk` left there, and answers whether it did: `restore`
+/// takes back a destination it created when a refusal leaves it empty. The
+/// emptiness is checked twice, here and by `rmdir` itself, and the lock is held
+/// for it, so this never takes the lock file away from a process that has come
+/// to use the directory. Durably, because `ProdDisk::new` fsynced the
+/// directory's entry into its parent when it created it, and an unsynced
+/// removal would let a power loss bring back a directory the operator never had.
 pub(crate) fn remove_empty_dir(dir: &Path) -> io::Result<bool> {
+    let _hold = Hold::take(dir)?;
+    let lock = dir.join(LOCK_FILE);
+    if StdFs.read_dir(dir)?.iter().any(|(path, _)| *path != lock) {
+        return Ok(false);
+    }
+    StdFs.remove_file(&lock)?;
     remove_empty(&StdFs, dir)
 }
 
@@ -407,6 +416,146 @@ fn remove_empty(fs: &dyn Fs, dir: &Path) -> io::Result<bool> {
 /// Why `remove_empty_dir` fsyncs the parent, for the error that names it.
 const REMOVED_OWED: &str = "a removed directory stays removed across a power loss only once the \
                             directory that held it has been fsynced";
+
+// ---------------------------------------------------------------- one process per data directory
+
+/// The file in a data directory that the process using it holds locked
+/// (`flock(2)`). Not the directory itself: on NFS an exclusive lock needs a
+/// file that is open for writing. It stays when the process ends, unlocked, and
+/// only `remove_empty_dir` removes one: a lock is on the file and not on its
+/// name, so whoever finds the name gone makes a second one.
+const LOCK_FILE: &str = "charpente.lock";
+
+/// This process's hold on one data directory. Every `ProdDisk` on it has one,
+/// and every file one opened: a replicated node has two disks on its directory,
+/// and redb writes the store a last time when it is dropped, after the log and
+/// its disk.
+struct Hold {
+    /// The lock file's device and inode, which two paths to one directory share.
+    at: (u64, u64),
+}
+
+/// The locks this process holds, and how many `Hold`s are on each. `flock`
+/// takes a second open of one file for a stranger, in one process too.
+static HELD: Mutex<BTreeMap<(u64, u64), (std::fs::File, usize)>> = Mutex::new(BTreeMap::new());
+
+fn held() -> MutexGuard<'static, BTreeMap<(u64, u64), (std::fs::File, usize)>> {
+    HELD.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Hold {
+    /// Refuses at once if another process has the directory, and waits for
+    /// nothing: the kernel frees a dead process's lock before its parent learns
+    /// of the death, so what is locked here is in use.
+    fn take(root: &Path) -> io::Result<Hold> {
+        use std::os::unix::fs::MetadataExt;
+        let path = root.join(LOCK_FILE);
+        let cannot = |e: io::Error| {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "cannot lock \"{}\" ({e}), so charpente can't tell whether another process \
+                     uses the data directory, and two would each lose writes that the other \
+                     acknowledged. Fix: make that file writable for this user, or put the data \
+                     directory on a filesystem with file locks (flock), such as a local disk",
+                    path.display()
+                ),
+            )
+        };
+        let found = |m: std::fs::Metadata| (m.dev(), m.ino());
+        let mut held = held();
+        loop {
+            if let Ok(at) = std::fs::metadata(&path).map(found)
+                && let Some((_, holds)) = held.get_mut(&at)
+            {
+                *holds += 1;
+                return Ok(Hold { at });
+            }
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+                .map_err(cannot)?;
+            match file.try_lock() {
+                Ok(()) => {}
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ResourceBusy,
+                        format!(
+                            "the data directory \"{}\" is in use by another process, and two would \
+                             each lose writes that the other acknowledged. Fix: stop that process \
+                             and start again. On this machine `lsof \"{}\"` names it; a directory \
+                             on a network filesystem can also be in use on another one",
+                            root.display(),
+                            path.display()
+                        ),
+                    ));
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(cannot(e)),
+            }
+            let at = file.metadata().map(found).map_err(cannot)?;
+            // `remove_empty_dir` may have taken the file away after this opened it.
+            if std::fs::metadata(&path)
+                .map(found)
+                .is_ok_and(|now| now == at)
+            {
+                held.insert(at, (file, 1));
+                return Ok(Hold { at });
+            }
+        }
+    }
+}
+
+impl Clone for Hold {
+    fn clone(&self) -> Hold {
+        held().get_mut(&self.at).expect("a live hold").1 += 1;
+        Hold { at: self.at }
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let mut held = held();
+        let (_, holds) = held.get_mut(&self.at).expect("a live hold");
+        *holds -= 1;
+        if *holds == 0 {
+            let (file, _) = held.remove(&self.at).expect("found above");
+            // Not left to the close: a child process that this one is starting
+            // has a copy of the descriptor until it runs its own program.
+            let _ = file.unlock();
+        }
+    }
+}
+
+/// A file of a held data directory.
+struct HeldFile {
+    file: Box<dyn File>,
+    _hold: Hold,
+}
+
+impl File for HeldFile {
+    fn len(&self) -> io::Result<u64> {
+        self.file.len()
+    }
+
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+        self.file.read_at(offset, out)
+    }
+
+    fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.file.write_at(offset, data)
+    }
+
+    fn set_len(&self, len: u64) -> io::Result<()> {
+        self.file.set_len(len)
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        self.file.sync()
+    }
+}
 
 // ---------------------------------------------------------------- Disk
 
@@ -469,9 +618,19 @@ const DISK_OWED: &str = "a name is durable only once the directory holding it an
 /// directory above the data directory, whose entries no barrier reached and
 /// which a boot that failed before syncing them left for the next boot to
 /// trust; it now refuses that path instead.
+///
+/// **One process.** `new` locks the data directory for this process and refuses
+/// one that another process has, before it reads or writes anything in it. The
+/// lock goes with the last `ProdDisk` on the directory and the last file one
+/// opened, or with the process, however that ends. Two processes would each
+/// append to the log from where they found it, over each other's acknowledged
+/// writes. That a process opens one directory twice is not refused: a
+/// replicated node has to.
 pub struct ProdDisk {
     root: PathBuf,
     fs: Box<dyn Fs>,
+    /// `None` only over the crash model, in this module's tests.
+    hold: Option<Hold>,
 }
 
 // `ProdDisk` is public: losing an auto trait is an API change, and the
@@ -483,7 +642,9 @@ const _: fn() = || {
 
 impl ProdDisk {
     pub fn new(root: impl Into<PathBuf>) -> io::Result<ProdDisk> {
-        ProdDisk::over(root.into(), Box::new(StdFs))
+        let mut disk = ProdDisk::over(root.into(), Box::new(StdFs))?;
+        disk.hold = Some(Hold::take(&disk.root)?);
+        Ok(disk)
     }
 
     /// `new` over any filesystem: the crash model, in this module's tests.
@@ -494,7 +655,11 @@ impl ProdDisk {
         // directory). A parent the node cannot open fails here, under the
         // start-up line, not inside the app's first barrier.
         sync_dir_named(&*fs, &chain_end(&root), START_OWED)?;
-        Ok(ProdDisk { root, fs })
+        Ok(ProdDisk {
+            root,
+            fs,
+            hold: None,
+        })
     }
 
     fn resolve(&self, path: &str) -> io::Result<PathBuf> {
@@ -516,7 +681,11 @@ impl Disk for ProdDisk {
         if let Some(parent) = full.parent() {
             create_under(&*self.fs, &self.root, parent)?; // `sync_dir`'s to make durable
         }
-        self.fs.open_rw(&full)
+        let file = self.fs.open_rw(&full)?;
+        Ok(match self.hold.clone() {
+            Some(_hold) => Box::new(HeldFile { file, _hold }),
+            None => file,
+        })
     }
 
     fn remove(&self, path: &str) -> io::Result<()> {
@@ -536,7 +705,7 @@ impl Disk for ProdDisk {
                         .expect("walked entries live under the root")
                         .to_string_lossy()
                         .into_owned();
-                    if name.starts_with(prefix) {
+                    if name.starts_with(prefix) && name != LOCK_FILE {
                         names.push(name);
                     }
                 }
@@ -1263,6 +1432,144 @@ mod tests {
         disk.remove("other.dat").unwrap();
         assert!(disk.list("other").unwrap().is_empty());
 
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The lock on `dir` as another process takes it, or `None` if it can't: `flock` takes a
+    /// second open of the file for a stranger, in this process too.
+    fn other_process(dir: &Path) -> Option<std::fs::File> {
+        use std::os::unix::fs::MetadataExt;
+        let path = dir.join(LOCK_FILE);
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .unwrap();
+        file.try_lock().ok()?;
+        let named =
+            std::fs::metadata(&path).is_ok_and(|m| m.ino() == file.metadata().unwrap().ino());
+        named.then_some(file)
+    }
+
+    /// A replicated node has two disks on its directory, and redb writes the store a last time
+    /// when it is dropped, which is after the disk. Then it is free at once, also while a child
+    /// process that this one is starting still has a copy of the descriptor.
+    #[test]
+    fn a_data_directory_is_locked_until_its_last_disk_and_its_last_file_are_gone() {
+        let root = temp_root("lock-holds");
+        let link = temp_root("lock-holds-link");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        let disk = ProdDisk::new(&root).unwrap();
+        let second = ProdDisk::new(&link).unwrap();
+        let file = disk.open("tables.redb").unwrap();
+        let in_a_child = {
+            let at = disk.hold.as_ref().unwrap().at;
+            held()[&at].0.try_clone().unwrap()
+        };
+        assert_eq!(disk.list("").unwrap(), ["tables.redb"], "no lock file");
+        drop(disk);
+        assert!(other_process(&root).is_none());
+        drop(second);
+        assert!(other_process(&root).is_none());
+        file.write_at(0, b"the last write").unwrap();
+        drop(file);
+        let other = other_process(&root).expect("nothing holds it");
+        drop(in_a_child);
+
+        for path in [&root, &link] {
+            let err = ProdDisk::new(path).err().expect("another process has it");
+            assert_eq!(err.kind(), io::ErrorKind::ResourceBusy);
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "the data directory \"{0}\" is in use by another process, and two would each \
+                     lose writes that the other acknowledged. Fix: stop that process and start \
+                     again. On this machine `lsof \"{0}/charpente.lock\"` names it; a directory on \
+                     a network filesystem can also be in use on another one",
+                    path.display()
+                )
+            );
+        }
+        drop(other);
+        drop(ProdDisk::new(&root).unwrap());
+        std::fs::remove_file(link).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Without the lock nobody knows, so no start. A directory in the file's place, because a
+    /// file mode keeps nothing from root.
+    #[test]
+    fn a_data_directory_that_cannot_be_locked_is_refused_by_name() {
+        let root = temp_root("lock-cannot");
+        std::fs::create_dir_all(root.join(LOCK_FILE)).unwrap();
+        let err = ProdDisk::new(&root).err().expect("no lock").to_string();
+        let (head, tail) = err.split_once(" (").unwrap();
+        assert_eq!(
+            head,
+            format!("cannot lock \"{}/charpente.lock\"", root.display())
+        );
+        assert_eq!(
+            tail.split_once("), ").unwrap().1,
+            "so charpente can't tell whether another process uses the data directory, and two \
+             would each lose writes that the other acknowledged. Fix: make that file writable for \
+             this user, or put the data directory on a filesystem with file locks (flock), such \
+             as a local disk"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_refused_restores_directory_is_removed_with_its_lock_unless_someone_uses_it() {
+        let root = temp_root("lock-undo");
+        drop(ProdDisk::new(&root).unwrap());
+        let other = other_process(&root).unwrap();
+        let err = remove_empty_dir(&root).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ResourceBusy);
+        drop(other);
+        std::fs::write(root.join("mine"), "").unwrap();
+        assert!(!remove_empty_dir(&root).unwrap());
+        assert!(root.join(LOCK_FILE).exists() && root.join("mine").exists());
+        std::fs::remove_file(root.join("mine")).unwrap();
+        assert!(remove_empty_dir(&root).unwrap());
+        assert!(!root.exists());
+    }
+
+    /// `remove_empty_dir` in another process takes the lock file away between this one's open and
+    /// its lock. A lock on a file that has no name any more keeps nobody out.
+    #[test]
+    fn a_lock_is_always_on_the_file_that_the_next_process_will_find() {
+        use std::os::unix::fs::MetadataExt;
+        let root = temp_root("lock-race");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join(LOCK_FILE);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let mut taken = 0;
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    if let Some(_file) = other_process(&root) {
+                        std::fs::remove_file(&path).unwrap();
+                    }
+                }
+            });
+            for _ in 0..20_000 {
+                match Hold::take(&root) {
+                    Ok(hold) => {
+                        taken += 1;
+                        let now = std::fs::metadata(&path).map(|m| m.ino()).ok();
+                        if now != Some(hold.at.1) {
+                            done.store(true, std::sync::atomic::Ordering::Relaxed);
+                            panic!("hold {taken} is on a file without a name");
+                        }
+                    }
+                    Err(e) => assert_eq!(e.kind(), io::ErrorKind::ResourceBusy, "{e}"),
+                }
+            }
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        assert!(taken > 0);
         std::fs::remove_dir_all(root).unwrap();
     }
 

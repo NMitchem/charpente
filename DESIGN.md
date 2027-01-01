@@ -239,6 +239,20 @@ into its parent, and a barrier fsynced only the one directory holding its prefix
 fresh node every write acknowledged before the first checkpoint rested on a `wal` entry that
 the next power loss dropped (§2's barrier).
 
+One process has a data directory at a time: `ProdDisk::new` takes an exclusive `flock` on
+`charpente.lock` in it, before it touches anything else there, and refuses a directory that
+another process has. Everything above assumes one writer. Two processes each append to the
+log from where they found it, so their records lie over each other, and a restart keeps the
+one chain that is whole as far as it goes. Two 0.8.2 nodes each acknowledged 40 writes, in six
+runs: after a restart 40 of the 80 were there twice, and none four times. Up to 0.8.2 nothing
+stopped the second one. The lock is the kernel's, so it ends with its process and is never
+stale, and a start doesn't wait for it. It is on a file because on NFS an exclusive lock
+needs one that is open for writing, and a directory can't be. It is at the production edge
+and not in the `Disk` trait: the sim has one process per disk, and the rest of the core may
+go on assuming it. So its oracles are `prod.rs`'s tests and, with real processes, the edge
+harness. What it can't see: a second `Db` that the same process opens, a mount that keeps
+locks local, and a node built with 0.8.2 or older.
+
 The boundary of what charpente vouches for is the root's parent. `ProdDisk` creates the data
 directory and `FsObjectStore` the bucket root, and neither ever creates a directory above
 it. A root whose parent is missing is refused by name, because an entry created up there
@@ -1234,11 +1248,18 @@ runs it only at promote, resuming any in-flight watermark the dead primary left.
 ordinary follower never runs it and receives the rewrite only through shipped `MigratePut`
 records (below).
 
-Ordinary WAL-tail records for a table below its compiled version replay decode-free. A
-row's id (or, for a scoped table, its `(scope, id)` composite) is a version-independent
-leading prefix, so no foreign-version decode is needed, and a scoped table's
-below-compiled Put/Delete carries its scope through this path the same way its
-compiled-version replay does. The authoritative decision runs once replay completes. It
+Ordinary WAL-tail records for a table below its compiled version are stored as they are. A
+Put names the table and the scope and not the row's id, and `id` can be any of a struct's
+fields. So replay reads the id with the shape the record was written at, which the
+table's migration step from that version declares (`RowShape::row_id`). That is the rule
+above and no exception to it. Without that step, or with a shape that can't read the row,
+the start is refused before the row is stored, and so is a `restore` before it writes. Up
+to 0.8.2 replay took a row's first 8 bytes for its id, so where another field came first,
+rows went under wrong keys and over each other. An id in the record itself would say it
+without the step, but only for records written from then on, and no older release could
+read such a log. A scoped table's below-compiled Put/Delete carries its scope through this
+path the same way its compiled-version replay does. The authoritative decision runs once
+replay completes. It
 admits a table whose history reached the compiled version or is a resumable in-flight
 migration, and refuses everything else by name. Seven named refusals cover the space:
 fingerprint drift under an unchanged version; version downgrade; the upgrade barrier
@@ -1247,8 +1268,10 @@ variant (an interrupted migration aimed at a version other than the compiled one
 in-flight-target-fingerprint variant (an interrupted migration to the compiled version
 begun by a binary whose target shape differs, caught without a new field because the
 persisted `fingerprint` field already carries the original target's shape); a missing
-migration chain link; and a migration-transform failure (a rejecting
-`TableMigration::migrate`). Two checkpoints, one on clean shutdown and one at open after a
+migration chain link, for the table or for one record of the log; and a
+migration-transform failure (a rejecting `TableMigration::migrate`, or a row that names
+another id than the key it is stored under, before the step or after it: the rewrite goes
+back under the same key undecoded). Two checkpoints, one on clean shutdown and one at open after a
 replay, reduce the barrier's remedy to "run the previous binary once to a clean shutdown,
 then upgrade", with no new operator verb.
 

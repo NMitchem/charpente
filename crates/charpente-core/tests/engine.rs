@@ -27,10 +27,10 @@ use charpente_core::intent::{IntentReply, IntentRow};
 use charpente_core::io::{Disk, Entropy, File, WallTime};
 use charpente_core::job::{JobRow, JobStatus};
 use charpente_core::log::{Wal, WalConfig};
-use charpente_core::migration::{SchemaVersion, schema_version_id};
+use charpente_core::migration::{MigrationError, SchemaVersion, TableMigration, schema_version_id};
 use charpente_core::table::{
-    Codec, Id, IndexDef, PlatformOwned, Rejection, Row, Snapshot, Store, StoreRejected, UNSCOPED,
-    Unscoped, View,
+    Codec, Id, IndexDef, PlatformOwned, Rejection, Row, RowShape, Snapshot, Store, StoreRejected,
+    UNSCOPED, Unscoped, View,
 };
 use charpente_sim::checks::{FaultReason, classify, is_fault_fallout};
 use charpente_sim::{FaultConfig, Sim, run_universes_swarm_with};
@@ -2232,6 +2232,59 @@ impl Row for VersionedTicket {
     }
 }
 
+/// What `VersionedTicket` was at version 1, with its id last.
+struct VersionedTicketV1 {
+    n: u32,
+    id: u64,
+}
+
+impl RowShape for VersionedTicketV1 {
+    const VERSION: u32 = 1;
+    fn row_id(&self) -> u64 {
+        self.id
+    }
+    fn encode_row(&self, out: &mut Vec<u8>) {
+        self.n.encode(out);
+        self.id.encode(out);
+    }
+    fn decode_row(bytes: &[u8]) -> io::Result<VersionedTicketV1> {
+        let input = &mut &bytes[..];
+        Ok(VersionedTicketV1 {
+            n: u32::decode(input)?,
+            id: u64::decode(input)?,
+        })
+    }
+}
+
+impl RowShape for VersionedTicket {
+    const VERSION: u32 = 2;
+    fn row_id(&self) -> u64 {
+        self.id.raw()
+    }
+    fn encode_row(&self, out: &mut Vec<u8>) {
+        Row::encode_row(self, out)
+    }
+    fn decode_row(bytes: &[u8]) -> io::Result<VersionedTicket> {
+        <VersionedTicket as Row>::decode_row(bytes)
+    }
+}
+
+impl TableMigration for VersionedTicket {
+    type Prev = VersionedTicketV1;
+    fn migrate(prev: VersionedTicketV1) -> Result<VersionedTicket, MigrationError> {
+        Ok(VersionedTicket {
+            id: Id::from_raw(prev.id),
+            n: prev.n,
+        })
+    }
+}
+
+fn versioned_tickets() -> Schema {
+    Schema::new()
+        .table::<VersionedTicket>()
+        .migration::<VersionedTicket>(VersionedTicket::TABLE)
+}
+
 /// A hand-encoded unscoped (`0x00`) Put record for `SchemaVersion`,
 /// declaring `table`'s persisted version — what seeds the replay-time
 /// version map (`db.rs`'s `versions`) so a later record for `table` takes
@@ -2255,14 +2308,10 @@ fn schema_version_put_record(table: &str, version: u32, fingerprint: u64) -> Vec
     record
 }
 
-/// A hand-encoded one-effect `0x05` (scoped Put) record for `VersionedTicket`.
+/// A hand-encoded one-effect `0x05` (scoped Put) record for `VersionedTicketV1`.
 fn versioned_scoped_put_record(scope: u64, id: u64, n: u32) -> Vec<u8> {
     let mut row_bytes = Vec::new();
-    VersionedTicket {
-        id: Id::from_raw(id),
-        n,
-    }
-    .encode_row(&mut row_bytes);
+    VersionedTicketV1 { n, id }.encode_row(&mut row_bytes);
     let mut record = Vec::new();
     1u32.encode(&mut record); // n = 1 effect
     record.push(5); // tag 0x05: scoped Put
@@ -2295,7 +2344,7 @@ fn a_below_compiled_scoped_put_replays_under_its_own_scope() {
     let mut db = Db::open(
         Box::new(sim.disk()),
         DbConfig::default(),
-        Schema::new().table::<VersionedTicket>(),
+        versioned_tickets(),
     )
     .unwrap();
     // Declares VersionedTicket's persisted version (1) behind its compiled
@@ -2310,11 +2359,7 @@ fn a_below_compiled_scoped_put_replays_under_its_own_scope() {
         .unwrap();
 
     let mut expected_bytes = Vec::new();
-    VersionedTicket {
-        id: Id::from_raw(3),
-        n: 99,
-    }
-    .encode_row(&mut expected_bytes);
+    VersionedTicketV1 { n: 99, id: 3 }.encode_row(&mut expected_bytes);
     let stored = db
         .snapshot()
         .unwrap()
@@ -2334,7 +2379,7 @@ fn a_below_compiled_scoped_delete_replays_under_its_own_scope() {
     let mut db = Db::open(
         Box::new(sim.disk()),
         DbConfig::default(),
-        Schema::new().table::<VersionedTicket>(),
+        versioned_tickets(),
     )
     .unwrap();
     db.apply_shipped(&[(
@@ -2351,11 +2396,7 @@ fn a_below_compiled_scoped_delete_replays_under_its_own_scope() {
         .unwrap();
 
     let mut survivor_bytes = Vec::new();
-    VersionedTicket {
-        id: Id::from_raw(3),
-        n: 1,
-    }
-    .encode_row(&mut survivor_bytes);
+    VersionedTicketV1 { n: 1, id: 3 }.encode_row(&mut survivor_bytes);
     let stored = db
         .snapshot()
         .unwrap()

@@ -131,25 +131,28 @@ impl<const V: u32, const I: usize, T: Table> Row for Counted<V, I, T> {
         self.id
     }
     fn encode_row(&self, out: &mut Vec<u8>) {
-        self.id.encode(out);
         <Self as Row>::VERSION.encode(out);
         self.count.encode(out);
+        self.id.encode(out);
     }
     fn decode_row(bytes: &[u8]) -> io::Result<Self> {
         let input = &mut &bytes[..];
-        let id: Id<Self> = Id::decode(input)?;
         let stored = u32::decode(input)?;
         if stored != <Self as Row>::VERSION || UNREADABLE.get() {
             return Err(io::Error::other(format!(
                 "a version {stored} row read as version {V}"
             )));
         }
-        Ok(row(id.raw(), u32::decode(input)?))
+        let count = u32::decode(input)?;
+        Ok(row(Id::<Self>::decode(input)?.raw(), count))
     }
 }
 
 impl<const V: u32, const I: usize, T: Table> RowShape for Counted<V, I, T> {
     const VERSION: u32 = V;
+    fn row_id(&self) -> u64 {
+        self.id.raw()
+    }
     fn encode_row(&self, out: &mut Vec<u8>) {
         Row::encode_row(self, out)
     }
@@ -637,6 +640,7 @@ fn refused_after(
 
 const BARRIER: &str = "run the previous binary once";
 const DRIFTED: &str = "'s shape changed but its #[table(version";
+const NO_STEP: &str = "registers no migration from that version";
 
 #[test]
 fn a_row_added_before_a_refused_start_is_found_through_the_index() {
@@ -1002,11 +1006,12 @@ fn a_list_entry_with_another_value_counts_as_none() {
 const OLDER: &str = "the binary is older than the data";
 
 /// What a start may be refused for, by what it says.
-const REFUSALS: [&str; 5] = [
+const REFUSALS: [&str; 6] = [
     BARRIER,
     OLDER,
     "\"Flag\"'s shape changed",
     DRIFTED,
+    NO_STEP,
     "the Schema does not include it",
 ];
 

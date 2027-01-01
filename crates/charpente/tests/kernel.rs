@@ -6430,6 +6430,9 @@ impl Row for GadgetV1 {
 }
 impl RowShape for GadgetV1 {
     const VERSION: u32 = 1;
+    fn row_id(&self) -> u64 {
+        self.id.raw()
+    }
     fn encode_row(&self, out: &mut Vec<u8>) {
         Row::encode_row(self, out)
     }

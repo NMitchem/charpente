@@ -23,7 +23,7 @@ pub const USAGE: &str = "usage: charpente restore --from BUCKET --prefix PREFIX 
 --force          discard a destination timeline the archive cannot prove is its own\n\
 \n\
 Stop the node before restoring into its data directory: restore discards the store file and\n\
-the WAL, and nothing detects a process still serving from them.\n\
+the WAL, and refuses a directory that another process is using.\n\
 Restore REPLACES a data directory. Restoring IN PLACE over a node that has run since its last\n\
 restore needs --force, which destroys every record above the archive's frontier — those exist\n\
 nowhere else. A restored node's pending jobs WILL dispatch.";
