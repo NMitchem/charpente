@@ -5200,38 +5200,39 @@ fn an_app_gets_the_redb_that_these_suites_run_on() {
     );
 }
 
+struct Square {
+    id: Id<Square>,
+    n: u64,
+}
+impl Row for Square {
+    type Scope = Unscoped;
+    const TABLE: &'static str = "Square";
+    const INDEXES: &'static [IndexDef<Square>] = &[IndexDef {
+        name: "by_n",
+        key: |row, out| row.n.encode(out),
+    }];
+    fn id(&self) -> Id<Square> {
+        self.id
+    }
+    fn encode_row(&self, out: &mut Vec<u8>) {
+        self.id.encode(out);
+        self.n.encode(out);
+    }
+    fn decode_row(bytes: &[u8]) -> io::Result<Square> {
+        let input = &mut &bytes[..];
+        Ok(Square {
+            id: Id::decode(input)?,
+            n: u64::decode(input)?,
+        })
+    }
+}
+
 /// The data directory in `tests/fixtures/redb-4.6.0`, as charpente left it on redb 4.6.0 when it
 /// was killed: 40 rows, a checkpoint after row 30, and a log that no longer reaches back to the
 /// first of them, so a store that this redb rejects can't be built again from it. Apps made
 /// between 2026-10-13 and the release that pinned redb have such stores (4.4.0 to 4.6.0).
 #[test]
 fn a_store_that_redb_4_6_0_wrote_opens_with_every_row() {
-    struct Square {
-        id: Id<Square>,
-        n: u64,
-    }
-    impl Row for Square {
-        type Scope = Unscoped;
-        const TABLE: &'static str = "Square";
-        const INDEXES: &'static [IndexDef<Square>] = &[IndexDef {
-            name: "by_n",
-            key: |row, out| row.n.encode(out),
-        }];
-        fn id(&self) -> Id<Square> {
-            self.id
-        }
-        fn encode_row(&self, out: &mut Vec<u8>) {
-            self.id.encode(out);
-            self.n.encode(out);
-        }
-        fn decode_row(bytes: &[u8]) -> io::Result<Square> {
-            let input = &mut &bytes[..];
-            Ok(Square {
-                id: Id::decode(input)?,
-                n: u64::decode(input)?,
-            })
-        }
-    }
     macro_rules! file {
         ($path:literal) => {
             (
@@ -5280,5 +5281,131 @@ fn a_store_that_redb_4_6_0_wrote_opens_with_every_row() {
         db.checkpoint().unwrap();
         drop(db);
         db = open();
+    }
+}
+
+/// redb 4.3.0 repairs some damage by going back to a commit slot that failed its own checksum,
+/// and opens the store as an empty one, or as the one of the checkpoint before (4.6.0 rejects
+/// both). It reports nothing. So here the newest checkpoint's root page is damaged, and the other
+/// slot is torn: once so that it has no root, and once in its checksum alone.
+///
+/// The store is never the only word on what there was. A log that reaches back to what the store
+/// holds gives every row again, and one that doesn't is a refused start, at each start after it
+/// too. Neither depends on the horizon breadcrumb.
+#[test]
+fn a_store_that_redb_repairs_into_less_is_filled_from_the_log_or_refused() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Left {
+        Nothing,
+        TheCheckpointBefore,
+    }
+    const STORE: &str = "tables.redb";
+    const HORIZON: &str = "tables.redb.horizon";
+    let damage = |sim: &Sim, left: Left| {
+        // redb's header (`page_store/header.rs`): the newest slot's number in bit 0 of byte 9, and
+        // two slots of 128 bytes from byte 64, each with its version, whether it has a root for
+        // the tables and one for redb's own, the first one's page at byte 8, and a checksum.
+        let file = sim.disk().open(STORE).unwrap();
+        let mut header = [0u8; 320];
+        file.read_at(0, &mut header).unwrap();
+        assert_eq!(header[9] & 0b110, 0b010, "a store that a crash left open");
+        let newest = usize::from(header[9] & 1);
+        let slot = |n: usize| 64 + 128 * n;
+        let root = u64::from_le_bytes(header[slot(newest) + 8..][..8].try_into().unwrap());
+        let (index, region, order) = (root & 0xF_FFFF, (root >> 20) & 0xF_FFFF, root >> 59);
+        assert_eq!(
+            (region, order),
+            (0, 0),
+            "the root is one page of the first region"
+        );
+        file.write_at(4096 * (1 + index) + 64, &[0xFF; 64]).unwrap();
+        let other = slot(newest ^ 1) as u64;
+        match left {
+            Left::Nothing => file.write_at(other + 1, &[0, 0]).unwrap(),
+            Left::TheCheckpointBefore => file
+                .write_at(other + 127, &[!header[slot(newest ^ 1) + 127]])
+                .unwrap(),
+        }
+        file.sync().unwrap();
+    };
+    for left in [Left::Nothing, Left::TheCheckpointBefore] {
+        for (log, retain_segments, whole) in [
+            ("a whole log", usize::MAX, true),
+            ("a compacted log", 0, false),
+        ] {
+            for breadcrumb in [true, false] {
+                let case = format!("{left:?} left, {log}, breadcrumb {breadcrumb}");
+                let sim = Sim::with_faults(0x2EB7_0071, FaultConfig::none());
+                let cfg = DbConfig {
+                    wal: WalConfig {
+                        segment_bytes: 256,
+                        ..DbConfig::default().wal
+                    },
+                    store_path: STORE.to_string(),
+                    retain_segments,
+                    checkpoint_every: 0,
+                    ..DbConfig::default()
+                };
+                let open = || {
+                    let schema = Schema::new().table::<Square>();
+                    Db::open(Box::new(sim.disk()), cfg.clone(), schema)
+                };
+                let mut db = open().unwrap();
+                for k in 0..40 {
+                    db.transact(|tx| -> Result<(), ()> {
+                        tx.put(&Square {
+                            id: Id::from_raw(k),
+                            n: k * k,
+                        });
+                        Ok(())
+                    })
+                    .unwrap();
+                    if k == 9 || k == 29 {
+                        db.checkpoint().unwrap();
+                    }
+                }
+                let base = db.log_base();
+                assert_eq!(base == 0, whole, "{case}: the log starts at {base}");
+                sim.restart();
+                drop(db);
+
+                damage(&sim, left);
+                if !breadcrumb {
+                    sim.disk().remove(HORIZON).unwrap();
+                    sim.disk().sync_dir(HORIZON).unwrap();
+                }
+                // What redb makes of it, and it says nothing.
+                let found = Store::open(&sim.disk(), STORE)
+                    .unwrap()
+                    .applied_seq()
+                    .unwrap();
+                let expected = (left == Left::TheCheckpointBefore).then_some(9);
+                assert_eq!(found, expected, "{case}: what redb opens");
+
+                for start in 1..=2 {
+                    match open() {
+                        Ok(db) if whole => {
+                            assert_eq!(db.last_applied(), Some(39), "{case}, start {start}");
+                            let snap = db.snapshot().unwrap();
+                            let rows = snap.scan::<Square>().unwrap();
+                            let rows: Vec<u64> = rows.iter().map(|r| r.n).collect();
+                            assert_eq!(rows, (0..40).map(|k| k * k).collect::<Vec<_>>(), "{case}");
+                        }
+                        Ok(db) => panic!("{case}: served {:?}", db.last_applied()),
+                        Err(e) => {
+                            assert!(!whole, "{case}: {e}");
+                            let e = e.to_string();
+                            let holds = match left {
+                                Left::Nothing => "holds no records",
+                                Left::TheCheckpointBefore => "holds records only through seq 9",
+                            };
+                            assert!(e.contains(holds), "{case}: {e}");
+                            assert!(e.contains(&format!("starts at seq {base}")), "{case}: {e}");
+                            assert!(e.contains("restore this node from a replica or backup"));
+                        }
+                    }
+                }
+            }
+        }
     }
 }
