@@ -418,7 +418,7 @@ const MODELLED_REMOTE_GUARD: &str =
     "    if tx.get(id)?.is_some() {\n        return Ok(id);\n    }\n";
 
 /// A run of `modelled_remote`'s batch with the guard deleted (master seed
-/// 0xf931428f591be3a4: 230 of 244 tested runs failed), shrunk. Its workload
+/// 0xf931428f591be3a4: 215 of 244 tested runs failed), shrunk. Its workload
 /// places order 1 twice, the second time under a new key.
 const MODELLED_REMOTE_REPRO: &str = "charpente test --sim --filter each_order_is_charged_once --seed \
                                      0x120da7120f248458 --inputs 00 --faults-off \

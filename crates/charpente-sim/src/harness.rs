@@ -35,9 +35,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::outbound::OpenOutage;
 use crate::rng::splitmix64;
 use crate::{
-    Excused, FAULT_AXES, FaultConfig, Outcome, Sim, UniverseEnd, UniverseFailure,
+    Excused, FAULT_AXES, FaultConfig, Outage, Outcome, Sim, UniverseEnd, UniverseFailure,
     ambient_base_seed, axis_on, run_app_universe,
 };
 
@@ -346,6 +347,8 @@ pub struct Failure {
     pub message: String,
     /// The inputs this run drew, by name, in draw order.
     pub drawn: Vec<(&'static str, String)>,
+    /// The provider outage that opened in this run, if one did.
+    pub(crate) outage: Option<OpenOutage>,
     /// What a `--seed` run was replayed with, so its repro passes them back.
     pub(crate) inputs: Option<Vec<u64>>,
     pub(crate) faults_off: Vec<&'static str>,
@@ -371,6 +374,7 @@ pub(crate) struct Shrunk {
     pub drawn: Vec<(&'static str, String)>,
     pub message: String,
     pub coverage: BTreeMap<&'static str, u64>,
+    pub outage: Option<OpenOutage>,
     /// The seed's config with `faults_off` turned off.
     pub config: FaultConfig,
     /// Candidate runs replayed, kept or not; at most `SHRINK_BUDGET`.
@@ -512,6 +516,7 @@ impl<'a> Shrinker<'a> {
                 drawn: first.drawn.clone(),
                 message: first.message.clone(),
                 coverage: first.coverage.clone(),
+                outage: first.outage.clone(),
                 config: first.config.clone(),
                 replays: 0,
                 replay_inputs: false,
@@ -556,6 +561,7 @@ impl<'a> Shrinker<'a> {
             drawn: failed.drawn,
             message: failed.message,
             coverage: failed.coverage,
+            outage: failed.outage,
             config: failed.config,
             replays: self.best.replays,
             smaller: true,
@@ -1319,6 +1325,7 @@ impl Failure {
             coverage: failed.coverage.clone(),
             message: failed.message.clone(),
             drawn: failed.drawn.clone(),
+            outage: failed.outage.clone(),
             inputs: None,
             faults_off: Vec::new(),
             shrunk: None,
@@ -1786,6 +1793,14 @@ fn render_json(batch: &Batch) -> String {
         config_json(shown.config, &mut out);
         out.push_str(",\"fired\":");
         coverage_json(shown.coverage, &mut out);
+        out.push_str(",\"outage\":");
+        match shown.outage {
+            None => out.push_str("null"),
+            Some(open) => out.push_str(&format!(
+                "{{\"host\":\"{}\",\"at_ns\":{},\"refused\":{}}}",
+                open.host, open.at, open.refused
+            )),
+        }
         out.push_str(",\"message\":\"");
         json_escape(shown.message, &mut out);
         out.push_str("\",\"inputs\":[");
@@ -1919,14 +1934,20 @@ fn config_json(cfg: &FaultConfig, out: &mut String) {
     out.push_str(&format!(
         ",\"clock_skew\":{},\"clock_step_back\":{{\"chance\":{},\"max_ns\":{}}},\
          \"clock_downtime\":{{\"chance\":{},\"max_ns\":{}}},\
-         \"outbound_outage\":{{\"start_ns\":{},\"length_ns\":{}}}}}",
+         \"outbound_outage\":{}}}",
         cfg.clock_skew,
         cfg.clock_step_back.0,
         cfg.clock_step_back.1.as_nanos(),
         cfg.clock_downtime.0,
         cfg.clock_downtime.1.as_nanos(),
-        cfg.outbound_outage.0.as_nanos(),
-        cfg.outbound_outage.1.as_nanos(),
+        cfg.outbound_outage
+            .as_ref()
+            .map_or("null".to_string(), |o| format!(
+                "{{\"call\":{},\"lands\":{},\"length_ns\":{}}}",
+                o.call,
+                o.lands,
+                o.length.as_nanos()
+            )),
     ));
 }
 
@@ -2275,6 +2296,7 @@ struct FailureRun<'a> {
     message: &'a str,
     config: &'a FaultConfig,
     coverage: &'a BTreeMap<&'static str, u64>,
+    outage: Option<&'a OpenOutage>,
     drawn: &'a [(&'static str, String)],
     inputs: Option<&'a [u64]>,
     faults_off: &'a [&'static str],
@@ -2286,6 +2308,7 @@ fn failure_run(f: &Failure) -> FailureRun<'_> {
             message: &s.message,
             config: &s.config,
             coverage: &s.coverage,
+            outage: s.outage.as_ref(),
             drawn: &s.drawn,
             inputs: s.replay_inputs.then_some(&s.choices[..]),
             faults_off: &s.faults_off,
@@ -2294,6 +2317,7 @@ fn failure_run(f: &Failure) -> FailureRun<'_> {
             message: &f.message,
             config: &f.config,
             coverage: &f.coverage,
+            outage: f.outage.as_ref(),
             drawn: &f.drawn,
             inputs: f.inputs.as_deref(),
             faults_off: &f.faults_off,
@@ -2316,6 +2340,9 @@ fn human_failure_block(f: &Failure) -> String {
         f.seed,
         crate::render_fired(shown.coverage),
     );
+    if let (Some(drawn), Some(open)) = (&shown.config.outbound_outage, shown.outage) {
+        block.push_str(&format!("  outage: {}\n", outage_line(drawn, open)));
+    }
     if !shown.drawn.is_empty() {
         let inputs: Vec<String> = shown
             .drawn
@@ -2325,10 +2352,6 @@ fn human_failure_block(f: &Failure) -> String {
         block.push_str(&format!("  inputs: {}\n", inputs.join(", ")));
     }
     if let Some(s) = &f.shrunk {
-        let count = |n: usize, noun: &str| match n {
-            1 => format!("1 {noun}"),
-            _ => format!("{n} {noun}s"),
-        };
         let replays = count(s.replays as usize, "replay");
         if s.smaller {
             // What shrank, in words. A shrink that kept the draw count and
@@ -2389,6 +2412,38 @@ fn human_failure_block(f: &Failure) -> String {
         repro(f.test, f.seed, shown.inputs, shown.faults_off)
     ));
     block
+}
+
+fn count(n: usize, noun: &str) -> String {
+    match n {
+        1 => format!("1 {noun}"),
+        _ => format!("{n} {noun}s"),
+    }
+}
+
+/// What a provider outage did to a failing run: which call it opened on, what
+/// became of that call, how many it refused after it, and the rule for a job in
+/// that position. `fired:` counts refusals, and a count does not say which
+/// call is in doubt.
+fn outage_line(drawn: &Outage, open: &OpenOutage) -> String {
+    let (host, call, length) = (open.host, drawn.call, drawn.length.as_secs_f64());
+    let at = open.at as f64 / 1e9;
+    let refused = open.refused as usize;
+    if drawn.lands {
+        format!(
+            "{host}'s call {call}, {at:.3} s into the run, reached it and its reply was lost; it \
+             then refused {} in {length} s. That call may have been applied: send its work again \
+             only under the same key (GUIDE §8, \"Reading a failure\")",
+            count(refused, "call")
+        )
+    } else {
+        format!(
+            "{host} refused its call {call}, {at:.3} s into the run, and {} in {length} s. A job \
+             can run out of attempts in an outage: do what it still owes in on_dead (GUIDE §8, \
+             \"Reading a failure\")",
+            count(refused, "more call")
+        )
+    }
 }
 
 /// Whether two failure messages are one failure: equal once every run of
@@ -2602,7 +2657,7 @@ mod tests {
             clock_skew: 41_207_118_532,
             clock_step_back: (0.0, Duration::ZERO),
             clock_downtime: (0.5, Duration::from_secs(3 * 86_400)),
-            outbound_outage: (Duration::ZERO, Duration::ZERO),
+            outbound_outage: None,
         };
         let mut failure = Failure {
             test: "receipts_exactly_once",
@@ -2615,6 +2670,7 @@ mod tests {
                 ("key", "77".into()),
                 ("order", "[1, 0]".into()),
             ],
+            outage: None,
             inputs: None,
             faults_off: Vec::new(),
             shrunk: Some(Shrunk {
@@ -2623,6 +2679,7 @@ mod tests {
                 drawn: vec![("key", "3".into()), ("order", "[1, 0]".into())],
                 message: "exactly-once violated: hits 2, done 1 for key 3".to_string(),
                 coverage: BTreeMap::from([("fault:dir-entry", 3), ("restart", 7)]),
+                outage: None,
                 config,
                 replays: 87,
                 replay_inputs: true,
@@ -2654,6 +2711,7 @@ mod tests {
             drawn: failure.drawn.clone(),
             message: failure.message.clone(),
             coverage: failure.coverage.clone(),
+            outage: None,
             config: first.config,
             replays: 41,
             replay_inputs: false,
@@ -2686,6 +2744,7 @@ mod tests {
             coverage: BTreeMap::new(),
             message: first.to_string(),
             drawn: drawn(from),
+            outage: None,
             inputs: None,
             faults_off: Vec::new(),
             shrunk: Some(Shrunk {
@@ -2694,6 +2753,7 @@ mod tests {
                 drawn: drawn(to),
                 message: shrunk.to_string(),
                 coverage: BTreeMap::new(),
+                outage: None,
                 config: FaultConfig::none(),
                 replays: 10,
                 replay_inputs: false,
@@ -3035,7 +3095,7 @@ mod tests {
             clock_skew: -73_000_000_000,
             clock_step_back: (0.012, Duration::from_secs(120)),
             clock_downtime: (0.5, Duration::from_secs(3 * 86_400)),
-            outbound_outage: (Duration::ZERO, Duration::ZERO),
+            outbound_outage: None,
         };
         let mut json = String::new();
         config_json(&cfg, &mut json);
@@ -3051,6 +3111,70 @@ mod tests {
             );
         }
         assert!(json.contains("\"dir_entry_loss\":0.477"), "{json}");
+        assert!(json.ends_with(",\"outbound_outage\":null}"), "{json}");
+    }
+
+    /// A failing run in which an outage opened says which call it opened on,
+    /// what became of that call, how many it refused after it and the rule
+    /// that follows, and `--format json` carries the same facts. A run whose
+    /// outage waited for a call the app never made says nothing. Each seed is
+    /// the first to draw its case, and the JSON's config shows it.
+    #[test]
+    fn a_failure_names_the_outage_that_opened_in_it() {
+        fn five_calls_then_fails(sim: &mut Sim) -> Result<(), String> {
+            use charpente_core::io::{Clock as _, HttpMethod, IdempotencyKey, Outbound as _};
+            sim.remote("pay.test", crate::outbound::Recorder::new());
+            let outbound = sim.outbound(&["pay.test"]).unwrap();
+            for n in 1..=5u8 {
+                sim.clock().sleep(Duration::from_millis(1500));
+                let call = crate::OutboundCall {
+                    host: "pay.test",
+                    method: HttpMethod::Post,
+                    path: "/charge".into(),
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                    key: IdempotencyKey::from_bytes([n; 16]),
+                };
+                outbound.start(n.into(), call).unwrap();
+            }
+            Err("toy failure after five calls".into())
+        }
+        let check = sim_test("solo", five_calls_then_fails);
+        for (seed, drawn, opened, want) in [
+            (
+                0x12,
+                r#""outbound_outage":{"call":3,"lands":true,"length_ns":14400000000000}}"#,
+                r#""outage":{"host":"pay.test","at_ns":4500000000,"refused":2}"#,
+                Some(
+                    "pay.test's call 3, 4.500 s into the run, reached it and its reply was lost; \
+                     it then refused 2 calls in 14400 s. That call may have been applied: send \
+                     its work again only under the same key (GUIDE §8, \"Reading a failure\")",
+                ),
+            ),
+            (
+                0x1e,
+                r#""outbound_outage":{"call":3,"lands":false,"length_ns":1800000000000}}"#,
+                r#""outage":{"host":"pay.test","at_ns":4500000000,"refused":2}"#,
+                Some(
+                    "pay.test refused its call 3, 4.500 s into the run, and 2 more calls in 1800 \
+                     s. A job can run out of attempts in an outage: do what it still owes in \
+                     on_dead (GUIDE §8, \"Reading a failure\")",
+                ),
+            ),
+            (
+                0xc,
+                r#""outbound_outage":{"call":10,"lands":true,"length_ns":60000000000}}"#,
+                r#""outage":null"#,
+                None,
+            ),
+        ] {
+            let batch = run_single_seed(&[&check], seed, None, &[]);
+            let json = render_json(&batch);
+            assert!(json.contains(drawn), "seed {seed:#x} draws {drawn}: {json}");
+            assert!(json.contains(opened), "seed {seed:#x}, {opened}: {json}");
+            let block = human_failure_block(&batch.report.failures[0]);
+            assert_eq!(line(&block, "  outage: "), want, "seed {seed:#x}");
+        }
     }
 
     #[test]
@@ -4804,6 +4928,7 @@ mod tests {
             coverage: first.coverage.clone(),
             message: first.message.clone(),
             drawn: first.drawn.clone(),
+            outage: None,
             inputs: None,
             faults_off: Vec::new(),
             shrunk: Some(shrunk),

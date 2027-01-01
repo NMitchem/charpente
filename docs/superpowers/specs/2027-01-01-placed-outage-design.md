@@ -375,12 +375,12 @@ after `fired:`, in a run whose outage opened. This is the day-out bug of §9 und
 
 ```text
 sim failure in fresh_renewals_charge_once: double charge: pay.test applied the renewal of plan=1 2 times
-  seed:   0xb2d01c5cd787629d
-  fired:  dead:Fresh: 1, fault:outbound_outage: 4, fault:outbound_outage_landed: 1, outbound:completed: 5, restart: 1
+  seed:   0x71912602542ec9fb
+  fired:  day-out:died: 1, dead:Fresh: 1, fault:outbound_outage: 4, fault:outbound_outage_landed: 1, outbound:completed: 5, restart: 1
   outage: pay.test's call 1, 86400.001 s into the run, reached it and its reply was lost; it then refused 4 calls in 1800 s. That call may have been applied: send its work again only under the same key (GUIDE §8, "Reading a failure")
   inputs: plans=1
-  shrunk: plans 4 to 1, 11 faults off, in 13 replays
-  repro:  charpente test --sim --filter fresh_renewals_charge_once --seed 0xb2d01c5cd787629d --inputs 00 --faults-off write_error,sync_error,crash_apply,crash_torn,dir_entry_loss,object_put_error,outbound_lost_request,disk_latency,clock_skew,clock_step_back,clock_downtime
+  shrunk: plans 3 to 1, 7 faults off, in 9 replays
+  repro:  charpente test --sim --filter fresh_renewals_charge_once --seed 0x71912602542ec9fb --inputs 00 --faults-off sync_error,read_error,object_put_error,object_get_error,disk_latency,net_latency,clock_skew
 ```
 
 When the opening call did not land, the line reads:

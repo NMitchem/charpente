@@ -179,13 +179,16 @@ impl Remote for Gateway {
     }
 }
 
-// `fault:outbound_lost_reply` is what makes "once" a claim: a lost reply is
-// the only way a charge is sent twice. The gateway's own 503s retry without
-// it, so a batch that never lost a reply would pass a double charge. The
-// axis is on in a quarter of runs, at a rate under 3% a call, so the order
-// count is what makes it fire: with 48 to 96 orders a reply is lost in about
-// one run in seventeen, and a 256-run batch misses it about once in five
-// million batches. With 4 to 8 orders it missed 15 batches in 1000.
+// `fault:outbound_lost_reply` is what makes "once" a claim: a charge is sent
+// again after it was applied only when its reply never came back. An outage's
+// opening call can lose its reply too (`fault:outbound_outage_landed`), but
+// the gateway then stays away, and that charge may die before it is sent
+// again. The gateway's own 503s retry without either, so a batch that never
+// lost a reply would pass a double charge. The axis is on in a quarter of
+// runs, at a rate under 3% a call, so the order count is what makes it fire:
+// with 48 to 96 orders a reply is lost in about one run in eighteen, and a
+// 256-run batch misses it about once in a million and a half batches. With 4
+// to 8 orders it missed 15 batches in 1000.
 charpente_sim::sim_tests! {
     each_order_is_charged_once require ["fault:outbound_lost_reply", "outbound:checked"],
 }

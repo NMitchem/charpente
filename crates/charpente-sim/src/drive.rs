@@ -338,8 +338,10 @@ impl<'s> Drive<'s> {
     ///   and `sim.quiesce_clock_faults()` always, and
     ///   `sim.quiesce_outbound_faults()` when the freshly built app declares
     ///   hosts (`App::outbound_hosts`, read before the kernel takes them).
-    ///   A drawn `outbound_outage` is not a roll, so it still refuses its
-    ///   host's calls until its own end. The boot goes through
+    ///   A drawn `outbound_outage` is not a roll. It opens at its drawn call,
+    ///   here or in the phase, and refuses its host's calls until its own
+    ///   end; where that call lands, only its reply is lost. The boot goes
+    ///   through
     ///   [`wait_out_clock_refusal`], so a node an earlier step back left
     ///   behind its store's recorded time waits past the instant its refusal
     ///   names and boots again. The kernel is built with the outbound handle
@@ -370,10 +372,11 @@ impl<'s> Drive<'s> {
     ///   its wait is one extension, and a chain that never settles meets the
     ///   cap. Otherwise it runs again, as one
     ///   extension, as far as the most, over those rows, of the row's wait
-    ///   (to its due time; none once it is due) or the drawn outage's
+    ///   (to its due time; none once it is due) or the open outage's
     ///   remaining length, whichever is longer, plus its job's declared
-    ///   timeout plus 1 s. So a retry's wait costs a wake-up, so does an
-    ///   outage, and the app never sizes `tail` to its retry policy. No
+    ///   timeout plus 1 s. So a retry's wait costs a wake-up, an outage one
+    ///   more (or two, when it opens during an extension), and the app never
+    ///   sizes `tail` to its retry policy. No
     ///   extension runs past the year 2262. An app with no host has no
     ///   outbound row and is never extended. [`Recovered::extensions`] counts
     ///   the extensions, and [`Recovered::wall`] is the wall time it stopped
@@ -793,14 +796,12 @@ fn unsettled(
 }
 
 /// Virtual time left in the universe's drawn provider outage
-/// (`FaultConfig::outbound_outage`): none when none was drawn (a length of
-/// zero) or once it has ended.
+/// (`FaultConfig::outbound_outage`): none until a call has opened it, and none
+/// once it has ended.
 fn outage_left(sim: &Sim) -> Duration {
-    let (start, length) = sim.world.cfg.outbound_outage;
-    if length.is_zero() {
-        return Duration::ZERO;
-    }
-    (start + length).saturating_sub(Duration::from_nanos(sim.now().as_nanos()))
+    let now = sim.now().as_nanos();
+    let open = &sim.world.lock().outbound.outage;
+    Duration::from_nanos(open.as_ref().map_or(0, |o| o.until.saturating_sub(now)))
 }
 
 /// `start` plus `offset` in virtual nanoseconds, saturating: a horizon past

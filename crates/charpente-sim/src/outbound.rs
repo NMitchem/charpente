@@ -7,9 +7,10 @@
 //! later draw (`object.rs`'s lesson) — and rolls on every call, whatever the
 //! others decide, so turning one axis on or off moves no other axis's draws.
 //! `Sim::quiesce_outbound_faults` stops every roll alike for the rest of the
-//! universe. Delivery and reply times are drawn at `start`, so `poll` is a pure
-//! virtual-time check. Models run under the world lock: a model must never call
-//! back into the `Sim`.
+//! universe. The provider outage is no roll: the host's drawn call opens it,
+//! before or after that. Delivery and reply times are drawn at `start`, so
+//! `poll` is a pure virtual-time check. Models run under the world lock: a
+//! model must never call back into the `Sim`.
 
 use std::any::Any;
 use std::collections::BTreeMap;
@@ -185,6 +186,19 @@ enum Fate {
     },
 }
 
+/// The provider outage a call opened (`FaultConfig::outbound_outage`), which a
+/// failure reports as its `outage:` line.
+#[derive(Clone, Debug)]
+pub(crate) struct OpenOutage {
+    pub host: &'static str,
+    /// Virtual nanos at the opening call, and at the first instant a call is
+    /// answered again.
+    pub at: u64,
+    pub until: u64,
+    /// The calls it has refused since the opening one.
+    pub refused: u64,
+}
+
 struct Flight {
     handle: u64,
     token: u64,
@@ -220,6 +234,10 @@ pub(crate) struct OutboundWorld {
     /// call and only when the axis is on.
     outage_pick: Rng,
     outage_host: Option<String>,
+    /// Calls made to `outage_host` so far, by every handle.
+    outage_calls: u32,
+    /// The outage, from the call that opens it on.
+    pub(crate) outage: Option<OpenOutage>,
     /// The hosts the app declared: `Sim::outbound`'s list at the world's
     /// first call, which the outage's pick ranges over.
     pub(crate) declared: Option<std::collections::BTreeSet<String>>,
@@ -242,6 +260,8 @@ impl OutboundWorld {
             latency: keyed_stream(seed, "outbound-rt:latency"),
             outage_pick: keyed_stream(seed, "outbound_outage_host"),
             outage_host: None,
+            outage_calls: 0,
+            outage: None,
             declared: None,
         }
     }
@@ -322,10 +342,11 @@ impl Outbound for SimOutbound {
             "{}",
             no_model(call.host)
         );
-        // The outage is a window of virtual time on one host, not a roll: it
-        // draws nothing per call and ignores `quiet`, so it outlives a tail.
-        let (start, length) = cfg.outbound_outage;
-        let outage = !length.is_zero() && {
+        // The outage is opened by one call to one host, not by a roll: it
+        // draws nothing per call and ignores `quiet`, so it can open in a tail
+        // and outlives one.
+        let (mut away, mut lands) = (false, false);
+        if let Some(drawn) = &cfg.outbound_outage {
             if outbound.outage_host.is_none() {
                 let hosts = outbound.declared.as_ref().expect("a call needs a handle");
                 let n = hosts.len() as u64;
@@ -334,9 +355,28 @@ impl Outbound for SimOutbound {
                     outbound.outage_host = hosts.iter().nth(pick).cloned();
                 }
             }
-            let (start, end) = (start.as_nanos() as u64, (start + length).as_nanos() as u64);
-            outbound.outage_host.as_deref() == Some(call.host) && (start..end).contains(&now)
-        };
+            if outbound.outage_host.as_deref() == Some(call.host) {
+                outbound.outage_calls += 1;
+                match &mut outbound.outage {
+                    None if outbound.outage_calls == drawn.call.get() => {
+                        let length = u64::try_from(drawn.length.as_nanos()).unwrap_or(u64::MAX);
+                        outbound.outage = Some(OpenOutage {
+                            host: call.host,
+                            at: now,
+                            until: now.saturating_add(length),
+                            refused: 0,
+                        });
+                        lands = drawn.lands;
+                        away = !lands;
+                    }
+                    Some(open) if now < open.until => {
+                        open.refused += 1;
+                        away = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
         // Every axis rolls once per call, whatever the others decide, so
         // turning one on or off moves no other axis's draw. A draw that only
         // its own axis's roll gates (the throttle's status, the slow think
@@ -369,8 +409,14 @@ impl Outbound for SimOutbound {
         };
         let reply_lost = !outbound.quiet && outbound.lost_reply.chance(cfg.outbound_lost_reply);
         let mut cover = |key| *coverage.entry(key).or_insert(0) += 1;
-        let fate = if outage || refused {
-            cover(if outage {
+        let fate = if lands {
+            cover("fault:outbound_outage_landed");
+            Fate::Delivered {
+                deliver_at: now + up,
+                reply_at: None,
+            }
+        } else if away || refused {
+            cover(if away {
                 "fault:outbound_outage"
             } else {
                 "fault:outbound_refused"
@@ -483,7 +529,7 @@ fn completes_at(f: &Flight) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{FaultConfig, Sim};
+    use crate::{FaultConfig, Outage, Sim};
     use charpente_core::io::{
         Clock, HttpMethod, IdempotencyKey, Instant, Outbound, OutboundCall, OutboundReply,
         OutboundWake,
@@ -614,6 +660,107 @@ mod tests {
         );
         sim.with_remote("pay.test", |r: &Recorder| assert!(r.calls().is_empty()));
         assert_eq!(sim.coverage().get("fault:outbound_lost_request"), Some(&1));
+    }
+
+    /// An outage opens at its host's third call, at that call's own start, and
+    /// ends `length` later: a call a nanosecond before its end is refused and
+    /// one at its end is answered. The count is the host's, so a second
+    /// process's calls are in it. Where the opening call lands, the model
+    /// handles it and no reply comes back; where it does not, it is refused
+    /// like the rest.
+    #[test]
+    fn an_outage_opens_at_its_drawn_call_and_lasts_its_length() {
+        const LENGTH: Duration = Duration::from_secs(60);
+        const NANO: Duration = Duration::from_nanos(1);
+        for lands in [true, false] {
+            let outage = Outage {
+                call: 3.try_into().unwrap(),
+                lands,
+                length: LENGTH,
+            };
+            let sim = Sim::with_faults(1, faults(|c| c.outbound_outage = Some(outage)));
+            sim.remote("pay.test", Recorder::new());
+            let (a, b) = (
+                sim.outbound(&["pay.test"]).unwrap(),
+                sim.outbound(&["pay.test"]).unwrap(),
+            );
+            let mut n = 0;
+            let mut answer = |ob: &SimOutbound| {
+                n += 1;
+                ob.start(u64::from(n), call(n)).unwrap();
+                let answers = drain(ob).into_iter().map(|(token, r)| {
+                    assert_eq!(token, u64::from(n));
+                    r.map(|r| r.status).map_err(|e| e.kind())
+                });
+                answers.collect::<Vec<_>>()
+            };
+            const REFUSED: [Result<u16, io::ErrorKind>; 1] =
+                [Err(io::ErrorKind::ConnectionRefused)];
+            assert_eq!(answer(&a), [Ok(200)], "call 1");
+            assert_eq!(answer(&b), [Ok(200)], "call 2, another process's");
+            sim.clock().sleep(Duration::from_secs(5));
+            let opening = answer(&a);
+            match lands {
+                true => assert_eq!(opening, [], "call 3 lands, and its reply is lost"),
+                false => assert_eq!(opening, REFUSED, "call 3 is refused"),
+            }
+            assert_eq!(answer(&b), REFUSED, "call 4, at the same instant");
+            sim.clock().sleep(LENGTH - NANO);
+            assert_eq!(answer(&a), REFUSED, "call 5, a nanosecond before the end");
+            sim.clock().sleep(NANO);
+            assert_eq!(answer(&a), [Ok(200)], "call 6, at the end");
+
+            let handled = sim.with_remote("pay.test", |r: &Recorder| {
+                r.calls().iter().map(|c| c.body[0]).collect::<Vec<_>>()
+            });
+            assert_eq!(
+                handled,
+                if lands {
+                    vec![1, 2, 3, 6]
+                } else {
+                    vec![1, 2, 6]
+                }
+            );
+            let coverage = sim.coverage();
+            assert_eq!(
+                (
+                    coverage.get("fault:outbound_outage_landed").copied(),
+                    coverage.get("fault:outbound_outage").copied(),
+                ),
+                if lands {
+                    (Some(1), Some(2))
+                } else {
+                    (None, Some(3))
+                }
+            );
+            let world = sim.world.lock();
+            let open = world.outbound.outage.as_ref().unwrap();
+            assert_eq!(
+                (open.host, open.at, open.until, open.refused),
+                ("pay.test", 5_000_000_000, 65_000_000_000, 2)
+            );
+        }
+    }
+
+    /// A length past the end of virtual time is an outage that never ends.
+    #[test]
+    fn an_outage_longer_than_the_clock_never_ends() {
+        for length in [Duration::MAX, Duration::from_nanos(u64::MAX)] {
+            let outage = Outage {
+                call: 1.try_into().unwrap(),
+                lands: false,
+                length,
+            };
+            let sim = Sim::with_faults(1, faults(|c| c.outbound_outage = Some(outage)));
+            sim.remote("pay.test", Recorder::new());
+            let ob = sim.outbound(&["pay.test"]).unwrap();
+            sim.clock().sleep(Duration::from_secs(1));
+            ob.start(1, call(1)).unwrap();
+            sim.clock().sleep(Duration::from_secs(100 * 365 * 86_400));
+            ob.start(2, call(2)).unwrap();
+            let refused = drain(&ob).iter().filter(|(_, r)| r.is_err()).count();
+            assert_eq!(refused, 2, "{length:?}");
+        }
     }
 
     #[test]
