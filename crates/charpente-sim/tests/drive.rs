@@ -3098,6 +3098,7 @@ fn loss_is_judged_exactly_against_ground_truth() {
     judge_against_ground_truth(1_000, 0x5B1_0000);
 }
 
+#[allow(clippy::disallowed_methods)] // a by-hand scan's settings
 fn env_u64(name: &str, default: u64) -> u64 {
     std::env::var(name).ok().map_or(default, |v| {
         let v = v.trim();

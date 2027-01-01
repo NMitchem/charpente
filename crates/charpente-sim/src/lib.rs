@@ -2678,6 +2678,7 @@ pub fn run_universes_in(
 }
 
 #[doc(hidden)]
+#[allow(clippy::disallowed_methods)] // the runner's own edge: the seed a repro line sets
 pub fn run_universes_from_in(
     package: &str,
     file: &str,
@@ -3018,6 +3019,7 @@ macro_rules! run_universes_swarm_with {
 
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::disallowed_methods)] // the runner's own edge: the seed a repro line sets
 pub fn run_universes_swarm_with_in(
     package: &str,
     file: &str,
@@ -3514,23 +3516,9 @@ macro_rules! sim_tests {
                     require: &[$($($key),*)?],
                 },
             )+];
-            // The environment is read once, here and nowhere else
-            // (`HarnessArgs::with_env`): `charpente test --mutants` turns
-            // shrinking off through it, and can pin the master seed and run
-            // a quick pass.
-            let args = match $crate::harness::HarnessArgs::parse(::std::env::args().skip(1))
-                .and_then(|args| args.with_env(|name| ::std::env::var_os(name)))
-                .map(|args| args.with_package(::std::env!("CARGO_PKG_NAME")))
-            {
-                Ok(args) => args,
-                Err(usage) => {
-                    ::std::eprintln!("{usage}");
-                    ::std::process::exit(2);
-                }
-            };
-            // Not `.lock()`: the app's runs may print, and would wait for it.
-            let code = $crate::harness::run(tests, &args, &mut ::std::io::stdout());
-            ::std::process::exit(code);
+            // Nothing ambient is spelled here: a verdict's fence reads what this
+            // expands to as the app's own code.
+            $crate::harness::main(tests, ::std::env!("CARGO_PKG_NAME"))
         }
     };
 }
