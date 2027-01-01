@@ -447,8 +447,11 @@ fn a_rejecting_migration_names_the_row_and_leaves_the_store_untouched() {
     let err = db.migrate_schema().unwrap_err();
     assert_eq!(
         err.to_string(),
-        "migrating table \"Widget\" row 2: row 2 has count 2, which this migration \
-         deliberately refuses"
+        "table \"Widget\" can't be migrated from version 1 to version 2: its migration refuses \
+         1 of its rows (row 2: row 2 has count 2, which this migration deliberately refuses). \
+         No row was changed, so a build that could open this directory before still can. Fix: \
+         make the table's TableMigration take these rows, or change them with the build that \
+         wrote them, and start again (GUIDE §12)"
     );
     assert!(
         Refusal::of(&err).is_some(),
@@ -785,6 +788,9 @@ fn caseb_rebuild_before_migration_barriers_then_the_remedy_clears_it() {
 /// refuse by name.
 #[test]
 fn finding2_cross_fingerprint_resume_refuses_by_name() {
+    thread_local! {
+        static REFUSING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
     // Two v2 shapes, same version, different fingerprint AND layout. `Widget2A`
     // begins the migration (rejecting row count 2 so batch 1 commits and the
     // watermark lands at row id 1); `Widget2B` tries to resume it.
@@ -828,7 +834,7 @@ fn finding2_cross_fingerprint_resume_refuses_by_name() {
     impl TableMigration for Widget2A {
         type Prev = WidgetV1;
         fn migrate(prev: WidgetV1) -> Result<Widget2A, MigrationError> {
-            if prev.count == 2 {
+            if prev.count == 2 && REFUSING.get() {
                 return Err(MigrationError::Reject("A refuses count 2".to_string()));
             }
             Ok(Widget2A {
@@ -897,8 +903,8 @@ fn finding2_cross_fingerprint_resume_refuses_by_name() {
         migration_batch_size: 2,
         ..cfg()
     };
-    // Begin under A: batch 1 (rows 0,1) commits, batch 2 (row 2) rejects →
-    // durable in-flight watermark at row id 1, migrating_to=Some(2).
+    // Begin under A: batch 1 (rows 0,1) commits, batch 2 (row 2) rejects, which the check before
+    // the first write didn't → durable in-flight watermark at row id 1, migrating_to=Some(2).
     {
         let mut db = Db::open(
             Box::new(sim.disk()),
@@ -908,7 +914,9 @@ fn finding2_cross_fingerprint_resume_refuses_by_name() {
                 .migration::<Widget2A>("Widget"),
         )
         .unwrap();
-        db.migrate_schema().unwrap_err();
+        let plan = db.plan_migration().unwrap();
+        REFUSING.set(true);
+        db.run_migration(plan).unwrap_err();
     }
     // Resume under B (same version 2, fingerprint 0x2b2b ≠ 0x2a2a): refused by
     // name — no mixed-shape table.

@@ -1228,8 +1228,9 @@ the table's first data write in the same effects record (adoption-at-first-write
 `Db::open` writes nothing unless it migrates, so pinned seeds' fault schedules are
 undisturbed). The read-only check runs at every `Db::open` on every node, an ordinary
 follower's included, where it is a no-op admit for a converged, same-binary node. The
-rewrite itself is a separate step, `migrate_schema()`. The kernel runs it at startup,
-before serving anything, on a node that is writable (single node or primary). A follower
+rewrite itself is a separate step, `migrate_schema()`. The kernel runs it when it is built,
+before its first write and before serving anything, on a node that is writable (single node
+or primary). A follower
 runs it only at promote, resuming any in-flight watermark the dead primary left. An
 ordinary follower never runs it and receives the rewrite only through shipped `MigratePut`
 records (below).
@@ -1252,6 +1253,20 @@ migration chain link; and a migration-transform failure (a rejecting
 replay, reduce the barrier's remedy to "run the previous binary once to a clean shutdown,
 then upgrade", with no new operator verb.
 
+**A start refused over a row changes none.** `migrate_schema` is two calls.
+`plan_migration` takes every table that is behind, checks its gate and its chain, and runs
+every step over every row it is due for, one batch at a time, keeping nothing. Whatever can
+refuse a migration does it there, before the first record: a missing step, a rejected row, a
+row whose new form is larger than a log record holds. `run_migration` then writes, and takes
+a plan only if no record was written since it was made. A refusal half way would leave a
+directory with an interrupted migration, which the previous binary refuses, so no build could
+start on it. `promote` plans before its durable role flip, for the same reason. What is left
+is a `migrate` that answers by something besides its row: it passes the plan and can stop the
+rewrite half way, and the text says so. The price is a second read of the tables that
+changed, at the one start that changes them. Until a table is migrated, `Group::stage`
+refuses every put and delete to it (`TableBehindRefusal`) except the executor's own, because
+a row of the new version among the old ones is one that neither binary can read.
+
 **Execution: `MigratePut`.** The rewrite is an ordinary sequence of `Db::transact` calls
 using one new effect kind, `MigratePut(table, id, bytes)`. It is applied everywhere (live
 commit, crash-replay, follower apply) by overwriting the row's stored bytes without
@@ -1259,7 +1274,9 @@ decoding the old value and leaving indexes untouched, so the second
 decode-under-the-wrong-version path (`Writer::replace_row`'s index-upkeep decode) never
 sees a mid-migration row. The executor batches `DbConfig::migration_batch_size` rows (at
 least 1, default 1000; 0 is refused by name before anything is written, since an empty
-batch is the close-out signal) per transaction over a bounded range read. It commits each
+batch is the close-out signal) per transaction over a bounded range read. A batch also ends
+where its rows stop fitting in one log record, and a read after 8 MiB, which bounds the
+memory for a table of large rows. It commits each
 batch's rewrites and its watermark advance (`migrating_through`) together, so a crash
 between them is impossible by construction. The closing transaction clears the watermark
 and bumps `(version, fingerprint)` to the target. That is the single moment a table is

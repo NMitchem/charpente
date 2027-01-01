@@ -433,9 +433,8 @@ pub fn degenerate_window_reason(name: &str, ops: u64, duration: Duration) -> Opt
 /// break this crate's own smokes and manual repros (the kernel smoke's 500
 /// requests span several seconds on any device doing real `F_FULLFSYNC`s,
 /// since this layer costs two durable syncs per request), high enough that
-/// the fixed costs enclosed in the window — `Kernel::run`'s entry
-/// `migrate_schema()` and its shutdown `checkpoint()` — cannot dominate the
-/// rate they are divided into.
+/// the fixed cost enclosed in the window — `Kernel::run`'s shutdown
+/// `checkpoint()` — cannot dominate the rate it is divided into.
 pub const MIN_MEASURED_WINDOW: Duration = Duration::from_secs(1);
 
 /// The batch-shaped sibling of `degenerate_window_reason`: bounds the

@@ -439,13 +439,7 @@ fn open_node(sim: &Sim, rig: &mut Rig) -> Result<Option<Kernel>, String> {
         let opened = Kernel::new(app, Box::new(clock));
         rig.one_read(read, "Kernel::new")?;
         match opened {
-            Ok(mut kernel) => {
-                // `Kernel::run`'s preamble, since this rig drives `step`.
-                kernel
-                    .app_mut_for_tests()
-                    .db_for_tests()
-                    .migrate_schema()
-                    .map_err(|e| format!("migrate_schema: {e}"))?;
+            Ok(kernel) => {
                 let beat_due = schedule_due(kernel.app().db(), BEAT)?;
                 rig.events.push(Event::Open {
                     read,
@@ -1537,14 +1531,7 @@ fn open_replicated(sim: &Sim, node: &mut Node) -> Result<bool, String> {
             ));
         }
         match opened {
-            Ok(mut kernel) => {
-                if kernel.app().db().writes_allowed() {
-                    kernel
-                        .app_mut_for_tests()
-                        .db_for_tests()
-                        .migrate_schema()
-                        .map_err(|e| format!("migrate_schema: {e}"))?;
-                }
+            Ok(kernel) => {
                 node.events.push(Event::Open {
                     read,
                     floor,

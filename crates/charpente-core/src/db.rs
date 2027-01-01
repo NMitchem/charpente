@@ -424,6 +424,35 @@ impl TableReadRefusal {
     }
 }
 
+/// A table whose rows still wait for their migration, used as if they had had
+/// it (`Db::behind`). `Group::stage` refuses a put or a delete there: the new
+/// row would be one that the build before this one can't read, among rows that
+/// this one can't.
+pub struct TableBehindRefusal(pub Refusal);
+
+impl fmt::Display for TableBehindRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+/// `Refusal`'s `Debug`, for the same reason.
+impl fmt::Debug for TableBehindRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for TableBehindRefusal {}
+
+impl TableBehindRefusal {
+    /// `Some` only for THIS refusal, as `JobShapeRefusal::of`.
+    pub fn of(e: &io::Error) -> Option<&TableBehindRefusal> {
+        e.get_ref()
+            .and_then(|inner| inner.downcast_ref::<TableBehindRefusal>())
+    }
+}
+
 /// Collapses a `TxError` from a platform-internal transaction (the schema
 /// migration executor) into a plain `io::Error`: those transactions have no
 /// application error type worth preserving, and both `NotPrimary` and
@@ -3072,6 +3101,9 @@ struct TableMachine {
     /// in-flight migration to the compiled target.
     saw_below: BTreeSet<String>,
     unindexed: Unindexed,
+    /// The tables whose rows aren't this binary's type yet (`Db::behind`).
+    /// The gate says which at open, and each version record after that.
+    behind: BTreeSet<&'static str>,
 }
 
 /// The indexes whose entries don't match their table's rows. Without it such
@@ -3259,6 +3291,7 @@ impl StateMachine for TableMachine {
         let versions = &mut self.versions;
         let saw_below = &mut self.saw_below;
         let unindexed = &mut self.unindexed;
+        let behind = &mut self.behind;
         // `w.materialize_job` returns the new id; collected locally because
         // the closure can't also hold `&mut self.enqueued` while `schema`
         // (borrowed from `self`) is captured — and, load-bearing now that the
@@ -3339,7 +3372,15 @@ impl StateMachine for TableMachine {
                             unindexed.saved = false;
                         }
                     }
-                    versions.insert(new.table.clone(), (new.version, new.fingerprint));
+                    let recorded = (new.version, new.fingerprint);
+                    if let Some((&name, ops)) = schema.tables.get_key_value(new.table.as_str()) {
+                        if ops.is_type_of(Some(&recorded)) {
+                            behind.remove(name);
+                        } else {
+                            behind.insert(name);
+                        }
+                    }
+                    versions.insert(new.table.clone(), recorded);
                 }
             }
             // Pass 2: everything else, version-checked before any row byte
@@ -3458,8 +3499,8 @@ impl StateMachine for TableMachine {
             }
             // A rolled-back batch applied nothing, so the count is 0 — with one
             // transaction per batch there is no longer a mid-batch boundary to
-            // report. `versions`, `saw_below` and `unindexed` are in-memory and
-            // were mutated inside the closure, so they keep mutations the store
+            // report. `versions`, `saw_below`, `unindexed` and `behind` are
+            // in-memory and were mutated inside the closure, so they keep mutations the store
             // discarded. That divergence is tolerable ONLY because this path
             // poisons the engine: the process must restart and recover, and
             // recovery rebuilds them all. Do not try to roll them back.
@@ -3556,24 +3597,84 @@ pub fn gate_status(
     GateStatus::Migrate { from: row.version }
 }
 
-/// Why the schema can't bring `table` from version `from` to its own, or
-/// `None` if it registers every step between them.
-fn missing_step(schema: &Schema, table: &str, from: u32) -> Option<String> {
-    let (compiled, _) = schema.table_meta(table)?;
+/// The steps that bring `table` from version `from` to the schema's own, in
+/// order, or which one it doesn't register.
+fn chain(
+    schema: &Schema,
+    table: &str,
+    from: u32,
+) -> Result<Vec<crate::migration::MigrationStep>, String> {
+    let (compiled, _) = schema.table_meta(table).expect("a registered table");
+    let steps = schema.migrations_for(table);
+    let mut chain = Vec::new();
     let mut cursor = from;
     while cursor != compiled {
-        let steps = schema.migrations_for(table);
-        let Some(step) = steps.iter().find(|s| s.from_version == cursor) else {
-            return Some(format!(
-                "table \"{table}\" has no registered migration from version {cursor} — persisted \
-                 version is {from}, compiled version is {compiled}; register \
-                 Schema::migration::<Step>(\"{table}\") for the version-{cursor} step, or this \
-                 data cannot be opened by this binary"
-            ));
-        };
+        let step = steps
+            .iter()
+            .find(|s| s.from_version == cursor)
+            .ok_or_else(|| {
+                format!(
+                    "table \"{table}\" has no registered migration from version {cursor} — \
+                     persisted version is {from}, compiled version is {compiled}; register \
+                     Schema::migration::<Step>(\"{table}\") for the version-{cursor} step, or \
+                     this data cannot be opened by this binary"
+                )
+            })?;
+        chain.push(*step);
         cursor = step.to_version;
     }
-    None
+    Ok(chain)
+}
+
+/// What `migrate_schema` will do, one entry for each table that is behind.
+/// Only `Db::plan_migration` makes one, and it has tried every row by then.
+#[derive(Debug)]
+pub struct MigrationPlan {
+    tables: Vec<TablePlan>,
+    /// The last record there was. `run_migration` takes the plan only if
+    /// nothing has been written since.
+    made_at: Option<u64>,
+}
+
+#[derive(Debug)]
+struct TablePlan {
+    table: &'static str,
+    scoped: bool,
+    from: u32,
+    to: u32,
+    fingerprint: u64,
+    steps: Vec<crate::migration::MigrationStep>,
+}
+
+/// What a migration reads at a time, and then one row more. It bounds the
+/// memory a batch takes, whatever `DbConfig::migration_batch_size` says.
+const MIGRATION_READ_BYTES: usize = MAX_RECORD_BYTES / 2;
+
+impl TablePlan {
+    /// The bytes a batch's record has for rows: all but the record's count and
+    /// the table's `SchemaVersion`, whose fields take less than this.
+    fn room(&self) -> usize {
+        MAX_RECORD_BYTES - 128 - 2 * self.table.len()
+    }
+
+    /// The bytes that a row of `len` takes of `room`: its tag, its table's
+    /// name, its tenant, its id and two lengths (`encode_record`).
+    fn cost(&self, len: usize) -> usize {
+        1 + 4 + self.table.len() + 8 + 8 + 4 + len
+    }
+
+    fn migrate(&self, row: Vec<u8>) -> Result<Vec<u8>, crate::migration::MigrationError> {
+        self.steps.iter().try_fold(row, |row, s| (s.apply)(&row))
+    }
+
+    /// `row 9`, or `row 9 of tenant 3`.
+    fn row(&self, scope: u64, id: u64) -> String {
+        if self.scoped {
+            format!("row {id} of tenant {scope}")
+        } else {
+            format!("row {id}")
+        }
+    }
 }
 
 fn upgrade_barrier_msg(table: &str, persisted: u32, compiled: u32) -> String {
@@ -3863,7 +3964,7 @@ impl BackupCheck {
             );
             let refusal = match status {
                 GateStatus::Refuse(why) => Some(why),
-                GateStatus::Migrate { from } => missing_step(&self.schema, table, from),
+                GateStatus::Migrate { from } => chain(&self.schema, table, from).err(),
                 GateStatus::Current | GateStatus::Adopt => None,
             };
             if let Some(why) = refusal {
@@ -4333,6 +4434,7 @@ impl Db {
             enqueued: Vec::new(),
             versions,
             saw_below: BTreeSet::new(),
+            behind: BTreeSet::new(),
         };
         // Negative space: a replay starts at or below the store's own next
         // seq. Starting past it applies records across a gap, and the store
@@ -4382,6 +4484,7 @@ impl Db {
             db.persist_store_at_open()?;
         }
         db.build_indexes(&behind)?;
+        db.engine.machine_mut().behind = behind;
         Ok(db)
     }
 
@@ -5102,6 +5205,14 @@ impl Db {
         self.engine.machine().store.failed()
     }
 
+    /// A table whose rows are still at another version than this binary's, if
+    /// there is one: reads of it would decode them as what they are not.
+    /// `migrate_schema` brings it up to date, and on a follower the primary's
+    /// records do. It reads nothing from disk.
+    pub fn behind(&self) -> Option<&'static str> {
+        self.engine.machine().behind.first().copied()
+    }
+
     /// The pure post-replay gate walk: returns the first named refusal, or
     /// the tables that `migrate_schema` still has to bring to this version.
     /// If not `gated`, the refused ones are among those (`Seeder::finish`).
@@ -5194,83 +5305,173 @@ impl Db {
         Ok(())
     }
 
-    /// The writable-node half of the schema gate (spec §2/§3): verifies
-    /// each behind table's chain, then runs the batched, resumable,
-    /// decode-free rewrite. Call sites: the kernel's startup (single-node
-    /// and primary — `Kernel::run`) and `do_promote` (a promoted follower
-    /// resumes any in-flight watermark). Followers never call this — they
-    /// receive migration through log shipping (spec §4).
+    /// The writable-node half of the schema gate (spec §2/§3): brings every
+    /// table that is behind to this binary's version, or writes nothing
+    /// (`plan_migration`). Call sites: the kernel, before it serves on a
+    /// writable node and when the write gate opens, and `do_promote` (a
+    /// promoted follower resumes any in-flight watermark). Followers never
+    /// call this. They receive the migration through log shipping (spec §4).
     pub fn migrate_schema(&mut self) -> io::Result<()> {
-        assert!(
-            self.writes_allowed(),
-            "migrate_schema on a write-forbidden node — this is the WRITE gate, not a role \
-             check (M2 sub-project 0b task 5): a durable primary that restarted with recorded \
-             witnesses is write-stopped until every witness answers, so a node can be \
-             `Role::Primary` and still forbid this. Call it only where writes are already \
-             allowed — the kernel's startup and `do_promote` both guard on \
-             `writes_allowed()`; a direct caller must do the same, or wait for the gate to open"
-        );
-        self.reload_adopted()?;
-        let tables: Vec<&'static str> = self.engine.machine().schema.table_names();
-        for table in tables {
-            let Some((compiled_version, Some(compiled_fingerprint))) =
-                self.engine.machine().schema.table_meta(table)
-            else {
+        let plan = self.plan_migration()?;
+        self.run_migration(plan)
+    }
+
+    /// Everything that can refuse a migration, before it writes its first
+    /// record: each behind table's gate and chain, and then each row it is
+    /// due for, which goes through the steps in memory. A migration that
+    /// stopped at a row half way would leave a directory that the build
+    /// before it refuses too. Reads like the migration itself, one batch at
+    /// a time.
+    pub fn plan_migration(&self) -> io::Result<MigrationPlan> {
+        let refuse = |why| io::Error::other(Refusal(why));
+        let schema = &self.engine.machine().schema;
+        let snap = self.snapshot()?;
+        let mut tables = Vec::new();
+        for table in schema.table_names() {
+            let Some((to, Some(fingerprint))) = schema.table_meta(table) else {
                 continue;
             };
-            let vid = crate::migration::schema_version_id(table);
-            let table_scoped = self
-                .engine
-                .machine()
-                .schema
-                .ops(table, "Db::migrate_schema")?
-                .scoped;
-            let snap = self.snapshot()?;
-            let persisted: Option<crate::migration::SchemaVersion> = snap.get(vid)?;
-            let rows_exist = !snap.scan_raw_from(table, table_scoped, None, 1)?.is_empty();
-            drop(snap);
-            let from = match gate_status(
-                table,
-                (compiled_version, compiled_fingerprint),
-                persisted.as_ref(),
-                rows_exist,
-            ) {
+            let scoped = schema.ops(table, "Db::plan_migration")?.scoped;
+            let persisted: Option<crate::migration::SchemaVersion> =
+                snap.get(crate::migration::schema_version_id(table))?;
+            let rows_exist = !snap.scan_raw_from(table, scoped, None, 1)?.is_empty();
+            let from = match gate_status(table, (to, fingerprint), persisted.as_ref(), rows_exist) {
                 GateStatus::Current | GateStatus::Adopt => continue,
                 // Unpinned: `Db::open`'s own post-replay walk (`check_schema_gate`)
                 // calls `gate_status` over the same schema and the same just-replayed
                 // state and already returns this same `Refuse` first, so a caller
                 // never reaches a writable `Db` (and this method) with one still
                 // outstanding. Kept as a fail-closed backstop, not a reachable path.
-                GateStatus::Refuse(msg) => return Err(io::Error::other(Refusal(msg))),
+                GateStatus::Refuse(msg) => return Err(refuse(msg)),
                 GateStatus::Migrate { from } => from,
             };
-            // Chain existence, before touching anything.
-            let schema = &self.engine.machine().schema;
-            if let Some(why) = missing_step(schema, table, from) {
-                return Err(io::Error::other(Refusal(why)));
-            }
-            let steps: Vec<crate::migration::MigrationStep> = schema.migrations_for(table).to_vec();
+            let steps = chain(schema, table, from).map_err(refuse)?;
             // `migrate_table` closes out on its first empty batch, and a batch
             // of 0 rows is always empty, so a size of 0 would bump the version
             // over rows it never rewrote.
             if self.cfg.migration_batch_size == 0 {
-                return Err(io::Error::other(Refusal(format!(
+                return Err(refuse(format!(
                     "table \"{table}\" is due to migrate from persisted version {from} to \
-                     compiled version {compiled_version}, but DbConfig::migration_batch_size is \
+                     compiled version {to}, but DbConfig::migration_batch_size is \
                      0: a batch of 0 commits no rows, and the migration would then mark the \
                      table migrated with rows still at version {from} — set \
                      migration_batch_size to at least 1 (the default is {})",
                     DbConfig::default().migration_batch_size
-                ))));
+                )));
             }
-            self.migrate_table(
-                table,
-                from,
-                compiled_version,
-                compiled_fingerprint,
-                table_scoped,
-                &steps,
+            tables.push((
+                TablePlan {
+                    table,
+                    scoped,
+                    from,
+                    to,
+                    fingerprint,
+                    steps,
+                },
+                persisted.and_then(|row| row.migrating_through),
+            ));
+        }
+        for (plan, watermark) in &tables {
+            self.try_rows(&snap, plan, *watermark)?;
+        }
+        Ok(MigrationPlan {
+            tables: tables.into_iter().map(|(plan, _)| plan).collect(),
+            made_at: self.last_applied(),
+        })
+    }
+
+    /// Runs `plan`'s steps over every row past `watermark` and keeps nothing.
+    /// It goes on past a row that is refused, so that one start names more
+    /// than one of them.
+    fn try_rows(
+        &self,
+        snap: &Snapshot,
+        plan: &TablePlan,
+        watermark: Option<(u64, u64)>,
+    ) -> io::Result<()> {
+        const LISTED: usize = 5;
+        let batch_size = self.cfg.migration_batch_size as usize;
+        let (mut refused, mut rows) = (0u64, Vec::new());
+        let mut through = watermark;
+        loop {
+            let batch = snap.scan_raw_within(
+                plan.table,
+                plan.scoped,
+                through,
+                batch_size,
+                MIGRATION_READ_BYTES,
             )?;
+            let Some(&(scope, id, _)) = batch.last() else {
+                break;
+            };
+            through = Some((scope, id));
+            for (scope, id, row) in batch {
+                let why = match plan.migrate(row) {
+                    Ok(row) if plan.cost(row.len()) <= plan.room() => None,
+                    Ok(row) => Some(format!(
+                        "it grows to {} bytes, and a log record has room for {}",
+                        row.len(),
+                        plan.room() - plan.cost(0)
+                    )),
+                    Err(why) => Some(why.to_string()),
+                };
+                if let Some(why) = why {
+                    refused += 1;
+                    if rows.len() < LISTED {
+                        rows.push(format!("{}: {why}", plan.row(scope, id)));
+                    }
+                }
+            }
+        }
+        if refused == 0 {
+            return Ok(());
+        }
+        let TablePlan {
+            table, from, to, ..
+        } = plan;
+        let way_out = match watermark {
+            None => "No row was changed, so a build that could open this directory before still \
+                     can. Fix: make the table's TableMigration take these rows, or change them \
+                     with the build that wrote them, and start again"
+                .to_string(),
+            Some((scope, id)) => format!(
+                "No row was changed now, but an earlier start has migrated the rows through {}, \
+                 so only a build with this version {to} can go on. Fix: make the table's \
+                 TableMigration take these rows, change nothing else about version {to}, and \
+                 start again",
+                plan.row(scope, id)
+            ),
+        };
+        if refused > rows.len() as u64 {
+            rows.push("…".to_string());
+        }
+        Err(io::Error::other(Refusal(format!(
+            "table \"{table}\" can't be migrated from version {from} to version {to}: its \
+             migration refuses {refused} of its rows ({}). {way_out} (GUIDE §12)",
+            rows.join("; ")
+        ))))
+    }
+
+    /// The writing half of `migrate_schema`.
+    pub fn run_migration(&mut self, plan: MigrationPlan) -> io::Result<()> {
+        assert!(
+            self.writes_allowed(),
+            "run_migration on a write-forbidden node — this is the WRITE gate, not a role \
+             check (M2 sub-project 0b task 5): a durable primary that restarted with recorded \
+             witnesses is write-stopped until every witness answers, so a node can be \
+             `Role::Primary` and still forbid this. Call it only where writes are already \
+             allowed — the kernel and `do_promote` both guard on \
+             `writes_allowed()`; a direct caller must do the same, or wait for the gate to open"
+        );
+        assert_eq!(
+            plan.made_at,
+            self.last_applied(),
+            "run_migration: a record was written after Db::plan_migration tried the rows, so \
+             there may be one that it hasn't seen — plan and run with nothing between them"
+        );
+        self.reload_adopted()?;
+        for table in &plan.tables {
+            self.migrate_table(table)?;
         }
         // Every table is at this binary's version now.
         self.build_indexes(&BTreeSet::new())
@@ -5290,15 +5491,15 @@ impl Db {
     /// the indexes. The empty-batch branch below preserves this (the
     /// close-out fires only once `scan_raw_from` past the watermark is
     /// empty), and `TableMachine::apply` debug-asserts it at the rebuild.
-    fn migrate_table(
-        &mut self,
-        table: &'static str,
-        from: u32,
-        to: u32,
-        fingerprint: u64,
-        scoped: bool,
-        steps: &[crate::migration::MigrationStep],
-    ) -> io::Result<()> {
+    fn migrate_table(&mut self, plan: &TablePlan) -> io::Result<()> {
+        let &TablePlan {
+            table,
+            scoped,
+            from,
+            to,
+            fingerprint,
+            ..
+        } = plan;
         let vid = crate::migration::schema_version_id(table);
         let batch_size = self.cfg.migration_batch_size as usize;
         loop {
@@ -5306,7 +5507,8 @@ impl Db {
             let watermark: Option<(u64, u64)> = snap
                 .get::<crate::migration::SchemaVersion>(vid)?
                 .and_then(|v| v.migrating_through);
-            let batch = snap.scan_raw_from(table, scoped, watermark, batch_size)?;
+            let batch =
+                snap.scan_raw_within(table, scoped, watermark, batch_size, MIGRATION_READ_BYTES)?;
             drop(snap);
             if batch.is_empty() {
                 self.transact(|tx| -> Result<(), io::Error> {
@@ -5323,30 +5525,33 @@ impl Db {
                 .map_err(tx_err_to_io)?;
                 return Ok(());
             }
-            let new_watermark = batch.last().map(|(scope, id, _)| (*scope, *id));
+            let mut room = plan.room();
             let mut migrated: Vec<(u64, u64, Vec<u8>)> = Vec::with_capacity(batch.len());
             for (scope, id, bytes) in batch {
-                let mut version = from;
-                let mut bytes = bytes;
-                while version != to {
-                    let step = steps
-                        .iter()
-                        .find(|s| s.from_version == version)
-                        .expect("chain verified by migrate_schema");
-                    // A step's `MigrationError` (a decode failure or the
-                    // migration's own deliberate `Reject`) is deterministic
-                    // over the same row's bytes — a restart re-runs the same
-                    // step and fails the same way, so this is a Refusal, not
-                    // a platform IO failure a retry could clear.
-                    bytes = (step.apply)(&bytes).map_err(|e| {
-                        io::Error::other(Refusal(format!(
-                            "migrating table \"{table}\" row {id}: {e}"
-                        )))
-                    })?;
-                    version = step.to_version;
+                // `plan_migration` has just seen the steps take this row.
+                let bytes = plan.migrate(bytes).map_err(|e| {
+                    io::Error::other(Refusal(format!(
+                        "migrating table \"{table}\" {} to version {to}: {e}. The check before \
+                         the first write took this row, so the table's TableMigration gives two \
+                         answers for one row: it reads something besides the row, such as the \
+                         clock, the environment or a counter. Rows before this one may be at \
+                         version {to} already, and then the previous build can't open this \
+                         directory. Fix: make migrate() depend on nothing but its argument, \
+                         keep version {to} as it is, and start again; the migration goes on \
+                         where it stopped (GUIDE §12)",
+                        plan.row(scope, id)
+                    )))
+                })?;
+                // Rows that grew fill the record before the batch ends. This
+                // one is the next batch's first.
+                let cost = plan.cost(bytes.len());
+                if cost > room && !migrated.is_empty() {
+                    break;
                 }
+                room = room.saturating_sub(cost);
                 migrated.push((scope, id, bytes));
             }
+            let new_watermark = migrated.last().map(|(scope, id, _)| (*scope, *id));
             self.transact(|tx| -> Result<(), io::Error> {
                 for (scope, id, bytes) in migrated {
                     tx.migrate_put(table, scoped.then_some(scope), id, bytes);
@@ -5597,6 +5802,24 @@ impl<'a> Group<'a> {
             return Err(TxError::Io(io::Error::other(TableWriteRefusal(Refusal(
                 refusal,
             )))));
+        }
+        // The migration's own writes are `migrate_puts`, which aren't here.
+        let machine = self.db.engine.machine();
+        for &(table, ..) in &effects.written_as {
+            if machine.behind.contains(table) {
+                return Err(TxError::Io(io::Error::other(TableBehindRefusal(Refusal(
+                    format!(
+                        "table \"{table}\" is still at version {} and this binary writes version \
+                         {}: the migration has not run yet, and a row of the new version among \
+                         the old ones could be read by neither build. The transaction was \
+                         refused and nothing was written. Fix: call Db::migrate_schema before \
+                         the first write to the table, or start the app's node, which migrates \
+                         before it serves, and write then (GUIDE §12)",
+                        machine.versions.get(table).map_or(1, |v| v.0),
+                        schema.table_meta(table).map_or(1, |meta| meta.0),
+                    ),
+                )))));
+            }
         }
         // Negative space: `Tx::settle_job`'s `JobRow` is the one overlay write
         // `written_as` does not record, and `Db::open` registers it on every

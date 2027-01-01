@@ -545,10 +545,10 @@ construct one by hand. `retain_segments` and `checkpoint_every` govern
 built-in `charpente.events` table the same way: each checkpoint deletes all
 but the newest `event_retention` event rows (`Db::event_floor()` reports the
 smallest id still retained). `migration_batch_size` caps how many rows one
-schema-migration transaction rewrites at a time, bounding a single migration
-commit's WAL record size. It must be at least 1: a batch of 0 rewrites nothing,
-so `migrate_schema` refuses by name, before writing anything, when a table is due
-to migrate and the size is 0.
+schema-migration transaction rewrites at a time. A batch of large rows closes
+earlier, so that it always fits in one WAL record. It must be at least 1: a batch
+of 0 rewrites nothing, so `migrate_schema` refuses by name, before writing
+anything, when a table is due to migrate and the size is 0.
 
 ### Recovery, behaviorally
 
@@ -756,7 +756,7 @@ committed record's log entry after `f` returned `Ok`. That second case is
 genuinely ambiguous — the record may already be durable and will reappear
 after the next recovery even though the caller was told the commit failed —
 so treat `TxError::Io` as "unknown," never as "definitely didn't happen."
-The exceptions are an `Io` carrying one of `Group::stage`'s two refusals,
+The exceptions are an `Io` carrying one of `Group::stage`'s three refusals,
 each read with its own `of`. A `JobShapeRefusal`
 (`charpente::core::db::JobShapeRefusal::of`) is an enqueue that disagrees with a
 job name this binary mounts on its shape, its tenancy or whether it is outbound
@@ -769,9 +769,12 @@ registered under that name. A `#[table]` type's table name is its struct
 name, so two `#[table] struct Invoice` in different modules collide this way
 even when their fields, and so their fingerprints, are the same. The text
 names the type that wrote and the registered one: write the registered type,
-or give the other one another name. Either refusal comes before anything was
-written, so a retry cannot succeed. The HTTP layer answers
-either with a 500 carrying the refusal's own text, and in a job handler
+or give the other one another name. A `TableBehindRefusal`
+(`charpente::core::db::TableBehindRefusal::of`) is a write to a table that still
+waits for its migration, and only code that writes before the node runs can meet
+it (§12, "Writing rows before the node starts"). Each refusal comes before
+anything was written, and a retry of the first two cannot succeed. The HTTP layer
+answers either of them with a 500 carrying the refusal's own text, and in a job handler
 either is an attempt, retried and then dead-lettered. The broader
 `Refusal::of` is not that predicate: it also matches a refusal apply raises
 after the log sync (a replicated record decoded under a mismatched shape),
@@ -8020,6 +8023,10 @@ your app (or its registration dropped) while old durable data still
 references it by name. Fix: register the table again, at least until that
 data is migrated away; §3 covers registration.
 
+`can't be migrated from version <old> to version <new>`, `gives two answers for
+one row` and `is still at version <old> and this binary writes version <new>` are
+§12's: "A row the migration refuses" and "Writing rows before the node starts".
+
 ### Poisoned-engine errors (restart-and-recover)
 
 <!-- pinned -->
@@ -8405,6 +8412,11 @@ the node stays a follower; a switchover's target completes the hand-off, and its
 kernel then stops with the same text. A follower within 60 s of that time
 promotes, and the wall time it hands out starts at the recorded time rather than
 at its own clock's.
+
+**A migration that hasn't finished.** A follower can hold tables that the primary had not
+migrated to the end. A `promote` runs the steps over their rows in memory first. If one is
+refused, it answers `cannot promote:` with the text of §12, "A row the migration refuses",
+and the node stays a follower. Otherwise the new primary migrates before it answers.
 
 **Calls in flight at a failover.** The kernel's in-flight table of outbound calls lives in
 memory and is dropped when the primary stops. The new primary finds each unfinished
@@ -9698,17 +9710,63 @@ reads `charpente.schema_versions`, finds `Widget` at its persisted version 1 wit
 registered chain to the compiled version 2, and admits (every open runs this check, on
 every node — refusing by name instead is the barrier, below). Then it builds what indexes are
 missing on tables already at their compiled version (§2). The rewrite is a separate
-step, `migrate_schema`, which the kernel calls right after open, before it serves
-anything, on a single node or a primary: it reads existing rows in batches
-(`DbConfig::migration_batch_size`, at least 1, default 1000), applies `migrate` to each, and commits
-the rewritten batch plus a resumable watermark in one transaction. A crash mid-migration
-is exactly resumption — the next start picks up from the watermark and finishes; no row
-is transformed twice, none skipped. Once every row has moved, one
+step, `migrate_schema`, which the kernel calls when it is built, before it writes or serves
+anything, on a single node or a primary. It first runs every step over every row in memory
+and keeps nothing, so a start that has to refuse a row does it before the first write
+(below). Then it reads the rows in batches (`DbConfig::migration_batch_size`, at least 1,
+default 1000), applies `migrate` to each, and commits the rewritten batch plus a resumable
+watermark in one transaction. A batch of large rows closes before its record is full
+(16 MiB). A crash mid-migration is exactly resumption: the next start picks up from the
+watermark and finishes, and no row is rewritten twice, none skipped. Once every row has moved, one
 closing transaction bumps `Widget` to `(2, fingerprint(2))` and rebuilds its secondary
 indexes. Existing rows come back with `label` populated by whatever `migrate` computed
 — here, `""` — with no manual backfill and no window where old- and new-shape rows are
 both visible to the app. A table with no rows yet has nothing to migrate: its first
 write simply adopts the compiled version directly.
+
+`migrate` therefore runs twice for each row, so it must be a function of its argument and
+of nothing else: no clock, no environment, no counter, no output. The first run costs a
+second read of the tables that changed, and no more memory than one batch.
+
+### A row the migration refuses
+
+If `migrate` returns an error for a row, or its new form is larger than a log record holds,
+the start is refused and **no row was changed**:
+
+<!-- pinned -->
+```text
+table "<table>" can't be migrated from version <old> to version <new>: its migration refuses <n> of its rows (row <id>: <why>). No row was changed, so a build that could open this directory before still can. Fix: make the table's TableMigration take these rows, or change them with the build that wrote them, and start again (GUIDE §12)
+```
+
+It names the first five. So you can start the build you had and go on serving, then fix the
+step or the rows. Every table that changed is checked before the first of them is written,
+and so is every step of a chain. A missing step is refused the same way.
+
+**One kind of `migrate` can still stop half way: one that gives two answers for the same
+row.** It passes the check and then refuses:
+
+<!-- pinned -->
+```text
+The check before the first write took this row, so the table's TableMigration gives two answers for one row: it reads something besides the row, such as the clock, the environment or a counter. Rows before this one may be at version <new> already, and then the previous build can't open this directory.
+```
+
+The way on is the one it names: make `migrate` depend on its argument alone, keep the
+version's number and fields as they are, and start again. It goes on where it stopped. The
+same holds for a directory that a build on charpente 0.8 or older left half way, where the
+check did not exist yet.
+
+### Writing rows before the node starts
+
+Code that opens the directory itself (`Db::open`, §3) and writes to a table that waits for
+its migration is refused, and nothing is written:
+
+<!-- pinned -->
+```text
+table "<table>" is still at version <old> and this binary writes version <new>: the migration has not run yet, and a row of the new version among the old ones could be read by neither build.
+```
+
+Call `Db::migrate_schema` after `Db::open`, before the first write, or start the app's node
+once, which migrates before it serves.
 
 ### Removing a table
 

@@ -2666,6 +2666,20 @@ impl Snapshot {
         after: Option<(u64, u64)>,
         limit: usize,
     ) -> io::Result<Vec<(u64, u64, Vec<u8>)>> {
+        self.scan_raw_within(table, scoped, after, limit, usize::MAX)
+    }
+
+    /// `scan_raw_from`, which also stops after the row that brings the batch
+    /// to `bytes`. So a batch holds less than `bytes` and one row more.
+    pub(crate) fn scan_raw_within(
+        &self,
+        table: &str,
+        scoped: bool,
+        after: Option<(u64, u64)>,
+        limit: usize,
+        bytes: usize,
+    ) -> io::Result<Vec<(u64, u64, Vec<u8>)>> {
+        let mut read = 0;
         if scoped {
             match self.txn.open_table(scoped_rows_def(table)) {
                 Ok(rows) => {
@@ -2676,10 +2690,11 @@ impl Snapshot {
                     let hi = Bound::Included(scoped_key(u64::MAX, u64::MAX));
                     let mut out = Vec::new();
                     for item in rows.range((lo, hi)).map_err(redb_err)? {
-                        if out.len() == limit {
+                        if out.len() == limit || read >= bytes {
                             break;
                         }
                         let (k, v) = item.map_err(redb_err)?;
+                        read += v.value().len();
                         let (scope, id) = split_scoped_key(k.value());
                         out.push((scope, id, v.value().to_vec()));
                     }
@@ -2705,10 +2720,11 @@ impl Snapshot {
                     };
                     let mut out = Vec::new();
                     for item in rows.range((lo, Bound::Unbounded)).map_err(redb_err)? {
-                        if out.len() == limit {
+                        if out.len() == limit || read >= bytes {
                             break;
                         }
                         let (k, v) = item.map_err(redb_err)?;
+                        read += v.value().len();
                         out.push((UNSCOPED, k.value(), v.value().to_vec()));
                     }
                     Ok(out)

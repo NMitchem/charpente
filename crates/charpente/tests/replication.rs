@@ -139,6 +139,9 @@ struct WidgetV2 {
 impl TableMigration for WidgetV2 {
     type Prev = WidgetV1;
     fn migrate(prev: WidgetV1) -> Result<WidgetV2, MigrationError> {
+        if prev.count == 404 {
+            return Err(MigrationError::Reject("404 is no count".to_string()));
+        }
         Ok(WidgetV2 {
             id: Id::from_raw(prev.id.raw()),
             count: prev.count,
@@ -10558,7 +10561,7 @@ fn a_promote_clears_a_stale_witness_set_before_the_durable_role_flip() {
 }
 
 /// O-2: the startup work a gated node SKIPS must run when the gate opens.
-/// `Kernel::run`'s schema gate and `Kernel::build`'s `cron.upsert` are both
+/// `Kernel::build`'s migration and its `cron.upsert` are both
 /// guarded on the write gate and neither is retried, and `after_repl_step`'s
 /// re-run fires on a follower->primary ROLE flip that never happens to a node
 /// whose role was `Primary` throughout — so without a re-run path a
@@ -10830,6 +10833,64 @@ fn a_promote_over_foreign_pending_jobs_is_refused_and_the_node_stays_a_follower(
     assert!(
         matches!(durable, Role::Follower { .. }),
         "and still a follower on disk"
+    );
+}
+
+/// A follower that still has to migrate, and holds a row that its migration
+/// rejects, isn't promoted either. It stays a follower, and it has changed no
+/// row, so the build before it still opens the directory.
+#[test]
+fn a_promote_over_a_row_the_migration_rejects_is_refused_and_changes_nothing() {
+    let sim = Sim::with_faults(0x5A9E_0710, FaultConfig::none());
+    let spawn = |host, cfg| {
+        spawn_node_with_schema(&sim, host, cfg, DbConfig::default(), make_schema_v1()).unwrap()
+    };
+    let mut p = spawn("p", primary_cfg("p:1"));
+    let mut f = spawn("f", follower_cfg("f:1", "p:1"));
+    p.db.as_mut()
+        .unwrap()
+        .transact(|tx| {
+            for (id, count) in [(0, 1), (1, 404)] {
+                let id = Id::from_raw(id);
+                tx.put(&WidgetV1 { id, count });
+            }
+            Ok::<(), io::Error>(())
+        })
+        .unwrap();
+    run_until(&sim, &mut [&mut p, &mut f], converged, CONVERGE_BUDGET).unwrap();
+    f.db.as_mut().unwrap().checkpoint().unwrap();
+    f.db = None;
+    p.host.crash_now();
+
+    f.schema = make_schema_v2();
+    f.host.restart();
+    reopen(&sim, &mut f).unwrap();
+    let before = f.db.as_ref().unwrap().last_applied();
+    match promote_f(&sim, &mut f) {
+        Msg::CtrlErr { message } => assert_eq!(
+            message,
+            "cannot promote: table \"WidgetV2\" can't be migrated from version 1 to version 2: \
+             its migration refuses 1 of its rows (row 1: 404 is no count). No row was changed, \
+             so a build that could open this directory before still can. Fix: make the table's \
+             TableMigration take these rows, or change them with the build that wrote them, and \
+             start again (GUIDE §12)"
+        ),
+        other => panic!("expected CtrlErr, got {other:?}"),
+    }
+    assert!(!f.db.as_ref().unwrap().writes_allowed(), "not writable");
+    assert_eq!(f.db.as_ref().unwrap().last_applied(), before);
+    let (durable, _) = charpente::repl::role::load_role(&f.host.disk(), &Role::Primary).unwrap();
+    assert!(matches!(durable, Role::Follower { .. }), "{durable:?}");
+
+    f.db = None;
+    f.schema = make_schema_v1();
+    f.host.restart();
+    reopen(&sim, &mut f).unwrap();
+    let rows: Vec<WidgetV1> = f.db.as_ref().unwrap().snapshot().unwrap().scan().unwrap();
+    assert_eq!(
+        rows.iter().map(|r| r.count).collect::<Vec<_>>(),
+        [1, 404],
+        "the build before it reads every row"
     );
 }
 

@@ -51,7 +51,7 @@ impl std::fmt::Display for MigrationError {
 
 /// One type-erased step, registered by `Schema::migration` (T3): bytes
 /// encoded under `from_version` in, bytes encoded under `to_version` out.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub struct MigrationStep {
     pub from_version: u32,
     pub to_version: u32,

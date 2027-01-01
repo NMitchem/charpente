@@ -967,14 +967,24 @@ impl Repl {
             self.reply_ctrl(ctrl_id, &Msg::CtrlErr { message: refusal }, now);
             return Ok(());
         }
+        // And for the same reason again, a migration that can't finish.
+        let migration = match db.plan_migration() {
+            Ok(migration) => migration,
+            Err(e) if Refusal::of(&e).is_some() => {
+                let message = format!("cannot promote: {e}");
+                self.reply_ctrl(ctrl_id, &Msg::CtrlErr { message }, now);
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
         self.clear_stale_witnesses()?;
         store_role(&*self.role_disk, &Role::Primary)?;
         self.role = Role::Primary;
         db.allow_writes();
-        // A promoted follower is now the writable node: run the schema
-        // gate before acking — it resumes any in-flight watermark the dead
-        // primary left mid-migration (spec §4).
-        db.migrate_schema()?;
+        // A promoted follower is now the writable node: migrate before
+        // acking. That resumes any in-flight watermark the dead primary left
+        // mid-migration (spec §4).
+        db.run_migration(migration)?;
         self.follower = None; // no upstream — this is the authoritative timeline now
         let last = db.last_applied();
         self.reply_ctrl(

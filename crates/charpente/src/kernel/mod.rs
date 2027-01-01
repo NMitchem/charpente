@@ -184,8 +184,8 @@ pub struct Kernel {
     /// Whether the last iteration saw this node accepting writes. Every way
     /// a node becomes writable mid-run — a promote, a switchover hand-off
     /// (both inside `Repl::step`), or the witness boot gate resolving —
-    /// rebuilds the due-heap and cron from the replicated store and runs the
-    /// schema gate, because those are exactly the pieces of startup a
+    /// rebuilds the due-heap and cron from the replicated store and migrates
+    /// the schema, because those are exactly the pieces of startup a
     /// non-writable node had to skip.
     ///
     /// Keyed on the write gate rather than the ROLE (M2 sub-project 0b): a
@@ -334,12 +334,13 @@ impl Kernel {
         Kernel::builder(app, clock).outbound(outbound).build()
     }
 
-    /// Consumes the mounted App: upserts cron rows, rebuilds the due-heap
-    /// from Pending rows. `now` for the cron phase comes from `clock`. The
-    /// single-node constructor — no replication. On a writable node it first
-    /// refuses — an `io::Error` carrying a `Refusal` — while any Pending job
-    /// of a mounted type was enqueued under another shape
-    /// (`Db::pending_job_shape_refusal`). Every node, follower included,
+    /// Consumes the mounted App: migrates the tables that are behind, upserts
+    /// cron rows, rebuilds the due-heap from Pending rows. `now` for the cron
+    /// phase comes from `clock`. The single-node constructor — no
+    /// replication. On a writable node it first refuses — an `io::Error`
+    /// carrying a `Refusal` — while any Pending job of a mounted type was
+    /// enqueued under another shape (`Db::pending_job_shape_refusal`), and
+    /// over a migration that can't finish (`Db::plan_migration`). Every node, follower included,
     /// also refuses while its wall clock is more than `CLOCK_TOLERANCE`
     /// behind the latest time its data directory recorded (GUIDE §7 "Clock
     /// errors"). Every constructor also refuses, by
@@ -420,8 +421,14 @@ impl Kernel {
         // CONSTRUCTOR — a node that never enters `run` and cannot serve one
         // read, silently implementing strict-refuse instead of spec §2's
         // ruled "serve reads, withhold writes".
+        //
+        // The migration comes before the schedules, so a start that it refuses
+        // has written nothing.
         if was_writable {
             refuse_foreign_pending_jobs(app.db())?;
+            if app.db().behind().is_some() {
+                app.db_mut().migrate_schema()?;
+            }
             cron.upsert(app.db_mut(), wall)?;
         }
         dispatcher.rebuild(&app.db_mut().snapshot()?)?;
@@ -509,12 +516,6 @@ impl Kernel {
         let enqueued = self.app.db_mut().drain_enqueued();
         if self.app.db().writes_allowed() {
             self.dispatcher.note_enqueued(enqueued);
-        }
-        // The role-aware schema gate (spec §2): single-node and primary
-        // kernels migrate before serving anything; followers skip (their
-        // migration arrives by shipping) and run it at promote instead.
-        if self.app.db_mut().writes_allowed() {
-            self.app.db_mut().migrate_schema()?;
         }
         loop {
             match self.step(source)? {
@@ -1551,7 +1552,7 @@ impl Kernel {
     /// its data directory recorded, and otherwise run the four pieces of
     /// startup a non-writable node had to skip:
     ///
-    /// - the schema gate (`Kernel::run` guards it on `writes_allowed()` and
+    /// - the migration (`Kernel::build` guards it on `writes_allowed()` and
     ///   never retries it),
     /// - `cron.upsert` (`Kernel::build` guards it the same way, and a first
     ///   `Ready::Cron` without it panics on the missing row),
@@ -1563,10 +1564,10 @@ impl Kernel {
     /// Keyed on the write gate, not the role: a witness-gated node's role is
     /// `Primary` from open, so the role edge this used to watch never fires
     /// for it and all four would be skipped forever — silently, in the
-    /// migration's case. `do_promote` also runs the schema gate itself before
-    /// acking the control verb; running it a second time here is a no-op walk
-    /// over an already-current schema, and keeping both means neither call
-    /// site has to know about the other.
+    /// migration's case. `do_promote` also migrates, before acking the control
+    /// verb; running it a second time here is a no-op walk over an
+    /// already-current schema, and keeping both means neither call site has to
+    /// know about the other.
     fn after_repl_step(&mut self) -> io::Result<()> {
         let writable = self.app.db().writes_allowed();
         if writable && !self.was_writable {
