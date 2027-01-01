@@ -935,7 +935,10 @@ fn a_variable_cargo_reads_itself_goes_in_its_config_key() {
             l.starts_with("The verdict builds with a fixed environment (GUIDE §8), which dropped ")
         })
         .unwrap_or_else(|| panic!("no note:\n{}", fence.stderr));
-    assert!(note.split([' ', ',']).any(|w| w == "RUSTFLAGS"), "{note}");
+    assert!(
+        note.split([' ', ',', '.']).any(|w| w == "RUSTFLAGS"),
+        "{note}"
+    );
     assert!(note.ends_with(NOTE_FIX), "{note}");
     // R79: the note names every dropped variable, so the line is not repeated.
     assert!(
@@ -3578,7 +3581,7 @@ fn a_build_that_needs_a_dropped_variable_is_refused_naming_it_and_the_fix() {
         })
         .unwrap_or_else(|| panic!("no note:\n{}", r.stderr));
     assert!(
-        note.split([' ', ',']).any(|w| w == "STAND_IN_NEEDS"),
+        note.split([' ', ',', '.']).any(|w| w == "STAND_IN_NEEDS"),
         "{note}"
     );
     assert!(note.ends_with(NOTE_FIX), "{note}");
@@ -3617,7 +3620,8 @@ fn a_red_clippy_names_the_dropped_variables_and_the_fix() {
         })
         .unwrap_or_else(|| panic!("no note:\n{}", r.stdout));
     assert!(
-        note.split([' ', ',']).any(|w| w == "STAND_IN_RELEASE_VAR"),
+        note.split([' ', ',', '.'])
+            .any(|w| w == "STAND_IN_RELEASE_VAR"),
         "{note}"
     );
     assert!(note.ends_with(NOTE_FIX), "{note}");
@@ -3664,7 +3668,8 @@ fn a_red_baseline_names_the_dropped_variables_and_the_fix() {
         })
         .unwrap_or_else(|| panic!("no note:\n{}", r.stdout));
     assert!(
-        note.split([' ', ',']).any(|w| w == "STAND_IN_TEST_VAR"),
+        note.split([' ', ',', '.'])
+            .any(|w| w == "STAND_IN_TEST_VAR"),
         "{note}"
     );
     assert!(note.ends_with(NOTE_FIX), "{note}");
