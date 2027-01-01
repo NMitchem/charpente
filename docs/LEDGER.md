@@ -11025,3 +11025,11 @@ plan `565aacab`. No product code changed.
 - **Planted failures, in a scratch package.** A failed assertion, an abort, a failed doctest and a test that does not compile fail both. A program that calls `exit(0)` halfway, with or without a false result line before it, passes `cargo test` and fails the script.
 - **Time.** 670 s for `cargo test`, 153 to 225 s for the script, on a machine that other work kept at a load of 60 to 110 throughout. That shows the suite holds up under load. It is not a figure to quote.
 - **Left out.** The split of CI over four runners (31922e27 on perf/test-suite) has never run on GitHub and is not in.
+
+## 2027-01-01 — one property's universes on several threads: measured, and left out; a property that panics now names its seed
+
+- **What was tried.** A property's universes on several threads, claimed in seed order, so that the failure reported is the one a serial batch stops at (branch feat/parallel-universes, 3f992105). 16 slow properties of charpente's own ran on it, trybuild's cases were split so that most share one build, and `scripts/test.py` gave each program its cores as threads.
+- **It judged the same.** Each of the 16 printed the same counts, give-ups and result on 1 and on 4 threads, and a planted failure gave the same report and seed on 1, 4 and 8.
+- **Why it is left out.** The rule was written before the timing: under 15 s off the whole suite, it does not land. Two alternating pairs through `scripts/test.py`, main at ffdda4fb against main with the change: 154 s against 146 s, and 150 s against 200 s. In the second the machine's load doubled during the run, so it says nothing. 8 s are not worth 600 lines in the runner that judges everything else.
+- **Why the gain is small.** The suites it speeds up are not what the suite waits for. With 4 threads and the clock suite's four readings of one trace merged into one, `archive` took 23 s in place of 51 and `clock` 11 in place of 40. But `demo`, `verdict` and `trybuild` take 90 to 140 s each and spend them on the cargo builds they start. Whoever wants a shorter suite starts there.
+- **What came of it.** `run_universes!` let a panic in a property's body through as it was, without the seed (hard rule 5). It now reports it as the swarm runner does. The test fails on the runner as it was.
