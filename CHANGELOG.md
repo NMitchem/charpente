@@ -67,8 +67,8 @@ For a table with a field before `id`, or a hand-written `Row` that doesn't encod
 4. If it serves, list the rows as below. With each under its own id, every row is as it was last written, also one that was changed, deleted or stored over, and so is all that the old version wrote later. Go on with the copy.
 5. If it is refused in any other way, this way isn't open. Drop the copy.
 
-**2. By hand,** if the new version has served on the old release. **No recipe gets these rows right by itself.** The store can hold several copies of a row, and nothing in it says which one is the newest, that a row was deleted, or that one is gone because another was stored over it. Take those answers from a backup from before the new version, or from what else you know.
-1. Stop the node and copy its data directory. Work on the copy, with this release and the version of the table that it has now.
+**2. By hand,** if the first way isn't open. **No recipe gets these rows right by itself.** The store can hold several copies of a row, and nothing in it says which one is the newest. Nor does it show that a row was deleted, that one is gone because another was stored over it, or that the only copy of one, under its own id, is an old one. Take those answers from a backup from before the new version, or from what else you know.
+1. Stop the node and copy its data directory. Work on the copy, with this release and your app at the version that the table has now: the new one if it has served, and otherwise the one before.
 2. List every copy with the key it is under, where you build the `App`. `tx.scan` shows only one copy of each id, so don't use that:
    ```rust
    use charpente::core::table::Row;
@@ -78,9 +78,11 @@ For a table with a field before `id`, or a hand-written `Row` that doesn't encod
        println!("under {key}: row {}, {} cents", row.id.raw(), row.cents);
    }
    ```
-3. A row under another key than its id is misplaced. For each id that has such a copy, decide what the row is now, or that it was deleted. A copy under the right key can be the older one.
+3. A row under another key than its id is misplaced. Decide what each row is now, or that it was deleted. A copy under its own id can be the older one.
 4. In one transaction, `tx.delete(Id::<Price>::from_raw(key))` for every wrong key first, and then `tx.put` each row as you decided, once.
 5. List them again. Go on with the copy when each row is there once, under its own id.
+
+**If the new version stopped in the middle of that migration on the old release,** neither way is open yet: this release refuses the next misplaced row, and the version before refuses the directory. Let the new version finish the migration on the old release first. If its `migrate` refused a row, change `migrate` so that it takes the row, and nothing else. Then go on as above.
 
 **If a migration of yours gave rows new ids,** which nothing refused before 0.9.0, charpente has misplaced nothing. Each row is under its old id and says the new one, and the first way changes nothing. The list and the transaction put it under the new one, or keep the old one if you write that back into the row. Which is right depends on what your other tables refer to.
 

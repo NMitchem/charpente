@@ -2364,7 +2364,7 @@ mod misplaced_before_0_9 {
     /// A tail, and the prices that it acknowledged.
     type History = (&'static str, Vec<Write>, Vec<(u64, u64)>);
 
-    fn histories() -> [History; 6] {
+    fn histories() -> [History; 7] {
         [
             (
                 "written once",
@@ -2378,6 +2378,12 @@ mod misplaced_before_0_9 {
                 vec![(2, 1999)],
             ),
             ("all deleted", vec![Put(1, 500), Gone(1)], vec![]),
+            // Row 5 is stored over row 1, under 1, and nothing is under another key.
+            (
+                "after the last one",
+                vec![Put(1, 1), Put(5, 1)],
+                vec![(1, 1), (5, 1)],
+            ),
             (
                 "one price",
                 vec![Put(1, 500), Put(2, 500)],
@@ -2393,9 +2399,10 @@ mod misplaced_before_0_9 {
     }
 
     const MISPLACED: &str = "migrating table \"Price\" row 77: read as version 1, it says it is \
-        row 3. First compare that version's #[row_shape] with the struct the table had then: the \
-        fields must be the same, in the same order. If they are, a charpente before 0.9.0 misplaced \
-        the row, or a migration of yours gave it a new id. ";
+        row 3. Most likely a charpente before 0.9.0 misplaced it. ";
+    const BY_HAND: &str = "see \"Misplaced rows\" in CHANGELOG.md under 0.9.0. If that version's \
+        RowShape is written by hand, check first that it has the fields the table had then, in the \
+        same order (GUIDE §12)";
 
     /// As long as nothing has migrated the misplaced rows, the log has them all under their ids.
     #[test]
@@ -2409,12 +2416,11 @@ mod misplaced_before_0_9 {
                 assert_eq!(
                     refused.to_string(),
                     format!(
-                        "{MISPLACED}In the first case this log can still put every row right, for \
-                         it goes back to record 0. Stop the node, copy its data directory, delete \
-                         t.redb in the copy and start this build on it, twice if the first start \
-                         is refused for unrecovered writes. If it serves, go on with the copy. If \
-                         it is refused too, and in the second case, see \"Misplaced rows\" in \
-                         CHANGELOG.md under 0.9.0 (GUIDE §12)"
+                        "{MISPLACED}This log can still put every row right, for it goes back to \
+                         record 0. Fix: stop the node, copy its data directory, delete t.redb in \
+                         the copy and start this build on it, twice if the first start is refused \
+                         for unrecovered writes. If it serves, go on with the copy. If it is \
+                         refused too, or a migration of yours gave the row a new id, {BY_HAND}"
                     )
                 );
             }
@@ -2445,8 +2451,8 @@ mod misplaced_before_0_9 {
         assert_eq!(
             refused.to_string(),
             format!(
-                "{MISPLACED}This log no longer goes back to record 0, so it can't put the rows \
-                 right: see \"Misplaced rows\" in CHANGELOG.md under 0.9.0 (GUIDE §12)"
+                "{MISPLACED}This log can't put the rows right, for it no longer goes back to \
+                 record 0. Fix: {BY_HAND}"
             )
         );
     }
@@ -2475,6 +2481,7 @@ mod misplaced_before_0_9 {
             let found = match name {
                 "all deleted" => "rewrote row 500, which isn't there",
                 "deleted" => "left out row 2",
+                "after the last one" => "left out row 5",
                 _ => "left out row 1",
             };
             let refused = open(&sim, 2).unwrap_err();

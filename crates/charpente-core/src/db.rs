@@ -3926,9 +3926,6 @@ impl BackupCheck {
                     }
                 }
                 self.version(row)?;
-                if !self.is_older(&new.table) {
-                    self.older.remove(&new.table);
-                }
             }
         }
         for effect in &effects {
@@ -5478,7 +5475,7 @@ impl Db {
                     bytes = (step.apply)(id, &bytes).map_err(|e| {
                         let way_out = match e {
                             crate::migration::MigrationError::Misplaced { .. } => {
-                                self.misplaced_way_out()
+                                format!(". {}", self.misplaced_way_out())
                             }
                             _ => String::new(),
                         };
@@ -5512,22 +5509,23 @@ impl Db {
     /// because a replay files each of its rows under its own id. If an older
     /// charpente has migrated the rows since, that start is refused as well.
     fn misplaced_way_out(&self) -> String {
-        let first = if self.log_base() == 0 {
+        let log = if self.log_base() == 0 {
             format!(
-                "In the first case this log can still put every row right, for it goes back to \
-                 record 0. Stop the node, copy its data directory, delete {} in the copy and start \
-                 this build on it, twice if the first start is refused for unrecovered writes. If \
-                 it serves, go on with the copy. If it is refused too, and in the second case,",
+                "This log can still put every row right, for it goes back to record 0. Fix: stop \
+                 the node, copy its data directory, delete {} in the copy and start this build on \
+                 it, twice if the first start is refused for unrecovered writes. If it serves, go \
+                 on with the copy. If it is refused too, or a migration of yours gave the row a \
+                 new id,",
                 self.cfg.store_path
             )
         } else {
-            "This log no longer goes back to record 0, so it can't put the rows right:".to_string()
+            "This log can't put the rows right, for it no longer goes back to record 0. Fix:"
+                .to_string()
         };
         format!(
-            ". First compare that version's #[row_shape] with the struct the table had then: the \
-             fields must be the same, in the same order. If they are, a charpente before 0.9.0 \
-             misplaced the row, or a migration of yours gave it a new id. {first} see \"Misplaced \
-             rows\" in CHANGELOG.md under 0.9.0 (GUIDE §12)"
+            "Most likely a charpente before 0.9.0 misplaced it. {log} see \"Misplaced rows\" in \
+             CHANGELOG.md under 0.9.0. If that version's RowShape is written by hand, check first \
+             that it has the fields the table had then, in the same order (GUIDE §12)"
         )
     }
 

@@ -9747,12 +9747,13 @@ isn't the key it is stored under:
 
 <!-- pinned -->
 ```text
-read as version <n>, it says it is row <id>. First compare that version's #[row_shape] with the struct the table had then: the fields must be the same, in the same order. If they are, a charpente before 0.9.0 misplaced the row, or a migration of yours gave it a new id.
+read as version <n>, it says it is row <id>. Most likely a charpente before 0.9.0 misplaced it.
 ```
 
-The rest of the text is the way out for a misplaced row. If the log goes back to its first
-record, it can still put every row right, on a copy of the data directory. CHANGELOG.md has both
-ways under 0.9.0, "Misplaced rows".
+The rest of the text is the way out. If the log goes back to its first record, it can still put
+every row right, on a copy of the data directory. CHANGELOG.md has that way, and the one for
+where the log can't, under 0.9.0, "Misplaced rows". Before either, compare the old shape with the
+struct that the table had: fields in another order look the same here.
 
 This compares a row with its key, so it can't see a wrong order in rows that only the log
 holds: those are keyed by what your `#[row_shape]` says.
