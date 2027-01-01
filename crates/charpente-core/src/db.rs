@@ -59,6 +59,7 @@ use std::any::TypeId;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
+use std::ops::Bound;
 
 use crate::engine::{Engine, StateMachine, SubmitFailure};
 use crate::event::EventRow;
@@ -453,7 +454,8 @@ struct TableOps {
     // decoded scope for a scoped one — `apply_batch`'s effect dispatch
     // resolves which (`resolve_effect_scope`, below), the one place that
     // holds both the record's tag and the table's own `scoped` bit.
-    apply_put: fn(&mut Writer<'_>, u64, &[u8]) -> io::Result<()>,
+    // `Some(key)` stores the row under that key, whatever its own id is.
+    apply_put: fn(&mut Writer<'_>, u64, Option<u64>, &[u8]) -> io::Result<()>,
     apply_delete: fn(&mut Writer<'_>, u64, u64) -> io::Result<()>,
     // Rebuilds the named secondary index from the table's rows; see
     // `Unindexed`. The number is how many entries it holds in memory.
@@ -494,8 +496,14 @@ impl TableOps {
     }
 }
 
-fn apply_put<R: Row>(w: &mut Writer<'_>, scope: u64, row: &[u8]) -> io::Result<()> {
-    w.put(scope, &R::decode_row(row)?)
+fn apply_put<R: Row>(
+    w: &mut Writer<'_>,
+    scope: u64,
+    key: Option<u64>,
+    row: &[u8],
+) -> io::Result<()> {
+    let row = R::decode_row(row)?;
+    w.put_at(scope, key.unwrap_or(row.id().raw()), &row)
 }
 
 fn apply_delete<R: Row>(w: &mut Writer<'_>, scope: u64, id: u64) -> io::Result<()> {
@@ -3300,9 +3308,30 @@ impl StateMachine for TableMachine {
                         .map(|b| crate::migration::SchemaVersion::decode_row(&b))
                         .transpose()?;
                     let resolved = resolve_effect_scope(table, ops.scoped, *scope, "Put")?;
-                    (ops.apply_put)(w, resolved, row)?;
+                    (ops.apply_put)(w, resolved, None, row)?;
                     let closed_out = new.migrating_to.is_none()
                         && old.as_ref().is_some_and(|o| new.version > o.version);
+                    if (closed_out || new.migrating_to.is_some())
+                        && let Some(ops) = schema.tables.get(new.table.as_str())
+                    {
+                        let keys = rewritten(&effects, &new.table);
+                        let after = old.as_ref().and_then(|o| o.migrating_through);
+                        let here =
+                            w.keys_after(&new.table, ops.scoped, after, keys.len().max(1))?;
+                        if let Some(found) = misplaced(&here, &keys) {
+                            return Err(io::Error::other(Refusal(format!(
+                                "the log's migration of table \"{}\" {found}. Most likely a \
+                                 charpente before 0.9.0 wrote it over rows that it had misplaced, \
+                                 and then this release can't build the store from the log. Fix: \
+                                 put back the store file that you took away. On a follower, clear \
+                                 the data directory and start it again: its primary sends it a \
+                                 copy. If the file is lost, delete the one that this start has \
+                                 made, start your app once with the charpente that wrote the log, \
+                                 and then with this one (CHANGELOG.md, 0.9.0)",
+                                new.table
+                            ))));
+                        }
+                    }
                     if closed_out {
                         // LOAD-BEARING (T4 review): the rebuild presumes every
                         // migrated row is already durably applied. A MigratePut
@@ -3373,7 +3402,7 @@ impl StateMachine for TableMachine {
                             w.put_raw(table, ops.scoped.then_some(resolved), id, row)?;
                         } else {
                             check_replay_version(schema, versions, table)?;
-                            (ops.apply_put)(w, resolved, row)?;
+                            (ops.apply_put)(w, resolved, None, row)?;
                         }
                     }
                     Effect::Delete { table, scope, id } => {
@@ -3705,6 +3734,40 @@ fn recorded_versions(store: &Store, schema: &Schema) -> io::Result<BTreeMap<Stri
     Ok(versions)
 }
 
+/// The rows of `table` that a record's migration rewrites, as `(scope, id)`.
+fn rewritten(effects: &[Effect], table: &str) -> Vec<(u64, u64)> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::MigratePut {
+                table: t,
+                scope,
+                id,
+                ..
+            } if t == table => Some((scope.unwrap_or(UNSCOPED), *id)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A migration takes the rows that there are, in order, from its watermark on.
+/// So what a record of it rewrites is what comes `next` after the watermark, and
+/// nothing comes after the last one. A charpente before 0.9.0 replayed a row
+/// under its first 8 bytes and migrated it there. A replay that has the row
+/// under its id must not go on: the table would have rows of two versions.
+/// Returns what doesn't match.
+fn misplaced(next: &[(u64, u64)], rewritten: &[(u64, u64)]) -> Option<String> {
+    let same = next.iter().zip(rewritten).take_while(|(a, b)| a == b);
+    let at = same.count();
+    match (next.get(at), rewritten.get(at)) {
+        (None, None) => None,
+        (Some(here), other) if other.is_none_or(|other| here < other) => {
+            Some(format!("left out row {}", here.1))
+        }
+        (_, other) => other.map(|row| format!("rewrote row {}, which isn't there", row.1)),
+    }
+}
+
 /// The id of a row written at `version`, an older one than this binary's, read
 /// with the shape that the step from that version declares. A Put carries no id
 /// of its own, and nothing else knows where in the bytes it is: an `id` can be
@@ -3785,6 +3848,9 @@ pub struct BackupCheck {
     /// The tables it holds rows of. One with neither a row nor a version
     /// record is new to the app, and needs no migration.
     tables: BTreeSet<String>,
+    /// By table, the scope and id of every row that a replay would hold at an
+    /// older version.
+    older: BTreeMap<String, BTreeSet<(u64, u64)>>,
 }
 
 impl BackupCheck {
@@ -3794,6 +3860,7 @@ impl BackupCheck {
             schema: with_platform_tables(schema),
             versions: BTreeMap::new(),
             tables: BTreeSet::new(),
+            older: BTreeMap::new(),
         }
     }
 
@@ -3837,7 +3904,31 @@ impl BackupCheck {
             if let Effect::Put { table, row, .. } = effect
                 && table == crate::migration::SchemaVersion::TABLE
             {
+                let new = crate::migration::SchemaVersion::decode_row(row)?;
+                let old = self.versions.get(&new.table);
+                let closed_out = old.is_some_and(|old| new.version > old.version);
+                if (closed_out || new.migrating_to.is_some()) && self.is_older(&new.table) {
+                    let keys = rewritten(&effects, &new.table);
+                    let after = old.and_then(|old| old.migrating_through);
+                    let after = after.map_or(Bound::Unbounded, Bound::Excluded);
+                    let there = self.older.entry(new.table.clone()).or_default();
+                    let there = there.range((after, Bound::Unbounded));
+                    let there: Vec<_> = there.copied().take(keys.len().max(1)).collect();
+                    if let Some(found) = misplaced(&there, &keys) {
+                        return Err(io::Error::other(Refusal(format!(
+                            "the backup's migration of table \"{}\" {found}. Most likely a \
+                             charpente before 0.9.0 wrote it over rows that it had misplaced, and \
+                             then this release can't restore the backup. Fix: if the node that \
+                             wrote it is still there, start this release on it and archive to a \
+                             new prefix. Otherwise use an older backup (CHANGELOG.md, 0.9.0)",
+                            new.table
+                        ))));
+                    }
+                }
                 self.version(row)?;
+                if !self.is_older(&new.table) {
+                    self.older.remove(&new.table);
+                }
             }
         }
         for effect in &effects {
@@ -3846,13 +3937,19 @@ impl BackupCheck {
                     if let Some(at) = self.versions.get(table)
                         && self.is_older(table)
                     {
-                        older_row_id(&self.schema, table, at.version, row)?;
+                        let id = older_row_id(&self.schema, table, at.version, row)?;
+                        let rows = self.older.entry(table.clone()).or_default();
+                        rows.insert((scope.unwrap_or(UNSCOPED), id));
                     }
                     (table, scope)
                 }
-                Effect::Delete { table, scope, .. } | Effect::MigratePut { table, scope, .. } => {
+                Effect::Delete { table, scope, id } => {
+                    if let Some(rows) = self.older.get_mut(table) {
+                        rows.remove(&(scope.unwrap_or(UNSCOPED), *id));
+                    }
                     (table, scope)
                 }
+                Effect::MigratePut { table, scope, .. } => (table, scope),
                 Effect::Enqueue { .. } | Effect::Emit { .. } => continue,
             };
             if self.table_scoped(table)? != scope.is_some() {
@@ -3867,6 +3964,13 @@ impl BackupCheck {
             }
         }
         Ok(())
+    }
+
+    /// Rows of the snapshot, for a table that `is_older`, before any `record`.
+    /// What the log's migrations rewrite can only be judged with all of them.
+    pub fn older_rows(&mut self, table: &str, rows: &[(u64, u64, Vec<u8>)]) {
+        let held = self.older.entry(table.to_string()).or_default();
+        held.extend(rows.iter().map(|(scope, id, _)| (*scope, *id)));
     }
 
     /// The gate, over what the last record leaves behind.
@@ -4972,12 +5076,25 @@ impl Db {
     /// The lowest seq the local WAL still retains (`0` until `checkpoint`'s GC
     /// has advanced it). The primary-side session engine (`charpente::repl`)
     /// uses it to decide a `Hello`'s position: an empty (None-position)
-    /// follower whose next needed seq is below this base is snapshot-seeded,
+    /// follower whose next needed seq is below this base is snapshot-seeded
+    /// (and one above it can be too, `log_may_hold_older_rows`),
     /// while a POSITIONED follower below it is refused (diverged behind — the
     /// primary GC'd the frame at that seq and cannot prove a prefix; DESIGN §5,
     /// Design B).
     pub fn log_base(&self) -> u64 {
         self.engine.wal().base_seq()
+    }
+
+    /// Whether the log may hold rows from before a migration, which only a
+    /// build that still has the step can replay. A version never goes down, so
+    /// with every table at version 1 there are none. A table that began at a
+    /// later one counts too. While a table still waits for its migration this
+    /// is false: the store then has such rows itself.
+    pub fn log_may_hold_older_rows(&self) -> bool {
+        let machine = self.engine.machine();
+        let waits = |table: &String| is_below_compiled(&machine.schema, &machine.versions, table);
+        machine.versions.values().any(|(version, _)| *version > 1)
+            && !machine.versions.keys().any(waits)
     }
 
     /// The sealed WAL segments, oldest first — the archive shipper's second
@@ -5359,8 +5476,14 @@ impl Db {
                     // step and fails the same way, so this is a Refusal, not
                     // a platform IO failure a retry could clear.
                     bytes = (step.apply)(id, &bytes).map_err(|e| {
+                        let way_out = match e {
+                            crate::migration::MigrationError::Misplaced { .. } => {
+                                self.misplaced_way_out()
+                            }
+                            _ => String::new(),
+                        };
                         io::Error::other(Refusal(format!(
-                            "migrating table \"{table}\" row {id}: {e}"
+                            "migrating table \"{table}\" row {id}: {e}{way_out}"
                         )))
                     })?;
                     version = step.to_version;
@@ -5383,6 +5506,29 @@ impl Db {
             })
             .map_err(tx_err_to_io)?;
         }
+    }
+
+    /// What to do about `MigrationError::Misplaced`. A whole log is the repair,
+    /// because a replay files each of its rows under its own id. If an older
+    /// charpente has migrated the rows since, that start is refused as well.
+    fn misplaced_way_out(&self) -> String {
+        let first = if self.log_base() == 0 {
+            format!(
+                "In the first case this log can still put every row right, for it goes back to \
+                 record 0. Stop the node, copy its data directory, delete {} in the copy and start \
+                 this build on it, twice if the first start is refused for unrecovered writes. If \
+                 it serves, go on with the copy. If it is refused too, and in the second case,",
+                self.cfg.store_path
+            )
+        } else {
+            "This log no longer goes back to record 0, so it can't put the rows right:".to_string()
+        };
+        format!(
+            ". First compare that version's #[row_shape] with the struct the table had then: the \
+             fields must be the same, in the same order. If they are, a charpente before 0.9.0 \
+             misplaced the row, or a migration of yours gave it a new id. {first} see \"Misplaced \
+             rows\" in CHANGELOG.md under 0.9.0 (GUIDE §12)"
+        )
     }
 
     /// Deconstructs a live `Db` into a `Seeder` over the same disk — the seed
@@ -6051,11 +6197,10 @@ impl Seeder {
 
     /// One table's worth of exported rows, applied through the schema's
     /// typed ops — indexes rebuilt exactly as the live apply path maintains
-    /// them. The id inside each row's own encoded bytes is what `put`
-    /// re-derives the key from; the tuple's `u64` id travels for
-    /// debuggability and future delta use, not because `apply_put` needs
-    /// it. The scope DOES travel because `apply_put` needs it (tenant-
-    /// scoping Task 6b widened its signature): every row's own scope, as
+    /// them. Each row goes under the key it came with, and not under the id in
+    /// its bytes: a charpente before 0.9.0 could leave two copies of a row in a
+    /// store, under two keys, and keyed by the id one would replace the other
+    /// unseen. The scope travels too: every row's own, as
     /// `scan_raw`/`scan_raw_from` read it back off the store, threads
     /// straight through to the typed put — `Writer::put`'s own
     /// `row_is_scoped::<R>()` assert (not this method) is the negative-space
@@ -6063,9 +6208,8 @@ impl Seeder {
     pub fn rows(&mut self, table: &str, rows: &[(u64, u64, Vec<u8>)]) -> io::Result<()> {
         self.store.import(|w| {
             for (scope, id, bytes) in rows {
-                let _ = id;
                 let ops = self.import_schema.ops(table, "Seeder::rows")?;
-                (ops.apply_put)(w, *scope, bytes)?;
+                (ops.apply_put)(w, *scope, Some(*id), bytes)?;
             }
             Ok(())
         })

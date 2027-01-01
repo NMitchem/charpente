@@ -1674,7 +1674,12 @@ impl Writer<'_> {
     /// caller passing a nonzero scope to an unscoped table is a bug the
     /// bare-`u64` key path would otherwise silently swallow.
     pub fn put<R: Row>(&mut self, scope: u64, row: &R) -> io::Result<()> {
-        let id = row.id().raw();
+        self.put_at(scope, row.id().raw(), row)
+    }
+
+    /// `put` under a key that is given, for a copy of another store
+    /// (`Seeder::rows`): a row that isn't under its own id there isn't here.
+    pub(crate) fn put_at<R: Row>(&mut self, scope: u64, id: u64, row: &R) -> io::Result<()> {
         let old = self.replace_row(scope, row, id)?;
         let scoped = row_is_scoped::<R>();
         for index in R::INDEXES {
@@ -1974,6 +1979,42 @@ impl Writer<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Up to `limit` of the keys of `table` after `after`, as `(scope, id)`, in
+    /// the order `Snapshot::scan_raw_from` has them in.
+    pub(crate) fn keys_after(
+        &self,
+        table: &str,
+        scoped: bool,
+        after: Option<(u64, u64)>,
+        limit: usize,
+    ) -> io::Result<Vec<(u64, u64)>> {
+        let mut keys = Vec::new();
+        if scoped {
+            let from = after.map(|(scope, id)| scoped_key(scope, id));
+            let bounds = (
+                from.map_or(Bound::Unbounded, Bound::Excluded),
+                Bound::Unbounded,
+            );
+            let rows = self.txn.open_table(scoped_rows_def(table));
+            let rows = rows.map_err(|e| scoped_open_err(table, e))?;
+            for row in rows.range(bounds).map_err(redb_err)?.take(limit) {
+                keys.push(split_scoped_key(row.map_err(redb_err)?.0.value()));
+            }
+        } else {
+            let from = after.map(|(_, id)| id);
+            let bounds = (
+                from.map_or(Bound::Unbounded, Bound::Excluded),
+                Bound::Unbounded,
+            );
+            let rows = self.txn.open_table(rows_def(table));
+            let rows = rows.map_err(|e| unscoped_open_err(table, e))?;
+            for row in rows.range(bounds).map_err(redb_err)?.take(limit) {
+                keys.push((UNSCOPED, row.map_err(redb_err)?.0.value()));
+            }
+        }
+        Ok(keys)
     }
 
     /// Decode-free primary-row removal, the delete counterpart to `put_raw`

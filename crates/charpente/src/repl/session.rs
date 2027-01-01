@@ -722,7 +722,8 @@ fn secret_matches(peer_secret: &Option<String>, presented: &Option<String>) -> b
 /// node's witness boot gate is unresolved and the peer is not a recorded
 /// witness (M2 interlude, spec §1 — a seed must not manufacture a durable
 /// replica of a timeline this node has not confirmed it owns); otherwise
-/// snapshot when the log has been compacted, else frames from 0.
+/// snapshot when the log has been compacted or may hold rows from before a
+/// migration, else frames from 0.
 #[allow(clippy::too_many_arguments)] // two more ladder checks since the base shape (M2 0b task 2's listen-address check, the M2 interlude's witness check), each an independent field
 fn decide_hello(
     role: &Role,
@@ -796,10 +797,10 @@ fn decide_hello(
         {
             return Ok(Decision::Refuse(SEED_WHILE_VERIFYING_REFUSAL.to_string()));
         }
-        return Ok(if db.log_base() == 0 {
-            Decision::Frames { from: 0 }
-        } else {
+        return Ok(if db.log_base() > 0 || db.log_may_hold_older_rows() {
             Decision::Snapshot
+        } else {
+            Decision::Frames { from: 0 }
         });
     };
     match last {

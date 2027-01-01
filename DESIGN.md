@@ -1235,7 +1235,7 @@ type a field holds leaves it unchanged (GUIDE §12). A decode failure under a ma
 fingerprint is therefore reported naming both causes, that change or corrupt bytes, with
 both fixes.
 
-**The gate, the barrier, and the seven refusals.** A built-in table,
+**The gate, the barrier, and the eight refusals.** A built-in table,
 `charpente.schema_versions`, records each versioned table's last-known `(version,
 fingerprint, migrating_through, migrating_to)`. Its row is written lazily, piggybacked on
 the table's first data write in the same effects record (adoption-at-first-write:
@@ -1261,7 +1261,7 @@ read such a log. A scoped table's below-compiled Put/Delete carries its scope th
 path the same way its compiled-version replay does. The authoritative decision runs once
 replay completes. It
 admits a table whose history reached the compiled version or is a resumable in-flight
-migration, and refuses everything else by name. Seven named refusals cover the space:
+migration, and refuses everything else by name. Eight named refusals cover the space:
 fingerprint drift under an unchanged version; version downgrade; the upgrade barrier
 itself (a foreign, unrecovered WAL tail from an older binary); its in-flight-target
 variant (an interrupted migration aimed at a version other than the compiled one); its
@@ -1271,9 +1271,22 @@ persisted `fingerprint` field already carries the original target's shape); a mi
 migration chain link, for the table or for one record of the log; and a
 migration-transform failure (a rejecting `TableMigration::migrate`, or a row that names
 another id than the key it is stored under, before the step or after it: the rewrite goes
-back under the same key undecoded). Two checkpoints, one on clean shutdown and one at open after a
+back under the same key undecoded); and a migration in the log that doesn't match the rows that
+the replay has (below). Two checkpoints, one on clean shutdown and one at open after a
 replay, reduce the barrier's remedy to "run the previous binary once to a clean shutdown,
 then upgrade", with no new operator verb.
+
+**A migration in the log must match the rows.** A migration takes the rows that there are, in
+`(scope, id)` order from its watermark, and commits what it rewrites together with the next
+watermark. So the rows that such a record rewrites are the next ones in the store after the old
+watermark, and when the version goes up there is none left. Applying the record checks both, by
+key and without decoding a row, and refuses by name what doesn't match. Until 0.9.0 a migration
+could run over rows that replay had misplaced, and a replay that has them under their ids would
+go on to a table with rows of two versions. The check needs nothing but the store and the
+record, so a refused start is refused again in the same way, and a follower makes it against
+its own rows. A migration that is running makes it as well, where it can't fail. Every release
+from 0.1.0 on commits these records in this order. `BackupCheck` makes the same check before
+`restore` writes (§4).
 
 **Execution: `MigratePut`.** The rewrite is an ordinary sequence of `Db::transact` calls
 using one new effect kind, `MigratePut(table, id, bytes)`. It is applied everywhere (live
@@ -1325,8 +1338,8 @@ on each node, so it counts in the store's write schedule (§1).
 **Migrations: replication.** Followers never migrate locally. The primary's migration is
 ordinary log records, received through the existing shipping path unchanged. A follower
 applies `MigratePut` decode-free and rebuilds indexes at the close-out apply like any
-other record. A fresh follower is snapshot-seeded with the primary's `schema_versions`
-rows already in it, a converged follower is simply behind, and a follower promoted
+other record. A follower that starts empty after a migration is snapshot-seeded (§5), with the
+primary's `schema_versions` rows already in it, a converged follower is simply behind, and a follower promoted
 mid-migration resumes the remaining batches itself at promote. `Hello` gains
 `schema_digest: u64`, an FNV-1a fold over every fingerprinted table's
 `(name, version, fingerprint)`. It is checked after the peer-secret and protocol-version
@@ -1627,7 +1640,10 @@ binary's schema go in through `put_raw` instead (`Seeder::older_rows`), as repla
 such a record (§3), and the migration rewrites and indexes them. Until then the store
 doesn't list their indexes, so an older binary that starts there builds them. `BackupCheck` reads the
 snapshot's version records and follows the log after them before `restore` writes
-anything, so a binary that would be refused at the end is refused at the start.
+anything, so a binary that would be refused at the end is refused at the start. For a table
+that is at an older version in the snapshot it takes the keys too, and follows which rows
+there are, so it also refuses a log whose migration doesn't match them (§3). An empty
+destination's snapshot is read twice for those tables and once for all others.
 `set_import_meta` sets both meta keys explicitly, once,
 after every table has landed.
 
@@ -1703,6 +1719,8 @@ one. `rows` applies one table's exported `(scope, id, bytes)` triples through th
 typed ops the same way the live apply path does, rebuilding indexes as a side effect, and
 each row's own scope goes straight to the typed put (tenant-scoping Task 6c; before it,
 `rows` refused a scoped table by name, since seed/restore export carried no per-row scope).
+Each row goes under the key it came with and not under the id in its bytes, so the copy of a
+store that 0.8.2 damaged (§3) is damaged in the same way and can be repaired in the same way.
 `finish` pins `applied_seq`/`next_job_id`, checkpoints, and lays a single empty WAL segment
 at `applied_seq + 1` before handing the result through the ordinary `Db::open`. That is the
 base = horizon + 1 boundary the recovery-horizon rule (§2) already accepts, so open sees a
@@ -1736,7 +1754,12 @@ by tests:
   timeline, so a re-seed could silently wipe a follower the primary forked below. The
   refusal names both remedies, re-seeding a true laggard or promoting the follower (Design
   B, `.superpowers/sdd/diverged-behind-investigation.md`).
-- An empty (None-position) follower against a compacted log → snapshot-seed.
+- An empty (None-position) follower against a compacted log → snapshot-seed. The same when a
+  table is above version 1 and none waits for its migration
+  (`Db::log_may_hold_older_rows`): a log from record 0 then has rows from before a
+  migration, and a build that has deleted the step can't replay them (§3). A version never
+  goes down, so this misses no such log. It also seeds from one whose table began at a later
+  version, where either answer is right.
 - Otherwise, `Frames` resume from position + 1.
 
 The sim's above-horizon replication property

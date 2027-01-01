@@ -196,9 +196,10 @@ the data directory "<path>" is in use by another process, and two would each los
 ```
 
 `launch` prints that after `charpente failed to start: ` and exits 1. It doesn't
-wait, so a deploy that starts the new process before the old one is gone has to
-start it again afterwards, as a supervisor does with a process that failed. The
-lock goes with its process, `kill -9` included: no stale one is ever left, and
+wait, so have a deploy stop the old process before it starts the new one. Where
+the old one is stopped only once the new one is healthy, as in a Kubernetes
+rolling update with one replica, neither gives way and the old one serves on:
+use the `Recreate` strategy there. The lock goes with its process, `kill -9` included: no stale one is ever left, and
 the file may stay. Don't delete it under a running node, which lets a second one
 in. Beside a live node you can run `describe`, `charpente promote` and
 `charpente switchover`. A second node is refused, and so are `restore` into that
@@ -8264,6 +8265,11 @@ fn run_backup(app: App) -> std::io::Result<()> {
 
 ### What a follower does
 
+A follower that starts with an empty data directory gets the primary's log from its first
+record, or a copy of the primary's store and the log after it. It gets the copy when the primary
+no longer has the whole log, and when a table is above version 1: the log then has rows from
+before a migration, and only a build that still has the step can read those (§12).
+
 A follower's kernel serves reads and ships its log, but never runs jobs or cron
 (those are the primary's — the same store rows, jobs table and all, replicate to
 the follower, so its `charpente.jobs` mirrors the primary's Done marks without
@@ -9737,15 +9743,16 @@ both visible to the app. A table with no rows yet has nothing to migrate: its fi
 write simply adopts the compiled version directly.
 
 A migration keeps every row's id. One that changes it is refused, and so is a row whose `id`
-isn't the key it is stored under, which is what a `#[row_shape]` with its fields in another
-order looks like:
+isn't the key it is stored under:
 
 <!-- pinned -->
 ```text
-read as version <n>, its bytes are row <id>'s. Fix: give that version's #[row_shape] the
-fields the table had then, in the same order. If it has them, a charpente before 0.9.0
-misplaced the row: CHANGELOG.md says under 0.9.0 how to move it
+read as version <n>, it says it is row <id>. First compare that version's #[row_shape] with the struct the table had then: the fields must be the same, in the same order. If they are, a charpente before 0.9.0 misplaced the row, or a migration of yours gave it a new id.
 ```
+
+The rest of the text is the way out for a misplaced row. If the log goes back to its first
+record, it can still put every row right, on a copy of the data directory. CHANGELOG.md has both
+ways under 0.9.0, "Misplaced rows".
 
 This compares a row with its key, so it can't see a wrong order in rows that only the log
 holds: those are keyed by what your `#[row_shape]` says.
@@ -9764,8 +9771,10 @@ migration from that version, so it can't tell which row it is. Fix: keep that ve
 ```
 
 Delete a step once every node has been restarted after the migration, and the archive, if you
-have one, has begun a new generation since (§15). If you were early, put the struct, the
-`TableMigration` and the `Schema::migration` line back and start again. Nothing was lost.
+have one, has begun a new generation since (§15). A new, empty follower doesn't need the step,
+because the primary sends it a copy of its store (§10). If you were early, or a node has lost its
+store file and reads the whole log again, put the struct, the `TableMigration` and the
+`Schema::migration` line back and start again. Nothing was lost.
 
 ### Removing a table
 

@@ -262,13 +262,19 @@ fn prepare(
     // cost the operator a directory that is still good. An empty one has
     // nothing to lose, so `rebuild` checks the same objects as it imports
     // them, and a machine being recovered doesn't download its snapshot
-    // twice.
-    if local.is_some() {
-        let mut sum = 0;
-        for t in &meta.tables {
-            for n in 0..t.batches {
-                let scoped = check.table_scoped(&t.name)?;
-                snapshot_batch(store, prefix, &m, t, n, scoped, Some(&mut sum))?;
+    // twice, but for the tables that the chain may migrate.
+    let mut sum = 0;
+    for t in &meta.tables {
+        let behind = older.contains(&t.name);
+        for n in 0..t.batches {
+            let scoped = check.table_scoped(&t.name)?;
+            let rows = match (local.is_some(), behind) {
+                (true, _) => snapshot_batch(store, prefix, &m, t, n, scoped, Some(&mut sum))?,
+                (false, true) => snapshot_batch(store, prefix, &m, t, n, scoped, None)?,
+                (false, false) => continue,
+            };
+            if behind {
+                check.older_rows(&t.name, &rows);
             }
         }
     }
