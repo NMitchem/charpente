@@ -27,7 +27,8 @@ use std::io;
 use std::marker::PhantomData;
 
 use charpente_core::db::{
-    Event, ScopedTx, Tenant, refuse_global_event_shape, refuse_scoped_event_shape,
+    Event, ScopedTx, TableBehindRefusal, Tenant, refuse_global_event_shape,
+    refuse_scoped_event_shape,
 };
 use charpente_core::table::Id;
 use charpente_core::table::UnscopedEvent;
@@ -530,6 +531,9 @@ pub enum ApiError {
     AnonymousScope(String),
     NotFound,
     Internal(String),
+    /// Not now, and the same request can be answered later: a read of a table
+    /// that still waits for its migration on this node (`TableBehindRefusal`).
+    Unavailable(String),
 }
 
 /// Hand-written, not derived (see the doc comment above `ApiError`): the
@@ -563,7 +567,10 @@ impl crate::wire::Wire for ApiError {
 
 impl From<io::Error> for ApiError {
     fn from(e: io::Error) -> ApiError {
-        ApiError::Internal(e.to_string())
+        match TableBehindRefusal::of(&e) {
+            Some(refusal) => ApiError::Unavailable(refusal.to_string()),
+            None => ApiError::Internal(e.to_string()),
+        }
     }
 }
 
@@ -585,6 +592,7 @@ impl ApiError {
             ApiError::AnonymousScope(msg) => Response::error(401, msg),
             ApiError::NotFound => Response::error(404, "not found"),
             ApiError::Internal(msg) => Response::error(500, msg),
+            ApiError::Unavailable(msg) => Response::error(503, msg),
         }
     }
 }

@@ -5866,10 +5866,12 @@ fn the_zero_loss_oracle_catches_a_promote_without_drain() {
 // but one `kernel.step` per node per round IS the pump+has_work+step the
 // Db-level scheduler spelled out.
 
-use charpente::http::{ApiError, App, AppConfig, Method, Request, Session};
+use charpente::http::{
+    ApiError, App, AppConfig, Ctx, Cursor, Method, Request, Session, Subscription,
+};
 use charpente::kernel::{CronRow, Kernel, RecordedResponses, SimSource, Step};
-use charpente::wire::WireI64;
-use charpente::{Tx, job, jobs, route, routes};
+use charpente::wire::{WireI64, WireU64};
+use charpente::{Tx, event, events, job, jobs, route, routes, row_shape};
 use charpente_core::job::JobRow;
 
 #[table(global)]
@@ -5924,6 +5926,84 @@ fn get_widget(tx: &mut Tx, id: Id<Widget>) -> Result<WireI64, ApiError> {
 
 fn kernel_schema() -> Schema {
     Schema::new().table::<Widget>().table::<Tally>()
+}
+
+/// `Price` as the build before this one had it.
+mod priced_in_dollars {
+    use super::{Id, table};
+    #[table(global)]
+    pub struct Price {
+        pub id: Id<Price>,
+        #[index]
+        pub dollars: u64,
+    }
+}
+
+#[row_shape(version = 1)]
+struct PriceV1 {
+    id: Id<PriceV1>,
+    dollars: u64,
+}
+
+/// A change that keeps every row's length: an old row decodes as a new one, and reads 100 times
+/// too little.
+#[table(version = 2, global)]
+struct Price {
+    id: Id<Price>,
+    #[index]
+    cents: u64,
+}
+impl TableMigration for Price {
+    type Prev = PriceV1;
+    fn migrate(prev: PriceV1) -> Result<Price, MigrationError> {
+        Ok(Price {
+            id: Id::from_raw(prev.id.raw()),
+            cents: prev.dollars * 100,
+        })
+    }
+}
+
+#[route(GET "/price/:id", public)]
+fn get_price(tx: &mut Tx, id: Id<Price>) -> Result<WireI64, ApiError> {
+    Ok(WireI64(tx.get(id)?.ok_or(ApiError::NotFound)?.cents as i64))
+}
+
+#[route(GET "/priced-at/:cents", public)]
+fn count_priced_at(tx: &mut Tx, cents: String) -> Result<WireI64, ApiError> {
+    let cents: u64 = cents.parse().expect("a number");
+    Ok(WireI64(Price::by_cents(tx, &cents)?.len() as i64))
+}
+
+#[route(POST "/price/:id", public)]
+fn raise_price(tx: &mut Tx, id: Id<Price>) -> Result<WireI64, ApiError> {
+    let mut price = tx.get(id)?.ok_or(ApiError::NotFound)?;
+    price.cents += 1;
+    tx.put(&price);
+    Ok(WireI64(price.cents as i64))
+}
+
+#[event(global)]
+struct PriceRaised {
+    cents: WireU64,
+}
+
+/// A feed whose handler reads a table before it subscribes, as one that checks a membership does.
+#[route(SSE "/price-feed/:id", public)]
+fn price_feed(
+    tx: &mut Tx,
+    id: Id<Price>,
+    ctx: &Ctx,
+    cursor: Option<Cursor>,
+) -> Result<Subscription, ApiError> {
+    let _ = ctx;
+    tx.get(id)?.ok_or(ApiError::NotFound)?;
+    Ok(Subscription::of::<PriceRaised>().cursor(cursor))
+}
+
+fn priced_in_cents_schema() -> Schema {
+    kernel_schema_v2()
+        .table::<Price>()
+        .migration::<Price>("Price")
 }
 
 /// `kernel_schema()` plus the versioned `WidgetV2` table and its migration —
@@ -6038,7 +6118,16 @@ fn open_kernel(
         },
     )
     .map_err(|e| format!("App::open: {e}"))?
-    .mount(routes![put_widget, get_widget, post_remind])
+    .mount(routes![
+        put_widget,
+        get_widget,
+        post_remind,
+        get_price,
+        count_priced_at,
+        raise_price,
+        price_feed
+    ])
+    .mount_events(events![PriceRaised])
     .mount_jobs(jobs![Bump])
     .schedule("tick", Duration::from_secs(1), || Bump { slot: 0 });
 
@@ -12121,7 +12210,6 @@ fn a_reissue_replicates_and_switches_over_with_its_key_payload_and_due_time() {
 // completes, and the target's kernel stops by name instead.
 
 mod support;
-use charpente::http::Ctx;
 use charpente_core::io::WallTime;
 use support::SteeredClock;
 
@@ -13190,4 +13278,365 @@ fn a_resend_after_failover_is_answered_from_the_record_the_follower_holds() {
             "repl:resend-in-loss-window",
         ]
     );
+}
+
+// ------------------------------- a table that still waits for its migration
+
+/// Price `k` is `7 * k` dollars, as the build before this one left them, with
+/// enough of other writes around them that `seeding_db_cfg` compacts the log.
+/// It goes on from what an earlier attempt wrote, so two nodes end up with one log.
+fn write_old_prices(h: &SimHost, db_cfg: &DbConfig) -> io::Result<()> {
+    let schema = kernel_full_schema_v1().table::<priced_in_dollars::Price>();
+    let mut db = Db::open(Box::new(h.disk()), db_cfg.clone(), schema)?;
+    for seq in db.last_applied().map_or(0, |last| last + 1)..40 {
+        db.transact(|tx| {
+            let k = seq + 1;
+            if k <= PRICES {
+                tx.put(&priced_in_dollars::Price {
+                    id: Id::from_raw(k),
+                    dollars: 7 * k,
+                });
+            }
+            // A row that doesn't decode as the version after its own.
+            tx.put(&WidgetV1 {
+                id: Id::from_raw(1),
+                count: 7,
+            });
+            tx.put(&Widget {
+                id: Id::from_raw(1),
+                kind: 0,
+                weight: 1,
+            });
+            Ok::<(), io::Error>(())
+        })
+        .map_err(|e| match e {
+            TxError::Io(e) | TxError::App(e) => e,
+            other => io::Error::other(format!("{other:?}")),
+        })?;
+    }
+    db.checkpoint()
+}
+
+const PRICES: u64 = 6;
+
+/// What `node` answers to every way of reading the price, and to a read of the table beside it.
+fn read_prices(sim: &Sim, nodes: &mut [&mut KNode], node: usize) -> Vec<(u16, String)> {
+    let requests = [
+        (Method::Get, "/price/1"),
+        (Method::Get, "/priced-at/700"),
+        (Method::Get, "/price-feed/1"),
+        (Method::Get, "/widget/1"),
+    ];
+    requests
+        .into_iter()
+        .map(|(method, path)| {
+            let req = Request::new(method, path);
+            let (status, body) = drive_request(sim, nodes, node, req, CONVERGE_BUDGET).unwrap();
+            (status, String::from_utf8(body).unwrap())
+        })
+        .collect()
+}
+
+/// The 503 for the table, with what brings the migration to this node.
+fn price_unreadable(arrives: &str) -> (u16, String) {
+    let text = format!(
+        "table \"Price\" can't be read on this node yet: its rows are waiting for their migration \
+         from version 1 to version 2, which is the one this binary reads. {arrives} (GUIDE §12, \
+         \"Reading a table that waits for its migration\")"
+    );
+    (503, serde_json::json!({ "error": text }).to_string())
+}
+
+fn migrated(node: &KNode) -> bool {
+    let db = node.kernel.as_ref().map(|kernel| kernel.app().db());
+    db.is_some_and(|db| db.last_applied().is_some() && db.behind().is_none())
+}
+
+fn assert_prices_read(answers: &[(u16, String)]) {
+    assert_eq!(answers[0], (200, "\"700\"".to_string()));
+    assert_eq!(answers[1], (200, "\"1\"".to_string()));
+    assert_eq!(answers[2].0, 200);
+}
+
+const FOLLOWS: &str = "This node follows p:1: the migration comes from there, and the table can \
+                       be read here as soon as it has arrived";
+
+/// A follower that has the new build, and whose primary hasn't migrated yet, holds rows that
+/// would decode as what they aren't. It refuses to read them, reads the other tables, and
+/// answers by itself once the migration has arrived.
+#[test]
+fn a_follower_refuses_reads_of_a_table_until_its_migration_has_arrived() {
+    let sim = Sim::with_faults(0x2EB7_0060, FaultConfig::none());
+    let horizon = 100 * 1_000_000_000;
+    for host in ["p", "f"] {
+        write_old_prices(&sim.host(host), &DbConfig::default()).unwrap();
+    }
+    let spawn = |host: &str, cfg| {
+        let schema = priced_in_cents_schema();
+        let db_cfg = DbConfig::default();
+        spawn_kernel_node_with_schema(&sim, host, cfg, db_cfg, horizon, true, schema).unwrap()
+    };
+    let mut f = spawn("f", follower_cfg("f:1", "p:1"));
+    let answers = read_prices(&sim, &mut [&mut f], 0);
+    let refused = price_unreadable(FOLLOWS);
+    assert_eq!(
+        answers[..3],
+        [refused.clone(), refused.clone(), refused.clone()]
+    );
+    assert_eq!(
+        answers[3],
+        (200, "\"1\"".to_string()),
+        "the table beside it"
+    );
+    let write = Request::new(Method::Post, "/price/1");
+    let (status, body) = drive_request(&sim, &mut [&mut f], 0, write, CONVERGE_BUDGET).unwrap();
+    assert_eq!(
+        (status, String::from_utf8(body).unwrap()),
+        refused,
+        "a read before a write"
+    );
+
+    let mut p = spawn("p", primary_cfg("p:1"));
+    krun_until(
+        &sim,
+        &mut [&mut p, &mut f],
+        |ns| migrated(ns[1]),
+        CONVERGE_BUDGET,
+    )
+    .unwrap();
+    assert_prices_read(&read_prices(&sim, &mut [&mut p, &mut f], 1));
+}
+
+/// The same for a primary that restarted and still asks its followers whether one of them was
+/// promoted. It serves reads meanwhile (the maintainer's ruling of 2026-07-31), except those of
+/// the table that it can't migrate yet.
+#[test]
+fn a_primary_that_still_asks_its_witnesses_refuses_only_the_tables_it_has_not_migrated() {
+    let sim = Sim::with_faults(0x2EB7_0061, FaultConfig::none());
+    let horizon = 100 * 1_000_000_000;
+    write_old_prices(&sim.host("p"), &DbConfig::default()).unwrap();
+    store_witnesses(&sim.host("p").disk(), &["f:1".to_string()]).unwrap();
+    let spawn = |host: &str, cfg| {
+        let schema = priced_in_cents_schema();
+        let db_cfg = DbConfig::default();
+        spawn_kernel_node_with_schema(&sim, host, cfg, db_cfg, horizon, true, schema).unwrap()
+    };
+    let mut p = spawn("p", primary_cfg("p:1"));
+    let answers = read_prices(&sim, &mut [&mut p], 0);
+    let refused = price_unreadable(
+        "This node was the primary before it restarted, and migrates them itself as soon as its \
+         followers have answered that none of them was promoted",
+    );
+    assert_eq!(answers[..3], [refused.clone(), refused.clone(), refused]);
+    assert_eq!(
+        answers[3],
+        (200, "\"1\"".to_string()),
+        "the table beside it"
+    );
+
+    let mut f = spawn("f", follower_cfg("f:1", "p:1"));
+    krun_until(
+        &sim,
+        &mut [&mut p, &mut f],
+        |ns| migrated(ns[0]) && migrated(ns[1]),
+        CONVERGE_BUDGET,
+    )
+    .unwrap();
+    for node in 0..2 {
+        assert_prices_read(&read_prices(&sim, &mut [&mut p, &mut f], node));
+    }
+}
+
+/// A primary that still waits for one of its followers seeds another one whose directory was
+/// cleared, with the rows as they are. They travel with the record of their version, so the
+/// follower stores them as they came and waits for the migration like any other.
+#[test]
+fn a_follower_seeded_before_the_migration_takes_the_rows_as_they_are() {
+    let sim = Sim::with_faults(0x2EB7_0062, FaultConfig::none());
+    let horizon = 100 * 1_000_000_000;
+    write_old_prices(&sim.host("p"), &seeding_db_cfg()).unwrap();
+    store_witnesses(
+        &sim.host("p").disk(),
+        &["f:1".to_string(), "g:1".to_string()],
+    )
+    .unwrap();
+    let spawn = |host: &str, cfg| {
+        let schema = priced_in_cents_schema();
+        let db_cfg = seeding_db_cfg();
+        spawn_kernel_node_with_schema(&sim, host, cfg, db_cfg, horizon, true, schema).unwrap()
+    };
+    let mut p = spawn("p", primary_cfg("p:1"));
+    assert!(p.kernel.as_ref().unwrap().app().db().log_base() > 0);
+    let mut f = spawn("f", follower_cfg("f:1", "p:1"));
+    krun_until(
+        &sim,
+        &mut [&mut p, &mut f],
+        |ns| {
+            ns[1].kernel.as_ref().is_some_and(|k| {
+                let db = k.app().db();
+                db.last_applied().is_some() && db.behind().is_some()
+            })
+        },
+        20_000,
+    )
+    .unwrap();
+    let answers = read_prices(&sim, &mut [&mut p, &mut f], 1);
+    assert_eq!(answers[0], price_unreadable(FOLLOWS));
+    assert_eq!(
+        answers[3],
+        (200, "\"1\"".to_string()),
+        "the table beside it"
+    );
+
+    let mut g = spawn("g", follower_cfg("g:1", "p:1"));
+    krun_until(
+        &sim,
+        &mut [&mut p, &mut f, &mut g],
+        |ns| ns.iter().all(|node| migrated(node)),
+        CONVERGE_BUDGET,
+    )
+    .unwrap();
+    for node in 0..3 {
+        assert_prices_read(&read_prices(&sim, &mut [&mut p, &mut f, &mut g], node));
+    }
+    let rows = count_index_snapshot(f.kernel.as_ref().unwrap().app().db(), 7);
+    assert_eq!(
+        rows,
+        [(1, 7, "v2".to_string())],
+        "a row that changed its length"
+    );
+}
+
+/// The same for a pair of nodes under faults, through crashes at any point of the migration, which
+/// goes row by row here: whatever a node has of it, it answers a price in cents or refuses. An
+/// old row read as a new one answers 200 with a hundredth of the price, and nothing else would
+/// show it.
+#[test]
+fn no_node_answers_an_old_row_as_a_new_one_under_faults() {
+    run_universes_swarm_with!(
+        0x2EB7_0063,
+        128,
+        |_seed: u64, cfg: &mut FaultConfig| {
+            // Damage to durable bytes ends a node's directory, and restoring
+            // it is the above-horizon property's.
+            cfg.bit_flip = 0.0;
+            cfg.misdirected_write = 0.0;
+            cfg.dir_entry_loss = 0.0;
+        },
+        waiting_table_universe,
+        require: [
+            "waiting:refused-by-the-follower",
+            "waiting:refused-by-the-primary",
+            "waiting:refused-half-way",
+            "waiting:read-in-cents"
+        ],
+        // 3,083 and 128 at this base. Over 16 fresh bases the lowest were 3,197 and 74.
+        floor: [("waiting:read-in-cents", 2400), ("waiting:refused-half-way", 40)]
+    );
+}
+
+fn waiting_table_universe(sim: &mut Sim) -> Result<(), String> {
+    let result = waiting_table_workload(sim);
+    finish_universe(sim, result)
+}
+
+fn waiting_table_workload(sim: &Sim) -> Result<(), String> {
+    let mut state = sim.seed() ^ 0x0DD_C0175;
+    let mut rng = charpente_sim::rng::Rng::new(charpente_sim::rng::splitmix64(&mut state));
+    let db_cfg = DbConfig {
+        migration_batch_size: 1,
+        ..no_gc_cfg()
+    };
+    let survive = |h: &SimHost, mut work: Box<dyn FnMut() -> io::Result<()>>| {
+        for _ in 0..RECOVER_ATTEMPTS {
+            match work() {
+                Ok(()) => return Ok(()),
+                Err(e) if is_fault_fallout(&e.to_string()) => h.restart(),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        sim.cover("repl:inconclusive:old-rows-never-written");
+        Err(format!(
+            "{INCONCLUSIVE}: {} never held the old rows",
+            h.name()
+        ))
+    };
+    for host in ["p", "f"] {
+        let h = sim.host(host);
+        survive(&h, Box::new(|| write_old_prices(&sim.host(host), &db_cfg)))?;
+    }
+    if rng.chance(0.5) {
+        let p = sim.host("p");
+        let witness = ["f:1".to_string()];
+        survive(
+            &p,
+            Box::new(move || store_witnesses(&sim.host("p").disk(), &witness)),
+        )?;
+    }
+
+    let horizon = 400 * SEC_NANOS;
+    let schema = priced_in_cents_schema;
+    let spawn = |host, cfg| {
+        let db_cfg = db_cfg.clone();
+        spawn_kernel_node_with_schema(sim, host, cfg, db_cfg, horizon, true, schema())
+    };
+    let mut p = spawn("p", primary_cfg("p:1"))?;
+    let mut f = None;
+    for _ in 0..40 {
+        if f.is_none() && rng.chance(0.3) {
+            f = Some(spawn("f", follower_cfg("f:1", "p:1"))?);
+        }
+        let mut nodes: Vec<&mut KNode> = std::iter::once(&mut p).chain(f.as_mut()).collect();
+        let node = rng.below(nodes.len() as u64) as usize;
+        if rng.chance(0.15) {
+            recover_kernel_node(sim, nodes[node])?;
+        }
+        for _ in 0..rng.below(12) {
+            kernel_round(sim, &mut nodes)?;
+        }
+        let k = 1 + rng.below(PRICES);
+        let path = if rng.chance(0.5) {
+            format!("/price/{k}")
+        } else {
+            format!("/priced-at/{}", 700 * k)
+        };
+        // Few rounds: a crash can take the request with it. One that is only
+        // late is answered in the place of a later one, so what follows holds
+        // for the answers to all of them.
+        let request = Request::new(Method::Get, &path);
+        let Some((status, body)) = drive_request_answered(sim, &mut nodes, node, request, 50)?
+        else {
+            continue;
+        };
+        let body = String::from_utf8_lossy(&body).into_owned();
+        let in_cents = body == "\"1\"" || (1..=PRICES).any(|k| body == format!("\"{}\"", 700 * k));
+        let name = nodes[node].name.clone();
+        match status {
+            200 if in_cents => sim.cover("waiting:read-in-cents"),
+            503 if body.contains("can't be read on this node yet") => {
+                sim.cover(if name == "p" {
+                    "waiting:refused-by-the-primary"
+                } else {
+                    "waiting:refused-by-the-follower"
+                });
+                let db = nodes[node].kernel.as_ref().map(|kernel| kernel.app().db());
+                let recorded: Option<Option<SchemaVersion>> = db
+                    .and_then(|db| db.snapshot().ok())
+                    .and_then(|snap| snap.get(schema_version_id("Price")).ok());
+                if recorded
+                    .flatten()
+                    .is_some_and(|row| row.migrating_to.is_some())
+                {
+                    sim.cover("waiting:refused-half-way");
+                }
+            }
+            500.. if is_fault_fallout(&body) => {}
+            _ => {
+                return Err(format!(
+                    "{name} answered a read like {path} with {status} {body}"
+                ));
+            }
+        }
+    }
+    Ok(())
 }

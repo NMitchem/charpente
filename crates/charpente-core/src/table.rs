@@ -28,6 +28,7 @@ use redb::{
     StorageBackend, TableDefinition,
 };
 
+use crate::db::{Refusal, TableBehindRefusal};
 use crate::io::{Disk, File, WallTime};
 
 // ---------------------------------------------------------------- Id
@@ -1534,6 +1535,7 @@ impl Store {
         Ok(Snapshot {
             txn: self.db.begin_read().map_err(redb_err)?,
             walked: self.walked.clone(),
+            behind: None,
         })
     }
 
@@ -2095,6 +2097,16 @@ pub struct Snapshot {
     txn: redb::ReadTransaction,
     /// The store handle's count, shared — see `Store::index_entries_walked`.
     walked: Arc<AtomicU64>,
+    /// `None` when every table is at this binary's version, as it nearly
+    /// always is. Set by `Db`, which knows the versions (`Db::behind`).
+    pub(crate) behind: Option<Box<Behind>>,
+}
+
+/// The tables whose rows still wait for their migration, each with its version
+/// in the store and in this binary, and what brings the migration to this node.
+pub(crate) struct Behind {
+    pub(crate) tables: BTreeMap<&'static str, (u32, u32)>,
+    pub(crate) arrives: String,
 }
 
 /// `View`'s four reads without its `ReadableBy` bound, crate-private: the
@@ -2104,7 +2116,28 @@ pub struct Snapshot {
 /// could not call `View` on its snapshot, and `get_job` reads `JobRow`,
 /// which only these reach from inside a transaction.
 impl Snapshot {
+    /// Every read that decodes rows, or finds them by an index, asks this
+    /// first: an old row can decode as a new one, with a wrong value and no
+    /// error. The raw reads don't, so one that decodes what they return asks
+    /// by itself (`AllTenants::scan`).
+    pub(crate) fn refuse_behind<R: Row>(&self) -> io::Result<()> {
+        let Some(behind) = &self.behind else {
+            return Ok(());
+        };
+        let Some((from, to)) = behind.tables.get(R::TABLE) else {
+            return Ok(());
+        };
+        Err(io::Error::other(TableBehindRefusal(Refusal(format!(
+            "table \"{}\" can't be read on this node yet: its rows are waiting for their \
+             migration from version {from} to version {to}, which is the one this binary reads. \
+             {} (GUIDE §12, \"Reading a table that waits for its migration\")",
+            R::TABLE,
+            behind.arrives
+        )))))
+    }
+
     pub(crate) fn get_any<R: UnscopedRow>(&self, id: Id<R>) -> io::Result<Option<R>> {
+        self.refuse_behind::<R>()?;
         let rows = match self.txn.open_table(rows_def(R::TABLE)) {
             Ok(rows) => rows,
             Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
@@ -2117,6 +2150,7 @@ impl Snapshot {
     }
 
     pub(crate) fn scan_any<R: UnscopedRow>(&self) -> io::Result<Vec<R>> {
+        self.refuse_behind::<R>()?;
         let rows = match self.txn.open_table(rows_def(R::TABLE)) {
             Ok(rows) => rows,
             Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
@@ -2141,6 +2175,7 @@ impl Snapshot {
         index_name: &str,
         mut visit: impl FnMut(&[u8], u64) -> io::Result<bool>,
     ) -> io::Result<()> {
+        self.refuse_behind::<R>()?;
         let index = R::INDEXES
             .iter()
             .find(|i| i.name == index_name)
@@ -2187,6 +2222,7 @@ impl Snapshot {
         index_name: &str,
         key: &impl Codec,
     ) -> io::Result<Vec<R>> {
+        self.refuse_behind::<R>()?;
         let index = R::INDEXES
             .iter()
             .find(|i| i.name == index_name)
@@ -2231,6 +2267,7 @@ impl Snapshot {
         from_id: u64,
         limit: usize,
     ) -> io::Result<Vec<R>> {
+        self.refuse_behind::<R>()?;
         let rows = match self.txn.open_table(rows_def(R::TABLE)) {
             Ok(rows) => rows,
             Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
@@ -2300,6 +2337,7 @@ impl Snapshot {
     /// the wrong-answer-not-error shape `Writer::put`/`delete`'s own scope
     /// assertions exist to convert into a loud panic on the write side.
     pub fn get_scoped<R: Row>(&self, scope: u64, id: Id<R>) -> io::Result<Option<R>> {
+        self.refuse_behind::<R>()?;
         assert!(
             row_is_scoped::<R>(),
             "Snapshot::get_scoped: table \"{}\" is not tenant-scoped (Row::Scope = {}) — use \
@@ -2326,6 +2364,7 @@ impl Snapshot {
     /// scope's row can fall inside it. The scope is the caller's word and
     /// nothing authorizes it — see `get_scoped`'s trust-boundary section.
     pub fn scan_scoped<R: Row>(&self, scope: u64) -> io::Result<Vec<R>> {
+        self.refuse_behind::<R>()?;
         assert!(
             row_is_scoped::<R>(),
             "Snapshot::scan_scoped: table \"{}\" is not tenant-scoped (Row::Scope = {}) — use \
@@ -2362,6 +2401,7 @@ impl Snapshot {
         from_id: u64,
         limit: usize,
     ) -> io::Result<Vec<R>> {
+        self.refuse_behind::<R>()?;
         assert!(
             row_is_scoped::<R>(),
             "Snapshot::scan_from_scoped: table \"{}\" is not tenant-scoped (Row::Scope = {}) — \
@@ -2406,6 +2446,7 @@ impl Snapshot {
         index_name: &str,
         key: &impl Codec,
     ) -> io::Result<Vec<R>> {
+        self.refuse_behind::<R>()?;
         assert!(
             row_is_scoped::<R>(),
             "Snapshot::scan_by_scoped: table \"{}\" is not tenant-scoped (Row::Scope = {}) — \

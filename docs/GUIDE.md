@@ -772,7 +772,9 @@ names the type that wrote and the registered one: write the registered type,
 or give the other one another name. A `TableBehindRefusal`
 (`charpente::core::db::TableBehindRefusal::of`) is a write to a table that still
 waits for its migration, and only code that writes before the node runs can meet
-it (§12, "Writing rows before the node starts"). Each refusal comes before
+it (§12, "Writing rows before the node starts"). A read of such a table is refused
+with the same type, by the read itself (§12, "Reading a table that waits for its
+migration"). Each refusal comes before
 anything was written, and a retry of the first two cannot succeed. The HTTP layer
 answers either of them with a 500 carrying the refusal's own text, and in a job handler
 either is an attempt, retried and then dead-lettered. The broader
@@ -1452,7 +1454,7 @@ attribute. On a route declared `public(BillingOrg)` that opened `CrmOrg`, it nam
 ### `ApiError` and status mapping
 
 A handler rejects with `ApiError`; `From<io::Error> for ApiError` converts
-to `Internal`, so `?` works on `tx` reads exactly like it does inside a
+to `Internal`, or to `Unavailable` in one case (below), so `?` works on `tx` reads exactly like it does inside a
 plain transaction (§4). Every response body is a JSON envelope
 `{"error": "<message>"}` except a success (200, 201 or 202), which is the
 handler's own returned value, and a typed conflict, which is
@@ -1478,6 +1480,10 @@ conflict" above):
   unmatched path gets from the router directly.
 - `Internal(String)` → 500. Carries `e.to_string()` when it arrived via
   `?`, or your own message.
+- `Unavailable(String)` → 503. The same request can be answered later. `?` makes
+  it of a read that was refused because the table still waits for its migration
+  on this node (§12, "Reading a table that waits for its migration"), and a
+  handler can return it with its own message.
 
 There is no 403. To refuse a caller the ladder did authenticate (an `authorize`
 that says no, a row the caller does not own), pick one of the variants above:
@@ -8024,8 +8030,10 @@ references it by name. Fix: register the table again, at least until that
 data is migrated away; §3 covers registration.
 
 `can't be migrated from version <old> to version <new>`, `gives two answers for
-one row` and `is still at version <old> and this binary writes version <new>` are
-§12's: "A row the migration refuses" and "Writing rows before the node starts".
+one row`, `is still at version <old> and this binary writes version <new>` and
+`can't be read on this node yet` are §12's: "A row the migration refuses",
+"Writing rows before the node starts" and "Reading a table that waits for its
+migration".
 
 ### Poisoned-engine errors (restart-and-recover)
 
@@ -8261,7 +8269,8 @@ primary-host:9090; retry there (the request was not committed)
 ```
 
 A read-only transaction (no effects) commits on a follower unchanged, so GET
-routes work everywhere. So does a copy of a write whose intent record the
+routes work everywhere, except on a table whose migration the follower hasn't
+received yet (§12, "Reading a table that waits for its migration"). So does a copy of a write whose intent record the
 follower holds: it is answered from the record and writes nothing (§5,
 "Retry-safe writes").
 
@@ -8292,11 +8301,14 @@ restarting a node, expect this 503 rather than treat it as a bug: in the
 common case a witness is alive and reachable, so the window is a round trip
 or two, not a stall.
 
-Same as the 421, this is a read-side no-op — a read-only transaction (no
-effects) still commits normally, the gate never touches reads — and it is
-transient: writes resume automatically the moment every witness confirms it
-was never promoted, with no operator action needed for a witness that
-answers.
+Same as the 421, this is a read-side no-op: a read-only transaction (no
+effects) still commits normally, and the gate never touches reads. One thing
+follows from it, though. A node in this state can't migrate yet, so after a
+deploy that changed a table, reads of that table answer 503 until the witnesses
+have answered (§12, "Reading a table that waits for its migration"). Reads of
+every other table go on. The state is transient: writes resume automatically the
+moment every witness confirms it was never promoted, with no operator action
+needed for a witness that answers.
 
 **Where the witness set comes from, and what the check can prove.** A witness
 is a node this primary agreed to *ship* to; the addresses are recorded durably
@@ -9779,12 +9791,34 @@ Take its `.table()` line out and deploy. Its rows stay in the store, where nothi
   table's name (§15, "A backup from before a deploy"). Restore with a build that still has the
   table, then start the new one on the restored directory.
 
+### Reading a table that waits for its migration
+
+Two kinds of node serve while a table of theirs is still at the old version: a follower that
+hasn't received the migration yet, and a primary that restarted and still asks its followers
+whether one of them was promoted (§10), which can't write. An old row can decode as a new
+one, with a wrong value and no error, so such a node refuses every read of that table, by
+`get`, a scan, an index or a tenant's scope, and of a feed whose handler reads it. The HTTP
+layer answers **503** with the text:
+
+<!-- pinned -->
+```text
+table "<table>" can't be read on this node yet: its rows are waiting for their migration from version <old> to version <new>, which is the one this binary reads.
+```
+
+The rest of it says what brings the migration to this node. Nothing has to be done: the reads
+work again as soon as it has arrived. Reads of every other table are answered all along. In
+code it is a `TableBehindRefusal` in the read's `io::Error`, which `?` turns into
+`ApiError::Unavailable`. Raw reads (`scan_raw`, `scan_raw_from`, `scan_index_raw`) return the
+bytes as they are.
+
 ### The upgrade procedure
 
 For a replicated deployment (§10): stop both nodes — mixed-version serving is out of
 scope, and `Hello`'s schema digest refuses it anyway — install the new binary on both,
-then start the **primary first**. It runs the gate and migrates before it serves
-anything. Start the followers after: they never migrate locally, they receive the
+then start the **primary first**. It runs the gate, and migrates before it accepts a write.
+Start the followers right after: a primary that has shipped to them waits for their answer
+before it migrates, and until then it answers 503 for the tables that changed (above). They
+never migrate locally, they receive the
 primary's `MigratePut` records through ordinary log shipping and rebuild indexes at the
 same log position the primary did. No re-seed is ever required by a migration — the
 only re-seed rule is the pre-existing retention-window one (§10, "Promotion and

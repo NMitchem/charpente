@@ -16,8 +16,10 @@
 use std::io;
 use std::sync::{Arc, Mutex};
 
-use charpente_core::db::Refusal;
+use charpente_core::db::{BackupCheck, Refusal};
 use charpente_core::io::{Clock, Disk, Listener, Net};
+use charpente_core::migration::SchemaVersion;
+use charpente_core::table::Row;
 
 use crate::Db;
 use crate::kernel::clock::{behind_floor, recorded_wall_floor};
@@ -1324,9 +1326,21 @@ impl Repl {
             .take_completed_seed()
             .expect("db_needs_reseed latched a completed seed before run_seed");
 
+        // A primary that still waits for its witnesses hasn't migrated, and
+        // seeds a recorded one with rows of the version before this binary's.
+        let mut check = BackupCheck::new(db.seed_schema());
+        for (_, batch) in rows.iter().filter(|(t, _)| t == SchemaVersion::TABLE) {
+            for (_, _, row) in batch {
+                check.version(row)?;
+            }
+        }
         let mut seeder = db.into_seeder()?;
         for (table, batch) in &rows {
-            seeder.rows(table, batch)?;
+            if !batch.is_empty() && check.is_older(table) {
+                seeder.older_rows(table, batch)?;
+            } else {
+                seeder.rows(table, batch)?;
+            }
         }
         // Counted before `finish`: `finish` checkpoints the store and lays the
         // seed segment, then reopens through `Db::open`, which can hit a read

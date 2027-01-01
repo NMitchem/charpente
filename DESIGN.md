@@ -1265,7 +1265,8 @@ is a `migrate` that answers by something besides its row: it passes the plan and
 rewrite half way, and the text says so. The price is a second read of the tables that
 changed, at the one start that changes them. Until a table is migrated, `Group::stage`
 refuses every put and delete to it (`TableBehindRefusal`) except the executor's own, because
-a row of the new version among the old ones is one that neither binary can read.
+a row of the new version among the old ones is one that neither binary can read. Reads are
+refused too ("Migrations: replication", below).
 
 **Execution: `MigratePut`.** The rewrite is an ordinary sequence of `Db::transact` calls
 using one new effect kind, `MigratePut(table, id, bytes)`. It is applied everywhere (live
@@ -1327,9 +1328,17 @@ mid-migration resumes the remaining batches itself at promote. `Hello` gains
 checks and refused by name on mismatch, mirroring the `proto` refusal, so a
 schema-mismatched peer never seeds or ships a single frame. While a table's migration is
 in flight to a follower, its copy is mixed-version and must not be read under the
-compiled type. No v0 follower serves typed app-table reads today (jobs/cron are already
-follower-gated, and realtime tails read `charpente.events`, which table migration does not
-touch), so this invariant is documented, not enforced.
+compiled type. Neither may a table whose migration hasn't begun there, on a follower or on a
+primary that still verifies its witnesses. The `Snapshot` enforces it: `Db` gives each one
+the tables that are behind (`Db::behind`, kept by apply from the version records, so asking
+reads nothing), and every read that decodes a row or uses an index refuses those with a
+`TableBehindRefusal`, which the HTTP layer answers 503. `Tx` and tenant scopes read through a
+`Snapshot`, so a route, an SSE subscribe and `Tenant::authorize` are all covered. Other
+tables are served, as the ruling on a verifying primary's reads has it (§5). Nothing else on
+such a node reads an app table: jobs and cron run only on a node that accepts writes, which has migrated, a
+live tail reads `charpente.events`, `describe` reads the registry, and the archive and a
+seed take raw rows with their versions. A follower that is seeded from a primary which
+hasn't migrated stores the older rows undecoded (`Seeder::older_rows`), as `restore` does.
 
 **Query API [reversible, start simple].** V0 is get/put/scan over typed keys plus typed
 secondary indexes: KV-shaped, not relational. Rich predicates, joins, and aggregation

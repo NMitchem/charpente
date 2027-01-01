@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
-use charpente_core::db::{Db, DbConfig, Refusal, Schema, TableBehindRefusal, TxError};
+use charpente_core::db::{Db, DbConfig, Refusal, Schema, TableBehindRefusal, Tenant, Tx, TxError};
 use charpente_core::migration::{MigrationError, SchemaVersion, TableMigration, schema_version_id};
 use charpente_core::table::{Codec, Id, IndexDef, Row, RowShape, Unscoped, View};
 use charpente_sim::checks::Losses;
@@ -2654,4 +2654,126 @@ fn a_write_into_a_table_that_waits_for_its_migration_is_refused_by_name() {
     })
     .expect("a table at this build's version takes the write");
     assert_eq!(items::<3>(&db).unwrap()[1], every_item(4)[1]);
+}
+
+impl Tenant for MigOrg {
+    const NAME: &'static str = "MigOrg";
+    type Who = ();
+    type Error = io::Error;
+    fn authorize(_: &Tx, _: &(), _: Id<MigOrg>) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Every read that decodes rows or uses an index, of a snapshot and of a transaction, refuses a
+/// table that still waits for its migration. An old row can decode as a new one, so there may be
+/// no error to go by. The raw reads, which a seed and the archive use, go on.
+#[test]
+fn every_typed_read_refuses_a_table_that_waits_for_its_migration() {
+    let sim = Sim::with_faults(0x2EB7_0057, FaultConfig::none());
+    let open = |schema: Schema| Db::open(Box::new(sim.disk()), cfg(), schema).unwrap();
+    let mut db = open(items_v1().table::<ScopedWidgetV1>());
+    put_items(&mut db, 3).unwrap();
+    db.transact(|tx| -> Result<(), io::Error> {
+        let row = ScopedWidgetV1 {
+            id: Id::from_raw(1),
+            count: 1,
+        };
+        tx.open_scope(Id::<MigOrg>::from_raw(5), &())?.put(&row);
+        Ok(())
+    })
+    .unwrap();
+    db.checkpoint().unwrap();
+    drop(db);
+
+    type New = Item<true, 3>;
+    type Scoped = ScopedWidgetV2;
+    let mut db = open(
+        items_v3()
+            .table::<Scoped>()
+            .migration::<Scoped>("ScopedWidget"),
+    );
+    let reads = |db: &mut Db| -> Vec<(&'static str, io::Result<usize>)> {
+        let snap = db.snapshot().unwrap();
+        let (id, in_tenant) = (Id::<New>::from_raw(1), Id::<Scoped>::from_raw(1));
+        let mut reads = vec![
+            ("get", snap.get(id).map(|r| r.iter().count())),
+            ("scan", snap.scan::<New>().map(|r| r.len())),
+            (
+                "scan_by",
+                snap.scan_by::<New>("by_count", &10u64).map(|r| r.len()),
+            ),
+            ("scan_from", snap.scan_from::<New>(1, 1).map(|r| r.len())),
+            (
+                "get_scoped",
+                snap.get_scoped(5, in_tenant).map(|r| r.iter().count()),
+            ),
+            (
+                "scan_scoped",
+                snap.scan_scoped::<Scoped>(5).map(|r| r.len()),
+            ),
+            (
+                "scan_by_scoped",
+                snap.scan_by_scoped::<Scoped>(5, "by_count", &1u32)
+                    .map(|r| r.len()),
+            ),
+            (
+                "scan_from_scoped",
+                snap.scan_from_scoped::<Scoped>(5, 1, 1).map(|r| r.len()),
+            ),
+        ];
+        let mut group = db.begin_group().unwrap();
+        let every_tenant = group.cross_tenant_cap();
+        group
+            .stage(|tx| -> Result<(), ()> {
+                reads.extend([
+                    ("Tx::get", tx.get(id).map(|r| r.iter().count())),
+                    ("Tx::scan", tx.scan::<New>().map(|r| r.len())),
+                    (
+                        "Tx::scan_by",
+                        tx.scan_by::<New>("by_count", &10u64).map(|r| r.len()),
+                    ),
+                    ("Tx::scan_from", tx.scan_from::<New>(1, 1).map(|r| r.len())),
+                    (
+                        "across_tenants",
+                        tx.across_tenants::<MigOrg>(&every_tenant)
+                            .scan::<Scoped>()
+                            .map(|r| r.len()),
+                    ),
+                ]);
+                let scope = tx.open_scope(Id::<MigOrg>::from_raw(5), &()).unwrap();
+                reads.extend([
+                    (
+                        "ScopedTx::get",
+                        scope.get(in_tenant).map(|r| r.iter().count()),
+                    ),
+                    ("ScopedTx::scan", scope.scan::<Scoped>().map(|r| r.len())),
+                ]);
+                Ok(())
+            })
+            .unwrap();
+        reads
+    };
+    for (read, answer) in reads(&mut db) {
+        let refused = answer.expect_err(read);
+        assert!(
+            TableBehindRefusal::of(&refused).is_some(),
+            "{read}: {refused}"
+        );
+    }
+    let err = db.snapshot().unwrap().scan::<New>().unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "table \"Late\" can't be read on this node yet: its rows are waiting for their migration \
+         from version 1 to version 3, which is the one this binary reads. Call Db::migrate_schema \
+         first, or start the app's node, which migrates before it serves (GUIDE §12, \"Reading a \
+         table that waits for its migration\")"
+    );
+    let raw = db.snapshot().unwrap().scan_raw("Late", false).unwrap();
+    assert_eq!(raw.len(), 3);
+
+    db.migrate_schema().unwrap();
+    for (read, answer) in reads(&mut db) {
+        assert!(answer.expect(read) > 0, "{read}");
+    }
 }

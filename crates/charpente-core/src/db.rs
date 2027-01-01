@@ -67,9 +67,9 @@ use crate::io::{Disk, Entropy, File, WallTime};
 use crate::job::JobRow;
 use crate::log::{LogPosition, MAX_RECORD_BYTES, WalConfig, parse_segment_name, segment_name};
 use crate::table::{
-    Codec, INDEX_CHUNK, Id, IndexDef, ReadableBy, Rejection, Row, RowShape, Snapshot, Store,
-    StoreRejected, UnscopedEvent, UnscopedJob, UnscopedRow, View, WHOLE, WritableRow, Writer,
-    index_table,
+    Behind, Codec, INDEX_CHUNK, Id, IndexDef, ReadableBy, Rejection, Row, RowShape, Snapshot,
+    Store, StoreRejected, UnscopedEvent, UnscopedJob, UnscopedRow, View, WHOLE, WritableRow,
+    Writer, index_table,
 };
 
 // ---------------------------------------------------------------- config
@@ -427,7 +427,9 @@ impl TableReadRefusal {
 /// A table whose rows still wait for their migration, used as if they had had
 /// it (`Db::behind`). `Group::stage` refuses a put or a delete there: the new
 /// row would be one that the build before this one can't read, among rows that
-/// this one can't.
+/// this one can't. A read there is refused by itself, before it reads
+/// (`Snapshot`): an old row can decode as a new one, with a wrong value and no
+/// error. The HTTP layer answers it 503.
 pub struct TableBehindRefusal(pub Refusal);
 
 impl fmt::Display for TableBehindRefusal {
@@ -3001,6 +3003,7 @@ impl<S: 'static> AllTenants<'_, '_, S> {
         const { refuse_platform_read(R::TABLE) };
         assert_scoped::<R>("across_tenants().scan");
         self.tx.refuse_read_as::<R>("across_tenants().scan")?;
+        self.tx.snapshot.refuse_behind::<R>()?;
         let mut merged: BTreeMap<(u64, u64), R> = BTreeMap::new();
         for (scope, id, bytes) in self.tx.snapshot.scan_raw(R::TABLE, true)? {
             merged.insert((scope, id), R::decode_row(&bytes)?);
@@ -3217,6 +3220,14 @@ impl Unindexed {
 }
 
 impl TableMachine {
+    /// The version `table`'s rows are at, and this binary's.
+    fn behind_by(&self, table: &str) -> (u32, u32) {
+        (
+            self.versions.get(table).map_or(1, |recorded| recorded.0),
+            self.schema.table_meta(table).map_or(1, |meta| meta.0),
+        )
+    }
+
     /// Builds one index and lists it, in a transaction of their own: what is
     /// done survives a kill, so on a large table each start gets further.
     fn build_index(&mut self, table: &'static str, index: &'static str) -> io::Result<()> {
@@ -3871,6 +3882,7 @@ fn check_replay_version(
 /// Whether a schema can take in a backup, asked before anything is written:
 /// the snapshot's version records go in first, then every record of the log
 /// after it. Replay refuses what this refuses, but only when it gets there.
+/// A follower asks it which tables of a snapshot are at an older version.
 pub struct BackupCheck {
     schema: Schema,
     versions: BTreeMap<String, crate::migration::SchemaVersion>,
@@ -4570,7 +4582,7 @@ impl Db {
     /// record, not drawn, so it stages). `Db::begin_group_minting` opens one that can,
     /// and a test can use `App::transact_for_tests`.
     pub fn begin_group(&mut self) -> io::Result<Group<'_>> {
-        let snapshot = self.engine.machine().store.snapshot()?;
+        let snapshot = self.snapshot()?;
         Ok(Group {
             snapshot,
             overlay: GroupOverlay::new(),
@@ -4603,8 +4615,34 @@ impl Db {
     /// receive a `Tx`, and reaching a scoped table through one requires
     /// `Tx::open_scope` and the tenant's own check. Whoever holds a `Db`
     /// holds the store, with the operator's standing.
+    ///
+    /// A read of a table that still waits for its migration (`Db::behind`) is
+    /// refused with a `TableBehindRefusal`, here and in a transaction, which
+    /// reads through one of these. The raw reads aren't.
     pub fn snapshot(&self) -> io::Result<Snapshot> {
-        self.engine.machine().store.snapshot()
+        let machine = self.engine.machine();
+        let mut snapshot = machine.store.snapshot()?;
+        if !machine.behind.is_empty() {
+            let version = |&table| (table, machine.behind_by(table));
+            snapshot.behind = Some(Box::new(Behind {
+                tables: machine.behind.iter().map(version).collect(),
+                arrives: match &self.gate {
+                    WriteGate::Allowed => "Call Db::migrate_schema first, or start the app's \
+                                           node, which migrates before it serves"
+                        .to_string(),
+                    WriteGate::NotPrimary(primary) => format!(
+                        "This node follows {primary}: the migration comes from there, and the \
+                         table can be read here as soon as it has arrived"
+                    ),
+                    WriteGate::Verifying(_) => "This node was the primary before it restarted, \
+                                                and migrates them itself as soon as its \
+                                                followers have answered that none of them was \
+                                                promoted"
+                        .to_string(),
+                },
+            }));
+        }
+        Ok(snapshot)
     }
 
     /// How many index entries this node's reads have walked since it opened
@@ -5807,6 +5845,7 @@ impl<'a> Group<'a> {
         let machine = self.db.engine.machine();
         for &(table, ..) in &effects.written_as {
             if machine.behind.contains(table) {
+                let (from, to) = machine.behind_by(table);
                 return Err(TxError::Io(io::Error::other(TableBehindRefusal(Refusal(
                     format!(
                         "table \"{table}\" is still at version {} and this binary writes version \
@@ -5815,8 +5854,7 @@ impl<'a> Group<'a> {
                          refused and nothing was written. Fix: call Db::migrate_schema before \
                          the first write to the table, or start the app's node, which migrates \
                          before it serves, and write then (GUIDE §12)",
-                        machine.versions.get(table).map_or(1, |v| v.0),
-                        schema.table_meta(table).map_or(1, |meta| meta.0),
+                        from, to,
                     ),
                 )))));
             }
