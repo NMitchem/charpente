@@ -747,7 +747,14 @@ below), so every route to a checkpointed store leaves at least one name-durable 
 with one exception: a crash inside `Seeder::finish`, between the store checkpoint and laying
 the seed segment. `Db::open` recognizes the shape and lays the segment `finish` would have
 (base = horizon + 1, nothing to replay) instead of starting a fresh log at 0 (found by
-replication T6, seed 0xcaef83b2feb5edf5).
+replication T6, seed 0xcaef83b2feb5edf5). A store that holds nothing beside an empty log is a new
+node, unless the breadcrumb (below) says that there was a checkpoint. Then the records are gone,
+and `Db::open` refuses by name. It asks the breadcrumb before it discards a store that redb
+rejects, since with no log that file may be all there is. No crash of a seed leaves the breadcrumb
+alone: it is removed before the log is, and a new one is written after the store's checkpoint. One
+of a second `restore` can, over a first one that was cut off before its first segment, and running
+the restore again brings everything back
+(`a_restore_cut_off_over_one_that_was_cut_off_starts_or_names_its_way_out`).
 
 A store discard-and-rebuild (§4) used to erase the store's own `applied_seq` before
 recovery ran. That collapsed the horizon to `None` and reopened the hole this rule closes:
@@ -1274,8 +1281,8 @@ the recorded one (below); and a migration-transform failure (a rejecting
 `TableMigration::migrate`, or a row that names another id than the key it is stored under,
 before the step or after it: the rewrite goes back under the same key undecoded); and a
 migration in the log that doesn't match the rows that the replay has (below). Two checkpoints,
-one on clean shutdown and one at open after a replay, reduce the barrier's remedy to "run the previous binary once to a clean shutdown,
-then upgrade", with no new operator verb.
+one on clean shutdown and one at open after a replay, reduce the barrier's remedy to "run the
+previous binary once to a clean shutdown, then upgrade", with no new operator verb.
 
 **A start refused over a row changes none.** `migrate_schema` is two calls.
 `plan_migration` takes every table that is behind, checks its gate and its chain, and runs

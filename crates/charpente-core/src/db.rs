@@ -4295,6 +4295,23 @@ fn remove_horizon_breadcrumb(disk: &dyn Disk, store_path: &str) -> io::Result<()
     Ok(())
 }
 
+/// `Db::open`'s refusal of a directory where the breadcrumb alone says that
+/// there were records: `held` is what the store beside no log was found to be.
+/// Every honest way to an empty directory leaves no breadcrumb, except a
+/// second restore that was cut off over one that had no log yet.
+fn empty_node_refusal(store: &str, held: &str, through: u64) -> io::Error {
+    io::Error::other(format!(
+        "table store {store} {held}, and there is no log beside it, but {} says that it was \
+         checkpointed through seq {through}. Nothing in this directory can give back the \
+         acknowledged records from seq 0 to seq {through}, and a start would serve an empty node. \
+         Nothing was deleted. Damage to the store file leaves this state, and so does a restore \
+         that was cut short. Fix: run that restore again, into this directory or an empty one, or \
+         restore this node from a replica or backup. {RESTORE_IS_A_RESEED}. A node that is meant \
+         to start empty needs an empty directory (DESIGN §4)",
+        horizon_path(store)
+    ))
+}
+
 // ---------------------------------------------------------------- db
 
 /// `Db`'s write gate (M2 sub-project 0b): three states, not a boolean or an
@@ -4402,7 +4419,9 @@ impl Db {
     /// bound: it outlives the store by design, but it holds a horizon, not
     /// the records below the log's base (DESIGN §2). An empty log beside a
     /// checkpointed store replays from the horizon, so there a breadcrumb
-    /// past the store refuses too.
+    /// past the store refuses too. Beside no log and a store without records,
+    /// it is the only word on there having been any, and the start is refused
+    /// instead of serving an empty node.
     pub fn open(disk: Box<dyn Disk>, cfg: DbConfig, schema: Schema) -> io::Result<Db> {
         Db::open_gated(disk, cfg, schema, true)
     }
@@ -4470,8 +4489,8 @@ impl Db {
                 // last checkpoint are gone for good and rebuilding would
                 // silently lose them — refuse instead (DESIGN §4).
                 let prefix = format!("{}/", cfg.wal.dir);
-                let names = disk.list(&prefix)?;
-                if let Some(first) = names.first() {
+                let names = disk.list("")?;
+                if let Some(first) = names.iter().find(|name| name.starts_with(&prefix)) {
                     let base = parse_segment_name(&cfg.wal.dir, first)?;
                     if base > 0 {
                         return Err(io::Error::other(match rejected.reason {
@@ -4498,6 +4517,16 @@ impl Db {
                             ),
                         }));
                     }
+                } else if names.contains(&horizon_path(&cfg.store_path))
+                    && let Some(through) = read_horizon_breadcrumb(&*disk, &cfg.store_path)?
+                {
+                    // No log to rebuild it from. What a crash tears is a
+                    // store's creation, before there is a breadcrumb.
+                    return Err(empty_node_refusal(
+                        &cfg.store_path,
+                        &format!("can't be opened ({e})"),
+                        through,
+                    ));
                 }
                 // A store redb rejects is discarded and rebuilt from the WAL
                 // — it is a materialization of the log, never a second source
@@ -4553,6 +4582,13 @@ impl Db {
             Some(first) => Some(parse_segment_name(&cfg.wal.dir, first)?),
             None => None,
         };
+        if let (None, None, Some(through)) = (skip_through, log_base, witness) {
+            return Err(empty_node_refusal(
+                &cfg.store_path,
+                "holds no records",
+                through,
+            ));
+        }
         // Where the replay starts: the log's base, or for an empty log beside
         // a checkpointed store the segment the arm below lays at the horizon.
         let replay_from = match log_base {
