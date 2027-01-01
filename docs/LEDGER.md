@@ -11062,3 +11062,13 @@ plan `565aacab`. No product code changed.
 - **Two verdicts of one checkout** cleared each other's builds and reports. One of two started together blamed a crate that `tar` couldn't unpack. A lock for the whole run now refuses the second and names the first.
 - **Still open.** A git dependency's checkout can be edited the same way, and isn't compared, so a verdict judges the edit while it is there. An edit made after the first comparison and undone before the last one passes both.
 - **Also fixed: a print that hung the simulator.** `sim_tests!` held stdout's lock for the batch. `crates/charpente-sim/tests/prints.rs` is red on the old macro after 60 s.
+
+## 2027-01-01 — a verdict's mutation passes that take over finished dependencies: built, and left out
+
+- **What.** Each mutation pass of `charpente verdict` compiles the app's dependencies again, though the verdict's own baseline has them finished. With one job and cargo 1.100, a pass was given a new directory that held those registry crates and nothing of the app. In a trial that took about a quarter off a fresh scaffold's verdict. The finished code was never timed.
+- **The rule, written before the code.** With and without it, every mutant has the same outcome. One that differs ends the work, and it isn't mended.
+- **What differed.** The directory lay under the checkout's own `target/`, and `OUT_DIR` and the test programs with it. Without reuse they lie in the mutant's copy. An app's build script that climbs from `OUT_DIR` to the first `Cargo.toml`, to read a source file there, found the unmutated checkout. Two mutants that no test notices read as caught. With another assertion, two that are caught read as missed. cargo did compile the mutated crate each time, so the check that it did saw nothing.
+- **More of the same kind,** from the same review: a test that skips when `target/debug/<bin>` is absent always skipped, and apps were refused whose dependency writes a file beside the programs, or whose test writes into `target/`.
+- **Found** by an independent review with apps written against it. Three apps, two planted faults, three kills and a changed lockfile had shown no difference in any mutant. None of those apps asks where it is built, so none could.
+- **If it is tried again:** the finished crates have to lie where a pass would have built them, in the copy's own `target/`. An app that climbs from `OUT_DIR` belongs in the first test.
+- **Still on main:** every mutant's copy builds in its own `target/`.
