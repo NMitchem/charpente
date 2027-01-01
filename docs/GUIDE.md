@@ -135,6 +135,20 @@ charpente requires one exact version of `redb`, the one its own suites run on, s
 every app has that store engine and no other. If your app uses `redb` 4.x for
 something of its own, it has to use the same version, or Cargo finds no solution.
 
+charpente 0.8.2 and older asked for `redb = "4.3.0"`, which Cargo reads as "4.3.0 or any newer
+4.x". charpente's own tests ran on 4.3.0, and an app made since 2026-10-13 got 4.4.0, 4.5.0 or
+4.6.0, whichever was the newest then. From 0.9.0 on such an app goes back to 4.3.0, and a data
+directory that the newer one wrote opens as it is: the file format is the same, and both versions
+read the same rows from 65,600 crash states of each other's stores. Nothing is known to have gone
+wrong with the newer ones. Three things differ on 4.3.0:
+
+- a seed replays another run than it did, since the two write their file in different steps;
+- its page cache grows by about 3 bytes for each commit until it is full, 4 MB after 1.28 million
+  commits. redb fixed that in 4.4.0;
+- if its file is damaged in a certain way, it can open it as an empty or an older one and say
+  nothing. redb fixed that in 4.6.0. In the eight cases we made, charpente filled such a store from
+  its log, or refused the start by name if the log no longer went back far enough.
+
 ### The fence
 
 `clippy.toml` names the standard-library calls a transaction must never
@@ -222,7 +236,10 @@ directory and a program of yours that opens it with `ProdDisk`.
 
 The data directory has to be on a filesystem with file locks (`flock`), and is
 refused by name on one without. Over NFS on Linux the lock keeps another machine
-out too, unless the mount keeps locks to itself (`nolock`, `local_lock`). Within
+out too, unless the mount keeps locks to itself (`nolock`, `local_lock`). On a
+folder that Docker Desktop shares from the host (a bind mount; seen with 4.90.0
+on a Mac), another container or the host doesn't see the lock: both start, and
+acknowledged writes are lost. Use a named volume there. Within
 one process the rule is yours to keep: open one `App` or `Db` on a directory.
 
 ```rust
@@ -387,7 +404,9 @@ the number of rows. Only an index that was finished survives a kill: the next st
 and begins the one it was building again. A table that is migrated in the same start (§12) is the
 exception: all its indexes are built in one transaction at the end of the migration, with one line
 for each and no count, and after a kill they begin again. The store lists the indexes that match
-their rows, and an ordinary start builds nothing.
+their rows, and an ordinary start builds nothing. A start that is refused because a table has
+another shape than the build can take that table's indexes off the list, and the next start of a
+build that can read the rows builds them again.
 
 On a replicated pair (§10), start both nodes at once when a deploy only adds an index. Each builds
 its own before it answers the other, and a restarted primary takes no writes until its followers
@@ -10042,6 +10061,22 @@ What it can't see:
   word, and the rows that only the log holds are keyed by what it says. You need one where the
   rows were written by a hand-written `Row` that stated a fingerprint of its own.
 
+### A `RowShape` written by hand
+
+`#[table]` and `#[row_shape]` write the trait for you. An `impl` of your own has two methods
+beside the codec and `VERSION`:
+
+- `fn row_id(&self) -> u64`, which is `self.id.raw()` in a struct with an `id`. It is required:
+  a row of an older version in the log is stored under what it says.
+- `fn fingerprint(table: &str) -> Option<u64>`, the fingerprint that the table's version record has
+  if its rows were written in this shape. The default is `None`, and then nothing is compared.
+
+Code that builds a `charpente::core::migration::MigrationStep` itself, and not with
+`Schema::migration`, gives it the same two as `row_id` and `from_fingerprint`. Its `apply` takes
+the row's key before the row's bytes, as `migration_step_fn` does. A step refuses a row that is
+under another row's key with `MigrationError::Misplaced { version, says }`, so a `match` on that
+enum needs an arm for it.
+
 ### A type that changed since
 
 If a type inside the row has changed, an enum that gained a variant for example, the old rows
@@ -12116,6 +12151,9 @@ the notice names the file and says how to put it back: with `touch`, or with a r
 running process made it. A bucket from an older release gets its mark at the first upload, and
 the archive uploads nothing until it has accepted what the bucket holds.
 
+No key and no archive prefix can have `charpente-bucket.mark` as its first part: `FsObjectStore`
+and `launch` refuse it.
+
 It doesn't catch:
 
 - a disk that goes and returns within a single operation;
@@ -12218,6 +12256,14 @@ enough to roll, and ends every object's name in a checksum, which the manifest a
 metadata list. In format 6 two nodes on one prefix wrote to the same names and replaced each
 other's objects, and `restore` could bring back part of one node and part of the other. Now each
 has names of its own, and `restore` refuses an object that doesn't match its name.
+
+In code that reads or writes an archive's objects itself (`charpente::archive`), format 7 is:
+
+- `Manifest` has `checksum` and `snapshot_objects`, `SegmentRef` has `checksum`, and `TableBatches`
+  has `checksums`;
+- `segment_key`, `snapshot_meta_key` and `snapshot_batch_key` take the object's checksum, and `None`
+  gives the name it has in format 6;
+- `SnapshotMeta::decode` takes the manifest's format.
 
 ### Restoring from an archive
 
