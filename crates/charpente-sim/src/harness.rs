@@ -4588,13 +4588,15 @@ mod tests {
                 .collect()
         };
         // A fault-heavy run: the first master seed whose run has 15 axes on.
-        let (master, seed) = (0u64..)
+        // Bounded, so an `axis_on` that never says yes fails here and does not
+        // search forever.
+        let (master, seed) = (0u64..1000)
             .map(|m| {
                 let mut s = m;
                 (m, splitmix64(&mut s))
             })
             .find(|&(_, s)| on(s).len() >= 15)
-            .unwrap();
+            .expect("a run with 15 axes on among 1000 master seeds");
         let axes = on(seed);
         let tests = [sim_test("always_fails", always_fails)];
         let master = format!("{master:#x}");
