@@ -179,6 +179,10 @@ impl Fs for StdFs {
         let mut entries = Vec::new();
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
+            // ext4 has it at a volume's root, where only root can list it.
+            if entry.file_name() == "lost+found" {
+                continue;
+            }
             entries.push((entry.path(), entry.file_type()?.is_dir()));
         }
         Ok(entries)
@@ -1561,6 +1565,26 @@ mod tests {
              this user, or put the data directory on a filesystem with file locks (flock), such \
              as a local disk"
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A data directory is often the root of a mounted volume, and its user often isn't root. What
+    /// is in there is listed for root and refused for anybody else, so this is red for both.
+    #[test]
+    fn a_volumes_lost_and_found_is_not_part_of_the_data_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root("lost-and-found");
+        let found = root.join("lost+found");
+        std::fs::create_dir_all(&found).unwrap();
+        std::fs::write(found.join("#12"), "what fsck saved").unwrap();
+        let mode =
+            |mode| std::fs::set_permissions(&found, PermissionsExt::from_mode(mode)).unwrap();
+        mode(0);
+        let disk = ProdDisk::new(&root).unwrap();
+        disk.open("wal/000001.log").unwrap();
+        assert_eq!(disk.list("").unwrap(), ["wal/000001.log"]);
+        disk.sync_dir("").unwrap();
+        mode(0o700);
         std::fs::remove_dir_all(root).unwrap();
     }
 
