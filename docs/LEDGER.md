@@ -11007,3 +11007,13 @@ plan `565aacab`. No product code changed.
 - **The tag.** `prereg-stage2` in the judge repo, 42b30db on commit 0f19c6a. It freezes what spec §12 item 7 lists, and starts §13's five weeks.
 - **Next.** The builds.
 - **Commits.** In the judge repo: `24b0fbb..0f19c6a` on `increment-14`. In charpente: the spec's signed predictions and this entry.
+
+## 2027-01-01 — the whole test suite with its programs side by side: `scripts/test.py`
+
+- **What.** `cargo test` runs one test program at a time, and most of the slow ones spend their time in one long test on one core. The script runs the same cargo command, notes down each test program instead of starting it, and then starts them side by side with the arguments, directory and environment cargo gave each. Before a merge it may now stand in for `cargo test --workspace --no-fail-fast`. CI still runs `cargo test`.
+- **Why it had to be compared, and not only run.** A merge rests on this check, so a test it lost would be a silent pass. The predictions and the rule for landing were written before the first run.
+- **The comparison.** On main 0edea98b with the script merged (tree 6a5498f6): one `cargo test`, then five runs of the script, all green, 98 test programs with 2,821 passed and 89 ignored each time. A separate program compared the logs by test program, test name and outcome: no difference in any of the five.
+  - Its first version reported 5 to 14 differences a run. All were its own: it filed tests under the output of a nested cargo run, lost a result line that cargo's 60-second notice had torn, and compared run counts that follow from the master seed each sim suite draws. After the repair it still reports a missing test, a changed outcome, a missing program and a test under the wrong program, each planted in a copy of a log.
+- **Planted failures, in a scratch package.** A failed assertion, an abort, a failed doctest and a test that does not compile fail both. A program that calls `exit(0)` halfway, with or without a false result line before it, passes `cargo test` and fails the script.
+- **Time.** 670 s for `cargo test`, 153 to 225 s for the script, on a machine that other work kept at a load of 60 to 110 throughout. That shows the suite holds up under load. It is not a figure to quote.
+- **Left out.** The split of CI over four runners (31922e27 on perf/test-suite) has never run on GitHub and is not in.

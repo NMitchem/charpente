@@ -2,6 +2,8 @@
 //! Refusals by name; seven files and nothing else; no placeholder survives.
 //! Tasks 4 and 5 add the end-to-end build and the GUIDE byte-diff below.
 
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -17,7 +19,7 @@ use std::process::Command;
 // asserting the same exit codes whatever runs them.
 #[allow(clippy::disallowed_methods)]
 fn charpente() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_charpente"));
+    let mut command = support::without_package_env(Command::new(env!("CARGO_BIN_EXE_charpente")));
     command
         .env_remove("CHARPENTE_SIM_NO_SHRINK")
         .env_remove("CHARPENTE_SIM_MASTER_SEED")
@@ -264,7 +266,7 @@ fn a_scaffolded_app_is_fmt_clean_clippy_clean_under_the_fence_and_green_under_th
 
     let target = target_dir();
     run_ok(
-        Command::new("cargo")
+        support::without_package_env(Command::new("cargo"))
             .current_dir(&app)
             .env("CARGO_TARGET_DIR", &target)
             .args(["fmt", "--check"]),
@@ -273,7 +275,7 @@ fn a_scaffolded_app_is_fmt_clean_clippy_clean_under_the_fence_and_green_under_th
     // `-D warnings` with the emitted clippy.toml in force: the fence is live
     // against the template's own code, and any unused import fails here.
     run_ok(
-        Command::new("cargo")
+        support::without_package_env(Command::new("cargo"))
             .current_dir(&app)
             .env("CARGO_TARGET_DIR", &target)
             .args(["clippy", "--all-targets", "--", "-D", "warnings"]),
@@ -496,7 +498,7 @@ const MODES_SEED: &str = "0x52d5d22eb51aa6c3";
 /// profile's `opt-level` set to `opt_level` when given.
 #[allow(clippy::disallowed_methods)] // running cargo over the scaffold is edge tooling
 fn replay_modes_seed(app: &Path, mode: &[&str], opt_level: Option<&str>) -> String {
-    let mut cargo = Command::new("cargo");
+    let mut cargo = support::without_package_env(Command::new("cargo"));
     cargo
         .current_dir(app)
         .env("CARGO_TARGET_DIR", target_dir())
