@@ -2473,13 +2473,14 @@ fn a_row_that_is_not_under_its_own_key_is_refused_before_the_first_write() {
         assert_eq!(db.last_applied(), before, "a record was written: {err}");
         err.to_string()
     };
-    let text = refused("refuses 1 of its rows (row 500: read as version 1, its bytes are row 9's.");
+    let text = refused("refuses 1 of its rows (row 500: read as version 1, it says it is row 9).");
     assert!(
         text.ends_with(
-            "No row was changed, so a build that could open this directory before still can. Fix: \
-             make the table's TableMigration take these rows, or change them with the build that \
-             wrote them, and start again. Where a row's text names a fix of its own, use that one \
-             (GUIDE §12)"
+            "No row was changed, so a build that could open this directory before still can. A \
+             charpente before 0.9.0 could misplace rows, and most likely did. This log can't put \
+             the rows right, for it no longer goes back to record 0. Fix: see \"Misplaced rows\" in \
+             CHANGELOG.md under 0.9.0. If that version's RowShape is written by hand, check first \
+             that it has the fields the table had then, in the same order (GUIDE §12)"
         ),
         "{text}"
     );
@@ -2499,9 +2500,17 @@ fn a_row_that_is_not_under_its_own_key_is_refused_before_the_first_write() {
 
     for step in [2, 3] {
         RENUMBERED.set(Some((step, 90)));
-        refused(&format!(
+        let text = refused(&format!(
             "row 9: its migration to version {step} makes it row 1009"
         ));
+        assert!(
+            text.ends_with(
+                "Fix: make the table's TableMigration take these rows, or change them with the \
+                 build that wrote them, and start again. Where a row's text names a fix of its \
+                 own, use that one (GUIDE §12)"
+            ),
+            "{text}"
+        );
         RENUMBERED.set(None);
         assert_eq!(items::<1>(&open(items_v1())).unwrap(), every_item(10));
     }
@@ -2761,7 +2770,8 @@ fn a_migration_of_large_rows_fits_its_batches_into_log_records() {
 }
 
 /// A row whose new form is larger than a log record can't be written by any batch, so the check
-/// before the first write refuses it by name. The largest that it takes is one that fits.
+/// before the first write refuses it by name. The largest that it takes fills one to the last byte,
+/// as it did before there was a check.
 #[test]
 fn a_row_that_grows_past_a_log_record_is_refused_before_the_first_write() {
     let sim = Sim::with_faults(0x2EB7_0054, FaultConfig::none());
@@ -2780,22 +2790,26 @@ fn a_row_that_grows_past_a_log_record_is_refused_before_the_first_write() {
         GROWTH.set(0);
         done.inspect_err(|_| assert_eq!(db.last_applied(), before, "a record was written"))
     };
-    // A record of 1 << 24 bytes, less 136 for its count and the version record, less 29 that
+    // A record of 1 << 24 bytes, less 88 for its count and the version record, less 21 that
     // every row of this table costs, less the 22 bytes of the row before it grows.
-    let largest = (1 << 24) - 187;
+    let largest = (1 << 24) - 131;
     let err = try_growth(largest + 1).unwrap_err();
     assert!(Refusal::of(&err).is_some(), "{err}");
     assert_eq!(
         err.to_string(),
         "table \"Blob\" can't be migrated from version 1 to version 2: its migration refuses 2 of \
-         its rows (row 0: it grows to 16777052 bytes, and a log record has room for 16777051; row \
-         1: it grows to 16777052 bytes, and a log record has room for 16777051). No row was \
+         its rows (row 0: it grows to 16777108 bytes, and a log record has room for 16777107; row \
+         1: it grows to 16777108 bytes, and a log record has room for 16777107). No row was \
          changed, so a build that could open this directory before still can. Fix: make the \
          table's TableMigration take these rows, or change them with the build that wrote them, \
          and start again (GUIDE §12)"
     );
     open_blobs(&sim, 1, Schema::new().table::<Blob<1>>()).expect("the build before it starts");
     try_growth(largest).expect("the largest row that the check takes fits in a record");
+    let db = open_blobs(&sim, 1, blobs_v2()).unwrap();
+    let log = db.read_log(0, usize::MAX).unwrap();
+    let full = log.iter().filter(|(_, record)| record.len() == 1 << 24);
+    assert_eq!(full.count(), 2, "a record for each of the two rows");
 }
 
 /// A write into a table that still waits for its migration would leave a row of the new version
@@ -2832,9 +2846,8 @@ fn a_write_into_a_table_that_waits_for_its_migration_is_refused_by_name() {
             e.to_string(),
             "table \"Late\" is still at version 1 and this binary writes version 3: the migration \
              has not run yet, and a row of the new version among the old ones could be read by \
-             neither build. The transaction was refused and nothing was written. Fix: call \
-             Db::migrate_schema before the first write to the table, or start the app's node, \
-             which migrates before it serves, and write then (GUIDE §12)",
+             neither build. The transaction was refused and nothing was written. Fix: start the \
+             app's node, which migrates before it serves, and write then (GUIDE §12)",
             "{write}"
         );
     }
@@ -2958,9 +2971,9 @@ fn every_typed_read_refuses_a_table_that_waits_for_its_migration() {
     assert_eq!(
         err.to_string(),
         "table \"Late\" can't be read on this node yet: its rows are waiting for their migration \
-         from version 1 to version 3, which is the one this binary reads. Call Db::migrate_schema \
-         first, or start the app's node, which migrates before it serves (GUIDE §12, \"Reading a \
-         table that waits for its migration\")"
+         from version 1 to version 3, which is the one this binary reads. Start the app's node, \
+         which migrates before it serves, and read then (GUIDE §12, \"Reading a table that waits \
+         for its migration\")"
     );
     let raw = db.snapshot().unwrap().scan_raw("Late", false).unwrap();
     assert_eq!(raw.len(), 3);
@@ -2968,5 +2981,495 @@ fn every_typed_read_refuses_a_table_that_waits_for_its_migration() {
     db.migrate_schema().unwrap();
     for (read, answer) in reads(&mut db) {
         assert!(answer.expect(read) > 0, "{read}");
+    }
+}
+
+/// A charpente before 0.9.0 took the key of a row that it replayed undecoded from the row's first
+/// 8 bytes. What that leaves behind, and what this one does with it. `RowShape::row_id` is where
+/// the difference is, so a `row_id` that answers with the first field writes the very log and store
+/// that 0.8.2 did.
+mod misplaced_before_0_9 {
+    use super::*;
+    use charpente_core::db::{BackupCheck, Seeder};
+    use charpente_core::io::Disk;
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum As {
+        ThisRelease,
+        Before0_9,
+        /// The same, with a migration that refuses the row of 1999 cents.
+        Before0_9AndStops,
+        /// An app whose migration gives each row another id, which was not refused before 0.9.0.
+        Renumbering,
+    }
+
+    thread_local! {
+        static AS: Cell<As> = const { Cell::new(As::ThisRelease) };
+    }
+
+    fn running<T>(how: As, f: impl FnOnce() -> T) -> T {
+        AS.set(how);
+        let out = f();
+        AS.set(As::ThisRelease);
+        out
+    }
+
+    struct Price<const V: u32> {
+        cents: u64,
+        id: u64,
+        note: String,
+    }
+
+    impl<const V: u32> Row for Price<V> {
+        type Scope = Unscoped;
+        const TABLE: &'static str = "Price";
+        const INDEXES: &'static [IndexDef<Self>] = &[IndexDef {
+            name: "cents",
+            key: |row, out| row.cents.encode(out),
+        }];
+        const VERSION: u32 = V;
+        const FINGERPRINT: Option<u64> = Some(0x9000 + V as u64);
+        fn id(&self) -> Id<Self> {
+            Id::from_raw(self.id)
+        }
+        fn encode_row(&self, out: &mut Vec<u8>) {
+            self.cents.encode(out);
+            self.id.encode(out);
+            if V > 1 {
+                self.note.encode(out);
+            }
+        }
+        fn decode_row(bytes: &[u8]) -> io::Result<Self> {
+            let input = &mut &bytes[..];
+            Ok(Price {
+                cents: u64::decode(input)?,
+                id: u64::decode(input)?,
+                note: if V > 1 {
+                    String::decode(input)?
+                } else {
+                    String::new()
+                },
+            })
+        }
+    }
+
+    impl<const V: u32> RowShape for Price<V> {
+        const VERSION: u32 = V;
+        fn row_id(&self) -> u64 {
+            match AS.get() {
+                As::ThisRelease => self.id,
+                As::Before0_9 | As::Before0_9AndStops => self.cents,
+                As::Renumbering => self.id - if V > 1 { 100 } else { 0 },
+            }
+        }
+        fn encode_row(&self, out: &mut Vec<u8>) {
+            Row::encode_row(self, out)
+        }
+        fn decode_row(bytes: &[u8]) -> io::Result<Self> {
+            <Self as Row>::decode_row(bytes)
+        }
+    }
+
+    impl TableMigration for Price<2> {
+        type Prev = Price<1>;
+        fn migrate(old: Price<1>) -> Result<Self, MigrationError> {
+            if AS.get() == As::Before0_9AndStops && old.cents == 1999 {
+                return Err(MigrationError::Reject("too dear".to_string()));
+            }
+            let moved = if AS.get() == As::Renumbering { 100 } else { 0 };
+            Ok(Price {
+                cents: old.cents,
+                id: old.id + moved,
+                note: "migrated".to_string(),
+            })
+        }
+    }
+
+    impl TableMigration for Price<3> {
+        type Prev = Price<2>;
+        fn migrate(old: Price<2>) -> Result<Self, MigrationError> {
+            Ok(Price {
+                cents: old.cents,
+                id: old.id,
+                note: old.note,
+            })
+        }
+    }
+
+    fn schema(version: u32) -> Schema {
+        match version {
+            1 => Schema::new().table::<Price<1>>(),
+            2 => Schema::new()
+                .table::<Price<2>>()
+                .migration::<Price<2>>("Price"),
+            _ => Schema::new()
+                .table::<Price<3>>()
+                .migration::<Price<2>>("Price")
+                .migration::<Price<3>>("Price"),
+        }
+    }
+
+    fn open(sim: &Sim, version: u32) -> io::Result<Db> {
+        Db::open(Box::new(sim.disk()), cfg(), schema(version))
+    }
+
+    /// `kill -9`: what was synced stays.
+    fn kill(sim: &Sim, db: Db) {
+        sim.restart();
+        drop(db);
+    }
+
+    #[derive(Clone, Copy)]
+    enum Write {
+        Put(u64, u64),
+        Drop(u64),
+    }
+    use Write::{Drop as Gone, Put};
+
+    fn commit<const V: u32>(db: &mut Db, write: Write) {
+        db.transact(|tx| -> Result<(), ()> {
+            match write {
+                Put(id, cents) => tx.put(&Price::<V> {
+                    cents,
+                    id,
+                    note: String::new(),
+                }),
+                Gone(id) => tx.delete(Id::<Price<V>>::from_raw(id)),
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// `(key, id, cents)` of every copy of a row in the store.
+    fn stored<const V: u32>(db: &Db) -> Vec<(u64, u64, u64)> {
+        let raw = db.snapshot().unwrap().scan_raw("Price", false).unwrap();
+        raw.iter()
+            .map(|(_, key, bytes)| {
+                let row = <Price<V> as Row>::decode_row(bytes).unwrap();
+                (*key, row.id, row.cents)
+            })
+            .collect()
+    }
+
+    /// The store of an app at version 1 that is killed, and that is then started at version 2 by a
+    /// charpente before 0.9.0: refused the first time, and the rows are misplaced. The second start
+    /// migrates them where they are, if `migrated`.
+    fn damaged(tail: &[Write], migrated: bool) -> Sim {
+        let sim = Sim::with_faults(0x2EB7_0090, FaultConfig::none());
+        running(As::Before0_9, || {
+            let mut db = open(&sim, 1).unwrap();
+            for write in tail {
+                commit::<1>(&mut db, *write);
+            }
+            kill(&sim, db);
+            let refused = open(&sim, 2).unwrap_err().to_string();
+            assert!(refused.contains("unrecovered writes"), "{refused}");
+            if migrated {
+                let mut db = open(&sim, 2).unwrap();
+                db.migrate_schema().unwrap();
+                db.checkpoint().unwrap();
+            }
+        });
+        sim
+    }
+
+    /// A tail, and the prices that it acknowledged.
+    type History = (&'static str, Vec<Write>, Vec<(u64, u64)>);
+
+    fn histories() -> [History; 7] {
+        [
+            (
+                "written once",
+                vec![Put(1, 500), Put(2, 1999), Put(3, 77)],
+                vec![(1, 500), (2, 1999), (3, 77)],
+            ),
+            ("changed", vec![Put(1, 700), Put(1, 500)], vec![(1, 500)]),
+            (
+                "deleted",
+                vec![Put(1, 500), Put(2, 1999), Gone(1)],
+                vec![(2, 1999)],
+            ),
+            ("all deleted", vec![Put(1, 500), Gone(1)], vec![]),
+            // Row 5 is stored over row 1, under 1, and nothing is under another key.
+            (
+                "after the last one",
+                vec![Put(1, 1), Put(5, 1)],
+                vec![(1, 1), (5, 1)],
+            ),
+            (
+                "one price",
+                vec![Put(1, 500), Put(2, 500)],
+                vec![(1, 500), (2, 500)],
+            ),
+            // Row 1 is stored under 2, and then row 2 itself: no row is under a wrong key any more.
+            (
+                "without a trace",
+                vec![Put(1, 2), Put(2, 2)],
+                vec![(1, 2), (2, 2)],
+            ),
+        ]
+    }
+
+    /// What the check before the first write says of `rows`.
+    fn misplaced(refused: usize, rows: &str) -> String {
+        format!(
+            "table \"Price\" can't be migrated from version 1 to version 2: its migration refuses \
+             {refused} of its rows ({rows}). No row was changed, so a build that could open this \
+             directory before still can. A charpente before 0.9.0 could misplace rows, and most \
+             likely did. "
+        )
+    }
+    const BY_HAND: &str = "see \"Misplaced rows\" in CHANGELOG.md under 0.9.0. If that version's \
+        RowShape is written by hand, check first that it has the fields the table had then, in the \
+        same order (GUIDE §12)";
+
+    /// As long as nothing has migrated the misplaced rows, the log has them all under their ids.
+    #[test]
+    fn misplaced_rows_that_no_migration_has_touched_are_put_right_by_the_log() {
+        for (name, tail, truth) in histories() {
+            let sim = damaged(&tail, false);
+            if name == "written once" {
+                let mut db = open(&sim, 2).unwrap();
+                let refused = db.migrate_schema().unwrap_err();
+                assert!(Refusal::of(&refused).is_some(), "{refused}");
+                assert_eq!(
+                    refused.to_string(),
+                    format!(
+                        "{}This log goes back to record 0, so it can still put every row right, \
+                         unless a charpente before 0.9.0 has migrated this table once already. \
+                         Fix: stop the node, copy its data directory, delete t.redb in the copy \
+                         and start this build on it, twice if the first start is refused for \
+                         unrecovered writes. If it serves, go on with the copy. If it is refused \
+                         too, or a migration of yours gave rows new ids, {BY_HAND}",
+                        misplaced(
+                            3,
+                            "row 77: read as version 1, it says it is row 3; \
+                             row 500: read as version 1, it says it is row 1; \
+                             row 1999: read as version 1, it says it is row 2"
+                        )
+                    )
+                );
+            }
+            sim.disk().remove(&cfg().store_path).unwrap();
+            let refused = open(&sim, 2).unwrap_err().to_string();
+            assert!(refused.contains("unrecovered writes"), "{name}: {refused}");
+            let mut db = open(&sim, 2).unwrap();
+            db.migrate_schema().unwrap();
+            let want: Vec<_> = truth.iter().map(|&(id, cents)| (id, id, cents)).collect();
+            assert_eq!(stored::<2>(&db), want, "{name}");
+        }
+    }
+
+    /// The same refusal where the log can't help any more.
+    #[test]
+    fn a_misplaced_row_over_a_compacted_log_is_refused_without_that_repair() {
+        let sim = damaged(&[Put(1, 500), Put(3, 77)], false);
+        let mut small = cfg();
+        small.retain_segments = 0;
+        small.wal.segment_bytes = 1;
+        let mut db = Db::open(Box::new(sim.disk()), small, schema(1)).unwrap();
+        while db.log_base() == 0 {
+            commit::<1>(&mut db, Put(9, 9));
+            db.checkpoint().unwrap();
+        }
+        drop(db);
+        let refused = open(&sim, 2).unwrap().migrate_schema().unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "{}This log can't put the rows right, for it no longer goes back to record 0. Fix: \
+                 {BY_HAND}",
+                misplaced(
+                    2,
+                    "row 77: read as version 1, it says it is row 3; \
+                     row 500: read as version 1, it says it is row 1"
+                )
+            )
+        );
+    }
+
+    /// Stopped in the middle of its migration, a charpente before 0.9.0 leaves a directory that only
+    /// it can go on with: this one refuses the next misplaced row, the version before refuses the
+    /// directory, and the log has the half that was migrated.
+    #[test]
+    fn a_half_done_migration_of_misplaced_rows_goes_back_to_the_release_that_began_it() {
+        let sim = damaged(&[Put(1, 500), Put(2, 1999), Put(3, 77)], false);
+        let batches_of_one = DbConfig {
+            migration_batch_size: 1,
+            ..cfg()
+        };
+        running(As::Before0_9, || {
+            let mut db = Db::open(Box::new(sim.disk()), batches_of_one, schema(2)).unwrap();
+            let plan = db.plan_migration().unwrap();
+            AS.set(As::Before0_9AndStops);
+            db.run_migration(plan).unwrap_err();
+            db.checkpoint().unwrap();
+        });
+        let refused = open(&sim, 2).unwrap().migrate_schema().unwrap_err();
+        assert!(Refusal::of(&refused).is_some(), "{refused}");
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "table \"Price\" can't be migrated from version 1 to version 2: its migration \
+                 refuses 1 of its rows (row 1999: read as version 1, it says it is row 2). No row \
+                 was changed now, but an earlier start has migrated the rows through row 500, so \
+                 only a build with this version 2 can go on. A charpente before 0.9.0 could \
+                 misplace rows, and most likely did. Fix: let this version of your app finish the \
+                 migration on the charpente that began it, and then {BY_HAND}"
+            )
+        );
+        assert!(open(&sim, 1).is_err(), "the version before it can't go on");
+        running(As::Before0_9, || {
+            let mut db = open(&sim, 2).unwrap();
+            db.migrate_schema().unwrap();
+            db.checkpoint().unwrap();
+        });
+        let db = open(&sim, 2).unwrap();
+        assert_eq!(
+            stored::<2>(&db),
+            [(77, 3, 77), (500, 1, 500), (1999, 2, 1999)]
+        );
+    }
+
+    /// Once a charpente before 0.9.0 has migrated misplaced rows, its log rewrites rows under keys
+    /// that a replay doesn't have, and leaves out the ones that it does. That replay used to end in
+    /// a store with rows of two versions. It is refused, and so is a backup that holds such a log,
+    /// before anything is written. The store that went with the log is as good as it was.
+    #[test]
+    fn a_log_that_migrated_misplaced_rows_is_refused_by_name() {
+        for (name, tail, _) in histories() {
+            let sim = damaged(&tail, true);
+            let db = open(&sim, 2).unwrap();
+            let served = stored::<2>(&db);
+            let log = db.read_log(0, usize::MAX).unwrap();
+            drop(db);
+
+            let path = cfg().store_path;
+            let store = {
+                let file = sim.disk().open(&path).unwrap();
+                let mut bytes = vec![0; file.len().unwrap() as usize];
+                file.read_at(0, &mut bytes).unwrap();
+                bytes
+            };
+            sim.disk().remove(&path).unwrap();
+            let found = match name {
+                "all deleted" => "rewrote row 500, which isn't there",
+                "deleted" => "left out row 2",
+                "after the last one" => "left out row 5",
+                _ => "left out row 1",
+            };
+            let refused = open(&sim, 2).unwrap_err();
+            assert!(Refusal::of(&refused).is_some(), "{refused}");
+            let again = open(&sim, 2).unwrap_err().to_string();
+            assert_eq!(again, refused.to_string(), "{name}: the second start");
+            assert_eq!(
+                refused.to_string(),
+                format!(
+                    "the log's migration of table \"Price\" {found}. Most likely a charpente \
+                     before 0.9.0 wrote it over rows that it had misplaced, and then this release \
+                     can't build the store from the log. Fix: put back the store file that you took \
+                     away. On a follower, clear the data directory and start it again: its primary \
+                     sends it a copy. If the file is lost, the charpente that wrote the log can \
+                     sometimes still build it. \"Misplaced rows\" in CHANGELOG.md, under 0.9.0, \
+                     says when and how"
+                ),
+                "{name}"
+            );
+
+            let mut check = BackupCheck::new(schema(2));
+            let refused = log
+                .iter()
+                .try_for_each(|(_, record)| check.record(record))
+                .unwrap_err();
+            assert_eq!(
+                refused.to_string(),
+                format!(
+                    "the backup's migration of table \"Price\" {found}. Most likely a charpente \
+                     before 0.9.0 wrote it over rows that it had misplaced, and then this release \
+                     can't restore the backup. Fix: if the node that wrote it is still there, start \
+                     this release on it and archive to a new prefix. Otherwise use an older backup \
+                     (CHANGELOG.md, 0.9.0)"
+                ),
+                "{name}"
+            );
+
+            let file = sim.disk().open(&path).unwrap();
+            file.set_len(0).unwrap();
+            file.write_at(0, &store).unwrap();
+            drop(file);
+            assert_eq!(stored::<2>(&open(&sim, 2).unwrap()), served, "{name}");
+        }
+    }
+
+    /// Nothing is misplaced in an app whose migration changed the ids. Its log still builds its
+    /// store, and its backup is taken.
+    #[test]
+    fn a_log_whose_migration_changed_the_ids_is_replayed_as_it_was() {
+        let sim = Sim::with_faults(0x2EB7_0091, FaultConfig::none());
+        running(As::Renumbering, || {
+            let mut db = open(&sim, 1).unwrap();
+            commit::<1>(&mut db, Put(1, 500));
+            commit::<1>(&mut db, Put(101, 1999)); // row 1's next id
+            db.checkpoint().unwrap();
+            drop(db);
+            open(&sim, 2).unwrap().migrate_schema().unwrap();
+        });
+        sim.disk().remove(&cfg().store_path).unwrap();
+        let db = open(&sim, 2).unwrap();
+        assert_eq!(stored::<2>(&db), [(1, 101, 500), (101, 201, 1999)]);
+        let mut check = BackupCheck::new(schema(2));
+        for (_, record) in db.read_log(0, usize::MAX).unwrap() {
+            check.record(&record).unwrap();
+        }
+        check.finish().unwrap();
+    }
+
+    #[test]
+    fn a_log_may_hold_older_rows_from_a_tables_second_version_on() {
+        let sim = Sim::with_faults(0x2EB7_0093, FaultConfig::none());
+        let mut db = open(&sim, 1).unwrap();
+        commit::<1>(&mut db, Put(1, 500));
+        assert!(!db.log_may_hold_older_rows());
+        for version in [2, 3] {
+            db.checkpoint().unwrap();
+            drop(db);
+            db = open(&sim, version).unwrap();
+            assert!(db.log_may_hold_older_rows(), "{version}: it waits");
+            db.migrate_schema().unwrap();
+            assert!(db.log_may_hold_older_rows(), "{version}");
+        }
+    }
+
+    /// A follower that is seeded, and a directory that is restored, hold what their source did, and
+    /// so can be repaired as it can. Keyed by the ids inside, two copies of a row became one.
+    #[test]
+    fn a_copy_of_a_store_keeps_every_row_under_its_key() {
+        let sim = damaged(&[Put(1, 700), Put(1, 500), Put(2, 1999)], true);
+        let mut db = open(&sim, 2).unwrap();
+        commit::<2>(&mut db, Put(1, 900));
+        let served = stored::<2>(&db);
+        assert_eq!(
+            served,
+            [(1, 1, 900), (500, 1, 500), (700, 1, 700), (1999, 2, 1999)]
+        );
+        let snap = db.snapshot().unwrap();
+        let copy = Sim::with_faults(0x2EB7_0092, FaultConfig::none());
+        let mut seeder = Seeder::new(Box::new(copy.disk()), cfg(), schema(2)).unwrap();
+        for table in ["Price", SchemaVersion::TABLE] {
+            seeder
+                .rows(table, &snap.scan_raw(table, false).unwrap())
+                .unwrap();
+        }
+        let at = db.last_applied().unwrap();
+        let db = seeder.finish(at, 1, 1, 0).unwrap();
+        assert_eq!(stored::<2>(&db), served);
+        for cents in [500u64, 700, 900, 1999] {
+            let found = db.snapshot().unwrap();
+            let found: Vec<Price<2>> = found.scan_by("cents", &cents).unwrap();
+            assert_eq!(found.len(), 1, "by {cents} cents");
+            assert_eq!(found[0].cents, cents);
+        }
     }
 }

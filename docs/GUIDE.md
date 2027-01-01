@@ -211,9 +211,10 @@ the data directory "<path>" is in use by another process, and two would each los
 ```
 
 `launch` prints that after `charpente failed to start: ` and exits 1. It doesn't
-wait, so a deploy that starts the new process before the old one is gone has to
-start it again afterwards, as a supervisor does with a process that failed. The
-lock goes with its process, `kill -9` included: no stale one is ever left, and
+wait, so have a deploy stop the old process before it starts the new one. Where
+the old one is stopped only once the new one is healthy, as in a Kubernetes
+rolling update with one replica, neither gives way and the old one serves on:
+use the `Recreate` strategy there. The lock goes with its process, `kill -9` included: no stale one is ever left, and
 the file may stay. Don't delete it under a running node, which lets a second one
 in. Beside a live node you can run `describe`, `charpente promote` and
 `charpente switchover`. A second node is refused, and so are `restore` into that
@@ -623,8 +624,20 @@ names redb 2.6's `Database::upgrade()` for a format-2 file something else
 wrote). A store whose records stop short of the log's base is refused the same
 way, by name, whatever the horizon breadcrumb beside it says: a store file that
 is missing, or holds no records, beside a compacted log, or an older copy put
-back without its log. Removing or replacing the store is never a fix once the
-log is compacted. For a follower the text names the re-seed instead, with the
+back without its log. And if there is no log at all beside a store that redb
+rejects, that holds no records or that is missing, the breadcrumb
+(`tables.redb.horizon`) is the last thing that says there were any. Such a
+directory is refused too, and nothing in it is deleted:
+
+<!-- pinned -->
+```text
+Nothing in this directory can give back the acknowledged records from seq 0 to seq <n>, and a start would serve an empty node.
+```
+
+A damaged store file leaves it, and so does a `restore` that was cut short: run
+that one again, into the same directory. To empty a node on purpose, empty the
+whole directory, not only the store and the log. Removing or replacing the store
+is never a fix once the log is compacted. For a follower the text names the re-seed instead, with the
 config it must restart under (§10). `Db::open` then recovers the write-ahead log and replays
 every durable record after the store's last checkpoint back into it, so a
 reopened `Db` reflects every transaction that ever committed, even one the
@@ -8458,6 +8471,12 @@ fn run_backup(app: App) -> std::io::Result<()> {
 
 ### What a follower does
 
+A follower that starts with an empty data directory gets the primary's log from its first
+record, or a copy of the primary's store and the log after it. It gets the copy when the primary
+no longer has the whole log, and when a table is above version 1 or still waits for its
+migration: the log then has rows from before a migration, and only a build that still has the
+step can read those (§12). A table that waits is copied as it is, and the migration follows.
+
 A follower's kernel serves reads and ships its log, but never runs jobs or cron
 (those are the primary's — the same store rows, jobs table and all, replicate to
 the follower, so its `charpente.jobs` mirrors the primary's Done marks without
@@ -9967,14 +9986,15 @@ whose `id` isn't the key it is stored under:
 
 <!-- pinned -->
 ```text
-read as version <n>, its bytes are row <id>'s. Fix: give that version's #[row_shape] the
-fields the table had then, in the same order. If it has them, a charpente before 0.9.0
-misplaced the row: CHANGELOG.md says under 0.9.0 how to move it
+read as version <n>, it says it is row <id>. A charpente before 0.9.0 could misplace rows, and most likely did.
 ```
 
-With a `#[row_shape]` it is the second: one with other fields than the table had was refused
-before any row was read (the next section). A hand-written `RowShape` can also have its fields
-in another order.
+The rest of the text is the way out, and differs with the state of the directory. If the log
+goes back to its first record, and no charpente before 0.9.0 has migrated the table already, the
+log can still put every row right, on a copy of the data directory. CHANGELOG.md has that way,
+and the one for where the log can't, under 0.9.0, "Misplaced rows". A `#[row_shape]` with its
+fields in another order isn't the reason: that was refused before any row was read (the next
+section). A hand-written `RowShape` can have them so, and then looks the same here.
 
 **One kind of `migrate` can still stop half way: one that gives two answers for the same
 row.** It passes the check and then refuses:
@@ -10013,8 +10033,7 @@ then. If a type has been renamed since, give it its old name where the old shape
 
 What it can't see:
 
-- a field's type whose own `Codec` or meaning changed under the same name. Keep the old type
-  beside the old shape, and name it there as it was named then;
+- a field's type whose own `Codec` or meaning changed under the same name (the next section);
 - a shape of a version that no row is at, in the tables or in the log. In 1 → 2 → 3 over rows
   at version 1, the shape of version 2 is only ever read from what your own step 1 → 2 wrote;
 - an interrupted migration that a start goes on with. Its record holds the new shape. The start
@@ -10022,6 +10041,34 @@ What it can't see:
 - a hand-written `RowShape`, which gives no fingerprint unless you write one. It is taken at its
   word, and the rows that only the log holds are keyed by what it says. You need one where the
   rows were written by a hand-written `Row` that stated a fingerprint of its own.
+
+### A type that changed since
+
+If a type inside the row has changed, an enum that gained a variant for example, the old rows
+need the type as it was. Keep it under a new name, with the `Codec` it had, and **give it its old
+name where the old shape is**, in a module of its own:
+
+```rust,ignore
+enum State { Draft, Sent, Final } // today's: `Final` was 1 and is 2
+enum StateV1 { Draft, Final }     // what `State` was at version 1 of the table
+
+mod v1 {
+    use super::StateV1 as State; // the name it had then
+    use charpente::{Id, row_shape};
+
+    #[row_shape(version = 1)]
+    pub struct InvoiceV1 {
+        pub id: Id<InvoiceV1>,
+        pub state: State,
+    }
+}
+```
+
+`type Prev = v1::InvoiceV1;`, and `migrate` turns a `StateV1` into a `State`, variant by variant.
+
+`state: StateV1` in the old shape is refused, because nothing says that this is what was called
+`State`. Today's `State` there is accepted and wrong: every old `Final` is read as `Sent`, with no
+error.
 
 ### Writing rows before the node starts
 
@@ -10033,8 +10080,10 @@ its migration is refused, and nothing is written:
 table "<table>" is still at version <old> and this binary writes version <new>: the migration has not run yet, and a row of the new version among the old ones could be read by neither build.
 ```
 
-Call `Db::migrate_schema` after `Db::open`, before the first write, or start the app's node
-once, which migrates before it serves.
+Start the app's node, which migrates before it serves, and write then. Reads of the table in
+such code are refused in the same way. Don't call `Db::migrate_schema` there: on the directory
+of a follower that is behind, it writes a migration of its own into the log, and the primary's
+then no longer matches it. The follower is refused as diverged and has to be seeded again.
 
 ### When a migration step can go
 
@@ -10050,8 +10099,10 @@ migration from that version, so it can't tell which row it is. Fix: keep that ve
 ```
 
 Delete a step once every node has been restarted after the migration, and the archive, if you
-have one, has begun a new generation since (§15). If you were early, put the struct, the
-`TableMigration` and the `Schema::migration` line back and start again. Nothing was lost.
+have one, has begun a new generation since (§15). A new, empty follower doesn't need the step,
+because the primary sends it a copy of its store (§10). If you were early, or a node has lost its
+store file and reads the whole log again, put the struct, the `TableMigration` and the
+`Schema::migration` line back and start again. Nothing was lost.
 
 ### Removing a table
 
@@ -10078,8 +10129,11 @@ layer answers **503** with the text:
 table "<table>" can't be read on this node yet: its rows are waiting for their migration from version <old> to version <new>, which is the one this binary reads.
 ```
 
-The rest of it says what brings the migration to this node. Nothing has to be done: the reads
-work again as soon as it has arrived. Reads of every other table are answered all along. In
+The rest of it says what brings the migration to this node. The reads work again as soon as it
+has arrived, and nothing has to be done for it, with one exception: if the node was killed
+before that, its next start can be refused for "unrecovered writes" (the barrier, below). That
+start has brought the node's store up to date all the same, so start the same build once more.
+Reads of every other table are answered all along. In
 code it is a `TableBehindRefusal` in the read's `io::Error`, which `?` turns into
 `ApiError::Unavailable`. Raw reads (`scan_raw`, `scan_raw_from`, `scan_index_raw`) return the
 bytes as they are.

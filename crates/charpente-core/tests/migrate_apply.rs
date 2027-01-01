@@ -116,9 +116,7 @@ fn migrate_put_overwrites_without_indexing_then_close_out_rebuilds() {
     let schema = Schema::new().table::<Widget>();
     let mut db = Db::open(Box::new(sim.disk()), DbConfig::default(), schema).unwrap();
 
-    // Seed: one Widget keyed "old", and the in-flight migration marker for
-    // its table (migrating_to Some, version still at the old value). The
-    // marker is the platform's row, so it is shipped, not put.
+    // Seed: one Widget keyed "old".
     db.transact(|tx: &mut Tx| {
         tx.put(&Widget {
             id: Id::from_raw(7),
@@ -127,23 +125,23 @@ fn migrate_put_overwrites_without_indexing_then_close_out_rebuilds() {
         Ok::<(), ()>(())
     })
     .unwrap();
-    ship(
-        &mut db,
-        schema_version_record(&SchemaVersion {
-            id: schema_version_id("Widget"),
-            table: "Widget".to_string(),
-            version: 1,
-            fingerprint: 0,
-            migrating_through: Some((0, 7)),
-            migrating_to: Some(2),
-        }),
-    );
 
-    // Apply the decode-free migration write: row 7's bytes become "new".
-    ship(
-        &mut db,
-        migrate_put_record("Widget", 7, &widget_bytes(7, "new")),
-    );
+    // The migration's batch, as `migrate_table` commits it: the decode-free
+    // write that turns row 7's bytes into "new", and the in-flight marker
+    // (migrating_to Some, version still at the old value) in the same record.
+    // Both are the platform's, so the record is shipped, not put.
+    let marker = schema_version_record(&SchemaVersion {
+        id: schema_version_id("Widget"),
+        table: "Widget".to_string(),
+        version: 1,
+        fingerprint: 0,
+        migrating_through: Some((0, 7)),
+        migrating_to: Some(2),
+    });
+    let mut batch = migrate_put_record("Widget", 7, &widget_bytes(7, "new"));
+    batch.splice(..4, 2u32.to_le_bytes()); // two effects
+    batch.extend_from_slice(&marker[4..]);
+    ship(&mut db, batch);
 
     // After MigratePut alone: the row decodes to "new" (put_raw overwrote the
     // bytes) but the index is untouched — it still has only the "old" entry,

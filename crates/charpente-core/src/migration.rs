@@ -41,12 +41,14 @@ pub trait TableMigration: RowShape {
 
 /// Why a step failed. `Decode`: the bytes did not parse under the OLD
 /// version's own codec (corruption — drift is the fingerprint gate's
-/// job). `Reject`: the author's fallible conversion refused a value, or the
-/// row's id isn't the key it is stored under (`migration_step_fn`).
+/// job). `Reject`: the author's fallible conversion refused a value, or gave the
+/// row another id. `Misplaced`: read at `version`, the row under one key says it
+/// is row `says` (`migration_step_fn`).
 #[derive(Debug)]
 pub enum MigrationError {
     Decode(io::Error),
     Reject(String),
+    Misplaced { version: u32, says: u64 },
 }
 
 impl std::fmt::Display for MigrationError {
@@ -54,6 +56,9 @@ impl std::fmt::Display for MigrationError {
         match self {
             MigrationError::Decode(e) => write!(f, "decode failed under the prior version: {e}"),
             MigrationError::Reject(msg) => write!(f, "{msg}"),
+            MigrationError::Misplaced { version, says } => {
+                write!(f, "read as version {version}, it says it is row {says}")
+            }
         }
     }
 }
@@ -86,13 +91,10 @@ pub fn migration_step_fn<Step: TableMigration>(
 ) -> Result<Vec<u8>, MigrationError> {
     let prev = Step::Prev::decode_row(bytes).map_err(MigrationError::Decode)?;
     if prev.row_id() != id {
-        return Err(MigrationError::Reject(format!(
-            "read as version {}, its bytes are row {}'s. Fix: give that version's \
-             #[row_shape] the fields the table had then, in the same order. If it has them, a \
-             charpente before 0.9.0 misplaced the row: CHANGELOG.md says under 0.9.0 how to move it",
-            Step::Prev::VERSION,
-            prev.row_id(),
-        )));
+        return Err(MigrationError::Misplaced {
+            version: Step::Prev::VERSION,
+            says: prev.row_id(),
+        });
     }
     let cur = Step::migrate(prev)?;
     if cur.row_id() != id {
@@ -439,9 +441,7 @@ mod tests {
         };
         assert_eq!(
             why(4, &v1(7, 500)),
-            "read as version 1, its bytes are row 500's. Fix: give that version's #[row_shape] \
-             the fields the table had then, in the same order. If it has them, a charpente \
-             before 0.9.0 misplaced the row: CHANGELOG.md says under 0.9.0 how to move it"
+            "read as version 1, it says it is row 500"
         );
         assert_eq!(
             why(4, &v1(13, 4)),

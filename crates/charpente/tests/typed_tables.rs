@@ -1772,8 +1772,12 @@ fn an_old_shape_that_the_rows_were_not_written_in_is_refused_by_name() {
         assert_eq!(
             after,
             "It could take one row for another, or read wrong values, and report nothing. No row \
-             was changed. Fix: give the #[row_shape] the fields that the #[table] had at version 1, with the same names, in the same \
-             order, and with every type spelled as it was there, and start again (GUIDE §12)",
+             was changed. Fix: give the #[row_shape] the fields that the #[table] had at version 1, \
+             with the same names, in the same order, and with every type spelled as it was there, \
+             and start again. If one of those types has changed since, don't put today's there: it \
+             passes this check and can read wrong values. Keep the old one, and give it its old \
+             name beside the shape, in a module of its own, as in `use super::StateV1 as State;` \
+             (GUIDE §12, \"A type that changed since\")",
             "{wrong}"
         );
     }
@@ -2000,6 +2004,127 @@ fn a_type_that_was_renamed_since_keeps_its_old_name_beside_the_old_shape() {
     db.migrate_schema().unwrap();
     let rows = db.snapshot().unwrap().scan::<aliased::Price>().unwrap();
     assert_eq!((rows[0].amount, rows[0].paid), (700, false));
+}
+
+/// `State` gained a variant in the middle, and the old one is kept as `StateV1`.
+mod invoices {
+    use charpente::core::migration::{MigrationError, TableMigration};
+    use charpente::core::table::Codec;
+    use charpente::{Id, row_shape, table};
+    use std::io;
+
+    macro_rules! state {
+        ($name:ident { $($variant:ident = $tag:literal),* }) => {
+            #[derive(Debug, Clone, Copy, PartialEq)]
+            pub enum $name { $($variant = $tag),* }
+            impl Codec for $name {
+                fn encode(&self, out: &mut Vec<u8>) {
+                    (*self as u8).encode(out);
+                }
+                fn decode(input: &mut &[u8]) -> io::Result<Self> {
+                    match u8::decode(input)? {
+                        $($tag => Ok($name::$variant),)*
+                        tag => Err(io::Error::other(format!("no state {tag}"))),
+                    }
+                }
+            }
+        };
+    }
+    state!(StateV1 { Draft = 0, Final = 1, Paid = 2 });
+    state!(State { Draft = 0, Sent = 1, Final = 2, Paid = 3 });
+
+    pub mod before {
+        pub use super::StateV1 as State;
+        use charpente::{Id, table};
+        #[table(global)]
+        pub struct Invoice {
+            pub id: Id<Invoice>,
+            pub state: State,
+        }
+    }
+
+    fn carried(old: StateV1) -> State {
+        match old {
+            StateV1::Draft => State::Draft,
+            StateV1::Final => State::Final,
+            StateV1::Paid => State::Paid,
+        }
+    }
+
+    macro_rules! after {
+        ($module:ident, $ty:ident, $prev:ident => $state:expr $(, $import:item)?) => {
+            pub mod $module {
+                use super::*;
+                mod old {
+                    use super::*;
+                    $($import)?
+                    #[row_shape(version = 1)]
+                    pub struct InvoiceV1 { pub id: Id<InvoiceV1>, pub state: $ty }
+                }
+                #[table(version = 2, global)]
+                pub struct Invoice { pub id: Id<Invoice>, pub state: State }
+                impl TableMigration for Invoice {
+                    type Prev = old::InvoiceV1;
+                    fn migrate($prev: old::InvoiceV1) -> Result<Invoice, MigrationError> {
+                        Ok(Invoice { id: Id::from_raw($prev.id.raw()), state: $state })
+                    }
+                }
+            }
+        };
+    }
+    after!(kept, StateV1, prev => carried(prev.state));
+    after!(aliased, State, prev => carried(prev.state), use super::StateV1 as State;);
+    after!(todays, State, prev => prev.state);
+}
+
+/// An old shape that names the kept enum is refused, and rightly: nothing says that `StateV1` is
+/// what was called `State`. Following "every type spelled as it was there" alone leads to today's
+/// `State`, which passes and falsifies two of three rows, so the refusal says what to do instead.
+#[test]
+fn a_type_that_changed_since_is_kept_under_its_old_name_beside_the_old_shape() {
+    use invoices::{State, aliased, before, kept, todays};
+    macro_rules! start {
+        ($after:ident) => {{
+            let sim = Sim::with_faults(0x2EB7_0086, FaultConfig::none());
+            let open = |schema| Db::open(Box::new(sim.disk()), DbConfig::default(), schema);
+            let mut db = open(Schema::new().table::<before::Invoice>()).unwrap();
+            db.transact(|tx| -> Result<(), ()> {
+                use before::State::{Draft, Final, Paid};
+                for (id, state) in [(1, Draft), (2, Final), (3, Paid)] {
+                    tx.put(&before::Invoice {
+                        id: Id::from_raw(id),
+                        state,
+                    });
+                }
+                Ok(())
+            })
+            .unwrap();
+            db.checkpoint().unwrap();
+            drop(db);
+            let schema = Schema::new()
+                .table::<$after::Invoice>()
+                .migration::<$after::Invoice>("Invoice");
+            let mut db = open(schema).unwrap();
+            db.migrate_schema().map(|()| {
+                let rows = db.snapshot().unwrap().scan::<$after::Invoice>().unwrap();
+                rows.iter().map(|row| row.state).collect::<Vec<_>>()
+            })
+        }};
+    }
+    let text = start!(kept).unwrap_err().to_string();
+    assert!(
+        text.contains("Keep the old one, and give it its old name beside the shape"),
+        "{text}"
+    );
+    assert_eq!(
+        start!(aliased).unwrap(),
+        [State::Draft, State::Final, State::Paid]
+    );
+    assert_eq!(
+        start!(todays).unwrap(),
+        [State::Draft, State::Sent, State::Final],
+        "what the refusal warns of"
+    );
 }
 
 /// Two fields of eight bytes, one of them the id, and an old shape that has them in the other

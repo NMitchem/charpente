@@ -3164,6 +3164,84 @@ fn cut_every_restore(bucket: &Bucket, end: u64) -> (usize, usize) {
     panic!("a restore of more than 5,000 disk operations");
 }
 
+/// What a restore of `bucket` into `left` leaves when it is cut off at its `op`th disk operation,
+/// or `None` if it takes fewer.
+fn cut_restore(
+    bucket: &Bucket,
+    left: &BTreeMap<String, Vec<u8>>,
+    op: u64,
+) -> Option<BTreeMap<String, Vec<u8>>> {
+    let sim = holding(left);
+    sim.crash_disk_after(op);
+    let _ = run_restore(bucket, &sim, restore_opts());
+    sim.disk_crashed().then(|| {
+        sim.restart();
+        files(&sim)
+    })
+}
+
+/// A machine whose disk holds `files`.
+fn holding(files: &BTreeMap<String, Vec<u8>>) -> Sim {
+    let sim = fresh_sim();
+    for (name, bytes) in files {
+        let file = sim.disk().open(name).unwrap();
+        file.write_at(0, bytes).unwrap();
+        file.sync().unwrap();
+        sim.disk().sync_dir(name).unwrap();
+    }
+    sim
+}
+
+/// A restore into an empty directory can be cut off anywhere, and the app starts on what is left.
+/// Cut off a second restore over that, and it starts or is refused by name. If the second one had
+/// removed the store of a first one that had no log yet, only the horizon breadcrumb is left, and
+/// that directory used to start as an empty node. Either refusal's way out is the restore, run
+/// again there without `--force`, and it brings every record back.
+#[test]
+fn a_restore_cut_off_over_one_that_was_cut_off_starts_or_names_its_way_out() {
+    let bucket = bucket_of(30);
+    let start = |sim: &Sim| Db::open(Box::new(sim.disk()), restore_cfg(), restore_schema());
+    let cuts = |left: &BTreeMap<String, Vec<u8>>| -> std::collections::BTreeSet<_> {
+        (0..)
+            .map_while(|op| cut_restore(&bucket, left, op))
+            .collect()
+    };
+    let once = cuts(&BTreeMap::new());
+    assert!(once.len() > 10, "{} states", once.len());
+    let mut twice = std::collections::BTreeSet::new();
+    for left in &once {
+        if let Err(e) = start(&holding(left)) {
+            panic!("a restore that was cut off once doesn't start: {e}");
+        }
+        twice.extend(cuts(left));
+    }
+    let (mut no_log, mut compacted_log) = (0, 0);
+    for left in &twice {
+        let sim = holding(left);
+        let Err(e) = start(&sim) else { continue };
+        let (names, e): (Vec<_>, _) = (left.keys().collect(), e.to_string());
+        if names.iter().any(|name| name.starts_with("wal/")) {
+            assert!(
+                e.contains("restore this node from a replica or backup"),
+                "{names:?}: {e}"
+            );
+            compacted_log += 1;
+        } else {
+            assert_eq!(names, ["tables.redb.horizon"]);
+            assert!(
+                e.contains("Fix: run that restore again, into this directory"),
+                "{e}"
+            );
+            no_log += 1;
+        }
+        let report = run_restore(&bucket, &sim, restore_opts()).unwrap();
+        assert_eq!(report.applied_seq, 29);
+        assert_eq!(start(&sim).unwrap().last_applied(), Some(29));
+    }
+    // 1 and 13, of the 47 directories that two cuts leave.
+    assert!(no_log > 0 && compacted_log > 0);
+}
+
 /// Whatever a restore leaves never passes for the directory that owns the backup, unless the cut
 /// came after the receipt. That is the last thing a restore writes, and only closing the database
 /// follows it, so the directory is whole and the backup is its own to replace.
