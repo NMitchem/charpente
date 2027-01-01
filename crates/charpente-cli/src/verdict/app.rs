@@ -34,7 +34,7 @@ pub struct Package {
 }
 
 /// How cargo names crates.io, whichever protocol it uses to reach it.
-const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
+pub const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
 
 /// One of charpente's own crates from git or another registry, where anyone can
 /// publish under its name.
@@ -45,6 +45,19 @@ pub struct Foreign {
     pub source: String,
     /// The commit `Cargo.lock` pins, for a git source.
     pub commit: Option<String>,
+}
+
+/// A crate the app builds that cargo says comes from a registry.
+#[derive(Debug, Clone)]
+pub struct Published {
+    pub name: String,
+    pub version: String,
+    /// cargo's name for the registry.
+    pub source: String,
+    /// The copy cargo builds.
+    pub dir: PathBuf,
+    /// The download's SHA-256, from `Cargo.lock`.
+    pub checksum: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -71,6 +84,8 @@ pub struct App {
     /// Those it builds from git or another registry. `Cargo.lock` pins what they
     /// are, and the `lock` hash covers that, but not that they are charpente's.
     pub foreign: Vec<Foreign>,
+    /// Every crate it builds from a registry, charpente's own among them.
+    pub published: Vec<Published>,
 }
 
 fn package_of(p: &serde_json::Value) -> Option<Package> {
@@ -225,10 +240,11 @@ fn deps<'a>(node: Option<&&'a serde_json::Value>, dev: bool) -> Vec<&'a str> {
 /// The app: the `--dir` package and the workspace members it builds with
 /// (`packages`), the members its tests build with (`check_packages`), and
 /// charpente's own crates when they come from a path (`platform`), member or
-/// not, or from any other source but crates.io (`foreign`). Every other package built from a path is refused by name: its source
-/// is in no hash and no stage of the verdict judges its code. Resolved
-/// `--locked` over the whole graph, so a stale lockfile is refused rather
-/// than rewritten.
+/// not, or from any other source but crates.io (`foreign`). Every other
+/// package built from a path is refused by name: its source is in no hash and
+/// no stage of the verdict judges its code. `published` holds every crate
+/// from a registry. Resolved `--locked` over the whole graph, so a stale
+/// lockfile is refused rather than rewritten.
 pub fn resolve(dir: &Path) -> Result<App, String> {
     let flat = metadata(dir, &["--no-deps"], "")?;
     #[allow(clippy::disallowed_methods)] // edge tooling: an absolute --dir
@@ -381,6 +397,30 @@ pub fn resolve(dir: &Path) -> Result<App, String> {
         })
         .collect();
     foreign.sort_by(|a, b| (&a.name, &a.source).cmp(&(&b.name, &b.source)));
+    let checksums = checksums(&lock)?;
+    let mut published: Vec<Published> = reached
+        .iter()
+        .copied()
+        .map(|id| {
+            let of = |key| field(id, key);
+            (id, [of("name"), of("version"), of("source")])
+        })
+        .filter(|(_, [_, _, source])| {
+            source.starts_with("registry+") || source.starts_with("sparse+")
+        })
+        .map(|(id, key)| {
+            let checksum = checksums.get(&key).cloned();
+            let [name, version, source] = key;
+            Published {
+                name,
+                version,
+                source,
+                dir: parent(id).unwrap_or_default(),
+                checksum,
+            }
+        })
+        .collect();
+    published.sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
     let build = |ids: &BTreeSet<&str>| -> Vec<Package> {
         let mut out: Vec<Package> = ids
             .iter()
@@ -398,7 +438,33 @@ pub fn resolve(dir: &Path) -> Result<App, String> {
         check_packages: build(&checks),
         platform: build(&platform_ids),
         foreign,
+        published,
     })
+}
+
+/// The checksum `Cargo.lock` holds for each registry package, by name, version
+/// and source.
+fn checksums(lock: &Path) -> Result<BTreeMap<[String; 3], String>, String> {
+    #[allow(clippy::disallowed_methods)] // edge tooling reads the lockfile
+    let text = std::fs::read_to_string(lock).map_err(|e| e.to_string());
+    let lockfile: toml::Table = text
+        .and_then(|t| t.parse().map_err(|e: toml::de::Error| e.to_string()))
+        .map_err(|e| {
+            format!(
+                "charpente verdict: cannot read {}: {e}. Fix: run `cargo generate-lockfile` there and commit it.",
+                lock.display()
+            )
+        })?;
+    let packages = lockfile.get("package").and_then(|p| p.as_array());
+    Ok(packages
+        .into_iter()
+        .flatten()
+        .filter_map(|p| {
+            let text = |key: &str| Some(p.get(key)?.as_str()?.to_string());
+            let key = [text("name")?, text("version")?, text("source")?];
+            Some((key, text("checksum")?))
+        })
+        .collect())
 }
 
 #[cfg(test)]

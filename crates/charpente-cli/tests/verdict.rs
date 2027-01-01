@@ -1252,6 +1252,69 @@ fn each_usage_error_names_the_flag_and_the_fix() {
     }
 }
 
+/// A verdict on `app` with cargo's home at `<root>/home`, which the verdict
+/// passes on, and the record it wrote, if any.
+#[allow(clippy::disallowed_methods)] // test scaffolding removes its own record
+fn judged_at_home(app: &Path, root: &Path) -> (Run, Option<Value>) {
+    let out = root.join("verdict.json");
+    let _ = std::fs::remove_file(&out);
+    let r = run(verdict()
+        .arg("--dir")
+        .arg(app)
+        .arg("--out")
+        .arg(&out)
+        .env("PATH", mutants_shim(root, 0))
+        .env("CARGO_HOME", root.join("home"))
+        .env("CARGO_TARGET_DIR", root.join("target")));
+    let record = out
+        .is_file()
+        .then(|| serde_json::from_str(&read(&out)).unwrap());
+    (r, record)
+}
+
+/// The app depends on `dependency`, locked with cargo's home at `<root>/home`.
+fn depend(app: &Path, root: &Path, dependency: &str) {
+    edit(
+        app,
+        "Cargo.toml",
+        "[workspace]\n",
+        &format!("[dependencies]\n{dependency}\n\n[workspace]\n"),
+    );
+    let home = format!("CARGO_HOME={}", root.join("home").display());
+    sh(app, "env", &[&home, "cargo", "generate-lockfile"]);
+    commit_tree(app);
+}
+
+/// The record's one hole of kind `unmutated`, red until `[[file]] path = <its
+/// file>` argues it.
+fn platform_hole_until_argued(app: &Path, root: &Path) -> Value {
+    let hole = |record: &Value| {
+        let holes = record["holes"].as_array().unwrap();
+        holes.iter().find(|h| h["kind"] == "unmutated").cloned()
+    };
+    let (r, record) = judged_at_home(app, root);
+    let record = record.unwrap_or_else(|| panic!("{}", r.stderr));
+    let found = hole(&record).expect("charpente from elsewhere is a hole");
+    let file = found["file"].as_str().unwrap();
+    let red = reasons(&record);
+    assert!(red.iter().any(|r| r.contains(file)), "{red:?}");
+
+    let argued = format!("\n[[file]]\npath = \"{file}\"\nwhy = \"the fork is ours\"\n");
+    write(
+        app,
+        "verdict.toml",
+        &(read(&app.join("verdict.toml")) + &argued),
+    );
+    commit_tree(app);
+    let record = judged_at_home(app, root).1.unwrap();
+    assert_eq!(hole(&record).unwrap()["argued"], "the fork is ours");
+    let red = reasons(&record);
+    assert!(!red.iter().any(|r| r.contains(file)), "{red:?}");
+    found
+}
+
+const FORK: &str = "[package]\nname = \"charpente\"\nversion = \"0.8.2\"\nedition = \"2024\"\n";
+
 /// A fork of charpente can hold a simulator that injects nothing and checks that pass. From a path
 /// it was a hole. From git it was nothing at all: cargo names a source for it, and the record read
 /// as if the platform had come from crates.io.
@@ -1260,59 +1323,127 @@ fn charpente_from_anywhere_but_crates_io_is_a_hole_until_argued() {
     let app = stand_in("git-fork", Some(RED_REPORT), 1);
     let root = app.parent().unwrap().to_path_buf();
     let fork = root.join("fork");
-    write(
-        &fork,
-        "Cargo.toml",
-        "[package]\nname = \"charpente\"\nversion = \"0.8.2\"\nedition = \"2024\"\n",
-    );
+    write(&fork, "Cargo.toml", FORK);
     write(&fork, "src/lib.rs", "");
     commit_tree(&fork);
     let url = format!("file://{}", fork.display());
-    let source = format!("git+{url}");
-    edit(
-        &app,
-        "Cargo.toml",
-        "[workspace]\n",
-        &format!("[dependencies]\ncharpente = {{ git = \"{url}\" }}\n\n[workspace]\n"),
-    );
-    // Cargo keeps its clone of the fork there, so it goes with the test.
-    let home = root.join("home");
-    let cargo_home = format!("CARGO_HOME={}", home.display());
-    sh(&app, "env", &[&cargo_home, "cargo", "generate-lockfile"]);
-    let judge = || {
-        commit_tree(&app);
-        let out = root.join("verdict.json");
-        let r = run(verdict()
-            .arg("--dir")
-            .arg(&app)
-            .arg("--out")
-            .arg(&out)
-            .env("PATH", mutants_shim(&root, 0))
-            .env("CARGO_HOME", &home)
-            .env("CARGO_TARGET_DIR", root.join("target")));
-        assert_eq!(r.code, 1, "{}", r.stderr);
-        let record: Value = serde_json::from_str(&read(&out)).unwrap();
-        let holes = record["holes"].as_array().unwrap();
-        let hole = holes.iter().find(|h| h["kind"] == "unmutated").cloned();
-        (hole, reasons(&record))
-    };
-    let (hole, red) = judge();
-    let hole = hole.expect("the fork is a hole");
-    assert_eq!(hole["file"], source);
+    depend(&app, &root, &format!("charpente = {{ git = \"{url}\" }}"));
+    let hole = platform_hole_until_argued(&app, &root);
+    assert_eq!(hole["file"], format!("git+{url}"));
     let name = hole["name"].as_str().unwrap();
     assert!(
         name.starts_with("charpente, not from crates.io (commit ")
             && name.ends_with("), so no oracle of this verdict judges it"),
         "{name}"
     );
-    assert!(red.iter().any(|r| r.contains(&source)), "{red:?}");
+}
 
-    let argued = format!("\n[[file]]\npath = \"{source}\"\nwhy = \"the fork is ours\"\n");
-    let arguments = read(&app.join("verdict.toml")) + &argued;
-    write(&app, "verdict.toml", &arguments);
-    let (hole, red) = judge();
-    assert_eq!(hole.unwrap()["argued"], "the fork is ours");
-    assert!(!red.iter().any(|r| r.contains(&source)), "{red:?}");
+/// A config in cargo's home can put a vendored directory in the place of crates.io. cargo then
+/// builds charpente from there and still says that it comes from crates.io.
+#[test]
+fn charpente_from_a_source_that_stands_in_for_crates_io_is_a_hole_until_argued() {
+    let app = stand_in("vendored-fork", Some(RED_REPORT), 1);
+    let root = app.parent().unwrap().to_path_buf();
+    let fork = root.join("vendor/charpente");
+    write(&fork, "Cargo.toml", FORK);
+    write(&fork, "src/lib.rs", "");
+    let sums = format!("{{\"files\":{{}},\"package\":\"{}\"}}", "0".repeat(64));
+    write(&fork, ".cargo-checksum.json", &sums);
+    let config = format!(
+        "[source.crates-io]\nreplace-with = \"vendored\"\n\n[source.vendored]\ndirectory = \"{}\"\n",
+        root.join("vendor").display()
+    );
+    write(&root, "home/config.toml", &config);
+    depend(&app, &root, "charpente = \"0.8.2\"");
+    let hole = platform_hole_until_argued(&app, &root);
+    assert_eq!(hole["file"], "charpente-0.8.2");
+    assert_eq!(
+        hole["name"],
+        "charpente, from a source that stands in for crates.io, so no oracle of this verdict judges it"
+    );
+}
+
+/// cargo checks a crate's checksum when it downloads it, never again, and keeps what it compiled
+/// from an edited copy after the edit is undone. So the verdict refuses before it builds anything.
+#[test]
+#[allow(clippy::disallowed_methods)] // test scaffolding builds a registry and edits cargo's copy
+fn an_edited_copy_of_a_dependency_is_refused_before_the_first_build() {
+    use sha2::Digest;
+    let app = stand_in("edited-copy", Some(RED_REPORT), 1);
+    let root = app.parent().unwrap().to_path_buf();
+    // A registry of one crate, which cargo reads over file://.
+    let registry = root.join("registry");
+    let manifest = "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+    write(&registry, "helper-0.1.0/Cargo.toml", manifest);
+    write(
+        &registry,
+        "helper-0.1.0/src/lib.rs",
+        "pub const N: u8 = 1;\n",
+    );
+    let crate_file = "helper-0.1.0.crate";
+    // Without it macOS's tar adds files of its own beside the package's.
+    let plain = "COPYFILE_DISABLE=1";
+    sh(
+        &registry,
+        "env",
+        &[plain, "tar", "-czf", crate_file, "helper-0.1.0"],
+    );
+    let checksum = sha2::Sha256::digest(std::fs::read(registry.join(crate_file)).unwrap());
+    let index = root.join("index");
+    let dl = format!(
+        "{{\"dl\":\"file://{}/{{crate}}-{{version}}.crate\"}}",
+        registry.display()
+    );
+    write(&index, "config.json", &dl);
+    let entry = format!(
+        "{{\"name\":\"helper\",\"vers\":\"0.1.0\",\"deps\":[],\"cksum\":\"{checksum:x}\",\"features\":{{}},\"yanked\":false}}\n"
+    );
+    write(&index, "he/lp/helper", &entry);
+    commit_tree(&index);
+    let config = format!(
+        "[registries.ours]\nindex = \"file://{}\"\n",
+        index.display()
+    );
+    write(&root, "home/config.toml", &config);
+    depend(
+        &app,
+        &root,
+        "helper = { version = \"0.1.0\", registry = \"ours\" }",
+    );
+
+    let (r, record) = judged_at_home(&app, &root);
+    assert!(
+        record.is_some(),
+        "an untouched copy is judged: {}",
+        r.stderr
+    );
+
+    let copies = std::fs::read_dir(root.join("home/registry/src")).unwrap();
+    let copy = copies
+        .map(|d| d.unwrap().path().join("helper-0.1.0"))
+        .next()
+        .unwrap();
+    write(&copy, "src/lib.rs", "pub const N: u8 = 2;\n");
+    let (r, record) = judged_at_home(&app, &root);
+    assert_eq!((r.code, record), (2, None), "{}", r.stderr);
+    let file = copy.join("src/lib.rs");
+    let says = format!(
+        "charpente verdict: helper 0.1.0 is not as its registry published it: {} differs. ",
+        file.display()
+    );
+    assert!(r.stderr.contains(&says), "{}", r.stderr);
+    assert!(
+        r.stderr
+            .contains(&format!("Fix: delete {} and ", copy.display())),
+        "{}",
+        r.stderr
+    );
+    assert!(!r.stdout.contains("verdict: the fence"), "{}", r.stdout);
+
+    // The fix it names.
+    std::fs::remove_dir_all(&copy).unwrap();
+    let (r, record) = judged_at_home(&app, &root);
+    assert!(record.is_some(), "{}", r.stderr);
 }
 
 /// Task 2's red arm of the full-count baseline: a sim batch that fails is a

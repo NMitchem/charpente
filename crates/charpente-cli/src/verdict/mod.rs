@@ -7,6 +7,7 @@ mod check;
 mod fence;
 mod holes;
 mod identity;
+mod published;
 mod record;
 
 use crate::builds;
@@ -467,13 +468,16 @@ pub fn judge(app: &App, master_seed: u64, opts: &RunOpts) -> Result<Record, i32>
     let configs = fence::configs(app).map_err(fail)?;
     let scratch = scratch_dir(app);
     let build = builds::own_dir(&app.root, &scratch);
+    // Before the first build: cargo keeps what it compiles from an edited copy
+    // in `build`, and calls it fresh once the edit is undone.
+    let stand_ins = published::check(&app.published, &scratch).map_err(fail)?;
     println!(
         "verdict: the fence: clippy over {} with charpente's deny-list and lint levels forced, dev and release",
         names.join(", ")
     );
     let (mut holes, clippy, sources) = fence::check(app, &scratch).map_err(fail)?;
     holes.extend(gated_bins(app));
-    holes.extend(platform_holes(app));
+    holes.extend(platform_holes(app, &stand_ins));
 
     let report_dir = scratch.join("sim-reports");
     clear(&report_dir).map_err(fail)?;
@@ -599,6 +603,12 @@ pub fn judge(app: &App, master_seed: u64, opts: &RunOpts) -> Result<Record, i32>
     // only bytes that held still from the first stage to the last.
     let after = identity::identify(app, &opts.out, master_seed).map_err(fail)?;
     moved(&identity, &after).map_err(fail)?;
+    // Until here an edit of cargo's copies could be undone before anything
+    // read them again, and what was built from one would stay.
+    if let Err(e) = published::check(&app.published, &scratch) {
+        clear(&build).map_err(fail)?;
+        return Err(fail(e));
+    }
     // Every check a batch ran, which a `[[fault_read]]` entry must name.
     let sim_checks: Option<BTreeSet<String>> = (!sim.is_empty()).then(|| {
         sim.iter()
@@ -670,9 +680,10 @@ fn moved(first: &identity::Identity, last: &identity::Identity) -> Result<(), St
 /// R66: each of charpente's own crates the app doesn't build from crates.io, as
 /// a hole: a fork's simulator can inject nothing and its checks can pass
 /// anything, and no stage judges its code. One from a path is named by its
-/// directory, whose files the verdict hashes as `platform`, and any other by
-/// its source.
-fn platform_holes(app: &App) -> Vec<holes::Hole> {
+/// directory, whose files the verdict hashes as `platform`, one from elsewhere
+/// by its source, and one of `stand_ins`, which cargo still says comes from
+/// crates.io, by its name and version.
+fn platform_holes(app: &App, stand_ins: &[&app::Published]) -> Vec<holes::Hole> {
     let hole = |file: String, name: String| holes::Hole {
         kind: holes::HoleKind::Unmutated,
         file,
@@ -694,7 +705,16 @@ fn platform_holes(app: &App) -> Vec<holes::Hole> {
             format!("{}, not from crates.io{commit}", f.name),
         )
     });
-    from_a_path.chain(foreign).collect()
+    let stood_in = stand_ins
+        .iter()
+        .filter(|c| app::PLATFORM_CRATES.contains(&c.name.as_str()) && c.source == app::CRATES_IO)
+        .map(|c| {
+            hole(
+                format!("{}-{}", c.name, c.version),
+                format!("{}, from a source that stands in for crates.io", c.name),
+            )
+        });
+    from_a_path.chain(foreign).chain(stood_in).collect()
 }
 
 /// I5: each `[[bin]]` that needs a feature off by default as a hole: the
