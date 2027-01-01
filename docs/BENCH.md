@@ -2038,7 +2038,8 @@ There are three cases:
   schedule that doesn't wait for replies. One that is held up counts from when it was due, so a
   stall is charged to every request that it holds up.
 - **Steady, during the first backup.** The app holds 2,000,000 rows of about 230 bytes, and the
-  whole window lies within the snapshot. Each new generation makes such a snapshot again.
+  whole window lies within the snapshot. Each new generation makes such a snapshot again. (It is
+  6,000,000 rows since the change below.)
 
 A run is 5 s of warmup, which don't count, and a window of 20 s. A round is the three runs one after
 the other, and they take turns at going first. Each case has five rounds. `bench-app` also times the
@@ -2080,3 +2081,44 @@ A refused run takes its whole round with it, and at most two rounds are run agai
 without five rounds has no figure. A case that has a figure isn't measured again to get a better
 one. The cases run in the order above, and an invocation that is cut off keeps the ones it has
 finished.
+
+### The first backup again, with two syncs for an object
+
+**Written on 2026-12-25, after the numbers above and before the first new one.** `FsObjectStore` now
+syncs an object and the directory that names it, and no longer the whole path each time (DESIGN §9
+item 10). So the case that gave a reason to change the design is measured once more, alone, with
+`bench -- archive --steady 856`. The limits, the refusals, the window and the five rounds are the
+ones above. What differs:
+
+- **The third run of a round is `every-path`**, a bucket on the same disk for which the whole path is
+  synced for each object, as before. The old way and the new one are then in the same rounds. For a
+  bucket elsewhere nothing has changed.
+- **The app holds 6,000,000 rows.** With 2,000,000 the faster copy could end within the window, which
+  refuses the run. So the new figures compare with their own round and not with the table above.
+- **The disk rests for 60 s after the app has been filled.** The run that stood still for 2.8 s was
+  the first one after that.
+- **The files in the bucket are counted when the window closes.** The runs are equally long, so this
+  says how much faster the copy is. It has no limit and decides nothing.
+
+`same-disk` and `every-path` are each judged against the run without a backup. The estimate in DESIGN
+is that the copy takes about a third of the time, and that p50 stays over the limit while it lasts.
+
+### The longer steady run
+
+**Written on 2026-12-26, before its first number.** Under the steady load the five rounds above
+contradict each other too much to say what a backup costs. DESIGN §9 item 11 planned 15 more to be
+added to them. Since then `FsObjectStore` makes two syncs where it made seven, so those five were
+taken on other code, and this run has 20 rounds of its own: `bench -- archive --steady 856 --long`.
+
+- **Both steady cases**, each with the three runs of the first measurement: off, same-disk and
+  elsewhere. The app of the second case holds 6,000,000 rows, and the disk rests for 60 s after it has
+  been filled.
+- **A value is worse if it is worse in at least 15 of the 20 rounds**, and then its median says by how
+  much, by the limits above. With fewer, there is no measurable cost as long as the median isn't above
+  small. If it is, the value is unresolved.
+- Chance alone makes one value worse in 15 of 20 rounds in 2 of 100 runs. There are 20 values here,
+  five for each backup in each case, so one of them alone, with nothing like it beside it, is weak
+  evidence.
+- A cost that shows in four of five rounds is found with a probability of 0.8. One that shows in three
+  of five is mostly missed.
+- What refuses a run is the same. At most eight rounds of a case are run again for that.

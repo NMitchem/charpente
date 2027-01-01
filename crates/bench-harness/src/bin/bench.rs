@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 const USAGE: &str = "usage: bench <device|core|kernel|wire|all|smoke|restore|archive> \
 [--json] [--duration SECS] [--warmup SECS] [--requests N] \
 [--target bench-app|invoicing] [--connections N,N,...] [--dir PATH] [--trace-overhead] \
-[--overhead-ns-per-op N [--overhead-resolvable]]";
+[--overhead-ns-per-op N [--overhead-resolvable]] [--steady REQUESTS_PER_SEC [--long]]";
 
 /// How often `bench restore` restores each case.
 const RESTORES: usize = 5;
@@ -66,6 +66,10 @@ struct Args {
     // conservative reading, matching `--trace-overhead`'s own default
     // treatment of an unresolved range.
     overhead_resolvable: bool,
+    // `bench archive --steady N`: only the case with the first backup, at N requests a second. With
+    // `--long`, both steady cases, in twenty rounds.
+    steady: Option<f64>,
+    long: bool,
 }
 
 fn parse(argv: &[String]) -> Result<Args, String> {
@@ -81,6 +85,8 @@ fn parse(argv: &[String]) -> Result<Args, String> {
         trace_overhead: false,
         overhead_ns_per_op: None,
         overhead_resolvable: false,
+        steady: None,
+        long: false,
     };
     if ![
         "device", "core", "kernel", "wire", "all", "smoke", "restore", "archive",
@@ -162,8 +168,24 @@ fn parse(argv: &[String]) -> Result<Args, String> {
                 args.overhead_ns_per_op = Some(ns_per_op);
             }
             "--overhead-resolvable" => args.overhead_resolvable = true,
+            "--steady" => {
+                let pace: f64 = val("--steady")?
+                    .parse()
+                    .map_err(|e| format!("--steady: {e}"))?;
+                if !(pace.is_finite() && pace > 0.0) || args.cmd != "archive" {
+                    return Err(format!(
+                        "--steady takes a number of requests a second above 0, and only with \
+                         `bench archive`\n{USAGE}"
+                    ));
+                }
+                args.steady = Some(pace);
+            }
+            "--long" => args.long = true,
             other => return Err(format!("unknown flag {other:?}\n{USAGE}")),
         }
+    }
+    if args.long && args.steady.is_none() {
+        return Err(format!("--long needs --steady\n{USAGE}"));
     }
     Ok(args)
 }
@@ -626,7 +648,8 @@ fn overhead_gate_refusals(
 
 /// `bench restore` and `bench archive`: modes of their own like `--trace-overhead`, because
 /// neither has a rate for a `Report`. `report` carries what `main` has found out about the machine.
-fn run_apart(cmd: &str, dir: &str, report: &Report) -> std::io::Result<ExitCode> {
+fn run_apart(args: &Args, dir: &str, report: &Report) -> std::io::Result<ExitCode> {
+    let cmd = args.cmd.as_str();
     println!(
         "{}; {}; {}; {} cores; {}; {}",
         report.hardware,
@@ -649,12 +672,17 @@ fn run_apart(cmd: &str, dir: &str, report: &Report) -> std::io::Result<ExitCode>
         Ok(busy.or_else(|| contended(measure::load_average(), report.cores)))
     };
     if cmd == "archive" {
+        let mut settings = archive_bench::SETTINGS;
+        let part = match args.steady {
+            None => archive_bench::Part::All,
+            Some(pace) if args.long => {
+                settings.rounds = bench_harness::archive_accounting::LONG.0;
+                archive_bench::Part::Steady(pace)
+            }
+            Some(pace) => archive_bench::Part::FirstBackup(pace),
+        };
         invalid.extend(archive_bench::run(
-            &bin,
-            dir,
-            &archive_bench::SETTINGS,
-            first,
-            settle,
+            &bin, dir, &settings, part, first, settle,
         )?);
     }
     for case in restore_bench::CASES.iter().filter(|_| cmd == "restore") {
@@ -714,7 +742,7 @@ fn main() -> ExitCode {
         report.invalid.push(reason);
     }
     if ["restore", "archive"].contains(&args.cmd.as_str()) {
-        let result = run_apart(&args.cmd, &dir, &report);
+        let result = run_apart(&args, &dir, &report);
         let _ = std::fs::remove_dir_all(&dir);
         return match result {
             Ok(code) => code,
