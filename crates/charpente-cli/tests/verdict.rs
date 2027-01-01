@@ -1255,6 +1255,69 @@ fn each_usage_error_names_the_flag_and_the_fix() {
 /// Task 2's red arm of the full-count baseline: a sim batch that fails is a
 /// red record, with no mutation run and both reasons named, and the report the
 /// batch wrote is in the record whole.
+/// A fork of charpente can hold a simulator that injects nothing and checks that pass. From a path
+/// it was a hole. From git it was nothing at all: cargo names a source for it, and the record read
+/// as if the platform had come from crates.io.
+#[test]
+fn charpente_from_anywhere_but_crates_io_is_a_hole_until_argued() {
+    let app = stand_in("git-fork", Some(RED_REPORT), 1);
+    let root = app.parent().unwrap().to_path_buf();
+    let fork = root.join("fork");
+    write(
+        &fork,
+        "Cargo.toml",
+        "[package]\nname = \"charpente\"\nversion = \"0.8.2\"\nedition = \"2024\"\n",
+    );
+    write(&fork, "src/lib.rs", "");
+    commit_tree(&fork);
+    let url = format!("file://{}", fork.display());
+    let source = format!("git+{url}");
+    edit(
+        &app,
+        "Cargo.toml",
+        "[workspace]\n",
+        &format!("[dependencies]\ncharpente = {{ git = \"{url}\" }}\n\n[workspace]\n"),
+    );
+    // Cargo keeps its clone of the fork there, so it goes with the test.
+    let home = root.join("home");
+    let cargo_home = format!("CARGO_HOME={}", home.display());
+    sh(&app, "env", &[&cargo_home, "cargo", "generate-lockfile"]);
+    let judge = || {
+        commit_tree(&app);
+        let out = root.join("verdict.json");
+        let r = run(verdict()
+            .arg("--dir")
+            .arg(&app)
+            .arg("--out")
+            .arg(&out)
+            .env("PATH", mutants_shim(&root, 0))
+            .env("CARGO_HOME", &home)
+            .env("CARGO_TARGET_DIR", root.join("target")));
+        assert_eq!(r.code, 1, "{}", r.stderr);
+        let record: Value = serde_json::from_str(&read(&out)).unwrap();
+        let holes = record["holes"].as_array().unwrap();
+        let hole = holes.iter().find(|h| h["kind"] == "unmutated").cloned();
+        (hole, reasons(&record))
+    };
+    let (hole, red) = judge();
+    let hole = hole.expect("the fork is a hole");
+    assert_eq!(hole["file"], source);
+    let name = hole["name"].as_str().unwrap();
+    assert!(
+        name.starts_with("charpente, not from crates.io (commit ")
+            && name.ends_with("), so no oracle of this verdict judges it"),
+        "{name}"
+    );
+    assert!(red.iter().any(|r| r.contains(&source)), "{red:?}");
+
+    let argued = format!("\n[[file]]\npath = \"{source}\"\nwhy = \"the fork is ours\"\n");
+    let arguments = read(&app.join("verdict.toml")) + &argued;
+    write(&app, "verdict.toml", &arguments);
+    let (hole, red) = judge();
+    assert_eq!(hole.unwrap()["argued"], "the fork is ours");
+    assert!(!red.iter().any(|r| r.contains(&source)), "{red:?}");
+}
+
 #[test]
 #[allow(clippy::disallowed_methods)] // test scaffolding reads the binary it hashes
 fn a_red_sim_batch_is_a_red_verdict_with_mutation_not_run() {

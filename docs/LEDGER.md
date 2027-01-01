@@ -11025,3 +11025,10 @@ plan `565aacab`. No product code changed.
 - **Planted failures, in a scratch package.** A failed assertion, an abort, a failed doctest and a test that does not compile fail both. A program that calls `exit(0)` halfway, with or without a false result line before it, passes `cargo test` and fails the script.
 - **Time.** 670 s for `cargo test`, 153 to 225 s for the script, on a machine that other work kept at a load of 60 to 110 throughout. That shows the suite holds up under load. It is not a figure to quote.
 - **Left out.** The split of CI over four runners (31922e27 on perf/test-suite) has never run on GitHub and is not in.
+
+## 2027-01-01 — a verdict took a fork of charpente from git for the platform
+
+- **What.** The verdict judges an app with charpente's simulator, so a charpente that isn't charpente's can judge nothing and report green. R66 made one built from a path a hole. The check was "cargo names no source", and a git dependency, a `[patch]` to a git fork and another registry all have one. None was named. Every release from 0.8.0 to 0.8.2 has this.
+- **Found** by reading the code for the promise-pack spec, and confirmed by a run: a verdict on an app that builds a package named `charpente` from a git repository listed no hole for it.
+- **The fix.** Each of charpente's crates whose source isn't crates.io is an `unmutated` hole, named by its source and the commit `Cargo.lock` pins. `charpente_from_anywhere_but_crates_io_is_a_hole_until_argued` runs the verb on such an app, and is red on the old code.
+- **Still open.** A fork published under another name and renamed in the manifest (`charpente = { package = "…" }`) is an ordinary crate to the verdict, as any dependency is. The promise-pack spec's rule 1 closes it for packs, which are read by package and not by the manifest's key.

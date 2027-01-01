@@ -7068,7 +7068,10 @@ builds from a path, a member or not, is an `unmutated` hole named by its
 directory relative to the workspace root (line 0, `<name>, built from a path,
 so no oracle of this verdict judges it`), which `[[file]] path = "<dir>"`
 argues: this repo's fixtures argue charpente's crates, which charpente's own
-suites judge. Every other package the app builds from a path must be a member
+suites judge. One that comes from git or another registry is the same hole,
+named by its source (line 0, `<name>, not from crates.io (commit <sha>), so no
+oracle of this verdict judges it`), which `[[file]] path = "<source>"` argues:
+a fork can ship a simulator that injects nothing. Every other package the app builds from a path must be a member
 of its workspace: a sibling outside it, a directory its `exclude` names, or a
 `[patch]` that points a registry crate at a checkout would be in no hash,
 skipped by the fence's clippy and never mutated, so each is refused by name
@@ -7281,8 +7284,9 @@ is not a JSON object with a `format` field, such as `verdict.toml`, is refused
 by name and kept. Its fields, in order:
 
 - `format`: `1`.
-- `identity`: step 1's versions and hashes (`platform` is `null` when
-  charpente comes from the registry, whose `Cargo.lock` checksum pins it), the
+- `identity`: step 1's versions and hashes (`platform` is `null` when no crate
+  of charpente's is built from a path: `Cargo.lock` pins one from crates.io by
+  its checksum and one from git by its commit, and the second is a hole), the
   judged `packages`, the `commit` (`git rev-parse HEAD` of the repo holding the
   `--dir` package, with `+dirty` added when git's own comparison of HEAD with
   the worktree, over the files the hashes read, finds a covered file whose
@@ -7332,7 +7336,8 @@ workspace-root-relative, as cargo-mutants spells files; a file outside the root
   input defines items (`<path>!`, at its first line in the file), a `macro_rules!`
   whose template defines items (at its definition), a `[[bin]]` that needs a
   feature off by default (line 0), and a package named like one of
-  charpente's crates built from a path (its directory, line 0).
+  charpente's crates that doesn't come from crates.io (its directory, or its
+  source if it has one, line 0).
 - `fence`: one of step 2's findings: a deny-listed call, named by the path
   clippy reports, a `cfg(clippy)` predicate, a manifest `check-cfg` list that
   names `clippy`, a cargo config key outside the allowed tables (its dotted
