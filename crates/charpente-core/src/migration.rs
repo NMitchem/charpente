@@ -22,6 +22,14 @@ pub fn fnv1a_hash(bytes: &[u8]) -> u64 {
     hash
 }
 
+/// The fingerprint a `#[table]` named `table` records for a shape, from the
+/// pieces of the shape's fold between each mention of its own name. Called by
+/// what `#[row_shape]` expands to.
+#[doc(hidden)]
+pub fn shape_fingerprint(fold: &[&str], table: &str) -> u64 {
+    fnv1a_hash(fold.join(table).as_bytes())
+}
+
 /// One version step: `Prev` is the immediately-prior version's shape (a
 /// `#[row_shape]` struct). For `#[table(version = N)]` with `N >= 2` the
 /// macro emits a const assertion requiring this impl — a bump without it
@@ -52,10 +60,12 @@ impl std::fmt::Display for MigrationError {
 
 /// One type-erased step, registered by `Schema::migration` (T3): bytes
 /// encoded under `from_version` in, bytes encoded under `to_version` out.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub struct MigrationStep {
     pub from_version: u32,
     pub to_version: u32,
+    /// `RowShape::fingerprint` of the shape the step reads.
+    pub from_fingerprint: Option<u64>,
     /// The id in a row's bytes at `from_version`.
     pub row_id: fn(&[u8]) -> io::Result<u64>,
     /// Takes the row's id too, the key it is stored under.

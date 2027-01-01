@@ -2223,15 +2223,11 @@ fn open_node(sim: &Sim, rig: &mut Rig, at: Check) -> Result<Option<Kernel>, Stri
         };
         rig.check(sim, &app, at)?;
         let text = match Kernel::new(app, Box::new(sim.clock())) {
-            // `Kernel::run`'s preamble, since this rig drives `step`.
-            Ok(mut kernel) => match kernel.app_mut_for_tests().db_for_tests().migrate_schema() {
-                Ok(()) => {
-                    let open = kernel.wall_for_sim().as_nanos();
-                    rig.lives.push(Life::opened(sim, open));
-                    return Ok(Some(kernel));
-                }
-                Err(e) => e.to_string(),
-            },
+            Ok(kernel) => {
+                let open = kernel.wall_for_sim().as_nanos();
+                rig.lives.push(Life::opened(sim, open));
+                return Ok(Some(kernel));
+            }
             Err(e) => e.to_string(),
         };
         if let Some(after) = clock_reopens_after(&text).filter(|_| clock_fallout(sim, &text)) {
@@ -2609,10 +2605,7 @@ fn boot_backlog(sim: &Sim, backlog: &Backlog, aged_before: u64) -> Result<Option
         };
         backlog.check(&app, aged_before)?;
         let text = match Kernel::new(app, Box::new(sim.clock())) {
-            Ok(mut kernel) => match kernel.app_mut_for_tests().db_for_tests().migrate_schema() {
-                Ok(()) => return Ok(Some(kernel)),
-                Err(e) => e.to_string(),
-            },
+            Ok(kernel) => return Ok(Some(kernel)),
             Err(e) => e.to_string(),
         };
         if !fallout(sim, &text) {

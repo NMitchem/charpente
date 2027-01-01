@@ -1185,9 +1185,8 @@ fn verifying_bug() -> io::Error {
         "BUG: a job/cron/intent-sweep transaction hit Verifying — the kernel must \
          not run dispatch, cron or the intent sweep on a node whose witness gate \
          is still shut (M2 sub-project 0b). The guard that makes this unreachable \
-         is writes_allowed(): Kernel::build's cron.upsert, the \
-         Ready::Job/Ready::Cron/Ready::IntentSweep pushes, and Kernel::run's \
-         migrate_schema all \
+         is writes_allowed(): Kernel::build's migrate_schema and cron.upsert, and the \
+         Ready::Job/Ready::Cron/Ready::IntentSweep pushes, all \
          check it, and after_repl_step re-runs the skipped work when the gate \
          opens. Reaching here means one of those checks was weakened back to a \
          role test — a verifying node is a Role::Primary, so is_primary() does \

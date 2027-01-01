@@ -14,10 +14,10 @@
 //! header cannot state it** (T6 review, I-4): there is NO warmup, and the
 //! window is batch-determined rather than set by `--duration` — this layer
 //! reads neither flag. `obs.elapsed` spans one `Kernel::run` call, which
-//! encloses two fixed costs the batch has to amortize: a `migrate_schema()`
-//! at entry and a `checkpoint()` at shutdown, both fsync-bearing. The
-//! published `window_secs` is that span, and `measure::MIN_MEASURED_WINDOW`
-//! is what keeps those fixed costs from dominating the rate divided into it.
+//! encloses one fixed cost the batch has to amortize: a `checkpoint()` at
+//! shutdown, which is fsync-bearing. The published `window_secs` is that span,
+//! and `measure::MIN_MEASURED_WINDOW` is what keeps that fixed cost from
+//! dominating the rate divided into it.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use crate::device::device_bracket_sample;
@@ -62,9 +62,8 @@ const EVENTS_PER_REQUEST_ESTIMATE: usize = 40;
 
 /// Floor for small batches, where `requests * EVENTS_PER_REQUEST_ESTIMATE`
 /// alone could undershoot this layer's fixed per-run overhead (the
-/// `migrate_schema()` at entry and the `checkpoint()` at shutdown this
-/// module's doc names — both fsync-bearing, both traced, neither scaling
-/// with `requests`). `1 << 16` (65,536) is still generous next to any
+/// `checkpoint()` at shutdown this module's doc names — fsync-bearing, traced,
+/// and not scaling with `requests`). `1 << 16` (65,536) is still generous next to any
 /// realistic fixed-cost op count a single run pays once.
 const MIN_TRACE_CAPACITY: usize = 1 << 16;
 

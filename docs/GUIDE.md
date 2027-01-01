@@ -131,6 +131,10 @@ hand.** Upgrading charpente does not add them, and nothing warns that they are
 missing. An app that is a member of a workspace needs them in the workspace
 root's `Cargo.toml`: Cargo ignores a member's profiles, with a warning.
 
+charpente requires one exact version of `redb`, the one its own suites run on, so
+every app has that store engine and no other. If your app uses `redb` 4.x for
+something of its own, it has to use the same version, or Cargo finds no solution.
+
 ### The fence
 
 `clippy.toml` names the standard-library calls a transaction must never
@@ -582,10 +586,10 @@ construct one by hand. `retain_segments` and `checkpoint_every` govern
 built-in `charpente.events` table the same way: each checkpoint deletes all
 but the newest `event_retention` event rows (`Db::event_floor()` reports the
 smallest id still retained). `migration_batch_size` caps how many rows one
-schema-migration transaction rewrites at a time, bounding a single migration
-commit's WAL record size. It must be at least 1: a batch of 0 rewrites nothing,
-so `migrate_schema` refuses by name, before writing anything, when a table is due
-to migrate and the size is 0.
+schema-migration transaction rewrites at a time. A batch of large rows closes
+earlier, so that it always fits in one WAL record. It must be at least 1: a batch
+of 0 rewrites nothing, so `migrate_schema` refuses by name, before writing
+anything, when a table is due to migrate and the size is 0.
 
 ### Recovery, behaviorally
 
@@ -793,7 +797,7 @@ committed record's log entry after `f` returned `Ok`. That second case is
 genuinely ambiguous — the record may already be durable and will reappear
 after the next recovery even though the caller was told the commit failed —
 so treat `TxError::Io` as "unknown," never as "definitely didn't happen."
-The exceptions are an `Io` carrying one of `Group::stage`'s two refusals,
+The exceptions are an `Io` carrying one of `Group::stage`'s three refusals,
 each read with its own `of`. A `JobShapeRefusal`
 (`charpente::core::db::JobShapeRefusal::of`) is an enqueue that disagrees with a
 job name this binary mounts on its shape, its tenancy or whether it is outbound
@@ -806,9 +810,14 @@ registered under that name. A `#[table]` type's table name is its struct
 name, so two `#[table] struct Invoice` in different modules collide this way
 even when their fields, and so their fingerprints, are the same. The text
 names the type that wrote and the registered one: write the registered type,
-or give the other one another name. Either refusal comes before anything was
-written, so a retry cannot succeed. The HTTP layer answers
-either with a 500 carrying the refusal's own text, and in a job handler
+or give the other one another name. A `TableBehindRefusal`
+(`charpente::core::db::TableBehindRefusal::of`) is a write to a table that still
+waits for its migration, and only code that writes before the node runs can meet
+it (§12, "Writing rows before the node starts"). A read of such a table is refused
+with the same type, by the read itself (§12, "Reading a table that waits for its
+migration"). Each refusal comes before
+anything was written, and a retry of the first two cannot succeed. The HTTP layer
+answers either of them with a 500 carrying the refusal's own text, and in a job handler
 either is an attempt, retried and then dead-lettered. The broader
 `Refusal::of` is not that predicate: it also matches a refusal apply raises
 after the log sync (a replicated record decoded under a mismatched shape),
@@ -1489,7 +1498,7 @@ attribute. On a route declared `public(BillingOrg)` that opened `CrmOrg`, it nam
 ### `ApiError` and status mapping
 
 A handler rejects with `ApiError`; `From<io::Error> for ApiError` converts
-to `Internal`, so `?` works on `tx` reads exactly like it does inside a
+to `Internal`, or to `Unavailable` in one case (below), so `?` works on `tx` reads exactly like it does inside a
 plain transaction (§4). Every response body is a JSON envelope
 `{"error": "<message>"}` except a success (200, 201 or 202), which is the
 handler's own returned value, and a typed conflict, which is
@@ -1515,6 +1524,10 @@ conflict" above):
   unmatched path gets from the router directly.
 - `Internal(String)` → 500. Carries `e.to_string()` when it arrived via
   `?`, or your own message.
+- `Unavailable(String)` → 503. The same request can be answered later. `?` makes
+  it of a read that was refused because the table still waits for its migration
+  on this node (§12, "Reading a table that waits for its migration"), and a
+  handler can return it with its own message.
 
 There is no 403. To refuse a caller the ladder did authenticate (an `authorize`
 that says no, a row the caller does not own), pick one of the variants above:
@@ -8215,6 +8228,13 @@ your app (or its registration dropped) while old durable data still
 references it by name. Fix: register the table again, at least until that
 data is migrated away; §3 covers registration.
 
+`can't be migrated from version <old> to version <new>`, `gives two answers for
+one row`, `is not the shape that its rows were written in`, `is still at version
+<old> and this binary writes version <new>` and `can't be read on this node yet`
+are §12's: "A row the migration refuses", "An old shape that isn't the old one",
+"Writing rows before the node starts" and "Reading a table that waits for its
+migration".
+
 ### Poisoned-engine errors (restart-and-recover)
 
 <!-- pinned -->
@@ -8452,7 +8472,8 @@ primary-host:9090; retry there (the request was not committed)
 ```
 
 A read-only transaction (no effects) commits on a follower unchanged, so GET
-routes work everywhere. So does a copy of a write whose intent record the
+routes work everywhere, except on a table whose migration the follower hasn't
+received yet (§12, "Reading a table that waits for its migration"). So does a copy of a write whose intent record the
 follower holds: it is answered from the record and writes nothing (§5,
 "Retry-safe writes").
 
@@ -8483,11 +8504,14 @@ restarting a node, expect this 503 rather than treat it as a bug: in the
 common case a witness is alive and reachable, so the window is a round trip
 or two, not a stall.
 
-Same as the 421, this is a read-side no-op — a read-only transaction (no
-effects) still commits normally, the gate never touches reads — and it is
-transient: writes resume automatically the moment every witness confirms it
-was never promoted, with no operator action needed for a witness that
-answers.
+Same as the 421, this is a read-side no-op: a read-only transaction (no
+effects) still commits normally, and the gate never touches reads. One thing
+follows from it, though. A node in this state can't migrate yet, so after a
+deploy that changed a table, reads of that table answer 503 until the witnesses
+have answered (§12, "Reading a table that waits for its migration"). Reads of
+every other table go on. The state is transient: writes resume automatically the
+moment every witness confirms it was never promoted, with no operator action
+needed for a witness that answers.
 
 **Where the witness set comes from, and what the check can prove.** A witness
 is a node this primary agreed to *ship* to; the addresses are recorded durably
@@ -8603,6 +8627,11 @@ the node stays a follower; a switchover's target completes the hand-off, and its
 kernel then stops with the same text. A follower within 60 s of that time
 promotes, and the wall time it hands out starts at the recorded time rather than
 at its own clock's.
+
+**A migration that hasn't finished.** A follower can hold tables that the primary had not
+migrated to the end. A `promote` runs the steps over their rows in memory first. If one is
+refused, it answers `cannot promote:` with the text of §12, "A row the migration refuses",
+and the node stays a follower. Otherwise the new primary migrates before it answers.
 
 **Calls in flight at a failover.** The kernel's in-flight table of outbound calls lives in
 memory and is dropped when the primary stops. The new primary finds each unfinished
@@ -9801,6 +9830,7 @@ compile** unless you also keep the old shape in code — under a different name,
 registered as a table itself) — and `impl TableMigration` describing how to get from
 the old shape to the new one. **Copy the old struct as it was, with its fields in the same
 order**: the old rows are read by it, and so is the `id` of each one that the log still holds.
+One that differs is refused ("An old shape that isn't the old one", below).
 `id` can be any of the fields. The macro also computes a structural fingerprint of each
 version's field names and types; if the fields change shape without a version bump,
 the fingerprint catches it at the next startup — a compile-time check plus a runtime
@@ -9900,21 +9930,40 @@ reads `charpente.schema_versions`, finds `Widget` at its persisted version 1 wit
 registered chain to the compiled version 2, and admits (every open runs this check, on
 every node — refusing by name instead is the barrier, below). Then it builds what indexes are
 missing on tables already at their compiled version (§2). The rewrite is a separate
-step, `migrate_schema`, which the kernel calls right after open, before it serves
-anything, on a single node or a primary: it reads existing rows in batches
-(`DbConfig::migration_batch_size`, at least 1, default 1000), applies `migrate` to each, and commits
-the rewritten batch plus a resumable watermark in one transaction. A crash mid-migration
-is exactly resumption — the next start picks up from the watermark and finishes; no row
-is transformed twice, none skipped. Once every row has moved, one
+step, `migrate_schema`, which the kernel calls when it is built, before it writes or serves
+anything, on a single node or a primary. It first runs every step over every row in memory
+and keeps nothing, so a start that has to refuse a row does it before the first write
+(below). Then it reads the rows in batches (`DbConfig::migration_batch_size`, at least 1,
+default 1000), applies `migrate` to each, and commits the rewritten batch plus a resumable
+watermark in one transaction. A batch of large rows closes before its record is full
+(16 MiB). A crash mid-migration is exactly resumption: the next start picks up from the
+watermark and finishes, and no row is rewritten twice, none skipped. Once every row has moved, one
 closing transaction bumps `Widget` to `(2, fingerprint(2))` and rebuilds its secondary
 indexes. Existing rows come back with `label` populated by whatever `migrate` computed
 — here, `""` — with no manual backfill and no window where old- and new-shape rows are
 both visible to the app. A table with no rows yet has nothing to migrate: its first
 write simply adopts the compiled version directly.
 
-A migration keeps every row's id. One that changes it is refused, and so is a row whose `id`
-isn't the key it is stored under, which is what a `#[row_shape]` with its fields in another
-order looks like:
+`migrate` therefore runs twice for each row, so it must be a function of its argument and
+of nothing else: no clock, no environment, no counter, no output. The first run costs a
+second read of the tables that changed, and no more memory than one batch.
+
+### A row the migration refuses
+
+If `migrate` returns an error for a row, or its new form is larger than a log record holds,
+the start is refused and **no row was changed**:
+
+<!-- pinned -->
+```text
+table "<table>" can't be migrated from version <old> to version <new>: its migration refuses <n> of its rows (row <id>: <why>). No row was changed, so a build that could open this directory before still can. Fix: make the table's TableMigration take these rows, or change them with the build that wrote them, and start again (GUIDE §12)
+```
+
+It names the first five. So you can start the build you had and go on serving, then fix the
+step or the rows. Every table that changed is checked before the first of them is written,
+and so is every step of a chain. A missing step is refused the same way.
+
+A migration keeps every row's id. One that changes it is refused here too, and so is a row
+whose `id` isn't the key it is stored under:
 
 <!-- pinned -->
 ```text
@@ -9923,8 +9972,69 @@ fields the table had then, in the same order. If it has them, a charpente before
 misplaced the row: CHANGELOG.md says under 0.9.0 how to move it
 ```
 
-This compares a row with its key, so it can't see a wrong order in rows that only the log
-holds: those are keyed by what your `#[row_shape]` says.
+With a `#[row_shape]` it is the second: one with other fields than the table had was refused
+before any row was read (the next section). A hand-written `RowShape` can also have its fields
+in another order.
+
+**One kind of `migrate` can still stop half way: one that gives two answers for the same
+row.** It passes the check and then refuses:
+
+<!-- pinned -->
+```text
+The check before the first write took this row, so the table's TableMigration gives two answers for one row: it reads something besides the row, such as the clock, the environment or a counter. Rows before this one may be at version <new> already, and then the previous build can't open this directory.
+```
+
+The way on is the one it names: make `migrate` depend on its argument alone, keep the
+version's number and fields as they are, and start again. It goes on where it stopped. The
+same holds for a directory that a build on charpente 0.8 or older left half way, where the
+check did not exist yet.
+
+### An old shape that isn't the old one
+
+`#[row_shape]` tells charpente how to read the rows that are already there. If it isn't the
+shape they were written in, they can decode all the same: two `u64` fields in the other order
+give two wrong values, or another row's id, and no error. So charpente compares it with the
+record that the table's first write left, before it reads a row through it, and refuses by name:
+
+<!-- pinned -->
+```text
+table "<table>" has rows of version <n>, and the #[row_shape(version = <n>)] in this binary is not the shape that its rows were written in (<hash> compiled, <hash> recorded with the rows). It could take one row for another, or read wrong values, and report nothing. No row was changed.
+```
+
+The build you had still starts. A start asks this for the rows it is about to migrate, and for
+every row of an older version that it finds in the log. So does a follower for the log it is
+sent, and `restore` before it touches the destination.
+
+Copy the fields from the `#[table]` of that version: the names, the order, and each type
+spelled as it was there. The comparison is of the text, as it is for the table itself. The
+struct's own id is the exception: `Id<WidgetV1>` and `u64` both stand for the `Id<Widget>` of
+then. If a type has been renamed since, give it its old name where the old shape is, with
+`use crate::Cents as Money;` or a `type` alias.
+
+What it can't see:
+
+- a field's type whose own `Codec` or meaning changed under the same name. Keep the old type
+  beside the old shape, and name it there as it was named then;
+- a shape of a version that no row is at, in the tables or in the log. In 1 → 2 → 3 over rows
+  at version 1, the shape of version 2 is only ever read from what your own step 1 → 2 wrote;
+- an interrupted migration that a start goes on with. Its record holds the new shape. The start
+  that began it has compared the old one, unless that was a build on charpente 0.8 or older;
+- a hand-written `RowShape`, which gives no fingerprint unless you write one. It is taken at its
+  word, and the rows that only the log holds are keyed by what it says. You need one where the
+  rows were written by a hand-written `Row` that stated a fingerprint of its own.
+
+### Writing rows before the node starts
+
+Code that opens the directory itself (`Db::open`, §3) and writes to a table that waits for
+its migration is refused, and nothing is written:
+
+<!-- pinned -->
+```text
+table "<table>" is still at version <old> and this binary writes version <new>: the migration has not run yet, and a row of the new version among the old ones could be read by neither build.
+```
+
+Call `Db::migrate_schema` after `Db::open`, before the first write, or start the app's node
+once, which migrates before it serves.
 
 ### When a migration step can go
 
@@ -9954,12 +10064,34 @@ Take its `.table()` line out and deploy. Its rows stay in the store, where nothi
   table's name (§15, "A backup from before a deploy"). Restore with a build that still has the
   table, then start the new one on the restored directory.
 
+### Reading a table that waits for its migration
+
+Two kinds of node serve while a table of theirs is still at the old version: a follower that
+hasn't received the migration yet, and a primary that restarted and still asks its followers
+whether one of them was promoted (§10), which can't write. An old row can decode as a new
+one, with a wrong value and no error, so such a node refuses every read of that table, by
+`get`, a scan, an index or a tenant's scope, and of a feed whose handler reads it. The HTTP
+layer answers **503** with the text:
+
+<!-- pinned -->
+```text
+table "<table>" can't be read on this node yet: its rows are waiting for their migration from version <old> to version <new>, which is the one this binary reads.
+```
+
+The rest of it says what brings the migration to this node. Nothing has to be done: the reads
+work again as soon as it has arrived. Reads of every other table are answered all along. In
+code it is a `TableBehindRefusal` in the read's `io::Error`, which `?` turns into
+`ApiError::Unavailable`. Raw reads (`scan_raw`, `scan_raw_from`, `scan_index_raw`) return the
+bytes as they are.
+
 ### The upgrade procedure
 
 For a replicated deployment (§10): stop both nodes — mixed-version serving is out of
 scope, and `Hello`'s schema digest refuses it anyway — install the new binary on both,
-then start the **primary first**. It runs the gate and migrates before it serves
-anything. Start the followers after: they never migrate locally, they receive the
+then start the **primary first**. It runs the gate, and migrates before it accepts a write.
+Start the followers right after: a primary that has shipped to them waits for their answer
+before it migrates, and until then it answers 503 for the tables that changed (above). They
+never migrate locally, they receive the
 primary's `MigratePut` records through ordinary log shipping and rebuild indexes at the
 same log position the primary did. No re-seed is ever required by a migration — the
 only re-seed rule is the pre-existing retention-window one (§10, "Promotion and

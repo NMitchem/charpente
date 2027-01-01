@@ -16,8 +16,10 @@
 use std::io;
 use std::sync::{Arc, Mutex};
 
-use charpente_core::db::Refusal;
+use charpente_core::db::{BackupCheck, Refusal};
 use charpente_core::io::{Clock, Disk, Listener, Net};
+use charpente_core::migration::SchemaVersion;
+use charpente_core::table::Row;
 
 use crate::Db;
 use crate::kernel::clock::{behind_floor, recorded_wall_floor};
@@ -967,14 +969,24 @@ impl Repl {
             self.reply_ctrl(ctrl_id, &Msg::CtrlErr { message: refusal }, now);
             return Ok(());
         }
+        // And for the same reason again, a migration that can't finish.
+        let migration = match db.plan_migration() {
+            Ok(migration) => migration,
+            Err(e) if Refusal::of(&e).is_some() => {
+                let message = format!("cannot promote: {e}");
+                self.reply_ctrl(ctrl_id, &Msg::CtrlErr { message }, now);
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
         self.clear_stale_witnesses()?;
         store_role(&*self.role_disk, &Role::Primary)?;
         self.role = Role::Primary;
         db.allow_writes();
-        // A promoted follower is now the writable node: run the schema
-        // gate before acking — it resumes any in-flight watermark the dead
-        // primary left mid-migration (spec §4).
-        db.migrate_schema()?;
+        // A promoted follower is now the writable node: migrate before
+        // acking. That resumes any in-flight watermark the dead primary left
+        // mid-migration (spec §4).
+        db.run_migration(migration)?;
         self.follower = None; // no upstream — this is the authoritative timeline now
         let last = db.last_applied();
         self.reply_ctrl(
@@ -1314,9 +1326,21 @@ impl Repl {
             .take_completed_seed()
             .expect("db_needs_reseed latched a completed seed before run_seed");
 
+        // A primary that still waits for its witnesses hasn't migrated, and
+        // seeds a recorded one with rows of the version before this binary's.
+        let mut check = BackupCheck::new(db.seed_schema());
+        for (_, batch) in rows.iter().filter(|(t, _)| t == SchemaVersion::TABLE) {
+            for (_, _, row) in batch {
+                check.version(row)?;
+            }
+        }
         let mut seeder = db.into_seeder()?;
         for (table, batch) in &rows {
-            seeder.rows(table, batch)?;
+            if !batch.is_empty() && check.is_older(table) {
+                seeder.older_rows(table, batch)?;
+            } else {
+                seeder.rows(table, batch)?;
+            }
         }
         // Counted before `finish`: `finish` checkpoints the store and lays the
         // seed segment, then reopens through `Db::open`, which can hit a read

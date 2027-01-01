@@ -4,16 +4,19 @@
 //! meta-test (hard rule 3), multi-step chain determinism, in-flight-target
 //! refusal + rejection-mid-chain, index-rebuild idempotency, and replay
 //! determinism. No row here starts with its id, so a replay that guesses where
-//! it is files rows under wrong keys. Fixtures duplicate migration_gate.rs's WidgetV1/WidgetDrifted/
-//! Widget2 (integration test binaries do not share code in this repo —
-//! materialize.rs vs engine.rs precedent) plus a new Widget3 step.
+//! it is files rows under wrong keys. Fixtures duplicate migration_gate.rs's
+//! WidgetV1/WidgetDrifted/Widget2 (integration test binaries do not share code
+//! in this repo — materialize.rs vs engine.rs precedent) plus a new Widget3
+//! step.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
-use charpente_core::db::{Db, DbConfig, Refusal, Schema, TxError};
+use charpente_core::db::{
+    Db, DbConfig, Refusal, Schema, Seeder, TableBehindRefusal, Tenant, Tx, TxError,
+};
 use charpente_core::migration::{MigrationError, SchemaVersion, TableMigration, schema_version_id};
-use charpente_core::table::{Codec, Id, IndexDef, Row, RowShape, Unscoped, View};
+use charpente_core::table::{Codec, Id, IndexDef, Row, RowShape, UNSCOPED, Unscoped, View};
 use charpente_sim::checks::Losses;
 use charpente_sim::{FaultConfig, Sim, run_universes_swarm_with};
 
@@ -44,6 +47,10 @@ impl Row for WidgetV1 {
 }
 impl RowShape for WidgetV1 {
     const VERSION: u32 = 1;
+    fn fingerprint(_: &str) -> Option<u64> {
+        <Self as Row>::FINGERPRINT
+    }
+
     fn row_id(&self) -> u64 {
         self.id.raw()
     }
@@ -114,6 +121,10 @@ impl Row for Widget2 {
 }
 impl RowShape for Widget2 {
     const VERSION: u32 = 2;
+    fn fingerprint(_: &str) -> Option<u64> {
+        <Self as Row>::FINGERPRINT
+    }
+
     fn row_id(&self) -> u64 {
         self.id.raw()
     }
@@ -168,6 +179,10 @@ impl Row for Widget3 {
 }
 impl RowShape for Widget3 {
     const VERSION: u32 = 3;
+    fn fingerprint(_: &str) -> Option<u64> {
+        <Self as Row>::FINGERPRINT
+    }
+
     fn row_id(&self) -> u64 {
         self.id.raw()
     }
@@ -1055,6 +1070,9 @@ fn multi_step_chain_reaches_the_same_state_in_one_hop_or_two() {
 
 #[test]
 fn in_flight_target_refusal_and_rejection_mid_chain_are_pinned_verbatim() {
+    thread_local! {
+        static REFUSING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
     struct Widget2Rejecting {
         id: Id<Widget2Rejecting>,
         count: u32,
@@ -1082,6 +1100,10 @@ fn in_flight_target_refusal_and_rejection_mid_chain_are_pinned_verbatim() {
     }
     impl RowShape for Widget2Rejecting {
         const VERSION: u32 = 2;
+        fn fingerprint(_: &str) -> Option<u64> {
+            <Self as Row>::FINGERPRINT
+        }
+
         fn row_id(&self) -> u64 {
             self.id.raw()
         }
@@ -1095,7 +1117,7 @@ fn in_flight_target_refusal_and_rejection_mid_chain_are_pinned_verbatim() {
     impl TableMigration for Widget2Rejecting {
         type Prev = WidgetV1;
         fn migrate(prev: WidgetV1) -> Result<Widget2Rejecting, MigrationError> {
-            if prev.count == 3 {
+            if prev.count == 3 && REFUSING.get() {
                 return Err(MigrationError::Reject(format!(
                     "row {} has count 3, which this migration deliberately refuses",
                     prev.id.raw()
@@ -1140,6 +1162,10 @@ fn in_flight_target_refusal_and_rejection_mid_chain_are_pinned_verbatim() {
     }
     impl RowShape for Widget2OtherFingerprint {
         const VERSION: u32 = 2;
+        fn fingerprint(_: &str) -> Option<u64> {
+            <Self as Row>::FINGERPRINT
+        }
+
         fn row_id(&self) -> u64 {
             self.id.raw()
         }
@@ -1172,18 +1198,28 @@ fn in_flight_target_refusal_and_rejection_mid_chain_are_pinned_verbatim() {
         ..cfg()
     };
 
-    // Batch 1 (ids 0,1) commits; batch 2 (ids 2,3) hits row 3 (count 3) and
-    // errors out of migrate_schema.
+    // The check before the first write takes every row. Then batch 1 (ids 0,1) commits, and
+    // batch 2 (ids 2,3) is refused at row 3 (count 3).
     let mut db = Db::open(
         Box::new(sim.disk()),
         batched_cfg.clone(),
         rejecting_schema(),
     )
     .unwrap();
-    let err = db.migrate_schema().unwrap_err();
-    let rejection_msg = "migrating table \"Widget\" row 3: row 3 has count 3, which this \
-                          migration deliberately refuses";
-    assert_eq!(err.to_string(), rejection_msg);
+    let plan = db.plan_migration().unwrap();
+    REFUSING.set(true);
+    let err = db.run_migration(plan).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "migrating table \"Widget\" row 3 to version 2: row 3 has count 3, which this migration \
+         deliberately refuses. The check before the first write took this row, so the table's \
+         TableMigration gives two answers for one row: it reads something besides the row, such \
+         as the clock, the environment or a counter. Rows before this one may be at version 2 \
+         already, and then the previous build can't open this directory. Fix: make migrate() \
+         depend on nothing but its argument, keep version 2 as it is, and start again; the \
+         migration goes on where it stopped (GUIDE §12)"
+    );
+    assert!(Refusal::of(&err).is_some(), "a refusal, not an IO failure");
     drop(db);
 
     // Reopen with the v1 schema: the in-flight-target refusal fires
@@ -1203,7 +1239,8 @@ fn in_flight_target_refusal_and_rejection_mid_chain_are_pinned_verbatim() {
     );
 
     // Reopen with the SAME rejecting v2 schema and migrate again: resumption
-    // is honest — the very same row rejects with the very same message.
+    // is honest. The very same row is refused, by the check this time, which
+    // says that an earlier start has changed rows.
     let mut db = Db::open(
         Box::new(sim.disk()),
         batched_cfg.clone(),
@@ -1211,7 +1248,14 @@ fn in_flight_target_refusal_and_rejection_mid_chain_are_pinned_verbatim() {
     )
     .unwrap();
     let err = db.migrate_schema().unwrap_err();
-    assert_eq!(err.to_string(), rejection_msg);
+    assert_eq!(
+        err.to_string(),
+        "table \"Widget\" can't be migrated from version 1 to version 2: its migration refuses 1 \
+         of its rows (row 3: row 3 has count 3, which this migration deliberately refuses). No \
+         row was changed now, but an earlier start has migrated the rows through row 1, so only \
+         a build with this version 2 can go on. Fix: make the table's TableMigration take these \
+         rows, change nothing else about version 2, and start again (GUIDE §12)"
+    );
     drop(db);
 
     // Reopen with a v2 fixture of a DIFFERENT fingerprint: refuses by name —
@@ -1364,6 +1408,10 @@ fn migrated_index_rebuilds_and_survives_a_replayed_close_out() {
     }
     impl RowShape for WidgetIndexedV1 {
         const VERSION: u32 = 1;
+        fn fingerprint(_: &str) -> Option<u64> {
+            <Self as Row>::FINGERPRINT
+        }
+
         fn row_id(&self) -> u64 {
             self.id.raw()
         }
@@ -1408,6 +1456,10 @@ fn migrated_index_rebuilds_and_survives_a_replayed_close_out() {
     }
     impl RowShape for WidgetIndexedV2 {
         const VERSION: u32 = 2;
+        fn fingerprint(_: &str) -> Option<u64> {
+            <Self as Row>::FINGERPRINT
+        }
+
         fn row_id(&self) -> u64 {
             self.id.raw()
         }
@@ -1561,6 +1613,10 @@ impl Row for ScopedWidgetV1 {
 }
 impl RowShape for ScopedWidgetV1 {
     const VERSION: u32 = 1;
+    fn fingerprint(_: &str) -> Option<u64> {
+        <Self as Row>::FINGERPRINT
+    }
+
     fn row_id(&self) -> u64 {
         self.id.raw()
     }
@@ -1605,6 +1661,10 @@ impl Row for ScopedWidgetV2 {
 }
 impl RowShape for ScopedWidgetV2 {
     const VERSION: u32 = 2;
+    fn fingerprint(_: &str) -> Option<u64> {
+        <Self as Row>::FINGERPRINT
+    }
+
     fn row_id(&self) -> u64 {
         self.id.raw()
     }
@@ -2173,4 +2233,740 @@ fn migrate_schema_records_each_schema_version_as_an_unscoped_put() {
         "migrate_schema's schema-version writes moved: each must be the unscoped Put `tx.put` \
          wrote, byte for byte"
     );
+}
+
+// ------------------------------------------- a row that the migration rejects
+
+thread_local! {
+    /// The step and the count that `migrate` rejects: `(to_version, count)`.
+    static REJECTED: std::cell::Cell<Option<(u32, u64)>> = const { std::cell::Cell::new(None) };
+    /// The step to this version gives the `Late` row with this count another id.
+    static RENUMBERED: std::cell::Cell<Option<(u32, u64)>> = const { std::cell::Cell::new(None) };
+    /// How many more rows a `migrate` that isn't a pure function accepts.
+    static PATIENCE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Two tables, `Early` and `Late`, whose versions differ in width, so that no version's bytes
+/// decode as another's.
+#[derive(Debug, PartialEq, Clone, Copy)]
+struct Item<const LATE: bool, const V: u32> {
+    id: Id<Self>,
+    count: u64,
+}
+impl<const LATE: bool, const V: u32> Row for Item<LATE, V> {
+    type Scope = Unscoped;
+    const TABLE: &'static str = if LATE { "Late" } else { "Early" };
+    const INDEXES: &'static [IndexDef<Self>] = &[IndexDef {
+        name: "by_count",
+        key: |row, out| row.count.encode(out),
+    }];
+    const VERSION: u32 = V;
+    const FINGERPRINT: Option<u64> = Some(0x17E0 + V as u64);
+    fn id(&self) -> Id<Self> {
+        self.id
+    }
+    fn encode_row(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.count.to_le_bytes());
+        self.id.encode(out);
+        out.resize(out.len() + V as usize, 0xEE);
+    }
+    fn decode_row(bytes: &[u8]) -> io::Result<Self> {
+        if bytes.len() != 16 + V as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} bytes are no version {V} row", bytes.len()),
+            ));
+        }
+        let input = &mut &bytes[..];
+        Ok(Item {
+            count: u64::decode(input)?,
+            id: Id::decode(input)?,
+        })
+    }
+}
+impl<const LATE: bool, const V: u32> RowShape for Item<LATE, V> {
+    const VERSION: u32 = V;
+    fn row_id(&self) -> u64 {
+        self.id.raw()
+    }
+    fn fingerprint(_: &str) -> Option<u64> {
+        <Self as Row>::FINGERPRINT
+    }
+    fn encode_row(&self, out: &mut Vec<u8>) {
+        Row::encode_row(self, out)
+    }
+    fn decode_row(bytes: &[u8]) -> io::Result<Self> {
+        <Self as Row>::decode_row(bytes)
+    }
+}
+impl<const LATE: bool, const V: u32> Item<LATE, V> {
+    fn next<const TO: u32>(self) -> Result<Item<LATE, TO>, MigrationError> {
+        let spent = PATIENCE.get() == Some(0);
+        PATIENCE.set(PATIENCE.get().map(|left| left.saturating_sub(1)));
+        if spent || (LATE && REJECTED.get() == Some((TO, self.count))) {
+            return Err(MigrationError::Reject(format!(
+                "count {} has no place in version {TO}",
+                self.count
+            )));
+        }
+        let moved = LATE && RENUMBERED.get() == Some((TO, self.count));
+        Ok(Item {
+            id: Id::from_raw(self.id.raw() + if moved { 1000 } else { 0 }),
+            count: self.count,
+        })
+    }
+}
+impl<const LATE: bool> TableMigration for Item<LATE, 2> {
+    type Prev = Item<LATE, 1>;
+    fn migrate(prev: Self::Prev) -> Result<Self, MigrationError> {
+        prev.next()
+    }
+}
+impl<const LATE: bool> TableMigration for Item<LATE, 3> {
+    type Prev = Item<LATE, 2>;
+    fn migrate(prev: Self::Prev) -> Result<Self, MigrationError> {
+        prev.next()
+    }
+}
+
+fn items_v1() -> Schema {
+    Schema::new()
+        .table::<Item<false, 1>>()
+        .table::<Item<true, 1>>()
+}
+
+/// Both tables at version 2, and `Late`'s step only if `linked`.
+fn items_v2(linked: bool) -> Schema {
+    let schema = Schema::new()
+        .table::<Item<false, 2>>()
+        .table::<Item<true, 2>>()
+        .migration::<Item<false, 2>>("Early");
+    if linked {
+        schema.migration::<Item<true, 2>>("Late")
+    } else {
+        schema
+    }
+}
+
+fn items_v3() -> Schema {
+    Schema::new()
+        .table::<Item<false, 3>>()
+        .table::<Item<true, 3>>()
+        .migration::<Item<false, 2>>("Early")
+        .migration::<Item<false, 3>>("Early")
+        .migration::<Item<true, 2>>("Late")
+        .migration::<Item<true, 3>>("Late")
+}
+
+/// Row `id` of either table has count `id * 10`.
+fn put_items(db: &mut Db, rows: u64) -> io::Result<()> {
+    db.transact(|tx| -> Result<(), ()> {
+        for id in 0..rows {
+            let (id, count) = (Id::from_raw(id), id * 10);
+            tx.put(&Item::<true, 1> { id, count });
+            let id = Id::from_raw(id.raw());
+            tx.put(&Item::<false, 1> { id, count });
+        }
+        Ok(())
+    })
+    .map_err(|e| match e {
+        TxError::Io(e) => e,
+        other => io::Error::other(format!("{other:?}")),
+    })?;
+    db.checkpoint()
+}
+
+fn items<const V: u32>(db: &Db) -> io::Result<[Vec<(u64, u64)>; 2]> {
+    let snap = db.snapshot()?;
+    let early = snap.scan::<Item<false, V>>()?;
+    let late = snap.scan::<Item<true, V>>()?;
+    for row in &late {
+        let found = snap.scan_by::<Item<true, V>>("by_count", &row.count)?;
+        assert_eq!(found, [*row], "the index finds the row it is for");
+    }
+    Ok([
+        early.iter().map(|r| (r.id.raw(), r.count)).collect(),
+        late.iter().map(|r| (r.id.raw(), r.count)).collect(),
+    ])
+}
+
+fn every_item(rows: u64) -> [Vec<(u64, u64)>; 2] {
+    let all: Vec<(u64, u64)> = (0..rows).map(|id| (id, id * 10)).collect();
+    [all.clone(), all]
+}
+
+/// A start that is refused over its migration has changed no row, wherever the row is that it was
+/// refused for: behind a batch that would already be in, in the second of two tables, or at the
+/// second of two steps. So the build it was to replace still opens the directory.
+#[test]
+fn a_refused_migration_leaves_the_directory_to_the_build_before_it() {
+    type Case = (&'static str, fn() -> Schema, Option<(u32, u64)>);
+    let cases: [Case; 4] = [
+        ("a row in the last batch", || items_v2(true), Some((2, 90))),
+        ("the second step", items_v3, Some((3, 90))),
+        ("the first step of two", items_v3, Some((2, 90))),
+        ("no step for the second table", || items_v2(false), None),
+    ];
+    for (case, schema, rejected) in cases {
+        let sim = Sim::with_faults(0x2EB7_0050, FaultConfig::none());
+        let open = |schema| {
+            let cfg = DbConfig {
+                migration_batch_size: 2,
+                ..cfg()
+            };
+            Db::open(Box::new(sim.disk()), cfg, schema)
+        };
+        put_items(&mut open(items_v1()).unwrap(), 10).unwrap();
+        let mut db = open(schema()).unwrap();
+        let before = db.last_applied();
+        REJECTED.set(rejected);
+        let err = db.migrate_schema().unwrap_err();
+        REJECTED.set(None);
+        assert!(Refusal::of(&err).is_some(), "{case}: {err}");
+        assert_eq!(db.last_applied(), before, "{case}: a record was written");
+        drop(db);
+        let db = open(items_v1()).unwrap_or_else(|e| {
+            panic!("{case}: after \"{err}\", the build before it doesn't start either: {e}")
+        });
+        assert_eq!(items::<1>(&db).unwrap(), every_item(10), "{case}");
+        drop(db);
+        let mut db = open(items_v3()).unwrap();
+        db.migrate_schema().unwrap();
+        assert_eq!(items::<3>(&db).unwrap(), every_item(10), "{case}");
+    }
+}
+
+/// A row that is stored under another one's key, as releases before 0.9.0 could leave one, and a
+/// step that gives a row another id. The start names the key before it has written anything, and
+/// the build before it can put the row back.
+#[test]
+fn a_row_that_is_not_under_its_own_key_is_refused_before_the_first_write() {
+    let bytes = |id: u64| {
+        let (id, count) = (Id::from_raw(id), id * 10);
+        let mut row = Vec::new();
+        Row::encode_row(&Item::<true, 1> { id, count }, &mut row);
+        row
+    };
+    let sim = Sim::with_faults(0x2EB7_0054, FaultConfig::none());
+    let cfg = DbConfig {
+        migration_batch_size: 2,
+        ..cfg()
+    };
+    let open = |schema| Db::open(Box::new(sim.disk()), cfg.clone(), schema).unwrap();
+    let rows = |keys: &[u64]| -> Vec<(u64, u64, Vec<u8>)> {
+        let row = |(id, &key)| (UNSCOPED, key, bytes(id as u64));
+        keys.iter().enumerate().map(row).collect()
+    };
+    let keys: Vec<u64> = (0..10).collect();
+    let mut seeder = Seeder::new(Box::new(sim.disk()), cfg.clone(), items_v3()).unwrap();
+    seeder.older_rows("Early", &rows(&keys)).unwrap();
+    let misplaced = [&keys[..9], &[500]].concat();
+    seeder.older_rows("Late", &rows(&misplaced)).unwrap();
+    drop(seeder.finish(0, 0, 0, 0).unwrap());
+
+    let refused = |reason: &str| {
+        let mut db = open(items_v3());
+        let before = db.last_applied();
+        let err = db.migrate_schema().unwrap_err();
+        assert!(Refusal::of(&err).is_some(), "{err}");
+        assert!(err.to_string().contains(reason), "{err}");
+        assert_eq!(db.last_applied(), before, "a record was written: {err}");
+        err.to_string()
+    };
+    let text = refused("refuses 1 of its rows (row 500: read as version 1, its bytes are row 9's.");
+    assert!(
+        text.ends_with(
+            "No row was changed, so a build that could open this directory before still can. Fix: \
+             make the table's TableMigration take these rows, or change them with the build that \
+             wrote them, and start again. Where a row's text names a fix of its own, use that one \
+             (GUIDE §12)"
+        ),
+        "{text}"
+    );
+
+    let mut db = open(items_v1());
+    db.transact(|tx| -> Result<(), ()> {
+        tx.delete(Id::<Item<true, 1>>::from_raw(500));
+        tx.put(&Item::<true, 1> {
+            id: Id::from_raw(9),
+            count: 90,
+        });
+        Ok(())
+    })
+    .unwrap();
+    db.checkpoint().unwrap();
+    drop(db);
+
+    for step in [2, 3] {
+        RENUMBERED.set(Some((step, 90)));
+        refused(&format!(
+            "row 9: its migration to version {step} makes it row 1009"
+        ));
+        RENUMBERED.set(None);
+        assert_eq!(items::<1>(&open(items_v1())).unwrap(), every_item(10));
+    }
+    let mut db = open(items_v3());
+    db.migrate_schema().unwrap();
+    assert_eq!(items::<3>(&db).unwrap(), every_item(10));
+}
+
+/// The same under faults: whatever a start is killed by, on its way to a row that its migration
+/// rejects, the build before it starts afterwards and reads every row. Then the row is accepted,
+/// and the migration finishes through the same faults.
+///
+/// Without the two faults that damage durable bytes, which cost rows whoever reads them
+/// (`migration_survives_the_fault_matrix_…` has those).
+#[test]
+fn a_refused_migration_under_faults_leaves_every_row_to_the_build_before_it() {
+    run_universes_swarm_with!(
+        0x2EB7_0051,
+        256,
+        |_seed: u64, cfg: &mut FaultConfig| {
+            cfg.bit_flip = 0.0;
+            cfg.misdirected_write = 0.0;
+        },
+        refused_migration_universe,
+        require: ["refused:after-a-restart", "refused:read-back", "refused:finished"],
+        floor: [("refused:read-back", 210)]
+    );
+}
+
+fn refused_migration_universe(sim: &mut Sim) -> Result<(), String> {
+    /// Opens with `schema` and does `work`, through at most 64 restarts. `Ok(None)`: none of them
+    /// got to the end.
+    fn through_faults<T>(
+        sim: &Sim,
+        batch: u64,
+        schema: fn() -> Schema,
+        mut work: impl FnMut(&mut Db) -> io::Result<T>,
+    ) -> Result<Option<T>, String> {
+        for _ in 0..64 {
+            let cfg = DbConfig {
+                migration_batch_size: batch,
+                ..cfg()
+            };
+            let done =
+                Db::open(Box::new(sim.disk()), cfg, schema()).and_then(|mut db| work(&mut db));
+            match done {
+                Ok(done) => return Ok(Some(done)),
+                Err(e) if charpente_sim::checks::is_fault_fallout(&e.to_string()) => sim.restart(),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Ok(None)
+    }
+
+    let rows = sim.input().between("rows", 1, 24);
+    let batch = sim.input().between("batch", 1, 8);
+    let bad = sim.input().between("rejected row", 0, rows - 1) * 10;
+    let step = sim.input().between("rejecting step", 2, 3) as u32;
+    let give_up = |why| {
+        sim.give_up(why, "");
+        Ok(())
+    };
+
+    let seeded = through_faults(sim, batch, items_v1, |db| put_items(db, rows))?;
+    if seeded.is_none() {
+        return give_up("the rows were never written: every start met a fault");
+    }
+    REJECTED.set(Some((step, bad)));
+    let restarts = || sim.coverage().get("restart").copied().unwrap_or(0);
+    let before = restarts();
+    let refusal = through_faults(sim, batch, items_v3, |db| match db.migrate_schema() {
+        Err(e) if Refusal::of(&e).is_some() => Ok(e.to_string()),
+        Err(e) => Err(e),
+        Ok(()) => Err(io::Error::other("the migration took the row it rejects")),
+    });
+    REJECTED.set(None);
+    let Some(refusal) = refusal? else {
+        return give_up("no start got as far as the rejected row: every one met a fault");
+    };
+    if !refusal.contains("No row was changed, so a build that could open") {
+        return Err(format!("an earlier start had changed rows: {refusal}"));
+    }
+    if restarts() > before {
+        sim.cover("refused:after-a-restart");
+    }
+    let Some(read) = through_faults(sim, batch, items_v1, |db| items::<1>(db))? else {
+        return give_up("the build before it never started: every start met a fault");
+    };
+    if read != every_item(rows) {
+        return Err(format!(
+            "after \"{refusal}\" the build before it reads {read:?}"
+        ));
+    }
+    sim.cover("refused:read-back");
+    let migrated = through_faults(sim, batch, items_v3, |db| {
+        db.migrate_schema()?;
+        items::<3>(db)
+    })?;
+    match migrated {
+        Some(read) if read != every_item(rows) => Err(format!("migrated to {read:?}")),
+        Some(_) => {
+            sim.cover("refused:finished");
+            Ok(())
+        }
+        None => give_up("the migration never finished: every start met a fault"),
+    }
+}
+
+/// A `migrate` that answers by something besides its row gets past the check before the first
+/// write, and then it can stop half way. The text says so, and a later start that it lets through
+/// goes on from there.
+#[test]
+fn a_migration_that_changes_its_answer_stops_by_name_and_goes_on_at_the_next_start() {
+    let sim = Sim::with_faults(0x2EB7_0056, FaultConfig::none());
+    let open = || {
+        let cfg = DbConfig {
+            migration_batch_size: 2,
+            ..cfg()
+        };
+        Db::open(Box::new(sim.disk()), cfg, items_v2(true))
+    };
+    put_items(
+        &mut Db::open(Box::new(sim.disk()), cfg(), items_v1()).unwrap(),
+        10,
+    )
+    .unwrap();
+    // It takes the 20 rows of the check, and then 5 more: two batches of `Early`, and one row.
+    PATIENCE.set(Some(25));
+    let err = open().unwrap().migrate_schema().unwrap_err();
+    PATIENCE.set(None);
+    let text = err.to_string();
+    assert!(
+        text.starts_with(
+            "migrating table \"Early\" row 5 to version 2: count 50 has no place in version 2. The \
+             check before the first write took this row, so the table's TableMigration gives two \
+             answers for one row"
+        ),
+        "{text}"
+    );
+    let old = Db::open(Box::new(sim.disk()), cfg(), items_v1()).map(|_| ());
+    assert!(old.is_err(), "the text says that the build before it can't");
+
+    let mut db = open().unwrap();
+    db.migrate_schema().unwrap();
+    assert_eq!(items::<2>(&db).unwrap(), every_item(10));
+}
+
+// --------------------------------------------------- rows that are large
+
+thread_local! {
+    /// How many bytes `Blob`'s migration adds to a row.
+    static GROWTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Debug, PartialEq)]
+struct Blob<const V: u32> {
+    id: Id<Self>,
+    body: Vec<u8>,
+}
+impl<const V: u32> Row for Blob<V> {
+    type Scope = Unscoped;
+    const TABLE: &'static str = "Blob";
+    const INDEXES: &'static [IndexDef<Self>] = &[];
+    const VERSION: u32 = V;
+    const FINGERPRINT: Option<u64> = Some(0xB10B + V as u64);
+    fn id(&self) -> Id<Self> {
+        self.id
+    }
+    fn encode_row(&self, out: &mut Vec<u8>) {
+        self.body.encode(out);
+        self.id.encode(out);
+    }
+    fn decode_row(bytes: &[u8]) -> io::Result<Self> {
+        let input = &mut &bytes[..];
+        Ok(Blob {
+            body: Vec::decode(input)?,
+            id: Id::decode(input)?,
+        })
+    }
+}
+impl<const V: u32> RowShape for Blob<V> {
+    const VERSION: u32 = V;
+    fn row_id(&self) -> u64 {
+        self.id.raw()
+    }
+    fn fingerprint(_: &str) -> Option<u64> {
+        <Self as Row>::FINGERPRINT
+    }
+    fn encode_row(&self, out: &mut Vec<u8>) {
+        Row::encode_row(self, out)
+    }
+    fn decode_row(bytes: &[u8]) -> io::Result<Self> {
+        <Self as Row>::decode_row(bytes)
+    }
+}
+impl TableMigration for Blob<2> {
+    type Prev = Blob<1>;
+    fn migrate(prev: Blob<1>) -> Result<Self, MigrationError> {
+        let mut body = prev.body;
+        body.resize(body.len() + GROWTH.get(), 9);
+        Ok(Blob {
+            id: Id::from_raw(prev.id.raw()),
+            body,
+        })
+    }
+}
+
+fn blobs_v2() -> Schema {
+    Schema::new()
+        .table::<Blob<2>>()
+        .migration::<Blob<2>>("Blob")
+}
+
+/// Opens the directory with `batch` rows to a migration transaction.
+fn open_blobs(sim: &Sim, batch: u64, schema: Schema) -> io::Result<Db> {
+    let cfg = DbConfig {
+        migration_batch_size: batch,
+        ..cfg()
+    };
+    Db::open(Box::new(sim.disk()), cfg, schema)
+}
+
+fn put_blob(db: &mut Db, id: u64, len: usize) {
+    let id = Id::from_raw(id);
+    let body = vec![7; len];
+    db.transact(|tx| -> Result<(), ()> {
+        tx.put(&Blob::<1> { id, body });
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// A batch closes by bytes as well as by rows, so that a batch of large rows still fits in one
+/// log record. Before, it was a panic at every start, with the small rows before it migrated
+/// already, so that the older build refused the directory too.
+#[test]
+fn a_migration_of_large_rows_fits_its_batches_into_log_records() {
+    let sim = Sim::with_faults(0x2EB7_0053, FaultConfig::none());
+    let mut db = open_blobs(&sim, 20, Schema::new().table::<Blob<1>>()).unwrap();
+    let len = |id: u64| if id < 20 { 10 } else { 1_000_000 };
+    for id in 0..40 {
+        put_blob(&mut db, id, len(id));
+    }
+    db.checkpoint().unwrap();
+    drop(db);
+
+    let mut db = open_blobs(&sim, 20, blobs_v2()).unwrap();
+    // Rows that grow: the old ones of a batch fit, and the new ones don't.
+    GROWTH.set(1_500_000);
+    let migrated = db.migrate_schema();
+    GROWTH.set(0);
+    migrated.unwrap();
+    let rows = db.snapshot().unwrap().scan::<Blob<2>>().unwrap();
+    let lens: Vec<usize> = rows.iter().map(|r| r.body.len()).collect();
+    let want: Vec<usize> = (0..40).map(|id| len(id) + 1_500_000).collect();
+    assert_eq!(lens, want);
+}
+
+/// A row whose new form is larger than a log record can't be written by any batch, so the check
+/// before the first write refuses it by name. The largest that it takes is one that fits.
+#[test]
+fn a_row_that_grows_past_a_log_record_is_refused_before_the_first_write() {
+    let sim = Sim::with_faults(0x2EB7_0054, FaultConfig::none());
+    let mut db = open_blobs(&sim, 1, Schema::new().table::<Blob<1>>()).unwrap();
+    for id in 0..2 {
+        put_blob(&mut db, id, 10);
+    }
+    db.checkpoint().unwrap();
+    drop(db);
+
+    let try_growth = |growth| {
+        let mut db = open_blobs(&sim, 1, blobs_v2()).unwrap();
+        let before = db.last_applied();
+        GROWTH.set(growth);
+        let done = db.migrate_schema();
+        GROWTH.set(0);
+        done.inspect_err(|_| assert_eq!(db.last_applied(), before, "a record was written"))
+    };
+    // A record of 1 << 24 bytes, less 136 for its count and the version record, less 29 that
+    // every row of this table costs, less the 22 bytes of the row before it grows.
+    let largest = (1 << 24) - 187;
+    let err = try_growth(largest + 1).unwrap_err();
+    assert!(Refusal::of(&err).is_some(), "{err}");
+    assert_eq!(
+        err.to_string(),
+        "table \"Blob\" can't be migrated from version 1 to version 2: its migration refuses 2 of \
+         its rows (row 0: it grows to 16777052 bytes, and a log record has room for 16777051; row \
+         1: it grows to 16777052 bytes, and a log record has room for 16777051). No row was \
+         changed, so a build that could open this directory before still can. Fix: make the \
+         table's TableMigration take these rows, or change them with the build that wrote them, \
+         and start again (GUIDE §12)"
+    );
+    open_blobs(&sim, 1, Schema::new().table::<Blob<1>>()).expect("the build before it starts");
+    try_growth(largest).expect("the largest row that the check takes fits in a record");
+}
+
+/// A write into a table that still waits for its migration would leave a row of the new version
+/// among the old ones, which neither build can read. So `Group::stage` refuses it, and the
+/// migration's own writes are the only ones that such a table takes.
+#[test]
+fn a_write_into_a_table_that_waits_for_its_migration_is_refused_by_name() {
+    let sim = Sim::with_faults(0x2EB7_0055, FaultConfig::none());
+    put_items(
+        &mut Db::open(Box::new(sim.disk()), cfg(), items_v1()).unwrap(),
+        3,
+    )
+    .unwrap();
+
+    let mut db = Db::open(Box::new(sim.disk()), cfg(), items_v3()).unwrap();
+    let before = db.last_applied();
+    let row = |id| Item::<true, 3> {
+        id: Id::from_raw(id),
+        count: id * 10,
+    };
+    for write in ["put", "delete"] {
+        let refused = db.transact(|tx| -> Result<(), ()> {
+            match write {
+                "put" => tx.put(&row(1)),
+                _ => tx.delete(row(1).id),
+            }
+            Ok(())
+        });
+        let Err(TxError::Io(e)) = refused else {
+            panic!("the {write} was taken: {refused:?}");
+        };
+        assert!(TableBehindRefusal::of(&e).is_some(), "{write}: {e}");
+        assert_eq!(
+            e.to_string(),
+            "table \"Late\" is still at version 1 and this binary writes version 3: the migration \
+             has not run yet, and a row of the new version among the old ones could be read by \
+             neither build. The transaction was refused and nothing was written. Fix: call \
+             Db::migrate_schema before the first write to the table, or start the app's node, \
+             which migrates before it serves, and write then (GUIDE §12)",
+            "{write}"
+        );
+    }
+    assert_eq!(db.last_applied(), before, "a record was written");
+
+    db.migrate_schema().unwrap();
+    db.transact(|tx| -> Result<(), ()> {
+        tx.put(&row(3));
+        Ok(())
+    })
+    .expect("a table at this build's version takes the write");
+    assert_eq!(items::<3>(&db).unwrap()[1], every_item(4)[1]);
+}
+
+impl Tenant for MigOrg {
+    const NAME: &'static str = "MigOrg";
+    type Who = ();
+    type Error = io::Error;
+    fn authorize(_: &Tx, _: &(), _: Id<MigOrg>) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Every read that decodes rows or uses an index, of a snapshot and of a transaction, refuses a
+/// table that still waits for its migration. An old row can decode as a new one, so there may be
+/// no error to go by. The raw reads, which a seed and the archive use, go on.
+#[test]
+fn every_typed_read_refuses_a_table_that_waits_for_its_migration() {
+    let sim = Sim::with_faults(0x2EB7_0057, FaultConfig::none());
+    let open = |schema: Schema| Db::open(Box::new(sim.disk()), cfg(), schema).unwrap();
+    let mut db = open(items_v1().table::<ScopedWidgetV1>());
+    put_items(&mut db, 3).unwrap();
+    db.transact(|tx| -> Result<(), io::Error> {
+        let row = ScopedWidgetV1 {
+            id: Id::from_raw(1),
+            count: 1,
+        };
+        tx.open_scope(Id::<MigOrg>::from_raw(5), &())?.put(&row);
+        Ok(())
+    })
+    .unwrap();
+    db.checkpoint().unwrap();
+    drop(db);
+
+    type New = Item<true, 3>;
+    type Scoped = ScopedWidgetV2;
+    let mut db = open(
+        items_v3()
+            .table::<Scoped>()
+            .migration::<Scoped>("ScopedWidget"),
+    );
+    let reads = |db: &mut Db| -> Vec<(&'static str, io::Result<usize>)> {
+        let snap = db.snapshot().unwrap();
+        let (id, in_tenant) = (Id::<New>::from_raw(1), Id::<Scoped>::from_raw(1));
+        let mut reads = vec![
+            ("get", snap.get(id).map(|r| r.iter().count())),
+            ("scan", snap.scan::<New>().map(|r| r.len())),
+            (
+                "scan_by",
+                snap.scan_by::<New>("by_count", &10u64).map(|r| r.len()),
+            ),
+            ("scan_from", snap.scan_from::<New>(1, 1).map(|r| r.len())),
+            (
+                "get_scoped",
+                snap.get_scoped(5, in_tenant).map(|r| r.iter().count()),
+            ),
+            (
+                "scan_scoped",
+                snap.scan_scoped::<Scoped>(5).map(|r| r.len()),
+            ),
+            (
+                "scan_by_scoped",
+                snap.scan_by_scoped::<Scoped>(5, "by_count", &1u32)
+                    .map(|r| r.len()),
+            ),
+            (
+                "scan_from_scoped",
+                snap.scan_from_scoped::<Scoped>(5, 1, 1).map(|r| r.len()),
+            ),
+        ];
+        let mut group = db.begin_group().unwrap();
+        let every_tenant = group.cross_tenant_cap();
+        group
+            .stage(|tx| -> Result<(), ()> {
+                reads.extend([
+                    ("Tx::get", tx.get(id).map(|r| r.iter().count())),
+                    ("Tx::scan", tx.scan::<New>().map(|r| r.len())),
+                    (
+                        "Tx::scan_by",
+                        tx.scan_by::<New>("by_count", &10u64).map(|r| r.len()),
+                    ),
+                    ("Tx::scan_from", tx.scan_from::<New>(1, 1).map(|r| r.len())),
+                    (
+                        "across_tenants",
+                        tx.across_tenants::<MigOrg>(&every_tenant)
+                            .scan::<Scoped>()
+                            .map(|r| r.len()),
+                    ),
+                ]);
+                let scope = tx.open_scope(Id::<MigOrg>::from_raw(5), &()).unwrap();
+                reads.extend([
+                    (
+                        "ScopedTx::get",
+                        scope.get(in_tenant).map(|r| r.iter().count()),
+                    ),
+                    ("ScopedTx::scan", scope.scan::<Scoped>().map(|r| r.len())),
+                ]);
+                Ok(())
+            })
+            .unwrap();
+        reads
+    };
+    for (read, answer) in reads(&mut db) {
+        let refused = answer.expect_err(read);
+        assert!(
+            TableBehindRefusal::of(&refused).is_some(),
+            "{read}: {refused}"
+        );
+    }
+    let err = db.snapshot().unwrap().scan::<New>().unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "table \"Late\" can't be read on this node yet: its rows are waiting for their migration \
+         from version 1 to version 3, which is the one this binary reads. Call Db::migrate_schema \
+         first, or start the app's node, which migrates before it serves (GUIDE §12, \"Reading a \
+         table that waits for its migration\")"
+    );
+    let raw = db.snapshot().unwrap().scan_raw("Late", false).unwrap();
+    assert_eq!(raw.len(), 3);
+
+    db.migrate_schema().unwrap();
+    for (read, answer) in reads(&mut db) {
+        assert!(answer.expect(read) > 0, "{read}");
+    }
 }

@@ -76,6 +76,10 @@ impl<const V: u32, S: Tenancy> Row for Item<V, S> {
 
 impl<const V: u32, S: Tenancy> RowShape for Item<V, S> {
     const VERSION: u32 = V;
+    fn fingerprint(_: &str) -> Option<u64> {
+        <Self as Row>::FINGERPRINT
+    }
+
     fn row_id(&self) -> u64 {
         self.id
     }
@@ -566,6 +570,106 @@ fn a_backup_from_before_the_oldest_migration_is_refused_by_name() {
         assert_refused(&bucket, without_the_first_step(), &dst, &NO_STEP);
     }
     assert_restores(&bucket, 3, 3, db.last_applied().unwrap(), &model);
+}
+
+/// `Package` at version 1, and two versions 2 of it: one whose old shape is version 1's, and one
+/// whose old shape has the two sizes in the other order.
+mod packages {
+    use super::{MigrationError, TableMigration};
+    use charpente::{Id, row_shape, table};
+
+    #[table(global)]
+    pub struct Package {
+        pub id: Id<Package>,
+        pub width: u64,
+        pub height: u64,
+    }
+
+    macro_rules! now {
+        ($module:ident, $first:ident, $second:ident) => {
+            pub mod $module {
+                use super::*;
+                #[row_shape(version = 1)]
+                pub struct PackageV1 {
+                    pub id: Id<PackageV1>,
+                    pub $first: u64,
+                    pub $second: u64,
+                }
+                #[table(version = 2, global)]
+                pub struct Package {
+                    pub id: Id<Package>,
+                    pub area: u64,
+                    pub width: u64,
+                }
+                impl TableMigration for Package {
+                    type Prev = PackageV1;
+                    fn migrate(prev: PackageV1) -> Result<Package, MigrationError> {
+                        Ok(Package {
+                            id: Id::from_raw(prev.id.raw()),
+                            area: prev.width * prev.height,
+                            width: prev.width,
+                        })
+                    }
+                }
+                pub fn schema() -> charpente::Schema {
+                    charpente::Schema::new()
+                        .table::<Package>()
+                        .migration::<Package>("Package")
+                }
+            }
+        };
+    }
+    now!(right, width, height);
+    now!(swapped, height, width);
+}
+
+/// A restore asks what a start asks, and before it has replaced anything.
+#[test]
+fn a_backup_that_an_old_shape_does_not_fit_is_refused_by_name() {
+    for in_snapshot in [true, false] {
+        let (sim, bucket) = (fresh_sim(), Bucket::default());
+        let schema = Schema::new().table::<packages::Package>();
+        let mut db = Db::open(Box::new(sim.disk()), restore_cfg(), schema).unwrap();
+        let write = |db: &mut Db| {
+            db.transact(|tx| -> Result<(), ()> {
+                tx.put(&packages::Package {
+                    id: Id::from_raw(1),
+                    width: 2,
+                    height: 30,
+                });
+                Ok(())
+            })
+            .unwrap();
+        };
+        if in_snapshot {
+            write(&mut db);
+        }
+        let mut arc = Archive::open(cadence(0), &mut db).unwrap();
+        settle(&mut arc, &db, &bucket);
+        if !in_snapshot {
+            write(&mut db);
+            settle(&mut arc, &db, &bucket);
+        }
+        for dst in directories() {
+            let needles = [
+                "\"Package\" has rows of version 1",
+                "is not the shape that its rows were written in",
+                "Fix: give the #[row_shape] the fields",
+            ];
+            assert_refused(&bucket, packages::swapped::schema(), &dst, &needles);
+        }
+        let dst = fresh_sim();
+        let schema = packages::right::schema();
+        restore_as(&bucket, &dst, schema.clone(), false).unwrap();
+        let mut db = Db::open(Box::new(dst.disk()), restore_cfg(), schema).unwrap();
+        db.migrate_schema().unwrap();
+        let rows = db
+            .snapshot()
+            .unwrap()
+            .scan::<packages::right::Package>()
+            .unwrap();
+        assert_eq!((rows[0].width, rows[0].area), (2, 60));
+    }
 }
 
 /// Rows from before charpente recorded versions are at version 1, as they are when an app starts.

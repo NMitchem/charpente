@@ -3381,10 +3381,9 @@ impl charpente_core::io::File for StoreFaultFile {
 
 /// `ScriptedSource`, plus: arms `armed` the moment it hands over its FIRST
 /// request. That is the whole reason this source exists rather than arming
-/// before `Kernel::run` — `run`'s startup schema gate (`migrate_schema`) and
-/// `Kernel::new` both touch the store before any request is polled, and either
-/// would consume the one-shot injection at a site that is not the request arm
-/// under test.
+/// before `Kernel::new`, which touches the store before any request is polled
+/// and would consume the one-shot injection at a site that is not the request
+/// arm under test.
 struct ArmingSource {
     inner: ScriptedSource,
     armed: Arc<AtomicBool>,
@@ -6430,6 +6429,10 @@ impl Row for GadgetV1 {
 }
 impl RowShape for GadgetV1 {
     const VERSION: u32 = 1;
+    fn fingerprint(_: &str) -> Option<u64> {
+        <Self as Row>::FINGERPRINT
+    }
+
     fn row_id(&self) -> u64 {
         self.id.raw()
     }
@@ -6450,6 +6453,9 @@ struct Gadget {
 impl TableMigration for Gadget {
     type Prev = GadgetV1;
     fn migrate(prev: GadgetV1) -> Result<Gadget, MigrationError> {
+        if prev.count == 404 {
+            return Err(MigrationError::Reject("404 is no count".to_string()));
+        }
         Ok(Gadget {
             id: Id::from_raw(prev.id.raw()),
             count: prev.count,
@@ -6484,7 +6490,7 @@ fn kernel_migrates_the_schema_before_the_first_request_is_served() {
     drop(seed_db);
 
     // Build the app/kernel against the v2 schema + migration, then run:
-    // Kernel::run's startup gate must migrate every row before the first
+    // the kernel must migrate every row before the first
     // (only) scripted request is served.
     let app = App::open(
         Box::new(sim.disk()),
@@ -6507,6 +6513,68 @@ fn kernel_migrates_the_schema_before_the_first_request_is_served() {
         assert_eq!(row.label, "migrated");
         assert_eq!(row.count, row.id.raw() as u32);
     }
+}
+
+/// The migration comes before anything else a start writes. So a start that is refused for a row
+/// has written nothing at all: no row is changed, and the new build's schedule isn't there either,
+/// for the build before it to find.
+#[test]
+fn a_start_that_is_refused_for_a_row_writes_nothing() {
+    let sim = Sim::with_faults(0x2EB7_0052, FaultConfig::none());
+    let mut db = Db::open(
+        Box::new(sim.disk()),
+        DbConfig::default(),
+        Schema::new().table::<GadgetV1>(),
+    )
+    .unwrap();
+    db.transact(|tx| -> Result<(), ()> {
+        for (id, count) in [(0, 1), (1, 404)] {
+            let id = Id::from_raw(id);
+            tx.put(&GadgetV1 { id, count });
+        }
+        Ok(())
+    })
+    .unwrap();
+    db.checkpoint().unwrap();
+    let before = db.last_applied();
+    drop(db);
+
+    let app = App::open(
+        Box::new(sim.disk()),
+        Schema::new()
+            .table::<Gadget>()
+            .migration::<Gadget>("Gadget"),
+        Box::new(sim.entropy()),
+        AppConfig::default(),
+    )
+    .unwrap()
+    .mount_jobs(jobs![CountUp])
+    .schedule("new", Duration::from_secs(1), || CountUp { slot: 0 });
+    let err = Kernel::new(app, Box::new(sim.clock()))
+        .and_then(|mut kernel| {
+            kernel.run(&mut SimSource::new(Box::new(sim.clock()), SEC))?;
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(
+        charpente::core::db::Refusal::of(&err).is_some()
+            && err.to_string().contains("(row 1: 404 is no count)"),
+        "{err}"
+    );
+
+    let db = Db::open(
+        Box::new(sim.disk()),
+        DbConfig::default(),
+        Schema::new()
+            .table::<GadgetV1>()
+            .table::<charpente::kernel::CronRow>(),
+    )
+    .unwrap();
+    assert_eq!(
+        db.last_applied(),
+        before,
+        "the refused start wrote a record"
+    );
 }
 
 // ------------------------------------------------------------ job shapes

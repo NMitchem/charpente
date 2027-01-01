@@ -66,6 +66,7 @@ pub(crate) fn expand(input: DeriveInput, version: u32) -> syn::Result<proc_macro
         emitted_fields.push(quote! { #(#attrs)* #vis #ident: #ty });
     }
 
+    let fold = crate::fingerprint::fold_around(name, &field_idents, &field_types);
     let Some(row_id) = row_id else {
         return Err(Error::new(
             input.span(),
@@ -87,6 +88,12 @@ pub(crate) fn expand(input: DeriveInput, version: u32) -> syn::Result<proc_macro
 
         impl ::charpente::core::table::RowShape for #name {
             const VERSION: u32 = #version;
+
+            fn fingerprint(table: &str) -> ::std::option::Option<u64> {
+                ::std::option::Option::Some(
+                    ::charpente::core::migration::shape_fingerprint(&[#(#fold),*], table),
+                )
+            }
 
             fn row_id(&self) -> u64 {
                 #row_id

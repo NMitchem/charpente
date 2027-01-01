@@ -212,6 +212,10 @@ pub(crate) fn expand(
 
         impl ::charpente::core::table::RowShape for #name {
             const VERSION: u32 = #version;
+            fn fingerprint(_: &str) -> ::std::option::Option<u64> {
+                <Self as ::charpente::core::table::Row>::FINGERPRINT
+            }
+
             fn row_id(&self) -> u64 {
                 self.id.raw()
             }

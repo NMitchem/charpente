@@ -1235,15 +1235,16 @@ type a field holds leaves it unchanged (GUIDE §12). A decode failure under a ma
 fingerprint is therefore reported naming both causes, that change or corrupt bytes, with
 both fixes.
 
-**The gate, the barrier, and the seven refusals.** A built-in table,
+**The gate, the barrier, and the eight refusals.** A built-in table,
 `charpente.schema_versions`, records each versioned table's last-known `(version,
 fingerprint, migrating_through, migrating_to)`. Its row is written lazily, piggybacked on
 the table's first data write in the same effects record (adoption-at-first-write:
 `Db::open` writes nothing unless it migrates, so pinned seeds' fault schedules are
 undisturbed). The read-only check runs at every `Db::open` on every node, an ordinary
 follower's included, where it is a no-op admit for a converged, same-binary node. The
-rewrite itself is a separate step, `migrate_schema()`. The kernel runs it at startup,
-before serving anything, on a node that is writable (single node or primary). A follower
+rewrite itself is a separate step, `migrate_schema()`. The kernel runs it when it is built,
+before its first write and before serving anything, on a node that is writable (single node
+or primary). A follower
 runs it only at promote, resuming any in-flight watermark the dead primary left. An
 ordinary follower never runs it and receives the rewrite only through shipped `MigratePut`
 records (below).
@@ -1261,19 +1262,51 @@ read such a log. A scoped table's below-compiled Put/Delete carries its scope th
 path the same way its compiled-version replay does. The authoritative decision runs once
 replay completes. It
 admits a table whose history reached the compiled version or is a resumable in-flight
-migration, and refuses everything else by name. Seven named refusals cover the space:
+migration, and refuses everything else by name. Eight named refusals cover the space:
 fingerprint drift under an unchanged version; version downgrade; the upgrade barrier
 itself (a foreign, unrecovered WAL tail from an older binary); its in-flight-target
 variant (an interrupted migration aimed at a version other than the compiled one); its
 in-flight-target-fingerprint variant (an interrupted migration to the compiled version
 begun by a binary whose target shape differs, caught without a new field because the
 persisted `fingerprint` field already carries the original target's shape); a missing
-migration chain link, for the table or for one record of the log; and a
-migration-transform failure (a rejecting `TableMigration::migrate`, or a row that names
-another id than the key it is stored under, before the step or after it: the rewrite goes
-back under the same key undecoded). Two checkpoints, one on clean shutdown and one at open after a
+migration chain link, for the table or for one record of the log; an old shape that is not
+the recorded one (below); and a migration-transform failure (a rejecting
+`TableMigration::migrate`, or a row that names another id than the key it is stored under,
+before the step or after it: the rewrite goes back under the same key undecoded). Two
+checkpoints, one on clean shutdown and one at open after a
 replay, reduce the barrier's remedy to "run the previous binary once to a clean shutdown,
 then upgrade", with no new operator verb.
+
+**A start refused over a row changes none.** `migrate_schema` is two calls.
+`plan_migration` takes every table that is behind, checks its gate and its chain, and runs
+every step over every row it is due for, one batch at a time, keeping nothing. Whatever can
+refuse a migration does it there, before the first record: a missing step, a rejected row, a
+row that isn't under its own key, one whose new form is larger than a log record holds. `run_migration` then writes, and takes
+a plan only if no record was written since it was made. A refusal half way would leave a
+directory with an interrupted migration, which the previous binary refuses, so no build could
+start on it. `promote` plans before its durable role flip, for the same reason. What is left
+is a `migrate` that answers by something besides its row: it passes the plan and can stop the
+rewrite half way, and the text says so. The price is a second read of the tables that
+changed, at the one start that changes them. Until a table is migrated, `Group::stage`
+refuses every put and delete to it (`TableBehindRefusal`) except the executor's own, because
+a row of the new version among the old ones is one that neither binary can read. Reads are
+refused too ("Migrations: replication", below).
+
+**The old shape is checked against the record.** The first step of a chain decodes stored
+rows through a `#[row_shape]` that somebody wrote later, by hand. A wrong one can decode them
+with no error. `charpente.schema_versions` holds the fingerprint of the shape they were written
+in, so `check_shape` compares `RowShape::fingerprint` with it wherever a row is about to be read
+through an old shape: in `chain`, for the rows a start migrates and a restore brings back, and
+in `older_row_id`, for the key of a row in the log. Replay can't leave it to the migration. It
+files those rows before any migration is planned, the start may then be refused for another
+reason, and the next start, of whichever build, finds them where they were filed. The old shape
+is a struct of another name than the table, and names itself in `id: Id<WidgetV1>`, or says
+`id: u64`, where the table had `id: Id<Widget>`. So the macro emits the fold in pieces, cut at
+the struct's own name, and core fills in the table's. Nothing new is stored, and data written by any release has the record.
+Unchecked: a type that changed under its own name, as everywhere in the fingerprint; the later
+steps of a chain, which read only what the step before them wrote; and a migration in flight,
+whose record holds the target's fingerprint. Its first start compared the old one, unless a
+release before this check began it.
 
 **Execution: `MigratePut`.** The rewrite is an ordinary sequence of `Db::transact` calls
 using one new effect kind, `MigratePut(table, id, bytes)`. It is applied everywhere (live
@@ -1282,7 +1315,9 @@ decoding the old value and leaving indexes untouched, so the second
 decode-under-the-wrong-version path (`Writer::replace_row`'s index-upkeep decode) never
 sees a mid-migration row. The executor batches `DbConfig::migration_batch_size` rows (at
 least 1, default 1000; 0 is refused by name before anything is written, since an empty
-batch is the close-out signal) per transaction over a bounded range read. It commits each
+batch is the close-out signal) per transaction over a bounded range read. A batch also ends
+where its rows stop fitting in one log record, and a read after 8 MiB, which bounds the
+memory for a table of large rows. It commits each
 batch's rewrites and its watermark advance (`migrating_through`) together, so a crash
 between them is impossible by construction. The closing transaction clears the watermark
 and bumps `(version, fingerprint)` to the target. That is the single moment a table is
@@ -1333,9 +1368,17 @@ mid-migration resumes the remaining batches itself at promote. `Hello` gains
 checks and refused by name on mismatch, mirroring the `proto` refusal, so a
 schema-mismatched peer never seeds or ships a single frame. While a table's migration is
 in flight to a follower, its copy is mixed-version and must not be read under the
-compiled type. No v0 follower serves typed app-table reads today (jobs/cron are already
-follower-gated, and realtime tails read `charpente.events`, which table migration does not
-touch), so this invariant is documented, not enforced.
+compiled type. Neither may a table whose migration hasn't begun there, on a follower or on a
+primary that still verifies its witnesses. The `Snapshot` enforces it: `Db` gives each one
+the tables that are behind (`Db::behind`, kept by apply from the version records, so asking
+reads nothing), and every read that decodes a row or uses an index refuses those with a
+`TableBehindRefusal`, which the HTTP layer answers 503. `Tx` and tenant scopes read through a
+`Snapshot`, so a route, an SSE subscribe and `Tenant::authorize` are all covered. Other
+tables are served, as the ruling on a verifying primary's reads has it (§5). Nothing else on
+such a node reads an app table: jobs and cron run only on a node that accepts writes, which has migrated, a
+live tail reads `charpente.events`, `describe` reads the registry, and the archive and a
+seed take raw rows with their versions. A follower that is seeded from a primary which
+hasn't migrated stores the older rows undecoded (`Seeder::older_rows`), as `restore` does.
 
 **Query API [reversible, start simple].** V0 is get/put/scan over typed keys plus typed
 secondary indexes: KV-shaped, not relational. Rich predicates, joins, and aggregation
@@ -1379,6 +1422,19 @@ store's commit point and left the log's alone: the WAL's durability stays prefix
 (see "the batch is not durability-atomic" under group commit above). `checkpoint()`
 persists everything at once. After a crash the store reverts to its last checkpoint and
 recovery replays the WAL from `applied_seq + 1`.
+
+**Every app runs the redb that the suites ran on.** charpente-core requires one version
+exactly (`redb = "=4.3.0"`), and a test holds it equal to `Cargo.lock`'s. A plain `4.3.0` let
+an app take the newest 4.x, so what is measured here (the crash model, the latch census, the
+open-time fsync, every pinned seed) was measured on a store engine that new apps didn't have.
+The price is that an app can't depend on another redb 4.x itself. Apps made meanwhile wrote
+their stores with up to 4.6.0. Both versions write file format 3, and 4.3.0 reads what 4.6.0
+left: of 32,800 crash states of a store that 4.6.0 wrote, each version opened the same ones and
+found the same rows, and went on from what the other had added (2027-01-01).
+`a_store_that_redb_4_6_0_wrote_opens_with_every_row` keeps one such directory. A version that
+can't open every store format an app may hold must never be pinned. Moving the pin is a change
+of its own: redb's IO shape moves with it, so every pinned seed names another universe (59
+tests in 13 targets for 4.6.0).
 
 The sim established two facts about redb: its byte layout is deterministic under identical
 op sequences (raw-fingerprint replay holds), and `Database::drop` is a graceful close that
