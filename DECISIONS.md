@@ -512,24 +512,61 @@ MANIFESTO §8's scope still holds: greenfield backends, one box. Money is the fi
 ground, because it leaves independent records. It does not set the scope, and the 1.0 gate
 tests two domains so the framework can't end up shaped to payments.
 
-The work goes in order C: a small baseline early, and the full experiment as the gate. It
-builds the cheap verdict pieces and F1 (PLAN.md's row for a `#[route]` that answers a
-status other than 200), runs a small baseline experiment, builds the rest in an order the
-baseline can change, and then runs the full experiment as 1.0's exit. The cost is a second
-experiment run. Agent compute is cheap at Renewly's rate, and the hidden checks written for
-the baseline are reused. The baseline keeps the buy-in honest, because it measures the
-thesis before most of 1.0 is built. Rejected: **A, build then prove** (every 1.0 piece
-first, then the experiment as the gate), because a losing thesis would show only after a
-month or two of building; and **B, prove then build** (the experiment first, on 0.7.0 plus
-F1, with the losses picking the features), because it measures a charpente that has none of
-the 1.0 pieces, so it may only repeat the rehearsal's tie. The four stages and their exit
-criteria are in PLAN.md's 1.0 section.
+**The order of the work, changed by the maintainer on 2027-01-01.** After 0.9.0, every 1.0
+feature is built, and then the experiments run:
+
+1. The rest of stage 3: promise packs, snapshot rehearsal, the upgrade promise, and the app in
+   a process of its own, apart from its judge. One conventional app is built beside it, to
+   learn how often agents make this kind of mistake at all.
+2. As soon as packs work, they are tested with planted business bugs and with correct changes,
+   written by somebody who has not seen the promises. The pass mark is written down first. If
+   packs miss it, the work on them stops until the maintainer has decided.
+3. A release candidate, and an upgrade from one candidate to the next with work pending.
+4. One trial pair: charpente with packs, and the conventional stack. It is the first public run.
+5. The full experiment, which decides when 1.0.0 ships.
+
+Before each of the two runs its predictions are published, and after it the scorecard, win or
+lose.
+
+This replaces order C of 2026-11-26, which put a small baseline (stage 2, subscription billing)
+before most of 1.0 was built. It is close to order A, build and then prove, which was rejected
+that day. The reasons:
+
+- **The reason against A is gone.** It was that a losing thesis would show only after a month or
+  two of building. Stage 1's features, sized at one to two weeks, were built from 2026-11-26 to
+  2026-12-02, and stage 3's first item was designed, reviewed and built in one day, 2027-01-01.
+- **The baseline's result would have changed little.** Exit criteria 1 to 4 need packs, rehearsal
+  and the upgrade promise whatever it found, and nothing here said what a loss there would stop.
+  It would also have measured a charpente without the 1.0 pieces. That is why order B, the
+  experiment first, was rejected too, and B stays rejected.
+- **It could hardly have told the two stacks apart.** Agents make these mistakes rarely: the
+  rehearsal ended 0 to 0. Two escapes against none, in 50 changes each, come up by chance one
+  time in four, and it takes five against none to mean something. Planted bugs measure how often
+  a mistake is caught. The conventional app is there to show how often there is one.
+- **What the baseline protected still needs protecting.** It was there because models agreeing
+  with the thesis is not evidence (PLAN.md's risks), and it was models again, two sessions of
+  Claude, that proposed to drop it. The early test of packs takes its place, and it can stop the
+  work, which the baseline could not.
+
+The promises, the apps and the hidden checks of an experiment have three different authors, and
+none of them sees the others' work first. The maintainer approves the promises, as plain
+sentences, before they judge anything, because people decide what correct means.
+
+**The app runs in a process of its own, apart from its judge** (the maintainer, 2027-01-01). The
+goal needs a check that the builder can't change. On that day a reviewer wrote apps that got six
+green verdicts from inside the process that app and judge share. All six are closed, by lists
+and rules that another author can look for a gap in. It has to hold by construction. Replaying a
+run from its seed, byte for byte, must not break for it.
+
+The four stages and their exit criteria are in PLAN.md's 1.0 section.
 
 1.0 requires charpente to meet the predictions it registered before the full experiment ran
-(the maintainer, 2026-11-26). That experiment covers two domains (billing, and one that allocates
-something scarce, such as appointment slots), both arms (charpente and a conventional
-stack), hidden checks the builders never see, and, partway through, a policy change, a
-provider discrepancy and a charpente upgrade with work pending (spec §6, stage 4). Its
+(the maintainer, 2026-11-26). That experiment covers 50 changes across two domains (billing,
+and one that allocates something scarce, such as appointment slots), both arms (charpente and a
+conventional stack), hidden checks the builders never see, and, partway through, a policy
+change, a provider discrepancy and a charpente upgrade with work pending (spec §6, stage 4).
+Since 2027-01-01 it also plants business bugs and applies correct changes, in numbers that its
+spec fixes beforehand, and counts the bugs let through and the correct changes refused. Its
 record is published whatever it shows. On a miss, the work fixes what the record found and
 the experiment runs once more. If the rerun misses too, the work stops and the goal reopens
 (below). 1.0 does not ship on a miss, and the experiment does not run a third time.
@@ -549,12 +586,14 @@ place (§15 and its annotation).
 Reopen if:
 - the full experiment misses its registered predictions twice. This reopens the goal in
   spec §2, and the condition is the maintainer's (2026-11-26).
-- the baseline (stage 2) or the full experiment (stage 4) finds a class of promise that
+- the early test of packs, the trial pair or the full experiment finds a class of promise that
   teams need checked and that lacks one of the two properties. This reopens the definition
   in spec §3 (proposed, not the maintainer's own hand).
-- the baseline (stage 2) can't be run for its stated cost, for example because hidden
-  checks can't be written in a sensible amount of the maintainer's time. This reopens order C (spec
-  §5): the work falls back to A, and the gate stays (proposed, not the maintainer's own hand).
+- the early test of packs misses its pass mark. The work on packs stops until the maintainer has
+  decided (the maintainer, 2027-01-01).
+- the 1.0 features are still not built a month after 2027-01-01. The reason against building
+  first is then back, and a measurement comes before more building (proposed, not the
+  maintainer's own hand).
 
 ## 17. A serving app backs itself up, and its archive never replaces a history it lacks (2026-12-22, accepted 2026-12-26)
 

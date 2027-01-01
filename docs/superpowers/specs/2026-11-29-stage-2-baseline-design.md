@@ -1,5 +1,7 @@
 # The stage 2 baseline: one billing app, changed fourteen times, judged by checks its builders never see
 
+**Not run in this form** (the maintainer, 2027-01-01; DECISIONS §16 has the reasons). Kept as the record.
+
 **Status:** drafted 2026-11-29 by the builder. The maintainer said to make the design calls from
 MANIFESTO, DESIGN, DECISIONS §16 and the essay. §15 lists every call made in drafting so they
 can be checked. The maintainer signed the predictions (§11) on 2026-12-23, as written. They are

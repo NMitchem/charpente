@@ -1,6 +1,8 @@
 # The road to 1.0
 
-**Status:** approved by the maintainer, 2026-11-26. Nothing here is built.
+**Status:** approved by the maintainer, 2026-11-26. **Changed by the maintainer on 2027-01-01:** the order in
+§5 and stage 2 in §6. DECISIONS §16 and PLAN.md's 1.0 section say what holds now and why. The text below
+is left as it was approved.
 
 **Where it came from:** two outside agents reviewed charpente against the maintainer's essay ("Nobody
 Has Actually Built a Software Factory", noahmitchem.com/notes) and the "2027 bets" artifact.

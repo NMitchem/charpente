@@ -312,6 +312,13 @@ trigger-gated table below is named here and marked there, and every other row st
 for its trigger. The sizes are estimates from the repo's own pace. Each stage ships as
 ordinary 0.x minors, and nothing waits for a 1.0 tag except the tag.
 
+**The order changed on 2027-01-01, by the maintainer** (DECISIONS §16 has the reasons): 0.9.0,
+then all of stage 3, then the experiments. The target is a release candidate in about a week
+from that day, with every feature of stage 3 built, independently reviewed, and green on Mac,
+Linux and GitHub, and with an upgrade from one candidate to the next with work pending. The
+date gives way before the bar does, and nothing that touches stored data goes in without a
+review. The full experiment decides when 1.0.0 ships.
+
 **Stage 1: the verdict** (about one to two weeks).
 
 - **Built (2026-11-28, commits `22216ec0^` through the one titled "new: the scaffold argues its main.rs, and starts green under the verdict"; docs/LEDGER.md):** `charpente verdict`, `verdict --check`, and the scaffold's `verdict.toml`. The commit-keyed corruption excuse is plan 2 (spec docs/superpowers/specs/2026-11-28-verdict-design.md §7).
@@ -366,31 +373,14 @@ ordinary 0.x minors, and nothing waits for a 1.0 tag except the tag.
   2026-07-02. One outside agent claims a neighbor has gained a simulation runtime, which
   would flip a row, and README's positioning depends on the answer.
 
-**Stage 2: the baseline** (a few weeks of wall clock, mostly the maintainer's time). It gets its own
-experiment spec, with its predictions registered before the run, as the rehearsal's were
-(the judge's tag `prereg-rehearsal`). The spec was drafted 2026-11-29:
-[docs/superpowers/specs/2026-11-29-stage-2-baseline-design.md](docs/superpowers/specs/2026-11-29-stage-2-baseline-design.md).
-Its shape is fixed:
+**Stage 2: the baseline. Not run in its planned form** (the maintainer, 2027-01-01). It was to
+measure charpente without the pieces of stage 3 against the conventional stack (TypeScript, Node,
+Postgres, graphile-worker), on one growing billing app, and to set stage 3's order. Its spec
+([docs/superpowers/specs/2026-11-29-stage-2-baseline-design.md](docs/superpowers/specs/2026-11-29-stage-2-baseline-design.md))
+stays as the record. DECISIONS §16 says why it went. Three things take its place: the early test of
+packs and the conventional app, both in stage 3, and the trial pair at the start of stage 4.
 
-- two arms: charpente at its current release, and the rehearsal's conventional stack
-  (TypeScript, Node, Postgres, graphile-worker), with the same model and the same brief;
-- one domain, subscription billing, against a payment provider that keeps its own record;
-- fifteen increments, 0 to 14, applied one after another to one growing app: new features,
-  policy changes, a provider discrepancy (it was about 20 until 2026-12-20, when the maintainer
-  moved the last five to stage 4);
-- hidden checks in the judge repo, written outside the builders' sessions and reviewed by
-  the maintainer. The builders never see them, and the judge drives real binaries over the wire with
-  real faults, as in the rehearsal;
-- measured per increment: escaped violations (a hidden check fails), whether the builder's
-  own checks would have caught each escape, wall time and compute cost, and the maintainer's
-  minutes, including the time spent writing hidden checks;
-- how many builds each arm gets, stated in the experiment spec with how it reads a gap
-  between single builds, since the rehearsal's tie was one build per arm.
-
-Its output is a ranked list of escape classes. That list sets stage 3's order and can
-promote a candidate into it.
-
-**Stage 3: build** (several releases, in the order stage 2 sets). The default order:
+**Stage 3: build** (items 2 to 5 side by side where they can be, before any experiment):
 
 1. **An outage a sim can place. Built 2027-01-01** (spec
    `docs/superpowers/specs/2027-01-01-placed-outage-design.md`, docs/LEDGER.md), ahead of
@@ -401,7 +391,11 @@ promote a candidate into it.
    may change it is the adopter's process. charpente's part is making a change impossible
    to hide. Its spec decides whether a pack survives a charpente upgrade untouched, since
    §15 lets the APIs a pack is written against change in place, and whether the building
-   agent may read the pack.
+   agent may read the pack. Each promise is also one plain sentence, and the maintainer, or for
+   another team its owner, approves the sentences before they judge anything. As soon as packs
+   work, they are tested: planted business bugs and correct changes, written by somebody who has
+   not seen the promises, against a pass mark written down first. On a miss the work on packs
+   stops until the maintainer has decided.
 3. **Snapshot rehearsal.** A sim universe boots from a restored store with its pending work
    (jobs, timed enqueues, Dead rows, intents, sessions, schedules) and runs a candidate
    binary forward under faults. It needs a way to preload the sim's `Disk` and
@@ -422,8 +416,18 @@ promote a candidate into it.
    path is rehearsed between two release candidates before 1.0.0 ships, so the first
    release that makes the promise has already carried data across a release once.
    Downgrades stay unsupported.
+5. **The app in a process of its own** (added by the maintainer, 2027-01-01). The app, its checks,
+   the simulator and the report share one process today, so an app can reach what judges it. The
+   verdict has to rest on what the judge's process saw itself. A failing run still replays byte
+   for byte from its seed. Its spec decides where the line runs, and whether the judge can drive
+   the binary that ships.
 
-Stage 2 can promote any of these candidates into this stage:
+**One conventional app** is built beside this stage, with the same brief and model that a charpente
+build gets. It shows how often an agent makes a business mistake at all, which decides how the
+full experiment has to be built.
+
+A spec of this stage can take in any of these candidates if its prototype shows that it works, and
+the early test of packs, the conventional app or the trial pair can promote one:
 
 - a report of the output fields no check reads, built by perturbing values the app sends
   out or returns. It is R4's oracle and has no row. It is unproven and may not work,
@@ -433,10 +437,13 @@ Stage 2 can promote any of these candidates into this stage:
   an app's shape";
 - mutants that delete a statement, the row "Mutants that delete a statement".
 
-**Stage 4: the gate.** Its work is the five exit criteria below, the last of them the full
-experiment.
+**Stage 4: the gate.** Its work is the six exit criteria below, the fifth of them the full
+experiment. Before that comes **one trial pair**, charpente with packs and the conventional stack,
+as the first public run: its predictions are published before it, its scorecard after it, win or
+lose. It shows that the rig works and what a run costs, and the full experiment's predictions
+aren't made blind. One pair can't show a rate.
 
-**Exit criteria:** 1.0 ships when all five hold.
+**Exit criteria:** 1.0 ships when all six hold.
 
 1. The verdict file carries everything stage 1 lists plus the promise pack's hash, and
    someone outside the project reproduces one verdict from the release artifacts alone.
@@ -450,14 +457,20 @@ experiment.
    during the upgrade. Stage 3's upgrade promise calls for this rehearsal between release
    candidates, and the promise itself starts at 1.0.0.
 5. The full experiment has run: two domains (billing, plus a scarce-allocation one such as
-   appointment slots), both arms, about 50 increments, hidden checks, and, partway through,
-   a policy change, a provider discrepancy and a charpente upgrade with work pending. Its
-   billing increments include the five moved from stage 2 (the stage 2 spec's §6, rows 15 to
-   19). Its record is published whatever it shows. 1.0 requires charpente to meet the predictions
+   appointment slots), both arms, 50 changes, hidden checks, and, partway through,
+   a policy change, a provider discrepancy and a charpente upgrade with work pending. It also
+   plants business bugs into finished apps and applies correct changes to them, and counts the
+   bugs let through and the correct changes refused. Its spec fixes both numbers beforehand:
+   30 planted and none missed says that fewer than one in ten gets through, 59 and none that
+   fewer than one in twenty does. Its
+   predictions are published before the run and its scorecard after it, whatever it shows. 1.0 requires charpente to meet the predictions
    registered before the run (the maintainer, 2026-11-26). If it misses, the record is published,
    the work fixes what the record found, and the experiment runs once more. If the rerun
    misses too, the work stops and the goal reopens (DECISIONS §16). 1.0 does not ship on a
    miss, and the experiment does not run a third time.
+6. The app under judgement runs in a process of its own, and can't write its own result: the
+   apps that got a green verdict from inside the shared process on 2027-01-01 get none, with the
+   fence switched off. A failing run still replays byte for byte from its seed.
 
 What 1.0 leaves out, and why, is in DECISIONS §16. Two of those items wait on the last two
 rows of the table below.
@@ -530,7 +543,9 @@ twin's review (2026-11-26), which parked the twin instead of building it. The ro
 that came from the test-speed work (2026-12-25), which left it unbuilt. A row whose
 trigger cell opens "In 1.0" is 1.0 work: the 1.0 section above schedules it, and it no
 longer waits on its trigger. A row whose trigger ends "Or stage 2 promotes it" can also be
-pulled into 1.0 by its baseline (stage 2). The last two rows come from the road-to-1.0 spec
+pulled into 1.0. Stage 2 as it was planned is not run (2027-01-01), so for these rows the early
+test of packs, the conventional app, the trial pair and the full experiment stand in its place.
+The last two rows come from the road-to-1.0 spec
 ([docs/superpowers/specs/2026-11-26-road-to-1-0-design.md](docs/superpowers/specs/2026-11-26-road-to-1-0-design.md),
 §4), which leaves both out of 1.0.
 
@@ -619,7 +634,7 @@ sells not having to operate it.
 | Single-writer throughput ceiling | Overrated | No network hop between logic and data; TigerBeetle/Redis-class evidence; publish honest benchmarks early |
 | Greenfield-only adoption | Accepted | Agents mint greenfield backends daily; distribution rides agent preference (MANIFESTO §3), not migration |
 | Convex/PocketBase move into the quadrant | Watch | Neither has determinism or Rust's compile-time oracle; DST-from-day-one is a multi-year retrofit for them, and that is the moat |
-| The thesis loses the experiment | Real; three models agreeing (two outside agents' reviews and Claude's) is not evidence | 1.0's baseline (stage 2) measures the thesis early, with its predictions registered before it runs; each experiment's record is published whatever it shows; the full experiment gets one rerun, and a second miss reopens the goal (DECISIONS §16) |
+| The thesis loses the experiment | Real; three models agreeing (two outside agents' reviews and Claude's) is not evidence | Since 2027-01-01 the early test of packs stands where the baseline (stage 2) stood: planted bugs and correct changes by somebody who has not seen the promises, the pass mark written down first, and a miss stops the work on packs; the trial pair and the full experiment publish their predictions before they run and their scorecards after, whatever they show; the full experiment gets one rerun, and a second miss reopens the goal (DECISIONS §16) |
 | The data promise taxes every release | Real from 1.0.0 | The sim will rehearse each release's upgrade path on snapshots before the release ships, so no one has to run it by hand |
 
 ## Non-goals (permanent)
