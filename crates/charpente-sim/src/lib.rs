@@ -3307,6 +3307,10 @@ fn app_config(seed: u64, faults_off: &[&'static str]) -> FaultConfig {
     cfg
 }
 
+/// The failure of a run whose check ended on another `Sim` than the one it was
+/// given: what it read of fault state, excused and drew went with that one.
+pub(crate) const REPLACED_SIM: &str = "the check replaced the Sim it was given, so nothing shows what this run drew, excused or read of fault state \u{2014} run the check on the Sim it is given, and keep a second one in a variable of its own";
+
 /// One run of `charpente test --sim` (harness.rs), under `app_config`.
 /// `choices` is the input sequence a replay feeds the workload (then 0s).
 // The same large-Err trade as `run_universe`.
@@ -3319,6 +3323,7 @@ pub(crate) fn run_app_universe(
 ) -> Result<UniverseEnd, UniverseFailure> {
     let cfg = app_config(seed, faults_off);
     let mut sim = Sim::with_faults(seed, cfg.clone());
+    let given = sim.world.clone();
     if let Some(c) = choices {
         sim.replay_choices(c);
     }
@@ -3342,6 +3347,7 @@ pub(crate) fn run_app_universe(
         }
     };
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut sim))) {
+        Ok(Ok(())) if !Arc::ptr_eq(&given, &sim.world) => Err(failure(&sim, REPLACED_SIM.into())),
         Ok(Ok(())) => Ok(end_of(&sim)),
         Ok(Err(msg)) => Err(failure(&sim, msg)),
         Err(payload) => Err(failure(&sim, panic_message(&*payload))),

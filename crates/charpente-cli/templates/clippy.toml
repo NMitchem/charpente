@@ -112,7 +112,7 @@ disallowed-methods = [
     { path = "charpente::serve::backup", reason = "charpente's production edge — only main.rs mounts it; anywhere else take the trait as an argument, as build_app does (DESIGN.md §1)" },
     { path = "charpente::serve::archive", reason = "charpente's production edge — only main.rs mounts it; anywhere else take the trait as an argument, as build_app does (DESIGN.md §1)" },
     # `sim_tests!` writes the one call a test needs, and allows it there itself.
-    { path = "charpente_sim::harness::main", reason = "only sim_tests! runs the harness, which writes the batch's report and ends the process — register the check there (GUIDE §8)" },
+    { path = "charpente_sim::harness::main", reason = "only the sim_tests! of tests/sim.rs runs the harness, which writes the package's one report and ends the process — register every check there (GUIDE §8)" },
 ]
 
 disallowed-types = [

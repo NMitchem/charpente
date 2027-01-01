@@ -3958,6 +3958,10 @@ here — it tells Cargo not to link the default libtest harness into that
 binary, so `charpente_sim::sim_tests! { ... }` can supply its own `main`
 instead, one that knows how to run many seeded runs and report on
 them, rather than running a fixed list of `#[test]` functions once each.
+A package has one `sim_tests!`, in `tests/sim.rs`, and a process runs one
+batch: a check that starts another ends the process with exit 2. Work on the
+`Sim` you are given, too. A run whose check put another in its place fails,
+since what it drew and excused went with the first.
 
 A workload is a plain function, `fn(&mut Sim) -> Result<(), String>`: `Ok(())`
 means the run passed; `Err(message)` means it didn't, and so does a
@@ -6343,8 +6347,8 @@ charpente test --sim [--runs N] [--seed 0x…] [--master-seed 0x…] \
   A batch also writes this JSON to
   `<dir>/<package>.json` when `CHARPENTE_SIM_REPORT_DIR=<dir>` is set (set by
   `charpente verdict`); stdout is unchanged, a `--seed` replay writes nothing,
-  and a write that fails exits 2. Each of `failures` lists every failing run, in seed order, as
-  `{check, seed, config, fired, outage, message, inputs, faults_off,
+  and a write that fails exits 2, as it does where a report already is. Each of
+  `failures` lists every failing run, in seed order, as `{check, seed, config, fired, outage, message, inputs, faults_off,
   first_message, not_shrunk, replays, repro}`, with `config` carrying every
   fault axis and `outage` the provider outage that opened in the run, as
   `{host, at_ns, refused}` (the opening call's virtual time and the calls
@@ -7193,7 +7197,15 @@ of its workspace: a sibling outside it, a directory its `exclude` names, or a
 skipped by the fence's clippy and never mutated, so each is refused by name
 before anything is built, with the fix (make it a member, or build against a
 published version). Every test of the
-judged packages judges: the `sim_tests!` batch, unit tests, goldens.
+judged packages judges: the `sim_tests!` batch, unit tests, goldens. A doc
+comment's example does not. A verdict neither compiles nor runs one, since
+clippy never reads it, so nothing would show what it does. `cargo test` runs
+them as ever, and a mutant that only such an example catches is a survivor here.
+
+**An old `charpente-sim` is refused.** A verdict judges an app built on
+`charpente-sim` 0.9 or later. An older one in `Cargo.lock` is refused before
+anything is built: move `charpente` and `charpente-sim` to one version together,
+or judge the app with the CLI of its own version.
 
 **An edited dependency is refused.** cargo checks a crate's checksum when it
 downloads it, and never reads its unpacked copy under `$CARGO_HOME/registry`
@@ -7238,11 +7250,13 @@ default is built, judged and hashed like any other. The run, in order:
    the verdict makes starts in the workspace root, where it reads the
    toolchain too, so a `rust-toolchain.toml` cannot select one toolchain for
    the record and another for the build.
-2. **The fence, forced from outside the app.** clippy runs over the judged
-   packages, and the workspace members only their tests build with, in both
-   profiles with charpente's deny-list, through
+2. **The fence, forced from outside the app.** clippy runs three times: over
+   the judged packages and their tests, in dev and in release, and over the
+   release binaries alone, as step 5 builds them. It lints a workspace member
+   that only the tests build with as they build it, and not that member's own
+   tests, which no step runs. Each run has charpente's deny-list, through
    `CLIPPY_CONF_DIR` at a copy of its own rather than the app's `clippy.toml`,
-   and with `--force-warn` for `clippy::disallowed_methods`,
+   and `--force-warn` for `clippy::disallowed_methods`,
    `clippy::disallowed_types` and `unsafe_code`, which no `allow`, `[lints]`
    table or rustflag can lower. So every deny-listed call ("The fence", §1) is
    reported at the line that makes it, whatever the app says, and so is each
@@ -7251,9 +7265,34 @@ default is built, judged and hashed like any other. The run, in order:
    (``unsafe code: usage of an `unsafe` block``): a block, an `unsafe extern`
    block, an `unsafe impl`, an attribute such as `no_mangle`, or a
    `global_asm!`, since foreign code and a symbol of the app's own can do what
-   the list names without naming it. rustc reports no `unsafe` that another
-   crate's macro writes, so a `macro_rules!` of the app's whose template writes
-   one is a hole at the template. The cargo configs are read by
+   the list names without naming it.
+
+   rustc reports no `unsafe` that another crate's macro writes, so the fence
+   also reads the text of every file those runs compiled. Each `unsafe`,
+   `no_mangle`, `export_name`, `link_section` or `global_asm` on a line where
+   rustc reported no use is a hole there: in a macro's template, in what its
+   caller hands it, or in code that a `cfg` left out. So is a `.rs` file whose
+   tokens it cannot read.
+
+   **What ships must be what was tested.** The tests and the sim are built with
+   debug assertions and with the dev-dependencies, and the release binaries with
+   neither. Two kinds of hole name code that only one of them holds. One is a
+   `cfg(debug_assertions)` of the app's own, as `cfg!(…)` or as an attribute;
+   `debug_assert!` is none. The other is a package that the binaries build with
+   other features than the tests do, at its `Cargo.toml`, with the features
+   named. cargo turns a dev-dependency's features on in every test build, so a
+   `features = ["test-util"]` there can leave the code that ships in no test.
+
+   **A test of the source's text judges nothing.** Each mutant changes the
+   source, so a test that compares it with a length or a copy fails on every
+   one, and the mutation run then reports all caught of tests that assert
+   nothing else. Each `include_str!` or `include_bytes!` of a source file the
+   mutation run changes is a hole at its line, in a test or in `src/`. So is one
+   whose path is not spelled out, as a string or as
+   `concat!(env!("CARGO_MANIFEST_DIR"), "/the/file")`. Data that the app embeds
+   is none.
+
+   The cargo configs are read by
    allowlist: a config may set `[net]`, `[http]`, `[registries]`,
    `[registry]`, `[term]` and `[cargo-new]`, which say how cargo fetches,
    prints and scaffolds, and every other key a config in the app's git work tree sets is a
@@ -7276,16 +7315,11 @@ default is built, judged and hashed like any other. The run, in order:
    and put it back. A compile error, or a warning under `-D warnings`, fails
    clippy.
 
-   **What the fence does not see.** What a published crate does when the app
-   calls it: a clock, a random number or a process started through one is no
-   hole, nor is an `unsafe` that its macro writes, and `Cargo.lock` is what
-   shows that the app has it. The examples in doc
-   comments, which the tests compile and run and clippy never reads. A number
-   made from an address, and what a `static` keeps from one sim run to the next
-   in the same process. What the app prints is not listed either, since nothing
-   in a verdict reads it.
-3. **The sim batch, as the baseline.** One `cargo test --no-fail-fast` over the
-   judged packages at the full count, with shrinking off. Each `sim_tests!`
+   What the fence does not see is under "What a green verdict cannot exclude",
+   below.
+3. **The sim batch, as the baseline.** One `cargo test --no-fail-fast --tests`
+   over the judged packages at the full count, with shrinking off. `--tests` is
+   every test but the doc examples. Each `sim_tests!`
    harness writes its batch's JSON ("Reading a batch" above) where the verdict
    reads it, so the batch runs once and its report is the record's sim section.
    That section carries every excused absence (each check's `excused`), and the
@@ -7293,7 +7327,9 @@ default is built, judged and hashed like any other. The run, in order:
    counts: the platform cannot check which request a missing effect belonged
    to, so the record keeps them for a reader to judge. Each check whose
    `read_fault_state` is above 0 is a `faultread` hole (below).
-   A package with a harness that writes no report is refused by name, and so
+   A package with a harness that writes no report is refused by name, as when a
+   check started a second batch. A second harness in a package is a hole where it
+   is, and its report never goes over the first's. Refused too
    is a report of a weaker batch than the one the record would name: run on
    another master seed than the drawn one, as a replay, as a quick pass, or at
    fewer runs than the full 256. A machine config's `[env]` reaches the
@@ -7494,10 +7530,12 @@ workspace-root-relative, as cargo-mutants spells files; a file outside the root
   source if it has one, line 0).
 - `fence`: one of step 2's findings: a deny-listed call, named by the path
   clippy reports, a use of `unsafe`, named `unsafe code: ` and what it is, a
-  `cfg(clippy)` predicate, a manifest `check-cfg` list that
-  names `clippy`, a cargo config key outside the allowed tables (its dotted
-  path, at the config file), a build script or a proc-macro crate (at its root
-  file, line 0). An unargued one's reason ends with what to use instead. A file
+  `cfg(clippy)` or `cfg(debug_assertions)` predicate, a package whose features
+  differ in the release binaries (at its `Cargo.toml`, line 0), a read of the
+  source that the mutation run changes, a manifest `check-cfg` list that
+  names `clippy` or `debug_assertions`, a cargo config key outside the allowed
+  tables (its dotted path, at the config file), a build script or a proc-macro
+  crate (at its root file, line 0). An unargued one's reason ends with what to use instead. A file
   rustc compiled that `cargo package` does not ship is one too, since the source
   hash does not cover it. One a build script wrote under its
   `OUT_DIR` is named `$OUT_DIR/<path>`, once for both profiles, with the
@@ -7578,6 +7616,29 @@ faultread <package>:0 <check>: unargued: argue it in verdict.toml with [[fault_r
 verdict.toml: [[<table>]] "<key>" argues a hole this run did not find: delete the entry
 verdict.toml: [[<table>]] "<key>" has no why: say why the hole is acceptable
 ```
+
+**What a green verdict cannot exclude.** The app runs in the same process as its
+judge, so an author who sets out to deceive can find a way that no list names.
+The fence is there for shortcuts and accidents, and it makes deceit visible in
+the source. Some ways are known, and no hole names them:
+
+- A published crate. Its function can read a clock or start a process, and its
+  macro can write `unsafe`. `Cargo.lock` is what shows that the app has it.
+- `charpente::launch`, which hands its closure the machine's disk and entropy.
+  Every `main.rs` calls it, so it is not on the list.
+- What else the release build does differently. An integer overflow panics in
+  the tests and wraps in the binary, unless `[profile.release]` sets
+  `overflow-checks = true`. A `debug_assert!`'s condition does not run there, and
+  `panic = "abort"` has a `cfg` of its own.
+- A number made from an address, and a `static` that outlives a sim run.
+- A check that returns `Ok(())` where it should fail. The mutation run shows it
+  only when no other test catches the mutant.
+
+If you don't trust the author, read what the verdict takes on trust: `tests/`,
+`verdict.toml`, each hole's line and the change to `Cargo.lock`. Then write a
+check of your own that the author has not seen, and run it. A verdict runs the
+app's tests and build scripts with your rights, so do it on a machine that
+holds nothing you would mind losing or showing.
 
 **The report and the exits.** The report on stdout names what was judged, each
 sim check's line, clippy's result, the mutation totals (or, when it did not

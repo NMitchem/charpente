@@ -1088,9 +1088,20 @@ impl CheckTally {
 /// once, here and nowhere else ([`HarnessArgs::with_env`]): `charpente test
 /// --mutants` turns shrinking off through it, and can pin the master seed and
 /// run a quick pass.
+///
+/// One batch per process: a check that started another from inside a run could
+/// report that one's result as its own, and end the process before the batch it
+/// is in could fail.
 // The harness's own edge: an app's `main` calls nothing ambient itself.
 #[allow(clippy::disallowed_methods)]
 pub fn main(tests: &[SimTest], package: &'static str) -> ! {
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        eprintln!(
+            "error: a second sim batch was started inside the first \u{2014} a process runs one, from the main that sim_tests! writes. Let a check return its result, and register every check in the one sim_tests! of tests/sim.rs"
+        );
+        std::process::exit(2);
+    }
     let args = HarnessArgs::parse(std::env::args().skip(1))
         .and_then(|args| args.with_env(|name| std::env::var_os(name)))
         .map(|args| args.with_package(package));
@@ -1187,19 +1198,26 @@ pub fn run(tests: &[SimTest], args: &HarnessArgs, out: &mut dyn std::io::Write) 
     batch_verdict(&batch).1
 }
 
-/// Writes a batch's JSON to `<dir>/<package>.json`; the error is the whole
-/// message, naming the path, the cause and the fix.
+/// Writes a batch's JSON to `<dir>/<package>.json`, never over one that is
+/// there; the error is the whole message, naming the path, the cause and the fix.
 fn write_report(dir: &std::path::Path, package: &str, json: &str) -> Result<(), String> {
     let path = dir.join(format!("{package}.json"));
     // The verdict's one copy of the batch it reports; edge output, after
     // every run has finished.
-    #[allow(clippy::disallowed_methods)]
-    std::fs::write(&path, json).map_err(|e| {
-        format!(
-            "error: could not write the sim report to {}: {e} \u{2014} create the directory, or \
-             point {REPORT_DIR_ENV} at a writable one",
-            path.display()
-        )
+    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+    let written = std::fs::File::create_new(&path)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, json.as_bytes()));
+    let at = path.display();
+    written.map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => format!(
+            "error: {at} already holds a batch's report, and a second one would hide its checks \
+             \u{2014} a package has one sim_tests! harness: register every check in \
+             tests/sim.rs, and if the report is an earlier run's, remove it"
+        ),
+        _ => format!(
+            "error: could not write the sim report to {at}: {e} \u{2014} create the directory, \
+             or point {REPORT_DIR_ENV} at a writable one"
+        ),
     })
 }
 
@@ -3946,6 +3964,44 @@ mod tests {
             &["--seed", "0x1234", "--format", "json"],
         );
         assert_eq!(read_fault_state(&json, "via_alias"), 1, "{json}");
+    }
+
+    /// A check is judged on the `Sim` it was given. What the run read of fault
+    /// state, excused and drew is on that one, so a check that put another in
+    /// its place and returned `Ok` would leave none of it in the report. Each
+    /// such run fails, and says what to do; one that swaps it back is as any
+    /// other.
+    #[test]
+    fn a_check_that_replaces_its_sim_fails_every_run_by_name() {
+        fn reads_then_replaces(sim: &mut Sim) -> Result<(), String> {
+            let _ = sim.coverage();
+            *sim = Sim::new(sim.seed());
+            Ok(())
+        }
+        fn swaps_it_back(sim: &mut Sim) -> Result<(), String> {
+            let mut other = Sim::new(sim.seed());
+            std::mem::swap(sim, &mut other);
+            let _ = other.coverage();
+            std::mem::swap(sim, &mut other);
+            Ok(())
+        }
+        let tests = [
+            sim_test("reads_then_replaces", reads_then_replaces),
+            sim_test("swaps_it_back", swaps_it_back),
+        ];
+        let (code, json) = run_to_string(
+            &tests,
+            &["--runs", "4", "--master-seed", "0x5", "--format", "json"],
+        );
+        assert_eq!(code, 1, "{json}");
+        assert!(json.contains(crate::REPLACED_SIM), "{json}");
+        assert!(
+            json.contains(
+                "{\"check\":\"reads_then_replaces\",\"status\":\"FAILED\",\"passed\":0,\"failed\":4"
+            ),
+            "{json}"
+        );
+        assert_eq!(read_fault_state(&json, "swaps_it_back"), 4, "{json}");
     }
 
     /// The simulator's own reads of fault state mark nothing: `Drive` (its
@@ -7547,6 +7603,40 @@ mod tests {
         let (_, json) = run_with(&[], &[&flags[..], &["--format", "json"]].concat());
         let written = std::fs::read_to_string(dir.join("app.json")).unwrap();
         assert_eq!(format!("{written}\n"), json);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two harnesses of one package report under one name. The second is refused
+    /// by name, with the first one's report as it was: written over, the checks of
+    /// one of them would be in no record.
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_second_batch_never_writes_over_a_report() {
+        let dir = scratch("second-report");
+        let batch = |check: &'static str| {
+            let args = with_env(
+                &["--runs", "2", "--master-seed", "0x1234"],
+                &[(REPORT_DIR_ENV, dir.to_str().unwrap())],
+            )
+            .unwrap()
+            .with_package("app");
+            run(&[sim_test(check, always_ok)], &args, &mut Vec::new())
+        };
+        let path = dir.join("app.json");
+        assert_eq!(batch("first"), 0);
+        let first = std::fs::read_to_string(&path).unwrap();
+        assert!(first.contains("\"check\":\"first\""), "{first}");
+        assert_eq!(batch("second"), 2);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), first);
+        assert_eq!(
+            write_report(&dir, "app", "{}").unwrap_err(),
+            format!(
+                "error: {} already holds a batch's report, and a second one would hide its \
+                 checks \u{2014} a package has one sim_tests! harness: register every check in \
+                 tests/sim.rs, and if the report is an earlier run's, remove it",
+                path.display()
+            )
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

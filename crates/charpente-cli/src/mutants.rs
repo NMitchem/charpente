@@ -985,12 +985,22 @@ fn mutants_argv(opts: &Opts, out_dir: &std::path::Path) -> Vec<String> {
         argv.push("--test-package".into());
         argv.push(pkg.clone());
     }
-    for arg in property_args(opts.property.as_deref()) {
+    let no_doctests = opts.no_doctests.then_some(NO_DOCTESTS);
+    for arg in no_doctests
+        .into_iter()
+        .chain(property_args(opts.property.as_deref()))
+    {
         argv.push("--cargo-test-arg".into());
         argv.push(arg.into());
     }
     argv
 }
+
+/// `cargo test`'s flag for every test it runs by default but the doctests.
+/// clippy never reads a doc comment's example, so no fence covers one, and it
+/// runs as a program of its own: one could write a batch's report, or fail on
+/// any mutant without running the code. A verdict runs none.
+const NO_DOCTESTS: &str = "--tests";
 
 /// `n` and `noun`, plural unless `n` is 1.
 fn count(n: u64, noun: &str) -> String {
@@ -1213,9 +1223,9 @@ pub(crate) struct Baseline {
 /// The unmutated tests over `packages` at the full count, built in `target`:
 /// the build and the timed `cargo test` that `time_the_package_set` runs, with
 /// `REPORT_DIR_ENV` set to `report_dir` on the test run alone, so each sim
-/// harness among them writes its batch's JSON there. `--no-fail-fast`, so a test target that
-/// fails before a sim harness's does not keep the batch from running and
-/// writing its report. A red run is `Ok` with `green: false`, its output
+/// harness among them writes its batch's JSON there, and no doctest runs
+/// (`NO_DOCTESTS`). `--no-fail-fast`, so a test target that fails before a sim
+/// harness's does not keep the batch from running and writing its report. A red run is `Ok` with `green: false`, its output
 /// printed; `Err` is a build that failed or a run that did not start.
 pub(crate) fn full_count_baseline(
     dir: &str,
@@ -1229,7 +1239,7 @@ pub(crate) fn full_count_baseline(
         dir,
         Some(target),
         packages,
-        &["--no-fail-fast"],
+        &["--no-fail-fast", NO_DOCTESTS],
         master_seed,
         None,
         Some(report_dir),
@@ -2067,6 +2077,9 @@ pub(crate) struct Opts {
     /// Pass `--no-config` to cargo-mutants, so the tree's own
     /// `.cargo/mutants.toml` hides nothing. No flag sets it.
     pub(crate) no_config: bool,
+    /// Judge the mutants with no doctest (`NO_DOCTESTS`), as the baseline the
+    /// caller ran did. No flag sets it.
+    pub(crate) no_doctests: bool,
     /// The wall time of a full-count `cargo test` over `test_packages` the
     /// caller ran green, in place of the verb's own (`execute`). No flag sets
     /// it.
@@ -2170,6 +2183,7 @@ fn parse(args: &[String]) -> Result<Opts, i32> {
         first_runs,
         master_seed,
         no_config: false,
+        no_doctests: false,
         baseline_secs: None,
         packages: Vec::new(),
         out_dir: None,
@@ -2821,6 +2835,12 @@ mod tests {
             ["--package", "app", "--package", "app-core"]
         );
         assert_eq!(argv.iter().filter(|a| *a == "--package").count(), 2);
+        // A verdict runs no doctest, which no fence covers; `test --mutants` does.
+        assert!(!argv.contains(&"--tests".to_string()), "{argv:?}");
+        opts.no_doctests = true;
+        opts.property = None;
+        let argv = mutants_argv(&opts, out);
+        assert_eq!(argv[argv.len() - 2..], ["--cargo-test-arg", "--tests"]);
     }
 
     /// `test --mutants` writes its run directory under `--dir`'s `target/`, and a
@@ -2936,7 +2956,7 @@ mod tests {
         std::fs::write(
             dir.join("src/lib.rs"),
             format!(
-                "#[test]\nfn writes() {{\n    let dir = std::env::var(\"{REPORT_DIR_ENV}\").unwrap();\n    \
+                "/// A doc comment's example, which a verdict never runs.\n/// ```\n/// panic!(\"ran\")\n/// ```\npub fn documented() {{}}\n#[test]\nfn writes() {{\n    let dir = std::env::var(\"{REPORT_DIR_ENV}\").unwrap();\n    \
                  std::fs::write(std::path::Path::new(&dir).join(\"green.json\"), \"{{}}\").unwrap();\n}}\n"
             ),
         )

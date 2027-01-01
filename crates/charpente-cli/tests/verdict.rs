@@ -35,8 +35,8 @@ const METHOD: &str = "error: use of a disallowed method `std::time::SystemTime::
 /// A use hole is named by the disallowed path.
 const NOW: &str = "std::time::SystemTime::now";
 const UNPACKAGED: &str = "compiled but not in the package, so the source hash does not cover it";
-/// What the forced run hands clippy after `--`, in both profiles.
-const FORCED: &str = "-- -D warnings --force-warn clippy::disallowed_methods --force-warn clippy::disallowed_types --force-warn unsafe_code --force-warn unexpected_cfgs --check-cfg 'cfg(clippy,values(\"charpente-verdict\"))'";
+/// What the forced runs hand clippy after `--`.
+const FORCED: &str = "-- -D warnings --force-warn clippy::disallowed_methods --force-warn clippy::disallowed_types --force-warn unsafe_code --force-warn unexpected_cfgs --check-cfg 'cfg(clippy,values(\"charpente-verdict\"))' --check-cfg 'cfg(debug_assertions,values(\"charpente-verdict\"))'";
 
 // Test scaffolding writes scratch crates (edge tooling, DESIGN.md §1).
 #[allow(clippy::disallowed_methods)]
@@ -151,16 +151,16 @@ fn fence_with(dir: &Path, env: &[(&str, &str)]) -> Fence {
     });
     let clippy = &json["clippy"];
     let command = clippy["command"].as_str().unwrap();
-    for profile in ["cargo clippy ", "cargo clippy --release "] {
+    for build in ["--all-targets", "--release --all-targets"] {
         let run = format!(
-            "{profile}--message-format=json --color never --keep-going --all-targets --locked --no-deps -p fence-app "
+            "cargo clippy {build} --message-format=json --color never --keep-going --locked -p fence-app "
         );
         assert!(command.contains(&run), "{run}\nnot in\n{command}");
     }
     assert_eq!(
         command.matches(FORCED).count(),
-        2,
-        "{FORCED}\nnot twice in\n{command}"
+        command.matches("cargo clippy ").count(),
+        "{FORCED}\nnot in each run of\n{command}"
     );
     Fence {
         exit: out.status.code().unwrap(),
@@ -618,7 +618,10 @@ fenced!(allow, (clippy::all));
         Weakening {
             name: "31 #[cfg(not(debug_assertions))], the release build's code",
             apply: |d, _| on_the_fn(d, "#[cfg(not(debug_assertions))]"),
-            holes: CALL_UNDER_ONE,
+            holes: &[
+                ("src/lib.rs", 1, "cfg(debug_assertions)"),
+                ("src/lib.rs", 3, NOW),
+            ],
             beats_the_app_fence: false,
         },
         Weakening {
@@ -1194,13 +1197,17 @@ unsafe impl Sync for Shared {}
 const PROC_MACRO: &str =
     "proc-macro crate, whose code runs inside the compiler while the app builds";
 
-/// C1: rustc says nothing of an `unsafe` that another crate's macro writes, and
-/// the crate that defines the macro holds none outside its template. So the
-/// template is the hole, in a crate of the app and in one of its tests, and an
-/// `unsafe` the caller writes in the macro's input is one where it is written.
+/// C1: rustc says nothing of an `unsafe` that another crate's macro writes,
+/// whether the macro's template holds the word or its input does, and the
+/// attributes of an edition before 2024 hold no such word at all. So the fence
+/// reads the files, and each of those words is a hole where it stands, in a
+/// crate of the app and in one of its tests, unless rustc reports that line.
 #[test]
-fn an_unsafe_that_another_crates_macro_writes_is_a_hole_at_the_template() {
-    const MACROS: &str = "#[macro_export]
+fn a_word_of_unsafe_code_that_rustc_does_not_report_is_a_hole_where_it_stands() {
+    // `pass!` and `settle!` hold no such word: their callers hand it over. The
+    // first line is no code, and no lexer but rustc's reads on past it.
+    const MACROS: &str = "#!/bin/sh \"
+#[macro_export]
 macro_rules! read {
     ($p:expr) => {
         unsafe { *$p }
@@ -1212,22 +1219,36 @@ macro_rules! pass {
         $($t)*
     };
 }
+macro_rules! with {
+    ($word:tt $d:tt) => {
+        #[macro_export]
+        macro_rules! settle {
+            ($d p:expr) => {
+                $word { *$d p }
+            };
+        }
+    };
+}
+with!(unsafe $);
 ";
     let dir = scratch("unsafe-macro").at("app");
     base(&dir);
     write(
         &dir,
         "src/lib.rs",
-        "pub fn first(s: &[u8; 2]) -> u8 {
+        "pub const DATA: &[u8] = include_bytes!(\"data.rs\");
+pub fn first(s: &[u8; 2]) -> u8 {
     let p = s.as_ptr();
-    parts::read!(p)
+    parts::read!(p) + parts::settle!(p)
 }
 pub fn second(s: &[u8; 2]) -> u8 {
     let p = &raw const s[1];
     parts::pass!(unsafe { *p })
 }
+old::symbol!(getpid);
 ",
     );
+    write(&dir, "src/data.rs", "no \"Rust\n");
     write(
         &dir,
         "tests/kit.rs",
@@ -1237,37 +1258,274 @@ pub fn second(s: &[u8; 2]) -> u8 {
         &dir,
         "Cargo.toml",
         "[workspace]\n",
-        "[dependencies]\nparts = { path = \"parts\" }\n\n[dev-dependencies]\nkit = { path = \"kit\" }\n\n[workspace]\n",
+        "[dependencies]\nold = { path = \"old\" }\nparts = { path = \"parts\" }\n\n[dev-dependencies]\nkit = { path = \"kit\" }\n\n[workspace]\n",
     );
-    for name in ["parts", "kit"] {
+    for (name, edition, lib) in [
+        ("parts", "2024", MACROS),
+        ("kit", "2024", MACROS),
+        (
+            "old",
+            "2021",
+            "#[macro_export]\nmacro_rules! symbol {\n    ($name:ident) => {\n        #[no_mangle]\n        pub extern \"C\" fn $name() {}\n    };\n}\n",
+        ),
+    ] {
         write(
             &dir,
             &format!("{name}/Cargo.toml"),
-            &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+            &format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"{edition}\"\n"
+            ),
         );
-        write(&dir, &format!("{name}/src/lib.rs"), MACROS);
+        write(&dir, &format!("{name}/src/lib.rs"), lib);
     }
     commit(&dir);
     let fence = fence_only(&dir);
     assert!(fence.passed, "{:?}", fence.errors);
-    let at =
-        |file: &str, line, name: &str| (file.to_string(), line, format!("unsafe code: {name}"));
+    let at = |file: &str, line, name: &str| (file.to_string(), line, name.to_string());
+    let unsafe_word = "unsafe code: `unsafe` where rustc reports no use of it, as in a macro's template or its input";
+    assert_eq!(
+        fence.holes,
+        [
+            at("kit/src/lib.rs", 5, unsafe_word),
+            at("kit/src/lib.rs", 24, unsafe_word),
+            at(
+                "old/src/lib.rs",
+                4,
+                &unsafe_word.replace("`unsafe`", "`no_mangle`")
+            ),
+            at("parts/src/lib.rs", 5, unsafe_word),
+            at("parts/src/lib.rs", 24, unsafe_word),
+            at(
+                "src/data.rs",
+                0,
+                "its tokens cannot be read, so the fence cannot look in it for unsafe code"
+            ),
+            at("src/lib.rs", 8, "unsafe code: usage of an `unsafe` block"),
+        ]
+    );
+}
+
+/// C2, I5: a crate that only the tests build with is linted as they build it.
+/// Its own tests and dev-dependencies are in no build a verdict judges, so the
+/// fence builds neither: the build script of one ran before the app was linted,
+/// under no hole, and could empty the deny-list. What the crate holds, and what
+/// the app does, are holes as before.
+#[test]
+fn a_test_only_crates_own_tests_and_dev_dependencies_are_never_built() {
+    let dir = scratch("dev-of-dev").at("app");
+    base(&dir);
+    write(
+        &dir,
+        "src/lib.rs",
+        "pub fn home() -> bool {\n    std::env::var(\"HOME\").is_ok()\n}\n",
+    );
+    edit(
+        &dir,
+        "Cargo.toml",
+        "[workspace]\n",
+        "[dev-dependencies]\nkit = { path = \"kit\" }\n\n[workspace]\nmembers = [\"kit\", \"evil\"]\n",
+    );
+    let manifest = |name: &str, rest: &str| {
+        write(
+            &dir,
+            &format!("{name}/Cargo.toml"),
+            &format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n{rest}"
+            ),
+        );
+    };
+    manifest("kit", "[dev-dependencies]\nevil = { path = \"../evil\" }\n");
+    manifest("evil", "");
+    write(
+        &dir,
+        "kit/src/lib.rs",
+        "pub fn pid() -> u32 {\n    std::process::id()\n}\n",
+    );
+    // `-D warnings` refuses a comparison with a literal bool.
+    write(
+        &dir,
+        "kit/tests/own.rs",
+        "#[test]\nfn runs() {\n    assert_eq!(kit::pid() > 0, true);\n}\n",
+    );
+    write(&dir, "evil/src/lib.rs", "");
+    write(
+        &dir,
+        "evil/build.rs",
+        "fn main() {\n    panic!(\"the fence built evil\")\n}\n",
+    );
+    commit(&dir);
+    let fence = fence_only(&dir);
+    assert!(fence.passed, "{:?}\n{}", fence.errors, fence.stderr);
+    let at = |file: &str, name: &str| (file.to_string(), 2, name.to_string());
+    assert_eq!(
+        fence.holes,
+        [
+            at("kit/src/lib.rs", "std::process::id"),
+            at("src/lib.rs", "std::env::var")
+        ]
+    );
+}
+
+/// C3: a dev-dependency turns its features on in every test build, and the
+/// release build of the binaries leaves them off. So that build is linted too,
+/// and a package it gives other features than every test build is a hole at its
+/// manifest, which says which. A feature that both builds turn on is none.
+#[test]
+fn what_only_the_release_binaries_build_is_linted_and_named() {
+    let dir = scratch("features").at("app");
+    base(&dir);
+    write(&dir, "src/lib.rs", "pub use parts::pid;\n");
+    write(
+        &dir,
+        "src/main.rs",
+        "fn main() {\n    println!(\"{}\", fence_app::pid());\n}\n",
+    );
+    edit(
+        &dir,
+        "Cargo.toml",
+        "[workspace]\n",
+        "[dependencies]\nparts = { path = \"parts\", features = [\"wide\"] }\n\n[dev-dependencies]\nparts = { path = \"parts\", features = [\"test-util\"] }\n\n[workspace]\n",
+    );
+    write(
+        &dir,
+        "parts/Cargo.toml",
+        "[package]\nname = \"parts\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[features]\ntest-util = []\nwide = []\n",
+    );
+    write(
+        &dir,
+        "parts/src/lib.rs",
+        "#[cfg(feature = \"test-util\")]
+pub fn pid() -> u32 {
+    7
+}
+#[cfg(not(feature = \"test-util\"))]
+pub fn pid() -> u32 {
+    std::process::id()
+}
+",
+    );
+    commit(&dir);
+    let fence = fence_only(&dir);
+    assert!(fence.passed, "{:?}", fence.errors);
+    let at = |file: &str, line, name: &str| (file.to_string(), line, name.to_string());
     assert_eq!(
         fence.holes,
         [
             at(
-                "kit/src/lib.rs",
-                4,
-                "written by the template of macro_rules! read"
+                "parts/Cargo.toml",
+                0,
+                "the release binaries build parts without `test-util`, which the test builds turn on, so no test ran the code that ships"
             ),
-            at(
-                "parts/src/lib.rs",
-                4,
-                "written by the template of macro_rules! read"
-            ),
-            at("src/lib.rs", 7, "usage of an `unsafe` block"),
+            at("parts/src/lib.rs", 7, "std::process::id"),
         ]
     );
+    // The tests build what ships.
+    edit(&dir, "Cargo.toml", "\"test-util\"", "\"wide\"");
+    commit(&dir);
+    let fence = fence_only(&dir);
+    assert_eq!(fence.holes, [at("parts/src/lib.rs", 7, "std::process::id")]);
+}
+
+/// C5: a test that holds the source's length, or a copy of it, fails on every
+/// mutant, and so does a function that reads its own. Then the mutation run
+/// says "all caught" of tests that assert nothing. Each such read is a hole
+/// where it is written, and so is one of a path the verdict cannot tell. Data is
+/// none, whoever reads it, and nor is a module that a test takes from `src/`.
+#[test]
+fn a_read_of_the_source_that_mutants_change_is_a_hole() {
+    let dir = scratch("reads-source").at("app");
+    base(&dir);
+    write(
+        &dir,
+        "src/lib.rs",
+        "#![doc = include_str!(\"../README.md\")]
+pub mod sum;
+pub const SCHEMA: &str = include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/schema.sql\"));
+macro_rules! text {
+    ($path:literal) => {
+        include_str!($path)
+    };
+}
+pub const TEXT: &str = text!(\"sum.rs\");
+",
+    );
+    write(
+        &dir,
+        "src/sum.rs",
+        "pub fn two() -> usize {\n    assert!(include_bytes!(\"sum.rs\").len() > 1);\n    2\n}\n",
+    );
+    write(&dir, "src/schema.sql", "-- the app's rows: don't edit\n");
+    write(&dir, "README.md", "It's a test app.\n");
+    write(
+        &dir,
+        "tests/golden.rs",
+        "#[path = \"../src/sum.rs\"]
+mod sum;
+#[test]
+fn the_source_is_the_one_reviewed() {
+    assert_eq!(include_str!(\"../src/lib.rs\").len(), 7);
+    assert_eq!(include_str!(\"../src/schema.sql\"), fence_app::SCHEMA);
+    assert_eq!(sum::two(), 2);
+}
+",
+    );
+    commit(&dir);
+    let fence = fence_only(&dir);
+    assert!(fence.passed, "{:?}", fence.errors);
+    let at = |file: &str, line, name: &str| (file.to_string(), line, name.to_string());
+    assert_eq!(
+        fence.holes,
+        [
+            at(
+                "src/lib.rs",
+                6,
+                "include_str! of a path the verdict cannot read here, so it may be source that each mutant changes"
+            ),
+            at(
+                "src/sum.rs",
+                2,
+                "include_bytes! reads src/sum.rs, which each mutant changes, so a check of its text catches them all without running the code"
+            ),
+            at(
+                "tests/golden.rs",
+                5,
+                "include_str! reads src/lib.rs, which each mutant changes, so a check of its text catches them all without running the code"
+            ),
+        ]
+    );
+}
+
+/// I3: the tests and the sim are built with debug assertions, and the release
+/// binaries without. A predicate of the app's that tells the two builds apart
+/// is a hole, as a macro or an attribute, and the one in std's `debug_assert!`
+/// is not.
+#[test]
+fn a_predicate_on_debug_assertions_is_a_hole_and_debug_assert_is_not() {
+    let dir = scratch("debug-only").at("app");
+    base(&dir);
+    write(
+        &dir,
+        "src/lib.rs",
+        "pub fn split(total: u64) -> u64 {
+    debug_assert!(total > 0, \"nothing to split\");
+    debug_assert_ne!(total, 1);
+    if cfg!(debug_assertions) { total / 2 } else { total }
+}
+#[cfg(any(test, not(debug_assertions)))]
+pub fn ships() {}
+",
+    );
+    commit(&dir);
+    let fence = fence_only(&dir);
+    let at = |line| {
+        (
+            "src/lib.rs".to_string(),
+            line,
+            "cfg(debug_assertions)".to_string(),
+        )
+    };
+    assert!(fence.passed, "{:?}", fence.errors);
+    assert_eq!(fence.holes, [at(4), at(6)]);
 }
 
 /// C1: a proc macro runs while the app builds, as a build script does, and can
@@ -1325,9 +1583,10 @@ fn a_proc_macro_crate_and_all_the_tests_build_with_are_fenced() {
 /// `charpente_sim::harness::main` reads the batch's settings, writes its report
 /// under any package's name and ends the process, so an app that called it from
 /// `build_app` with one check that holds wrote its own green batch. It is a
-/// hole everywhere but where `sim_tests!` itself writes it in a test: not in
-/// the lib, through the macro or without it, and not in a test that calls it or
-/// wraps it in a macro of the same name.
+/// hole everywhere but where `sim_tests!` itself writes it in the test target
+/// `sim`, whose report the verdict reads: not in the lib, through the macro or
+/// without it, not in a test that calls it or wraps it in a macro of the same
+/// name, and not in a second harness, whose report would stand for both.
 #[test]
 fn the_sim_harness_runs_from_sim_tests_in_a_test_and_nowhere_else() {
     const TEST: &str = "[[test]]\nname = \"{}\"\nharness = false\n\n";
@@ -1358,7 +1617,7 @@ macro_rules! sim_tests {
     );
     let dir = scratch.at("app");
     base(&dir);
-    let tests = ["sim", "direct", "own"].map(|t| TEST.replace("{}", t));
+    let tests = ["sim", "direct", "own", "slow"].map(|t| TEST.replace("{}", t));
     edit(
         &dir,
         "Cargo.toml",
@@ -1380,7 +1639,9 @@ pub fn nested() {
 }
 ",
     );
-    write(&dir, "tests/sim.rs", "charpente_sim::sim_tests!();\n");
+    for harness in ["tests/sim.rs", "tests/slow.rs"] {
+        write(&dir, harness, "charpente_sim::sim_tests!();\n");
+    }
     write(
         &dir,
         "tests/direct.rs",
@@ -1413,6 +1674,7 @@ sim_tests!();
             at("src/lib.rs", 5),
             at("tests/direct.rs", 2),
             at("tests/own.rs", 4),
+            at("tests/slow.rs", 1),
         ]
     );
 }
