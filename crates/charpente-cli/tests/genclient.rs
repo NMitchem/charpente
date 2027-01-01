@@ -11,6 +11,8 @@
 //! file instead — `check-client` compares the committed bytes against freshly
 //! generated ones, so the oracle under test is exercised identically.
 
+mod support;
+
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -24,7 +26,7 @@ mod scratch;
 // integration tests are separate binaries, so the helper is per-file).
 #[allow(clippy::disallowed_methods)]
 fn charpente() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_charpente"))
+    support::without_package_env(Command::new(env!("CARGO_BIN_EXE_charpente")))
 }
 
 fn invoicing_dir() -> String {

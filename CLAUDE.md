@@ -65,6 +65,13 @@ rows marked "In 1.0" are 1.0 work.
   ok"`. Never conclude it from the absence of `FAILED`, and note that a `grep` matching
   nothing exits 1, so under `set -o pipefail` "nothing failed" and "the check itself
   broke" produce the same status.
+- Full test suite, faster: `scripts/test.py` is that same `cargo test` command with the test
+  programs started side by side, in place of the third command above before a merge. It takes
+  any `cargo test` arguments (`scripts/test.py -p charpente`), and its output is counted the
+  same way. It is green only if every program cargo announced was started, exited 0 and
+  printed its result line, so it also fails a program that calls `exit(0)` halfway, which
+  `cargo test` passes. The seconds in its table decide only the order: a stale one costs
+  time, never a test. CI runs plain `cargo test`.
 - One test file: `cargo test -p charpente --test kernel` — suites live in each workspace
   member's `tests/` (charpente: archive/auth/clock/describe/group_commit/http/intents/kernel/outbound/realtime/
   replication/tenant/transactions/typed_tables/wire; charpente-core: describe_tables/engine/
