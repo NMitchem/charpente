@@ -104,6 +104,8 @@
 ### Misplaced rows
 For a table with a field before `id`, or a hand-written `Row` that doesn't encode its id first, that got a new version on 0.8.2 or older (under Fixed, "A new version of a table keeps every row"). `Price` stands for your table. Use the first way if it is open to you. It is exact, and the second one can't be.
 
+**Look at every node.** A follower that was behind when the new version started can have misplaced rows where its primary has none. It needs neither way: clear its data directory and start it again, and it gets a copy of the primary's store.
+
 **1. From the log.** This is open if the new version was only ever refused on the old release ("has unrecovered writes from the previous binary") and never served: it misplaces the rows in the start that it refuses, and migrates them in the next one. And `wal/00000000000000000000.log` has to exist. Then this release refuses the migration ("it says it is row …") and names this way.
 1. Stop the node and copy its data directory. Work on the copy.
 2. Delete `tables.redb` in the copy, and nothing else.
