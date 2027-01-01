@@ -76,7 +76,7 @@ rows marked "In 1.0" are 1.0 work.
   member's `tests/` (charpente: archive/auth/clock/describe/group_commit/http/intents/kernel/outbound/realtime/
   replication/tenant/transactions/typed_tables/wire; charpente-core: describe_tables/engine/
   group_commit/indexes/materialize/migrate_apply/migration_gate/migrations/store_latch;
-  charpente-sim: crash_recovery/determinism/drive/events/net_partition/wal; charpente-cli: cli/ctl/
+  charpente-sim: crash_recovery/determinism/drive/events/net_partition/prints/wal; charpente-cli: cli/ctl/
   demo/describe/genclient/new/repro_meta/restore/verdict; charpente-tsgen: revive/routes/types;
   charpente-macros: trybuild; edge-harness: acked_durable/clock_restart/failover/hunts/outbound/
   realtime_resume/smoke/tenant_wire/unopenable_store; bench-harness: app/compile/compile_bench_script/harness/phase_trace;

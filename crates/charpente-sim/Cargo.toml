@@ -11,5 +11,10 @@ repository.workspace = true
 charpente-core.workspace = true
 charpente.workspace = true
 
+# sim_tests! makes this one's main.
+[[test]]
+name = "prints"
+harness = false
+
 [lints]
 workspace = true

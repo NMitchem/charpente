@@ -3528,7 +3528,8 @@ macro_rules! sim_tests {
                     ::std::process::exit(2);
                 }
             };
-            let code = $crate::harness::run(tests, &args, &mut ::std::io::stdout().lock());
+            // Not `.lock()`: the app's runs may print, and would wait for it.
+            let code = $crate::harness::run(tests, &args, &mut ::std::io::stdout());
             ::std::process::exit(code);
         }
     };
