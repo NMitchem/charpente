@@ -11303,9 +11303,9 @@ is lost together with the app, and its syncs hold up the app's commits. In docs/
 backup costs a running app") the median reply there took 12 ms instead of 7 while a full copy was
 made, and under full load the app took 8% fewer requests. With a stand-in for a bucket on another
 machine, full load showed no measurable cost. Under a steady load the runs disagreed too much to say,
-so measure your own app if a few milliseconds matter. A full copy is made at the first commit, and
-again after 17 minutes of steady writing at the earliest, or once the bucket is back after an outage
-that left a gap (below).
+so measure your own app if a few milliseconds matter. A full copy is made at the first commit, or at
+the start if the app has data already. Another is made after 17 minutes of steady writing at the
+earliest, or once the bucket is back after an outage that left a gap (below).
 
 With the bucket on the data directory's filesystem, `launch` prints this at every start, and starts:
 
@@ -11543,8 +11543,9 @@ backup and leaves the old one alone.
 ```
 
 **Coming from 0.8, give the node a new prefix.** 0.8 kept no receipt, so on the old prefix the
-archive stops with the notice above. The old backup stays as it is: delete it once `caught up`
-has printed for the new one.
+archive stops with the notice above. It stops with the one about another writer (below) if
+`--archive-to` takes the place of an `ArchiveConfig` whose `writer` wasn't the prefix. Either way
+the old backup stays as it is: delete it once `caught up` has printed for the new one.
 
 **The app goes on serving with no backup**, its exit code doesn't change, and there is no
 health value to poll: stderr is where it shows. So the notice prints again every 10 minutes for
