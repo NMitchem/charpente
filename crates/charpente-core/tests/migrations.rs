@@ -2841,9 +2841,8 @@ fn a_write_into_a_table_that_waits_for_its_migration_is_refused_by_name() {
             e.to_string(),
             "table \"Late\" is still at version 1 and this binary writes version 3: the migration \
              has not run yet, and a row of the new version among the old ones could be read by \
-             neither build. The transaction was refused and nothing was written. Fix: call \
-             Db::migrate_schema before the first write to the table, or start the app's node, \
-             which migrates before it serves, and write then (GUIDE §12)",
+             neither build. The transaction was refused and nothing was written. Fix: start the \
+             app's node, which migrates before it serves, and write then (GUIDE §12)",
             "{write}"
         );
     }
@@ -2967,9 +2966,9 @@ fn every_typed_read_refuses_a_table_that_waits_for_its_migration() {
     assert_eq!(
         err.to_string(),
         "table \"Late\" can't be read on this node yet: its rows are waiting for their migration \
-         from version 1 to version 3, which is the one this binary reads. Call Db::migrate_schema \
-         first, or start the app's node, which migrates before it serves (GUIDE §12, \"Reading a \
-         table that waits for its migration\")"
+         from version 1 to version 3, which is the one this binary reads. Start the app's node, \
+         which migrates before it serves, and read then (GUIDE §12, \"Reading a table that waits \
+         for its migration\")"
     );
     let raw = db.snapshot().unwrap().scan_raw("Late", false).unwrap();
     assert_eq!(raw.len(), 3);

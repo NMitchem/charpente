@@ -10020,8 +10020,7 @@ then. If a type has been renamed since, give it its old name where the old shape
 
 What it can't see:
 
-- a field's type whose own `Codec` or meaning changed under the same name. Keep the old type
-  beside the old shape, and name it there as it was named then;
+- a field's type whose own `Codec` or meaning changed under the same name (the next section);
 - a shape of a version that no row is at, in the tables or in the log. In 1 → 2 → 3 over rows
   at version 1, the shape of version 2 is only ever read from what your own step 1 → 2 wrote;
 - an interrupted migration that a start goes on with. Its record holds the new shape. The start
@@ -10029,6 +10028,34 @@ What it can't see:
 - a hand-written `RowShape`, which gives no fingerprint unless you write one. It is taken at its
   word, and the rows that only the log holds are keyed by what it says. You need one where the
   rows were written by a hand-written `Row` that stated a fingerprint of its own.
+
+### A type that changed since
+
+If a type inside the row has changed, an enum that gained a variant for example, the old rows
+need the type as it was. Keep it under a new name, with the `Codec` it had, and **give it its old
+name where the old shape is**, in a module of its own:
+
+```rust,ignore
+enum State { Draft, Sent, Final } // today's: `Final` was 1 and is 2
+enum StateV1 { Draft, Final }     // what `State` was at version 1 of the table
+
+mod v1 {
+    use super::StateV1 as State; // the name it had then
+    use charpente::{Id, row_shape};
+
+    #[row_shape(version = 1)]
+    pub struct InvoiceV1 {
+        pub id: Id<InvoiceV1>,
+        pub state: State,
+    }
+}
+```
+
+`type Prev = v1::InvoiceV1;`, and `migrate` turns a `StateV1` into a `State`, variant by variant.
+
+`state: StateV1` in the old shape is refused, because nothing says that this is what was called
+`State`. Today's `State` there is accepted and wrong: every old `Final` is read as `Sent`, with no
+error.
 
 ### Writing rows before the node starts
 
@@ -10040,8 +10067,10 @@ its migration is refused, and nothing is written:
 table "<table>" is still at version <old> and this binary writes version <new>: the migration has not run yet, and a row of the new version among the old ones could be read by neither build.
 ```
 
-Call `Db::migrate_schema` after `Db::open`, before the first write, or start the app's node
-once, which migrates before it serves.
+Start the app's node, which migrates before it serves, and write then. Reads of the table in
+such code are refused in the same way. Don't call `Db::migrate_schema` there: on the directory
+of a follower that is behind, it writes a migration of its own into the log, and the primary's
+then no longer matches it. The follower is refused as diverged and has to be seeded again.
 
 ### When a migration step can go
 
@@ -10087,8 +10116,11 @@ layer answers **503** with the text:
 table "<table>" can't be read on this node yet: its rows are waiting for their migration from version <old> to version <new>, which is the one this binary reads.
 ```
 
-The rest of it says what brings the migration to this node. Nothing has to be done: the reads
-work again as soon as it has arrived. Reads of every other table are answered all along. In
+The rest of it says what brings the migration to this node. The reads work again as soon as it
+has arrived, and nothing has to be done for it, with one exception: if the node was killed
+before that, its next start can be refused for "unrecovered writes" (the barrier, below). That
+start has brought the node's store up to date all the same, so start the same build once more.
+Reads of every other table are answered all along. In
 code it is a `TableBehindRefusal` in the read's `io::Error`, which `?` turns into
 `ApiError::Unavailable`. Raw reads (`scan_raw`, `scan_raw_from`, `scan_index_raw`) return the
 bytes as they are.

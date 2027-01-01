@@ -3744,7 +3744,10 @@ fn check_shape(
              or read wrong values, and report nothing. No row was changed. Fix: give the \
              #[row_shape] the fields that the #[table] had at version {from}, with the same \
              names, in the same order, and with every type spelled as it was there, and start \
-             again (GUIDE §12)"
+             again. If one of those types has changed since, don't put today's there: it passes \
+             this check and can read wrong values. Keep the old one, and give it its old name \
+             beside the shape, in a module of its own, as in `use super::StateV1 as State;` \
+             (GUIDE §12, \"A type that changed since\")"
         )),
         _ => Ok(()),
     }
@@ -4792,8 +4795,8 @@ impl Db {
             snapshot.behind = Some(Box::new(Behind {
                 tables: machine.behind.iter().map(version).collect(),
                 arrives: match &self.gate {
-                    WriteGate::Allowed => "Call Db::migrate_schema first, or start the app's \
-                                           node, which migrates before it serves"
+                    WriteGate::Allowed => "Start the app's node, which migrates before it \
+                                           serves, and read then"
                         .to_string(),
                     WriteGate::NotPrimary(primary) => format!(
                         "This node follows {primary}: the migration comes from there, and the \
@@ -5527,6 +5530,9 @@ impl Db {
     /// writable node and when the write gate opens, and `do_promote` (a
     /// promoted follower resumes any in-flight watermark). Followers never
     /// call this. They receive the migration through log shipping (spec §4).
+    /// So code that opens a node's directory before the node starts doesn't
+    /// call it either: it can't know the role, and on a follower that is
+    /// behind it forks the log.
     pub fn migrate_schema(&mut self) -> io::Result<()> {
         let plan = self.plan_migration()?;
         self.run_migration(plan)
@@ -6076,9 +6082,8 @@ impl<'a> Group<'a> {
                         "table \"{table}\" is still at version {} and this binary writes version \
                          {}: the migration has not run yet, and a row of the new version among \
                          the old ones could be read by neither build. The transaction was \
-                         refused and nothing was written. Fix: call Db::migrate_schema before \
-                         the first write to the table, or start the app's node, which migrates \
-                         before it serves, and write then (GUIDE §12)",
+                         refused and nothing was written. Fix: start the app's node, which \
+                         migrates before it serves, and write then (GUIDE §12)",
                         from, to,
                     ),
                 )))));
