@@ -1948,10 +1948,15 @@ figure of the new method. The refused ranges are no figures at all.
 
 ## What a backup costs a running app
 
-**On the app's own disk, a backup slows the app while a full copy of the database is made: the median
-reply took 12.0 ms instead of 6.9. By the limits below, that is a reason to change the design.** Under
-full load the app took 8% fewer requests there. With the bucket elsewhere, full load showed no
-measurable cost. Under a steady load the rounds contradict each other too much to say, for either.
+**While a full copy of the database is made, a backup to the app's own disk makes the median reply 28%
+longer and p99 26%, and one to a bucket elsewhere makes the median 6% longer. Once the copy is there,
+a steady load costs 3% at the median on the app's own disk, and nothing measurable elsewhere.** Those
+are 20 rounds each on 0.9.0's code ("The longer steady run: the numbers"). By the limits below, the
+copy on the app's own disk is a reason to change the design.
+
+The first measurement follows. It was taken before `FsObjectStore` went from seven syncs for an object
+to two, and it is the only one of an app under full load: that took 8% fewer requests with the bucket
+on its own disk, and showed no measurable cost with it elsewhere.
 
 Reproduce with `cargo run --release -p bench-harness --bin bench -- archive`, with `--dir PATH` to
 measure another disk.
@@ -2007,6 +2012,79 @@ A sync was 4.01 ms.
 go by the length of the runs, that was during the case with as many requests as it takes, where three
 of the five rounds took fewer requests in all three kinds of run. Docker was up with four idle
 databases. Nothing was measured again.
+
+### The first backup again: the numbers
+
+**With two syncs for an object, the median reply during a full copy on the app's own disk took 30%
+longer than without a backup. With the old seven it took 49% longer, in the same rounds.** Both are
+over the limit that is a reason to change the design. These five rounds showed no change in the
+slowest replies with two syncs. The 20 rounds below do: p99 was 26% longer.
+
+Taken on 2027-01-01, 18:25 to 18:35, on 5be444ad, the code of 0.9.0 (the same machine and system as
+above), by `bench -- archive --steady 856`. No run was refused, and nothing was measured again. The
+medians of five rounds, times in ms:
+
+| backup | requests a second | p50 | p99 | p99.9 | slowest | files in the bucket |
+|---|---|---|---|---|---|---|
+| off | 856 | 8.99 | 32.03 | 55.25 | 65.05 | |
+| **same-disk** | 856 | **11.87** | 33.10 | 46.46 | 57.04 | 518 (496 to 555) |
+| every-path, as before | 856 | **13.61** | 42.61 | 57.80 | 64.47 | 466 (437 to 501) |
+
+| backup | p50 | p99 | p99.9, in syncs | slowest, in syncs | in all |
+|---|---|---|---|---|---|
+| same-disk | **+30% (+29 to +33)** | +4% (-88 to +9) | -2.6 (-110.4 to +1.4) | -2.9 (-111.8 to +7.3) | **a reason to change the design** |
+| every-path | **+49% (+33 to +54)** | +21% (-84 to +66) | +0.2 (-103.6 to +9.1) | -0.3 (-101.7 to +12.6) | **a reason to change the design** |
+
+- **The copy itself is hardly faster, and DESIGN had expected a third of the time.** In equally long
+  runs about a tenth more files were there at the end. So the syncs aren't what a copy mostly waits
+  for, and nothing here says what is.
+- **These figures compare with each other and not with the table above.** The app holds three times as
+  many rows, and without a backup its median reply took 9.0 ms instead of 6.9.
+- **One run without a backup was slow,** in the second round: p99 was 249 ms. All the changes near
+  -88% and -110 syncs come from it.
+- **What else was running.** Spotlight used about one core from 18:27 to 18:29. The load stayed under 4.
+
+### The longer steady run: the numbers
+
+**Once the first full copy is made, a backup costs next to nothing under a steady load.** With the
+bucket on the app's own disk the median reply took 3% longer, which is the smallest cost that the
+limits know, and with it elsewhere nothing was measurable. **During the full copy it is another
+matter:** on the app's own disk the median took 28% and p99 26% longer, in each of the 20 rounds.
+
+Taken on 2027-01-01, 18:35 to 19:35, on 5be444ad, right after the run above and on the same machine,
+by `bench -- archive --steady 856 --long`. No run was refused, and nothing was measured again. The
+medians of 20 rounds, times in ms:
+
+| case | backup | requests a second | p50 | p99 | p99.9 | slowest |
+|---|---|---|---|---|---|---|
+| steady | off | 856 | 8.97 | 33.79 | 60.43 | 73.36 |
+| | same-disk | 856 | 9.24 | 37.20 | 61.66 | 71.04 |
+| | elsewhere | 856 | 9.11 | 35.28 | 58.69 | 68.56 |
+| steady, during the first backup | off | 856 | 8.39 | 23.66 | 46.14 | 52.81 |
+| | **same-disk** | 856 | **10.63** | **28.36** | 41.30 | 51.90 |
+| | elsewhere | 856 | 8.99 | 21.69 | 37.66 | 47.15 |
+
+The median change, the least and the most, and in how many of the 20 rounds it was worse. It counts
+from 15 on:
+
+| case | backup | p50 | p99 | p99.9, in syncs | slowest, in syncs | in all |
+|---|---|---|---|---|---|---|
+| steady | same-disk | **+2.8% (-2.6 to +8.9), 18** | +8% (-89 to +1069), 11 | +0.7 (-86 to +114), 11 | +0.8 (-88 to +115), 11 | **small** |
+| | elsewhere | +1.5% (-5.7 to +7.0), 16 | +4% (-90 to +1040), 11 | -0.3 (-87 to +94), 9 | +0.8 (-88 to +95), 10 | no measurable cost |
+| steady, during the first backup | same-disk | **+28% (+19 to +49), 20** | **+26% (+3 to +807), 20** | -0.3 (-2.4 to +69), 7 | +0.4 (-2.7 to +72), 10 | **a reason to change the design** |
+| | elsewhere | **+5.8% (-2.3 to +17.5), 18** | -7% (-19 to +864), 6 | -1.7 (-5.5 to +72), 2 | -1.5 (-5.3 to +73), 4 | **noticeable** |
+
+Requests a second were the same to 0.05% in every run.
+
+- **This settles what the five rounds of 2026-12-25 left open.** Their p99 was 13 to 27% longer under
+  the steady load. Over 20 rounds it was longer in 11, which is what chance does.
+- **Single runs are slow for a reason that isn't the backup.** Under the steady load four of the 20
+  runs without one had a p99 over 100 ms, and the worst was 302 ms. The widest ranges above come from
+  such runs, on either side.
+- **The first full copy is the cost to plan for,** and only on the app's own disk does it reach the
+  slow replies too.
+- **What else was running.** Three times in the hour a system process used 60 to 80% of a core for one
+  sample of 20 s. The load stayed under 4.1.
 
 ### What it can't show
 

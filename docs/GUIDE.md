@@ -11797,10 +11797,11 @@ backing up to the local disk.
 
 **What it costs the app.** Put the bucket on another disk or another machine. On the app's own disk it
 is lost together with the app, and its syncs hold up the app's commits. In docs/BENCH.md ("What a
-backup costs a running app") the median reply there took 12 ms instead of 7 while a full copy was
-made, and under full load the app took 8% fewer requests. With a stand-in for a bucket on another
-machine, full load showed no measurable cost. Under a steady load the runs disagreed too much to say,
-so measure your own app if a few milliseconds matter. A full copy is made at the first commit, or at
+backup costs a running app") the median reply there took 10.6 ms instead of 8.4 while a full copy was
+made, and p99 was 26% longer. With a stand-in for a bucket on another machine the median was 6%
+longer during the copy, and p99 no longer. Once the copy is there, a steady load costs 3% at the
+median on the app's own disk, and nothing measurable with the bucket elsewhere. Your app has other
+rows and another disk, so measure it if a few milliseconds matter. A full copy is made at the first commit, or at
 the start if the app has data already. Another is made after 17 minutes of steady writing at the
 earliest, or once the bucket is back after an outage that left a gap (below).
 

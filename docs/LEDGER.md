@@ -11270,3 +11270,9 @@ Both releases went out without an entry here. This one was put together afterwar
 - **From here on the name's beginning is fixed.** Whatever a later release puts after it, 0.9.0 refuses.
 - **A data directory at the root of an ext4 volume starts for a user who isn't root.** `ProdDisk` walked every directory under the root, `lost+found` too, which only root can list, so each start ended with a bare "Permission denied". 0.8.2 does the same. It was found by reading, in the same review. The walk leaves that name out now, for the data directory and for a bucket in files.
 - **Open: the simulator damages records only in `wal/`.** An app that gives its log another directory (`WalConfig::dir`) never meets a damaged record in its own checks, and nothing says so. Found by reading, in the design of the app's own process, where the damage follows the log's real name. It changes nothing about what charpente does with a damaged record.
+
+## 2027-01-01 — what the self-backup costs, measured for 0.9.0
+
+- **After the first full copy a backup is nearly free.** 20 rounds under a steady load: 3% at the median with the bucket on the app's own disk, nothing measurable elsewhere. During the full copy on the app's own disk the median is 28% and p99 26% longer, in 20 of 20 rounds. docs/BENCH.md has the tables, taken in one quiet stretch of 70 minutes with no refused run.
+- **Five rounds had pointed the wrong way twice.** On 2026-12-25 they showed p99 13 to 27% longer under the steady load, and that was chance. Tonight's own five rounds of the first copy showed no change at p99, and the 20 rounds after them did.
+- **DESIGN's estimate for two syncs was wrong.** A copy was to take a third of the time. About a tenth more files were there after the same time. What a copy waits for isn't known.

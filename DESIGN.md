@@ -2878,32 +2878,33 @@ hand-rolled, and it lives in `charpente`, never inside the deterministic `charpe
    for the longest log, about 4 are syncs, one for each of its 1,125 objects at 3 to 4 ms. What
    the rest is needs a profile first.
 10. **A full copy to a folder on the app's own disk slows every reply** (docs/BENCH.md, "What a
-   backup costs a running app": p50 +73%, over the limit set for changing the design). Nobody
-   should run a backup there. Since 2026-12-25 `launch` says so at every start with both on one
+   backup costs a running app": p50 was +73% at first, over the limit set for changing the design).
+   Nobody should run a backup there. Since 2026-12-25 `launch` says so at every start with both on one
    filesystem. It goes by the device numbers of the two directories, so it never says it wrongly,
    and it misses two filesystems on one disk. The likely cause, from the code: a PUT of
    `FsObjectStore` synced the object and the six directories above it, 7 syncs for 1,000 rows, and
    the archive starts the next one as soon as it ends. So the disk syncs without a pause, and each
    commit's own sync waits its turn. Two changes would help:
-   - **Sync only what is new. Built, and not measured yet.** Once a process has made a directory
-     durable, a new object in it changes that directory alone, so 2 syncs do, and a restarted
-     process syncs them all once more. The simulator has a store of its own, so no seed moves. A
-     copy should take about a third of the time. While it lasts, a commit still waits.
+   - **Sync only what is new. Built, and measured on 2027-01-01.** Once a process has made a
+     directory durable, a new object in it changes that directory alone, so 2 syncs do, and a
+     restarted process syncs them all once more. The simulator has a store of its own, so no seed
+     moved. In the same rounds the median reply was 30% longer than without a backup, and 49% with the
+     old seven syncs. The copy was to take about a third of the time, and that was wrong: in equally
+     long runs about a tenth more files were there. So something else holds a copy up, and it hasn't
+     been looked for.
    - **Pause between the uploads of a copy**, for as long as the last one took. Not built. About
      half of the wait would go, and the copy would take twice as long. Nothing else ships meanwhile,
      so a lost machine would lose more. It changes when the archive steps, so every archive seed
      would replay differently, and the floors would have to be checked again.
-   By these estimates neither gets p50 under the limit: with both, a copy would be shorter than
-   today and +73% would become about +37%. On a shared disk a copy costs something for as long as it
-   runs. So the first is worth having because it makes that time short, and the line at the start
-   should do the most. The case is to be measured again with the same rule. The archive's receipt,
-   one sync a second on the thread that answers requests, is not worth moving: it showed no stall.
-11. **What a backup costs under a steady load isn't settled**, on either kind of bucket and also
-   during a copy to a bucket elsewhere. p99 was 13 to 27% longer in the median, and five rounds
-   contradict each other. The run to settle it has 20 rounds of the two steady cases, `bench archive
-   --steady 856 --long`, on a quiet machine and for about an hour. docs/BENCH.md has its rule. It was
-   planned as 15 rounds beside the five of 2026-12-25, but those were taken before `FsObjectStore`
-   went down to two syncs.
+   The copy is still over the limit, with p50 28% and p99 26% longer in each of 20 rounds. The next
+   step is to find what a copy waits for, and the pause comes after that, if at all. Until then the
+   line at the start does the most: a bucket elsewhere costs 6% at the median during the copy, and
+   nothing at p99. The archive's receipt, one sync a second on the thread that answers requests, is
+   not worth moving: it showed no stall.
+11. **What a backup costs under a steady load is settled** (docs/BENCH.md, "The longer steady run:
+   the numbers"). After the first copy it is 3% at the median with the bucket on the app's own disk,
+   and nothing measurable with it elsewhere. The five rounds of 2026-12-25 had shown p99 13 to 27%
+   longer. Over 20 rounds it was longer in 11, which is chance.
 12. **The list of log segments could be kept in memory.** `Db::sealed_segments` lists the log each
    time, and `ProdDisk::list` walks the whole data folder for it. The archive does that at most
    twice for each commit while it has nothing to ship, and once more at each look at a running
