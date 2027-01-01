@@ -612,7 +612,17 @@ impl File for ProdFile {
 /// TCP with the trait's message framing: every message travels as
 /// `[len: u32 le][bytes]`. Sockets are non-blocking to match the poll-shaped
 /// trait; send spins briefly on a full kernel buffer.
+#[non_exhaustive]
 pub struct ProdNet;
+
+impl ProdNet {
+    /// The one way to make one outside this crate, so that the fence can name
+    /// it: clippy does not report a unit struct written as a value.
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> ProdNet {
+        ProdNet
+    }
+}
 
 impl Net for ProdNet {
     fn listen(&self, addr: &str) -> io::Result<Box<dyn Listener>> {

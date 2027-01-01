@@ -16,7 +16,6 @@ use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 
 use charpente::core::io::Net;
-#[allow(clippy::disallowed_types)] // the scripted node listens for real
 use charpente::prod::ProdNet;
 use charpente::repl::MAX_MESSAGE_BYTES;
 use charpente::repl::protocol::{Msg, decode, encode};
@@ -40,7 +39,8 @@ fn drive(
     reply: Msg,
     check_request: impl FnOnce(&Msg),
 ) -> std::process::Output {
-    let net = ProdNet;
+    #[allow(clippy::disallowed_methods)] // the scripted node listens for real
+    let net = ProdNet::new();
     let listener = net.listen("127.0.0.1:0").expect("loopback listen");
     let addr = listener.local_addr();
 

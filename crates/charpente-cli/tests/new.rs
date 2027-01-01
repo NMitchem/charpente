@@ -305,8 +305,6 @@ fn a_scaffolded_app_is_fmt_clean_clippy_clean_under_the_fence_and_green_under_th
     for (n, path) in edge.iter().enumerate() {
         let used = match path.rsplit("::").next().unwrap() {
             "new" if path.contains("Disk") || path.contains("Store") => format!("{path}(\"a\")"),
-            // A type is named where one is written, which a unit struct's value is not.
-            "ProdNet" => format!("|_: {path}| ()"),
             _ => path.clone(),
         };
         lib.push_str(&format!(

@@ -13,9 +13,7 @@
 use std::time::Duration;
 
 use charpente::core::io::{Clock, Conn, Net};
-use charpente::prod::ProdClock;
-#[allow(clippy::disallowed_types)] // edge tooling dials the node it controls
-use charpente::prod::ProdNet;
+use charpente::prod::{ProdClock, ProdNet};
 use charpente::repl::protocol::{Msg, decode, encode};
 use charpente::repl::{MAX_MESSAGE_BYTES, SWITCHOVER_DEADLINE_NANOS};
 
@@ -198,7 +196,8 @@ pub fn run(args: &[String]) -> i32 {
         }
     };
 
-    let net = ProdNet;
+    #[allow(clippy::disallowed_methods)] // edge tooling dials the node it controls
+    let net = ProdNet::new();
     let conn = match net.connect(cmd.addr()) {
         Ok(conn) => conn,
         Err(e) => {
