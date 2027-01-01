@@ -11007,3 +11007,11 @@ plan `565aacab`. No product code changed.
 - **The tag.** `prereg-stage2` in the judge repo, 42b30db on commit 0f19c6a. It freezes what spec §12 item 7 lists, and starts §13's five weeks.
 - **Next.** The builds.
 - **Commits.** In the judge repo: `24b0fbb..0f19c6a` on `increment-14`. In charpente: the spec's signed predictions and this entry.
+
+## 2027-01-01 — two red nights were the archive test's model, and every nested property printed a repro that cargo refuses
+
+- **The red.** `sim-nightly` failed on 2026-12-27 and 2026-12-29, both times in `while_serving::what_the_archive_received_is_what_restore_brings_back`, on seeds `0x2a6c41452df06fe2` and `0x265f2daf328a12a9`: "the archive refused its own history".
+- **The cause is the model, not the archive.** In both, the archive was off for one life, and the log dropped the record that the receipt names. GUIDE §15 says the next start then stops, and it did. The model allows that stop only if the log's base had passed the backup's end, and it read the base from the dead process. A collection removes a segment before it counts it as gone. A failed directory sync (one seed) or a power cut (the other) came between the two, so the process still said 0.
+- **The fix.** The model reads the base off the disk after the restart, as the next start does. Nothing collects the log between a start and the archive's pin: `Db::open` checkpoints the store only, and `serve` opens the archive before the kernel runs.
+- **Evidence.** On the same 150 fresh bases, 38,400 universes each: the old model fails 5 bases, the new one none. Both seeds are pinned in `a_collection_cut_short_while_the_archive_is_off_still_excuses_the_stop`, which also asserts that they still reach the cut collection, and which goes red under the old model.
+- **The repro line.** It named the file's stem, `--test while_serving`, and the target is `archive`. cargo refuses the command, so the nightly's own instructions didn't work. It now names the target, and a unit test under `src/` names none.

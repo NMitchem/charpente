@@ -3763,23 +3763,6 @@ fn serving_universe(sim: &mut Sim) -> Result<(), String> {
                 acked.insert(first + i as u64, seq);
             }
         }
-        if !archived {
-            // What the bucket holds, and not what an archive has heard of: the power can go before
-            // the answer. With no manifest there, a receipt may still name any record, but only once
-            // a whole snapshot has been sent. Before that there is no receipt, and no excuse to stop.
-            let ends =
-                manifest(&bucket).map(|m| m.segments.last().map_or(m.applied_seq, |s| s.end_seq));
-            let sent_whole = bucket
-                .state()
-                .puts
-                .iter()
-                .any(|k| k.contains("/snapshot/meta"));
-            let base = kernel.app().db().log_base();
-            if ends.is_some_and(|end| end < base) {
-                sim.cover("serving:outgrew_the_backup_while_off");
-            }
-            outgrown |= ends.map_or(sent_whole && base > 0, |end| end < base);
-        }
         if let Some(before) = &left_alone {
             if bucket.contents() != *before {
                 return Err(format!("life {life}: a stopped archive changed the bucket"));
@@ -3791,6 +3774,7 @@ fn serving_universe(sim: &mut Sim) -> Result<(), String> {
         } else if held.is_some() {
             sim.cover("serving:died_behind");
         }
+        let knew = kernel.app().db().log_base();
         // A kill leaves the page cache and a power loss doesn't.
         if !sim.disk_crashed() && below(2) == 0 {
             sim.restart_process();
@@ -3798,6 +3782,26 @@ fn serving_universe(sim: &mut Sim) -> Result<(), String> {
         } else {
             drop(kernel);
             sim.restart();
+        }
+        if !archived {
+            // What the bucket holds, and not what an archive has heard of: the power can go before
+            // the answer. With no manifest there, a receipt may still name any record, but only once
+            // a whole snapshot has been sent. Before that there is no receipt, and no excuse to stop.
+            let ends =
+                manifest(&bucket).map(|m| m.segments.last().map_or(m.applied_seq, |s| s.end_seq));
+            let sent_whole = bucket
+                .state()
+                .puts
+                .iter()
+                .any(|k| k.contains("/snapshot/meta"));
+            let base = log_base_on_disk(sim);
+            if base > knew {
+                sim.cover("serving:collection_cut_short_while_off");
+            }
+            if ends.is_some_and(|end| end < base) {
+                sim.cover("serving:outgrew_the_backup_while_off");
+            }
+            outgrown |= ends.map_or(sent_whole && base > 0, |end| end < base);
         }
         // The dead process's operation is gone with it.
         bucket.state().in_flight = None;
@@ -3858,6 +3862,20 @@ fn serving_universe(sim: &mut Sim) -> Result<(), String> {
     Ok(())
 }
 
+/// The first seq of the log that the next start will find. Not `Db::log_base` of the process that
+/// died: a collection removes a segment before it counts it as gone, so one that a fault cut short
+/// dropped a record that the process still thought it had.
+fn log_base_on_disk(sim: &Sim) -> u64 {
+    let names = sim.disk().list("wal/").unwrap_or_else(|_| {
+        // The power cut that was still to come, which a killed process leaves armed.
+        sim.restart();
+        sim.disk().list("wal/").expect("the disk is back")
+    });
+    let first = names.first().expect("a log has a segment");
+    let seq = first.trim_start_matches("wal/").trim_end_matches(".log");
+    seq.parse().expect("a segment is named after its first seq")
+}
+
 fn serving_app(sim: &Sim, checkpoint_every: u64) -> io::Result<App> {
     let mut cfg = AppConfig::default();
     cfg.db.wal.segment_bytes = 2 << 10;
@@ -3893,19 +3911,21 @@ fn serving_schema(sim: &Sim) -> Result<Schema, String> {
     Ok(app.db().seed_schema())
 }
 
+fn serving_faults(_seed: u64, cfg: &mut FaultConfig) {
+    no_media_corruption_on_either_side(cfg);
+    // The archive reads no wall clock. One that jumps only makes a boot refuse, which `clock.rs`
+    // owns.
+    cfg.clock_skew = 0;
+    cfg.clock_step_back.0 = 0.0;
+    cfg.clock_downtime.0 = 0.0;
+}
+
 #[test]
 fn what_the_archive_received_is_what_restore_brings_back() {
     run_universes_swarm_with!(
         SERVING_BASE,
         256,
-        |_seed: u64, cfg: &mut FaultConfig| {
-            no_media_corruption_on_either_side(cfg);
-            // The archive reads no wall clock. One that jumps only makes a boot refuse, which
-            // `clock.rs` owns.
-            cfg.clock_skew = 0;
-            cfg.clock_step_back.0 = 0.0;
-            cfg.clock_downtime.0 = 0.0;
-        },
+        serving_faults,
         serving_universe,
         require: [
             "serving:restored",
@@ -3922,4 +3942,30 @@ fn what_the_archive_received_is_what_restore_brings_back() {
             "restart:process",
         ]
     );
+}
+
+/// Two nights of `sim-nightly`, 2026-12-27 and 2026-12-29. With the archive off, the log dropped
+/// the record that the receipt names, and a fault ended that collection before the process had
+/// counted it. The stop that follows is the one GUIDE §15 promises, and the model called it a bug.
+#[test]
+fn a_collection_cut_short_while_the_archive_is_off_still_excuses_the_stop() {
+    for seed in [0x2a6c_4145_2df0_6fe2, 0x265f_2daf_328a_12a9] {
+        let mut state = seed;
+        let cfg_seed = charpente_sim::rng::splitmix64(&mut state);
+        let mut cfg = FaultConfig::swarm(&mut charpente_sim::rng::Rng::new(cfg_seed));
+        charpente_sim::sample_extended_fields(seed, &mut cfg);
+        serving_faults(seed, &mut cfg);
+        let mut sim = Sim::with_faults(seed, cfg);
+        assert_eq!(serving_universe(&mut sim), Ok(()), "seed {seed:#x}");
+        // A change to the fault streams gives these seeds another story. Then find new ones.
+        for key in [
+            "serving:collection_cut_short_while_off",
+            "serving:left_a_backup_alone",
+        ] {
+            assert!(
+                sim.coverage().contains_key(key),
+                "seed {seed:#x} no longer reaches {key}"
+            );
+        }
+    }
 }
