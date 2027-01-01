@@ -667,23 +667,34 @@ fn moved(first: &identity::Identity, last: &identity::Identity) -> Result<(), St
     }
 }
 
-/// R66: each of charpente's own crates the app builds from a path, as a hole
-/// named by its directory: the verdict hashes its files as `platform`, and no
-/// stage judges its code.
+/// R66: each of charpente's own crates the app doesn't build from crates.io, as
+/// a hole: a fork's simulator can inject nothing and its checks can pass
+/// anything, and no stage judges its code. One from a path is named by its
+/// directory, whose files the verdict hashes as `platform`, and any other by
+/// its source.
 fn platform_holes(app: &App) -> Vec<holes::Hole> {
-    app.platform
-        .iter()
-        .map(|p| holes::Hole {
-            kind: holes::HoleKind::Unmutated,
-            file: relative(&app.root, &p.dir),
-            line: 0,
-            name: format!(
-                "{}, built from a path, so no oracle of this verdict judges it",
-                p.name
-            ),
-            argued: None,
-        })
-        .collect()
+    let hole = |file: String, name: String| holes::Hole {
+        kind: holes::HoleKind::Unmutated,
+        file,
+        line: 0,
+        name: format!("{name}, so no oracle of this verdict judges it"),
+        argued: None,
+    };
+    let from_a_path = app.platform.iter().map(|p| {
+        hole(
+            relative(&app.root, &p.dir),
+            format!("{}, built from a path", p.name),
+        )
+    });
+    let foreign = app.foreign.iter().map(|f| {
+        let commit = f.commit.as_ref();
+        let commit = commit.map_or(String::new(), |c| format!(" (commit {c})"));
+        hole(
+            f.source.clone(),
+            format!("{}, not from crates.io{commit}", f.name),
+        )
+    });
+    from_a_path.chain(foreign).collect()
 }
 
 /// I5: each `[[bin]]` that needs a feature off by default as a hole: the
@@ -1755,7 +1766,7 @@ mod tests {
     }
 
     /// R53: the report names the platform's hash when charpente's crates came
-    /// from a path, and says nothing of it when they came from the registry.
+    /// from a path, and says nothing of it when none did.
     #[test]
     fn the_report_names_the_platform_only_when_it_is_hashed() {
         let mut r = record::tests::green();

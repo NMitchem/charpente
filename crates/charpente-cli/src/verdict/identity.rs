@@ -28,8 +28,8 @@ pub struct Identity {
     pub checks: String,
     pub arguments: Option<String>,
     /// charpente's own crates' files, when the app builds them from a path
-    /// (`App::platform`); `None` when they come from the registry, whose
-    /// `Cargo.lock` checksum pins them.
+    /// (`App::platform`); `None` when none does: `Cargo.lock` pins the
+    /// others, and `App::foreign` names those that are not from crates.io.
     pub platform: Option<String>,
     /// `git rev-parse HEAD` of the repo holding the `--dir` package, `+dirty` when
     /// a file the hashes cover (the packages' files, `Cargo.lock`,

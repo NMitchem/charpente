@@ -1,13 +1,13 @@
 //! Which packages are "the app": the `--dir` package and the workspace path
 //! dependencies it builds with, charpente's own crates when it builds them
-//! from a path (each a hole, never judged), and the refusal for any other
-//! package built from a path.
+//! from anywhere but crates.io (each a hole, never judged), and the refusal
+//! for any other package built from a path.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// Packages the platform ships: a verdict judges an app, not charpente, and
-/// lists each it builds from a path as a hole (R66).
+/// lists each it doesn't build from crates.io as a hole (R66).
 pub const PLATFORM_CRATES: &[&str] = &[
     "charpente",
     "charpente-core",
@@ -33,6 +33,20 @@ pub struct Package {
     pub build_scripts: Vec<PathBuf>,
 }
 
+/// How cargo names crates.io, whichever protocol it uses to reach it.
+const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
+
+/// One of charpente's own crates from git or another registry, where anyone can
+/// publish under its name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Foreign {
+    pub name: String,
+    /// cargo's name for the source, without the commit.
+    pub source: String,
+    /// The commit `Cargo.lock` pins, for a git source.
+    pub commit: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct GatedBin {
     pub name: String,
@@ -54,6 +68,9 @@ pub struct App {
     /// them, so the identity hashes their files, and no stage judges them, so
     /// each is a hole.
     pub platform: Vec<Package>,
+    /// Those it builds from git or another registry. `Cargo.lock` pins what they
+    /// are, and the `lock` hash covers that, but not that they are charpente's.
+    pub foreign: Vec<Foreign>,
 }
 
 fn package_of(p: &serde_json::Value) -> Option<Package> {
@@ -208,7 +225,7 @@ fn deps<'a>(node: Option<&&'a serde_json::Value>, dev: bool) -> Vec<&'a str> {
 /// The app: the `--dir` package and the workspace members it builds with
 /// (`packages`), the members its tests build with (`check_packages`), and
 /// charpente's own crates when they come from a path (`platform`), member or
-/// not. Every other package built from a path is refused by name: its source
+/// not, or from any other source but crates.io (`foreign`). Every other package built from a path is refused by name: its source
 /// is in no hash and no stage of the verdict judges its code. Resolved
 /// `--locked` over the whole graph, so a stale lockfile is refused rather
 /// than rewritten.
@@ -346,6 +363,24 @@ pub fn resolve(dir: &Path) -> Result<App, String> {
             )
         });
     }
+    let mut foreign: Vec<Foreign> = reached
+        .iter()
+        .copied()
+        .filter(|id| platform(id))
+        .filter_map(|id| {
+            let source = by_id.get(id)?["source"].as_str()?;
+            let (at, commit) = match source.split_once('#') {
+                Some((at, commit)) => (at, Some(commit.to_string())),
+                None => (source, None),
+            };
+            (at != CRATES_IO).then(|| Foreign {
+                name: field(id, "name"),
+                source: at.to_string(),
+                commit,
+            })
+        })
+        .collect();
+    foreign.sort_by(|a, b| (&a.name, &a.source).cmp(&(&b.name, &b.source)));
     let build = |ids: &BTreeSet<&str>| -> Vec<Package> {
         let mut out: Vec<Package> = ids
             .iter()
@@ -362,6 +397,7 @@ pub fn resolve(dir: &Path) -> Result<App, String> {
         packages: build(&judged),
         check_packages: build(&checks),
         platform: build(&platform_ids),
+        foreign,
     })
 }
 

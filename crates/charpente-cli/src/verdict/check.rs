@@ -21,7 +21,7 @@ pub fn compare_identity(recorded: &Identity, now: &Identity) -> Result<(), Strin
     let platform = |i: &Identity| {
         i.platform
             .clone()
-            .unwrap_or_else(|| "absent (from the registry)".into())
+            .unwrap_or_else(|| "absent (none from a path)".into())
     };
     let fields = [
         (

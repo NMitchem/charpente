@@ -653,6 +653,7 @@ mod tests {
             }],
             check_packages: Vec::new(),
             platform: Vec::new(),
+            foreign: Vec::new(),
         }
     }
 
