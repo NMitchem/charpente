@@ -426,6 +426,49 @@ const REMOVED_OWED: &str = "a removed directory stays removed across a power los
 /// name, so whoever finds the name gone makes a second one.
 const LOCK_FILE: &str = "charpente.lock";
 
+/// What the name of a file begins with that a release after this one leaves in
+/// its data directory. The rest is the number of its format, and no release
+/// that writes such a file has a number this one could read.
+const FORMAT_FILE: &str = "charpente.format.";
+
+/// Before anything reads the store or the log: this release would take a log
+/// frame that it doesn't know for a torn tail and cut the log there.
+fn refuse_a_newer_release(fs: &dyn Fs, root: &Path) -> io::Result<()> {
+    let mut names: Vec<String> = fs
+        .read_dir(root)
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "cannot list the data directory \"{}\" ({e}). Fix: make it readable for this \
+                     user",
+                    root.display()
+                ),
+            )
+        })?
+        .into_iter()
+        .filter_map(|(path, _)| Some(path.file_name()?.to_string_lossy().into_owned()))
+        .filter(|name| name.starts_with(FORMAT_FILE))
+        .collect();
+    names.sort(); // one text, whatever order the filesystem has
+    if names.is_empty() {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "the data directory \"{}\" was written by a newer release than this one, charpente \
+             {}: it holds {}. Don't remove that: this release would then start, and could cut off \
+             the end of the log. Nothing was changed. Fix: start the release that wrote it. To go \
+             back to this one, use the copy you made before the upgrade, in a directory of its \
+             own. For a restore, name another directory",
+            root.display(),
+            env!("CARGO_PKG_VERSION"),
+            names.join(" and ")
+        ),
+    ))
+}
+
 /// This process's hold on one data directory. Every `ProdDisk` on it has one,
 /// and every file one opened: a replicated node has two disks on its directory,
 /// and redb writes the store a last time when it is dropped, after the log and
@@ -644,6 +687,7 @@ impl ProdDisk {
     pub fn new(root: impl Into<PathBuf>) -> io::Result<ProdDisk> {
         let mut disk = ProdDisk::over(root.into(), Box::new(StdFs))?;
         disk.hold = Some(Hold::take(&disk.root)?);
+        refuse_a_newer_release(&*disk.fs, &disk.root)?;
         Ok(disk)
     }
 
@@ -1518,6 +1562,73 @@ mod tests {
              as a local disk"
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A later release's log can hold frames that this one would cut off as a torn tail, so it
+    /// looks at the name alone, and every byte stays. A name that only looks alike is nobody's.
+    #[test]
+    fn a_directory_of_a_newer_release_is_refused_before_anything_in_it_is_read() {
+        let root = temp_root("newer-release");
+        drop(ProdDisk::new(&root).unwrap());
+        for (name, bytes) in [
+            ("tables.redb", "a store"),
+            ("wal/000001.log", "frames of a later release"),
+            ("charpente.formats", "an app's own"),
+        ] {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+        drop(ProdDisk::new(&root).unwrap());
+
+        for name in ["charpente.format.11", "charpente.format.10"] {
+            std::fs::write(root.join(name), "1.0.0").unwrap();
+        }
+        let files = || {
+            let mut all: Vec<_> = ["", "wal"]
+                .iter()
+                .flat_map(|dir| std::fs::read_dir(root.join(dir)).unwrap())
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.is_file())
+                .map(|path| (std::fs::read(&path).unwrap(), path))
+                .collect();
+            all.sort();
+            all
+        };
+        let before = files();
+        assert_eq!(before.len(), 6);
+        let err = ProdDisk::new(&root).err().expect("a newer release's");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "the data directory \"{}\" was written by a newer release than this one, charpente \
+                 {}: it holds charpente.format.10 and charpente.format.11. Don't remove that: this \
+                 release would then start, and could cut off the end of the log. Nothing was \
+                 changed. Fix: start the release that wrote it. To go back to this one, use the \
+                 copy you made before the upgrade, in a directory of its own. For a restore, name \
+                 another directory",
+                root.display(),
+                env!("CARGO_PKG_VERSION")
+            )
+        );
+        assert_eq!(files(), before);
+        assert!(other_process(&root).is_some(), "the refusal keeps no lock");
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // No such directory stands for one that can't be listed: a mode keeps nothing from root.
+        let err = refuse_a_newer_release(&StdFs, &root)
+            .unwrap_err()
+            .to_string();
+        let (head, tail) = err.split_once(" (").unwrap();
+        assert_eq!(
+            head,
+            format!("cannot list the data directory \"{}\"", root.display())
+        );
+        assert!(
+            tail.ends_with("). Fix: make it readable for this user"),
+            "{err}"
+        );
     }
 
     #[test]

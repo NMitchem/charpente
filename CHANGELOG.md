@@ -40,6 +40,7 @@
 
 ### Added
 - **An app backs itself up while it serves.** `myapp --archive-to BUCKET --archive-prefix PREFIX` under `launch`, or `serve::serve_archiving(addr, app, outbound, store, cfg)`, ships every commit to an object store within about a second on a healthy one, and `restore` brings back everything the archive had received. Put the bucket on another disk or machine: on the app's own, its syncs hold up the app's commits. **It holds the newest state and no history:** what a user or a bug deletes is gone from the backup about a second later. GUIDE §15 has the lines on stderr that say where the backup stands, what the bucket needs and what it costs the app.
+- **A data directory that a newer release has written is refused, and nothing in it is changed.** Releases after 0.9 will leave a file named `charpente.format.<number>` there, and this one refuses to start where it finds one. Without that, going back to an older charpente on an upgraded directory could cut off the end of its log. 0.8.2 and older don't look. So copy the directory before an upgrade, and go back by starting the old release on the copy.
 
 ### Changed
 - **A new, empty follower gets a copy of the primary's store once a table is above version 1, or while one waits for its migration**, where it used to get the log from its first record. That log has the rows from before the migration, and a build that has since deleted the step can't read them. GUIDE §10 and §12.

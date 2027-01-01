@@ -100,7 +100,7 @@ use std::path::{Path, PathBuf};
 /// answer, of an old shape that isn't the rows' own, and of a write to and a
 /// read of a table that waits (2027-01-01). 92 -> 93 with the refusal to
 /// start a node that has lost its records as an empty one (2027-01-01).
-const PINNED_FLOOR: usize = 93;
+const PINNED_FLOOR: usize = 95;
 
 /// Below this a fragment is not evidence — `usage:` or `id: 1.0` would match
 /// almost any corpus. Long enough that a coincidental hit is implausible,

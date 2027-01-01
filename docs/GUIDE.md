@@ -234,6 +234,20 @@ in. Beside a live node you can run `describe`, `charpente promote` and
 `charpente switchover`. A second node is refused, and so are `restore` into that
 directory and a program of yours that opens it with `ProdDisk`.
 
+**A directory that a newer release wrote is refused** before anything in it is read.
+Later releases will leave a file in it whose name begins with `charpente.format.`, and
+`ProdDisk::new` refuses a directory that has one:
+
+<!-- pinned -->
+```text
+the data directory "<path>" was written by a newer release than this one, charpente <version>: it holds <files>. Don't remove that: this release would then start, and could cut off the end of the log. Nothing was changed. Fix: start the release that wrote it. To go back to this one, use the copy you made before the upgrade, in a directory of its own. For a restore, name another directory
+```
+
+So copy the directory before you upgrade, with the node stopped. What was written after
+the copy is not in it. Don't copy it back over the upgraded directory: that leaves the
+newer release's files among the old ones. And never delete the `charpente.format.` file to
+get a start through. It is all that keeps an older release from cutting a log it can't read.
+
 The data directory has to be on a filesystem with file locks (`flock`), and is
 refused by name on one without. Over NFS on Linux the lock keeps another machine
 out too, unless the mount keeps locks to itself (`nolock`, `local_lock`). On a

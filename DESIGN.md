@@ -253,6 +253,12 @@ go on assuming it. So its oracles are `prod.rs`'s tests and, with real processes
 harness. What it can't see: a second `Db` that the same process opens, a mount that keeps
 locks local, and a node built with 0.8.2 or older.
 
+After the lock and before anything else, `ProdDisk::new` refuses a directory with a file named
+`charpente.format.<n>`, which releases after 0.9 will write. Without that, 0.9 takes a log frame
+it doesn't know for a torn tail: on a directory that a later release could write, it started,
+served 12 of 23 rows and cut the log. It looks at the name alone, because a name can't be torn
+and needs no parser.
+
 The boundary of what charpente vouches for is the root's parent. `ProdDisk` creates the data
 directory and `FsObjectStore` the bucket root, and neither ever creates a directory above
 it. A root whose parent is missing is refused by name, because an entry created up there
