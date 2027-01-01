@@ -9990,11 +9990,11 @@ read as version <n>, it says it is row <id>. A charpente before 0.9.0 could misp
 ```
 
 The rest of the text is the way out, and differs with the state of the directory. If the log
-goes back to its first record, it can still put every row right, on a copy of the data
-directory. CHANGELOG.md has that way, and the one for where the log can't, under 0.9.0,
-"Misplaced rows". A `#[row_shape]` with its fields in another order isn't the reason: that was
-refused before any row was read (the next section). A hand-written `RowShape` can have them so,
-and then looks the same here.
+goes back to its first record, and no charpente before 0.9.0 has migrated the table already, the
+log can still put every row right, on a copy of the data directory. CHANGELOG.md has that way,
+and the one for where the log can't, under 0.9.0, "Misplaced rows". A `#[row_shape]` with its
+fields in another order isn't the reason: that was refused before any row was read (the next
+section). A hand-written `RowShape` can have them so, and then looks the same here.
 
 **One kind of `migrate` can still stop half way: one that gives two answers for the same
 row.** It passes the check and then refuses:

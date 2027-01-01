@@ -3370,9 +3370,9 @@ impl StateMachine for TableMachine {
                                  and then this release can't build the store from the log. Fix: \
                                  put back the store file that you took away. On a follower, clear \
                                  the data directory and start it again: its primary sends it a \
-                                 copy. If the file is lost, delete the one that this start has \
-                                 made, start your app once with the charpente that wrote the log, \
-                                 and then with this one (CHANGELOG.md, 0.9.0)",
+                                 copy. If the file is lost, the charpente that wrote the log can \
+                                 sometimes still build it. \"Misplaced rows\" in CHANGELOG.md, \
+                                 under 0.9.0, says when and how",
                                 new.table
                             ))));
                         }
@@ -5864,11 +5864,11 @@ impl Db {
                 .to_string()
         } else if self.log_base() == 0 {
             format!(
-                "This log can still put every row right, for it goes back to record 0. Fix: stop \
-                 the node, copy its data directory, delete {} in the copy and start this build on \
-                 it, twice if the first start is refused for unrecovered writes. If it serves, go \
-                 on with the copy. If it is refused too, or a migration of yours gave rows new \
-                 ids,",
+                "This log goes back to record 0, so it can still put every row right, unless a \
+                 charpente before 0.9.0 has migrated this table once already. Fix: stop the node, \
+                 copy its data directory, delete {} in the copy and start this build on it, twice \
+                 if the first start is refused for unrecovered writes. If it serves, go on with \
+                 the copy. If it is refused too, or a migration of yours gave rows new ids,",
                 self.cfg.store_path
             )
         } else {
