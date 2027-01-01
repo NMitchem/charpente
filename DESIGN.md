@@ -1816,12 +1816,16 @@ by tests:
   timeline, so a re-seed could silently wipe a follower the primary forked below. The
   refusal names both remedies, re-seeding a true laggard or promoting the follower (Design
   B, `.superpowers/sdd/diverged-behind-investigation.md`).
-- An empty (None-position) follower against a compacted log → snapshot-seed. The same when a
-  table is above version 1 and none waits for its migration
-  (`Db::log_may_hold_older_rows`): a log from record 0 then has rows from before a
-  migration, and a build that has deleted the step can't replay them (§3). A version never
-  goes down, so this misses no such log. It also seeds from one whose table began at a later
-  version, where either answer is right.
+- An empty (None-position) follower against a compacted log → snapshot-seed. The same once a
+  table is above version 1 or waits for its migration (`Db::log_may_hold_older_rows`): a log
+  from record 0 then has rows of an older version. A build that has deleted the step can't
+  replay them (§3), and a follower that is killed while they are its log's tail is stopped by
+  the upgrade barrier. A version never goes down, so this misses no such log. It also seeds
+  from one whose table began at a later version, where either answer is right. A node waits
+  for a migration while its witness gate is shut, or if it restarted in the middle of a
+  hand-off; rows of the waiting table travel as they are. Refusing the follower until the
+  migration has run would be simpler, but a node that hands off never runs it, so its target
+  would wait for ever.
 - Otherwise, `Frames` resume from position + 1.
 
 The sim's above-horizon replication property

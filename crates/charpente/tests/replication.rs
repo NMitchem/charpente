@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use charpente::repl::Repl;
 use charpente::repl::protocol::{Msg, decode, encode};
-use charpente::repl::role::Role;
+use charpente::repl::role::{Role, store_role};
 use charpente::repl::witnesses::{load_witnesses, store_witnesses};
 use charpente::repl::{
     MAX_MESSAGE_BYTES, PROTO_VERSION, RECONNECT_NANOS, ReplConfig, SWITCHOVER_DEADLINE_NANOS,
@@ -4194,6 +4194,256 @@ fn gizmo_content(db: &Db) -> Vec<(u64, u32, String)> {
         .collect()
 }
 
+/// `GizmoV2` waits for its migration. `WidgetV2` has had its own, and its step is deleted, or it
+/// waits too.
+fn gizmo_waits(widget_step_deleted: bool) -> Schema {
+    let schema = if widget_step_deleted {
+        kernel_schema().table::<WidgetV2>()
+    } else {
+        kernel_schema_v2()
+    };
+    schema.table::<GizmoV2>().migration::<GizmoV2>("GizmoV2")
+}
+
+/// The primary's directory for `gizmo_waits`: five rows at version 1 of each table.
+fn write_before_gizmo_v2(h: &SimHost, db_cfg: &DbConfig, widget_step_deleted: bool) {
+    let old = kernel_full_schema_v1().table::<GizmoV1>();
+    let mut db = Db::open(Box::new(h.disk()), db_cfg.clone(), old).unwrap();
+    for i in 0..5u64 {
+        db.transact(|tx| {
+            tx.put(&WidgetV1 {
+                id: Id::from_raw(i),
+                count: i as u32,
+            });
+            tx.put(&GizmoV1 {
+                id: Id::from_raw(i),
+                count: i as u32,
+            });
+            Ok::<(), io::Error>(())
+        })
+        .unwrap();
+    }
+    db.checkpoint().unwrap();
+    if widget_step_deleted {
+        drop(db);
+        let next = full_schema()
+            .table::<WidgetV2>()
+            .migration::<WidgetV2>("WidgetV2")
+            .table::<GizmoV1>();
+        let mut db = Db::open(Box::new(h.disk()), db_cfg.clone(), next).unwrap();
+        db.migrate_schema().unwrap();
+        db.checkpoint().unwrap();
+    }
+}
+
+fn kdb(node: &KNode) -> &Db {
+    node.kernel.as_ref().unwrap().app().db()
+}
+
+fn assert_both_migrated(node: &KNode) {
+    for k in 0..5u32 {
+        let row = (u64::from(k), k, "v2".to_string());
+        assert_eq!(count_index_snapshot(kdb(node), k), [row], "{}", node.name);
+    }
+    let gizmos: Vec<_> = gizmo_content(kdb(node))
+        .iter()
+        .map(|g| (g.0, g.1, g.2.len()))
+        .collect();
+    let migrated: Vec<_> = (0..5).map(|i| (i, i as u32, GIZMO_NOTE_PAD)).collect();
+    assert_eq!(gizmos, migrated, "{}", node.name);
+}
+
+/// GUIDE §12 lets `WidgetV2`'s step go, and then `GizmoV2` gets a version. The primary asks its
+/// followers before it migrates, and one of them comes back with an empty disk. Sent the log, or a
+/// copy that it can't store, it would end at every start, and the primary would take no write.
+/// Killed at any disk operation of the copy, it asks again and gets it.
+#[test]
+fn an_empty_follower_gets_in_while_another_table_waits() {
+    for (seed, db_cfg, compacted) in [
+        (0x2EB8_0006, no_gc_cfg(), false),
+        (0x2EB8_0007, seeding_db_cfg(), true),
+    ] {
+        let mut killed = 0;
+        for crash_after in 0.. {
+            let sim = Sim::with_faults(seed, FaultConfig::none());
+            let p_host = sim.host("p");
+            write_before_gizmo_v2(&p_host, &db_cfg, true);
+            store_witnesses(&p_host.disk(), &["f:1".to_string(), "g:1".to_string()]).unwrap();
+            let spawn = |host: &str, cfg| {
+                let (db_cfg, horizon) = (db_cfg.clone(), 100 * 1_000_000_000);
+                let schema = gizmo_waits(true);
+                spawn_kernel_node_with_schema(&sim, host, cfg, db_cfg, horizon, true, schema)
+                    .unwrap()
+            };
+            let mut p = spawn("p", primary_cfg("p:1"));
+            assert_eq!(kdb(&p).log_base() > 0, compacted);
+            let mut f = spawn("f", follower_cfg("f:1", "p:1"));
+            f.host.crash_after(crash_after);
+            krun_until(&sim, &mut [&mut p, &mut f], kconverged, 20_000).unwrap();
+            assert!(!kdb(&p).writes_allowed(), "g is away");
+            assert_eq!(kdb(&f).behind(), Some("GizmoV2"));
+            let was_killed = f.recoveries > 0;
+            killed += u32::from(was_killed);
+
+            let mut g = spawn("g", follower_cfg("g:1", "p:1"));
+            krun_until(
+                &sim,
+                &mut [&mut p, &mut f, &mut g],
+                |ns| ns.iter().all(|node| migrated(node)),
+                CONVERGE_BUDGET,
+            )
+            .unwrap();
+            for node in [&p, &f, &g] {
+                assert_both_migrated(node);
+            }
+            if !was_killed {
+                break; // every operation of the copy is behind it
+            }
+        }
+        assert!(killed > 30, "{killed}");
+    }
+}
+
+/// The same with everything drawn: what waits and how far it got, the log, which followers the
+/// primary knows, a hand-off that the primary restarted in, and kills of any node at any time.
+#[test]
+fn an_empty_follower_gets_in_whatever_waits() {
+    run_universes_swarm_with!(
+        0x2EB8_0008,
+        128,
+        // What a kill leaves on the disk is drawn. Nothing else goes wrong by itself.
+        |_seed: u64, cfg: &mut FaultConfig| {
+            *cfg = FaultConfig {
+                crash_apply: cfg.crash_apply,
+                crash_torn: cfg.crash_torn,
+                ..FaultConfig::none()
+            };
+        },
+        |sim: &mut Sim| {
+            let result = empty_follower_workload(sim);
+            finish_universe(sim, result)
+        },
+        require: [
+            "empty:half-way",
+            "empty:handing-off",
+            "empty:nothing-migrated-and-compacted",
+            "empty:seeded-while-a-table-waits",
+            "empty:killed-before-it-had-a-row"
+        ]
+    );
+}
+
+fn empty_follower_workload(sim: &Sim) -> Result<(), String> {
+    let mut state = sim.seed() ^ 0x0E4D_7F0E;
+    let mut rng = charpente_sim::rng::Rng::new(charpente_sim::rng::splitmix64(&mut state));
+    let (compacted, step_deleted) = (rng.chance(0.5), rng.chance(0.5));
+    let (half_way, handing_off) = (rng.chance(0.4), rng.chance(0.25));
+    // Only the history is compacted. A follower that falls behind a compacted log is for its
+    // operator to seed again.
+    let history = if compacted {
+        seeding_db_cfg()
+    } else {
+        no_gc_cfg()
+    };
+    let db_cfg = DbConfig {
+        migration_batch_size: 1,
+        ..no_gc_cfg()
+    };
+    let p_host = sim.host("p");
+    write_before_gizmo_v2(&p_host, &history, step_deleted);
+    if compacted && !step_deleted {
+        sim.cover("empty:nothing-migrated-and-compacted");
+    }
+    if half_way {
+        let schema = gizmo_waits(step_deleted)
+            .table::<Session>()
+            .table::<CronRow>();
+        let mut db = Db::open(Box::new(p_host.disk()), db_cfg.clone(), schema).unwrap();
+        p_host.crash_after(rng.below(60));
+        if db.migrate_schema().is_err() {
+            sim.cover("empty:half-way");
+        }
+        drop(db);
+        p_host.restart();
+    }
+    let (f, g) = ("f:1".to_string(), "g:1".to_string());
+    if handing_off {
+        sim.cover("empty:handing-off");
+        store_role(&p_host.disk(), &Role::HandingOff { to: f }).unwrap();
+    } else {
+        let known = if rng.chance(0.5) { vec![f] } else { vec![f, g] };
+        store_witnesses(&p_host.disk(), &known).unwrap();
+    }
+
+    let spawn = |host: &str, cfg| {
+        let (db_cfg, schema) = (db_cfg.clone(), gizmo_waits(step_deleted));
+        spawn_kernel_node_with_schema(sim, host, cfg, db_cfg, 400 * SEC_NANOS, true, schema)
+    };
+    let mut p = spawn("p", primary_cfg("p:1"))?;
+    if rng.chance(0.3) {
+        p.host.crash_after(rng.below(200));
+    }
+    let (mut f, mut g) = (None, None);
+    for _ in 0..30 {
+        for (node, name) in [(&mut f, "f"), (&mut g, "g")] {
+            if node.is_none() && rng.chance(0.3) {
+                let new = spawn(name, follower_cfg(&format!("{name}:1"), "p:1"))?;
+                if rng.chance(0.7) {
+                    new.host.crash_after(rng.below(120));
+                }
+                *node = Some(new);
+            }
+        }
+        let mut nodes: Vec<&mut KNode> = [Some(&mut p), f.as_mut(), g.as_mut()]
+            .into_iter()
+            .flatten()
+            .collect();
+        if rng.chance(0.1) {
+            let node = rng.below(nodes.len() as u64) as usize;
+            recover_kernel_node(sim, nodes[node])?;
+        }
+        for _ in 0..rng.below(12) {
+            kernel_round(sim, &mut nodes)?;
+        }
+        for node in &nodes[1..] {
+            match klast(node) {
+                None if node.recoveries > 0 => sim.cover("empty:killed-before-it-had-a-row"),
+                Some(_) if kdb(node).behind().is_some() => {
+                    sim.cover("empty:seeded-while-a-table-waits")
+                }
+                _ => {}
+            }
+        }
+    }
+    for (node, name) in [(&mut f, "f"), (&mut g, "g")] {
+        if node.is_none() {
+            *node = Some(spawn(name, follower_cfg(&format!("{name}:1"), "p:1"))?);
+        }
+    }
+    let (mut f, mut g) = (f.unwrap(), g.unwrap());
+    for node in [&mut p, &mut f, &mut g] {
+        recover_kernel_node(sim, node)?; // no kill is pending from here on
+    }
+    if handing_off {
+        // The operator finishes what the restart interrupted, once the target has the log.
+        let all = |ns: &[&mut KNode]| klast(ns[0]) == klast(ns[1]) && klast(ns[0]) == klast(ns[2]);
+        krun_until(sim, &mut [&mut p, &mut f, &mut g], all, CONVERGE_BUDGET)?;
+        kpromote(sim, &mut f); // it migrates before it answers
+        assert_both_migrated(&f);
+        return Ok(());
+    }
+    krun_until(
+        sim,
+        &mut [&mut p, &mut f, &mut g],
+        |ns| ns.iter().all(|node| migrated(node)),
+        CONVERGE_BUDGET,
+    )?;
+    for node in [&p, &f, &g] {
+        assert_both_migrated(node);
+    }
+    Ok(())
+}
+
 /// Seed 0x2EB8_0004: a primary mid-migration (some batches shipped, not all)
 /// dies; the promoted follower's `do_promote` gate (T7) resumes
 /// `migrate_schema` from exactly the shipped watermark and finishes it,
@@ -4243,10 +4493,10 @@ fn promote_mid_migration_resumes_from_the_shipped_watermark() {
     )
     .unwrap();
 
-    // The follower attaches and converges on the original v1 data first
-    // (no_gc_cfg: nothing GC'd, ordinary frame shipping, no seed needed).
+    // The follower attaches and converges on the original v1 data first: a
+    // copy, for the table still waits for its migration.
     run_until(&sim, &mut [&mut p, &mut f], converged, CONVERGE_BUDGET).unwrap();
-    assert_eq!(f.repl.stats().seeds, 0);
+    assert_eq!(f.repl.stats().seeds, 1);
 
     // The primary migrates — 5 batches (batch_size 2 over 10 rows) + 1
     // close-out, each padded batch record alone big enough that the real

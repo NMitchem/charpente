@@ -8473,8 +8473,9 @@ fn run_backup(app: App) -> std::io::Result<()> {
 
 A follower that starts with an empty data directory gets the primary's log from its first
 record, or a copy of the primary's store and the log after it. It gets the copy when the primary
-no longer has the whole log, and when a table is above version 1: the log then has rows from
-before a migration, and only a build that still has the step can read those (§12).
+no longer has the whole log, and when a table is above version 1 or still waits for its
+migration: the log then has rows from before a migration, and only a build that still has the
+step can read those (§12). A table that waits is copied as it is, and the migration follows.
 
 A follower's kernel serves reads and ships its log, but never runs jobs or cron
 (those are the primary's — the same store rows, jobs table and all, replicate to

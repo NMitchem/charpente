@@ -5322,16 +5322,15 @@ impl Db {
         self.engine.wal().base_seq()
     }
 
-    /// Whether the log may hold rows from before a migration, which only a
-    /// build that still has the step can replay. A version never goes down, so
-    /// with every table at version 1 there are none. A table that began at a
-    /// later one counts too. While a table still waits for its migration this
-    /// is false: the store then has such rows itself.
+    /// Whether the log may hold rows of an older version than this build's. A
+    /// version never goes down, so it holds none while every table is at
+    /// version 1 and none waits for its migration. A table that began at a
+    /// later version counts too. Only a build that still has the step can
+    /// replay such rows, and while the table waits, a follower that is killed
+    /// with them in its log is stopped by the upgrade barrier.
     pub fn log_may_hold_older_rows(&self) -> bool {
         let machine = self.engine.machine();
-        let waits = |table: &String| is_below_compiled(&machine.schema, &machine.versions, table);
-        machine.versions.values().any(|(version, _)| *version > 1)
-            && !machine.versions.keys().any(waits)
+        !machine.behind.is_empty() || machine.versions.values().any(|(version, _)| *version > 1)
     }
 
     /// The sealed WAL segments, oldest first — the archive shipper's second

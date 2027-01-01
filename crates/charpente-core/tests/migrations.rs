@@ -3426,7 +3426,7 @@ mod misplaced_before_0_9 {
     }
 
     #[test]
-    fn a_log_may_hold_older_rows_once_every_table_is_migrated() {
+    fn a_log_may_hold_older_rows_from_a_tables_second_version_on() {
         let sim = Sim::with_faults(0x2EB7_0093, FaultConfig::none());
         let mut db = open(&sim, 1).unwrap();
         commit::<1>(&mut db, Put(1, 500));
@@ -3435,7 +3435,7 @@ mod misplaced_before_0_9 {
             db.checkpoint().unwrap();
             drop(db);
             db = open(&sim, version).unwrap();
-            assert!(!db.log_may_hold_older_rows(), "{version}: it waits");
+            assert!(db.log_may_hold_older_rows(), "{version}: it waits");
             db.migrate_schema().unwrap();
             assert!(db.log_may_hold_older_rows(), "{version}");
         }
