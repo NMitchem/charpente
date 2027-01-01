@@ -1533,7 +1533,15 @@ fn a_second_verdict_of_a_checkout_is_refused_while_one_runs() {
     let running = std::fs::File::create(scratch.join("verdict.lock")).unwrap();
     running.lock().unwrap();
     let out = app.parent().unwrap().join("verdict.json");
-    let judge = || run(verdict().arg("--dir").arg(&app).arg("--out").arg(&out));
+    let path = mutants_shim(app.parent().unwrap(), 0);
+    let judge = || {
+        run(verdict()
+            .arg("--dir")
+            .arg(&app)
+            .arg("--out")
+            .arg(&out)
+            .env("PATH", &path))
+    };
     let r = judge();
     assert_eq!(r.code, 2, "{}", r.stderr);
     let says = "charpente verdict: another verdict is running in ";
