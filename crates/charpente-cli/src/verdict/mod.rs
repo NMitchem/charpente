@@ -1283,6 +1283,7 @@ fn fence_only(dir: &Path) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::Scratch;
 
     /// A stand-in for `sim_tests!` that reports the master seed it was handed
     /// and one failed check, and exits 1.
@@ -1427,11 +1428,7 @@ mod tests {
     /// The lib and bin units' own sources, workspace-root-relative, as the fence
     /// read them from rustc's per-unit dep-info, less what the package ships not.
     fn unit_sources(app: &App) -> Vec<String> {
-        let scratch = std::env::temp_dir().join(format!(
-            "charpente-verdict-units-{}-{}",
-            app.packages[0].name,
-            std::process::id()
-        ));
+        let scratch = Scratch::new(&format!("verdict-units-{}", app.packages[0].name));
         let (_, _, sources) = fence::check(app, &scratch).unwrap();
         let mut files: Vec<String> = sources
             .units

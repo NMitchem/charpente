@@ -5,10 +5,13 @@
 //! hole is red until `verdict.toml` argues it. The anti-goal turned into an
 //! oracle.
 
+use scratch::Scratch;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+mod scratch;
 
 const DENY_LIST: &str = include_str!("../templates/clippy.toml");
 const MANIFEST: &str = "[package]
@@ -679,9 +682,7 @@ pub fn hide(_attr: TokenStream, item: TokenStream) -> TokenStream {
 #[test]
 #[allow(clippy::disallowed_methods)] // test scaffolding owns a scratch directory
 fn every_way_to_switch_the_fence_off_is_red_or_listed() {
-    let scratch =
-        std::env::temp_dir().join(format!("charpente-verdict-fence-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&scratch);
+    let scratch = Scratch::new("verdict-fence");
     // One target dir for every crate, so what can be reused is.
     let target = scratch.join("target");
 
@@ -905,7 +906,7 @@ fn every_key_an_apps_cargo_config_sets_outside_the_allowed_tables_is_a_hole() {
 /// and that key, committed, builds and is a hole to argue.
 #[test]
 fn a_variable_cargo_reads_itself_goes_in_its_config_key() {
-    let dir = scratch("needs-flag").join("app");
+    let dir = scratch("needs-flag").at("app");
     base(&dir);
     edit(
         &dir,
@@ -1022,13 +1023,12 @@ fn mutants_shim_listing(dir: &Path, version_exit: i32, listing: Option<&str>) ->
     )
 }
 
-/// A fresh, empty scratch directory named for the test.
+/// A fresh, empty scratch directory named for the test, by its canonical path.
 #[allow(clippy::disallowed_methods)]
-fn scratch(test: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("charpente-verdict-{test}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::canonicalize(&dir).unwrap()
+fn scratch(test: &str) -> Scratch {
+    let dir = Scratch::new(&format!("verdict-{test}"));
+    let canonical = std::fs::canonicalize(&dir).unwrap();
+    dir.at(canonical)
 }
 
 #[allow(clippy::disallowed_methods)]
@@ -1071,8 +1071,8 @@ const STAND_IN_ARGUMENT: &str = "a stand-in for the sim harness writes its repor
 /// hands it in place of `"master_seed":"0x1"`, then exits `exit`. It has no
 /// charpente dependency, so it builds in seconds, and a binary, so the release
 /// build runs.
-fn stand_in(test: &str, report: Option<&str>, exit: i32) -> PathBuf {
-    let dir = scratch(test).join("app");
+fn stand_in(test: &str, report: Option<&str>, exit: i32) -> Scratch {
+    let dir = scratch(test).at("app");
     write(
         &dir,
         "Cargo.toml",
@@ -1653,7 +1653,6 @@ fn a_check_that_reads_fault_state_is_green_once_argued() {
         "a seed that never read keeps the argued app green"
     );
     assert!(stdout.contains("verdict: GREEN\n"), "{stdout}");
-    let _ = std::fs::remove_dir_all(app.parent().unwrap());
 }
 
 /// The unmutated tests can turn red between the passes, and then every mutant
@@ -1709,7 +1708,6 @@ fn tests_that_turn_red_between_the_passes_are_a_refusal_and_never_green() {
     );
     assert!(!r.stdout.contains("verdict: GREEN"), "{said}");
     assert!(!out.exists(), "a refusal leaves no record");
-    let _ = std::fs::remove_dir_all(app.parent().unwrap());
 }
 
 /// A batch whose one check passes exactly when `stand_in::one()` is 1.
@@ -1879,7 +1877,7 @@ fn every_build_of_a_verdict_is_told_where_to_go_in_both_variables() {
 /// An app of a few mutants. Its batch notices `one` returning another value,
 /// and nothing looks at `two` or `main`. With a `key` it builds in
 /// `<app>/../shared`, as other checkouts and cargo-mutants' copies of it do.
-fn few_mutants(test: &str, key: Option<&str>) -> PathBuf {
+fn few_mutants(test: &str, key: Option<&str>) -> Scratch {
     let app = stand_in(test, None, 0);
     write(&app, "tests/sim.rs", ONE_IS_ONE);
     write(
@@ -1928,7 +1926,6 @@ fn outcomes_alone(test: &str) -> BTreeMap<String, Vec<String>> {
     for list in ["mutants.out.old/caught", "mutants.out/missed"] {
         assert!(!alone[list].is_empty(), "{list}: {alone:?}");
     }
-    let _ = std::fs::remove_dir_all(app.parent().unwrap());
     alone
 }
 
@@ -1992,7 +1989,6 @@ fn a_verdicts_jobs_each_judge_their_own_build_under_a_shared_directory() {
         assert_eq!(outcomes(&out), alone, "{shared}: {}", r.stdout);
         let foreign = judged_on_another_build(&out);
         assert_eq!(foreign, Vec::<String>::new(), "{shared}");
-        let _ = std::fs::remove_dir_all(root);
     }
 }
 
@@ -2029,7 +2025,6 @@ fn a_mutation_runs_jobs_each_judge_their_own_build_under_a_shared_directory() {
         assert_eq!(outcomes(&out), alone, "{shared}: {}", r.stdout);
         let foreign = judged_on_another_build(&out);
         assert_eq!(foreign, Vec::<String>::new(), "{shared}");
-        let _ = std::fs::remove_dir_all(root);
     }
 }
 
@@ -2055,7 +2050,6 @@ fn a_mutation_run_leaves_no_mutant_for_the_users_own_cargo_test() {
             .current_dir(&app)
             .env_remove("CARGO_TARGET_DIR"));
         assert_eq!(own.code, 0, "{key}: the app's own tests are green");
-        let _ = std::fs::remove_dir_all(app.parent().unwrap());
     }
 }
 
@@ -2099,7 +2093,6 @@ fn a_deleted_field_never_stands_in_for_what_re_asked_for() {
     let r = mutants_over(&app, &["--re", "delete field a"]);
     assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
     assert!(!r.stdout.contains("may not be among"), "{}", r.stdout);
-    let _ = std::fs::remove_dir_all(app.parent().unwrap());
 }
 
 /// `charpente test --mutants` over a `few_mutants` app, with `extra`.
@@ -2250,7 +2243,6 @@ fn code_outside_src_is_mutated_and_a_test_module_is_not() {
         "and its surviving mutant is listed:\n{stdout}"
     );
     assert!(!named("src/tests.rs"), "a test module is not:\n{stdout}");
-    let _ = std::fs::remove_dir_all(app.parent().unwrap());
 }
 
 /// R42: the mutated set is cargo-mutants' own file walk, in its own spelling,
@@ -2339,7 +2331,6 @@ fn cargo_mutants_own_files_are_judged_and_every_other_compiled_file_shows() {
             .any(|h| h["kind"] == "unmutated" && h["name"] == "two"),
         "two is judged, not unmutated:\n{stdout}"
     );
-    let _ = std::fs::remove_dir_all(app.parent().unwrap());
 }
 
 /// R43: a file the lib compiles that cargo-mutants never walks is a hole
@@ -2413,7 +2404,6 @@ fn an_included_file_of_any_name_is_a_hole_until_argued() {
         )),
         "{stdout}"
     );
-    let _ = std::fs::remove_dir_all(app.parent().unwrap());
 }
 
 /// R42 (N1): `build.dep-info-basedir`, in a cargo config or inherited from
@@ -2465,7 +2455,6 @@ fn dep_info_basedir_changes_nothing_the_verdict_judges() {
         &[("CARGO_BUILD_DEP_INFO_BASEDIR", base.to_str().unwrap())],
     );
     assert_eq!((code, reasons(&record)), (1, want), "environment: {stdout}");
-    let _ = std::fs::remove_dir_all(app.parent().unwrap());
 }
 
 /// The ignored tests each run cargo-mutants, whose jobs and builds would
@@ -2484,13 +2473,13 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 /// it, and committed (R20); it ships its own verdict.toml, and gains the
 /// arguments for charpente's own crates it builds from this checkout (R66).
 #[allow(clippy::disallowed_methods)] // test scaffolding rewrites the scaffold
-fn patched_scaffold(name: &str) -> PathBuf {
+fn patched_scaffold(name: &str) -> Scratch {
     let dir = scratch(name);
     let r = run(Command::new(env!("CARGO_BIN_EXE_charpente"))
         .args(["new", name])
         .current_dir(&dir));
     assert_eq!(r.code, 0, "{}", r.stderr);
-    let app = dir.join(name);
+    let app = dir.at(name);
     let ws = std::fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
     let mut manifest = read(&app.join("Cargo.toml"));
     manifest.push_str(&format!(
@@ -2690,7 +2679,6 @@ fn a_planted_survivor_is_red_until_argued_and_its_argument_goes_stale_when_fixed
             "verdict.toml: [[survivor]] \"{name}\" argues a hole this run did not find: delete the entry"
         )]
     );
-    let _ = std::fs::remove_dir_all(app.parent().unwrap());
 }
 
 /// cargo-mutants makes no mutant of a method named `new` that returns `Self`,
@@ -2736,7 +2724,6 @@ fn a_constructor_is_unmutated_and_named() {
         )),
         "{stdout}"
     );
-    let _ = std::fs::remove_dir_all(app.parent().unwrap());
 }
 
 /// `--check` reads the record before anything else, so these need no app.
@@ -2892,7 +2879,6 @@ fn a_fresh_scaffold_is_green_and_its_record_rechecks() {
     let r = check();
     assert_eq!(r.code, 2, "{}", r.stderr);
     assert!(r.stderr.contains("the record's source is"), "{}", r.stderr);
-    let _ = std::fs::remove_dir_all(app.parent().unwrap());
 }
 
 /// Where the verdict builds `root`'s workspace when `package` is the app,
@@ -2952,7 +2938,7 @@ const HARNESS_LIKE: &str = r#"fn main() {
 /// with no binary: every mutant of `add` fails the batch, so its verdict is
 /// green with the stand-in's own fence hole argued.
 #[allow(clippy::disallowed_methods)] // test scaffolding drops the stand-in's binary
-fn harness_like(test: &str) -> PathBuf {
+fn harness_like(test: &str) -> Scratch {
     let app = stand_in(test, None, 0);
     write(
         &app,
@@ -3268,7 +3254,6 @@ fn several_jobs_run_whichever_config_sets_the_target_dir() {
                     .all(|l| l.ends_with(" --jobs 2 in target and target")),
             "machine {machine}: {asked}"
         );
-        let _ = std::fs::remove_dir_all(root);
     }
 }
 
@@ -4024,7 +4009,6 @@ fn every_way_to_put_code_or_a_weaker_batch_out_of_reach_is_refused_or_listed() {
     let control = harness_like("route-control");
     let r = verdict_in(&control, none);
     assert_eq!(r.code, 0, "the control is green:\n{}{}", r.stdout, r.stderr);
-    let _ = std::fs::remove_dir_all(control.parent().unwrap());
 
     let mut slipped = Vec::new();
     for (i, (name, plant, env, want)) in routes.into_iter().enumerate() {
@@ -4059,7 +4043,6 @@ fn every_way_to_put_code_or_a_weaker_batch_out_of_reach_is_refused_or_listed() {
         if !ok {
             slipped.push(format!("{name}: exit {}\n{}{}", r.code, r.stdout, r.stderr));
         }
-        let _ = std::fs::remove_dir_all(app.parent().unwrap());
     }
     assert!(slipped.is_empty(), "out of reach:\n{}", slipped.join("\n"));
 }
@@ -4122,7 +4105,6 @@ fn verdict_over_a_mutant_logged(test: &str, log: &str) -> (Run, bool) {
         .arg(&out)
         .env("PATH", path));
     let left = out.exists();
-    let _ = std::fs::remove_dir_all(root);
     (r, left)
 }
 
@@ -4165,8 +4147,8 @@ fn a_verdict_leaves_no_record_unless_every_mutant_was_compiled() {
 /// A workspace whose `app` is tested and depends on `model`; no crate depends
 /// on `apart`. `model` holds a mutant for each verdict: caught, missed,
 /// unviable (`Wide` has no Default), and one in `ends.rs` that never ends.
-fn three_crates(test: &str) -> PathBuf {
-    let dir = scratch(test).join("ws");
+fn three_crates(test: &str) -> Scratch {
+    let dir = scratch(test).at("ws");
     write(
         &dir,
         "Cargo.toml",
@@ -4326,7 +4308,6 @@ fn mutants_of_every_crate_in_a_workspace_are_judged_on_their_own_builds() {
         "{}",
         r.stdout
     );
-    let _ = std::fs::remove_dir_all(ws.parent().unwrap());
 }
 
 /// Whatever a config or the environment does to cargo's output, a build is
@@ -4384,7 +4365,6 @@ fn a_cargo_that_does_not_say_what_it_compiled_is_never_believed() {
         "{}",
         r.stderr
     );
-    let _ = std::fs::remove_dir_all(root);
 }
 
 /// Where something sends every build to one directory all the same, past the
@@ -4411,7 +4391,6 @@ fn a_run_whose_builds_all_went_to_one_directory_gives_no_verdict() {
         "{}",
         r.stderr
     );
-    let _ = std::fs::remove_dir_all(ws.parent().unwrap());
 
     let app = stand_in("forced-verdict", None, 0);
     let root = app.parent().unwrap();
@@ -4443,5 +4422,4 @@ fn a_run_whose_builds_all_went_to_one_directory_gives_no_verdict() {
         "{}",
         r.stderr
     );
-    let _ = std::fs::remove_dir_all(root);
 }

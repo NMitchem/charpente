@@ -368,17 +368,14 @@ pub fn resolve(dir: &Path) -> Result<App, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::Scratch;
     use crate::verdict::identity::tests::scratch_package;
     use std::process::Command;
 
     /// A scratch tree of `files`, its lockfile generated in `lock_in`, canonical.
     #[allow(clippy::disallowed_methods)] // test scaffolding builds a scratch tree
-    fn tree(test: &str, lock_in: &str, files: &[(&str, &str)]) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "charpente-verdict-app-{test}-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn tree(test: &str, lock_in: &str, files: &[(&str, &str)]) -> Scratch {
+        let dir = Scratch::new(&format!("verdict-app-{test}"));
         for (file, text) in files {
             let path = dir.join(file);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -394,7 +391,8 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        std::fs::canonicalize(dir).unwrap()
+        let canonical = std::fs::canonicalize(&dir).unwrap();
+        dir.at(canonical)
     }
 
     const LIB: &str = "pub fn f() {}\n";

@@ -495,14 +495,13 @@ pub fn identify(app: &App, out: &Path, master_seed: u64) -> Result<Identity, Str
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::scratch::Scratch;
     use crate::verdict::app::resolve;
     use std::process::Command;
 
     #[allow(clippy::disallowed_methods)] // test scaffolding builds a scratch package
-    pub(crate) fn scratch_package(test: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("charpente-verdict-{test}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+    pub(crate) fn scratch_package(test: &str) -> Scratch {
+        let dir = Scratch::new(&format!("verdict-{test}"));
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::create_dir_all(dir.join("tests")).unwrap();
         let w = |p: &str, s: &str| std::fs::write(dir.join(p), s).unwrap();

@@ -2889,16 +2889,42 @@ mod tests {
         }
     }
 
-    /// An `App` over a fresh temp `ProdDisk`, as `a_kernel_that_refuses_to_start_ends_wait_with_status_1` opens its own.
-    fn temp_app(tag: &str) -> App {
-        let mut suffix = [0u8; 8];
-        ProdEntropy::new().unwrap().fill(&mut suffix);
-        let root = std::env::temp_dir().join(format!(
-            "charpente-serve-{tag}-{:016x}",
-            u64::from_le_bytes(suffix)
-        ));
+    /// A test's data directories, removed when it ends unless it is failing: then they
+    /// are evidence. Bind it before the app or server that uses it, so it drops after.
+    struct Scratch(std::path::PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Scratch {
+            let mut suffix = [0u8; 8];
+            ProdEntropy::new().unwrap().fill(&mut suffix);
+            let root = std::env::temp_dir().join(format!(
+                "charpente-serve-{tag}-{:016x}",
+                u64::from_le_bytes(suffix)
+            ));
+            std::fs::create_dir(&root).unwrap();
+            Scratch(root)
+        }
+
+        /// A path in it that nothing has used, for a test that opens several apps.
+        fn fresh(&self) -> std::path::PathBuf {
+            let mut suffix = [0u8; 8];
+            ProdEntropy::new().unwrap().fill(&mut suffix);
+            self.0.join(format!("{:016x}", u64::from_le_bytes(suffix)))
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+
+    /// An `App` over a fresh `ProdDisk` in `dir`, as `a_kernel_that_refuses_to_start_ends_wait_with_status_1` opens its own.
+    fn temp_app(dir: &Scratch) -> App {
         App::open(
-            Box::new(ProdDisk::new(&root).unwrap()),
+            Box::new(ProdDisk::new(dir.fresh()).unwrap()),
             Schema::new(),
             Box::new(ProdEntropy::new().unwrap()),
             AppConfig::default(),
@@ -2906,8 +2932,8 @@ mod tests {
         .unwrap()
     }
 
-    fn charge_app(host: Host) -> App {
-        temp_app("outbound")
+    fn charge_app(dir: &Scratch, host: Host) -> App {
+        temp_app(dir)
             .mount_jobs(crate::jobs![ServeTestCharge])
             .outbound(host)
     }
@@ -2933,7 +2959,8 @@ mod tests {
         // base's address override, and every socket address is an IP literal,
         // so nothing reaches getaddrinfo.
         unsafe { std::env::set_var("SERVE_TEST_PAY_KEY", "sk_test_1") };
-        let app = charge_app(Host::new("pay.test").bearer_env("SERVE_TEST_PAY_KEY"));
+        let dir = Scratch::new("outbound");
+        let app = charge_app(&dir, Host::new("pay.test").bearer_env("SERVE_TEST_PAY_KEY"));
         let opts = OutboundOptions {
             bases: vec![("pay.test".into(), format!("http://127.0.0.1:{port}"))],
             cas: vec![],
@@ -2993,7 +3020,8 @@ mod tests {
         let mut reply = b"HTTP/1.1 200 OK\r\ncontent-length: 1048576\r\n\r\n".to_vec();
         reply.extend(std::iter::repeat_n(b'x', 65536));
         let (port, _server) = one_shot(reply);
-        let app = charge_app(Host::new("pay.test").max_reply_bytes(16));
+        let dir = Scratch::new("outbound");
+        let app = charge_app(&dir, Host::new("pay.test").max_reply_bytes(16));
         let opts = OutboundOptions {
             bases: vec![("pay.test".into(), format!("http://127.0.0.1:{port}"))],
             cas: vec![],
@@ -3020,7 +3048,8 @@ mod tests {
         reply.extend([b'b'; 16]);
         reply.extend(b"\r\n0\r\n\r\n");
         let (port, _server) = one_shot(reply);
-        let app = charge_app(Host::new("pay.test").max_reply_bytes(16));
+        let dir = Scratch::new("outbound");
+        let app = charge_app(&dir, Host::new("pay.test").max_reply_bytes(16));
         let opts = OutboundOptions {
             bases: vec![("pay.test".into(), format!("http://127.0.0.1:{port}"))],
             cas: vec![],
@@ -3044,7 +3073,8 @@ mod tests {
             .local_addr()
             .unwrap()
             .port(); // bound then dropped
-        let app = charge_app(Host::new("pay.test"));
+        let dir = Scratch::new("outbound");
+        let app = charge_app(&dir, Host::new("pay.test"));
         let opts = OutboundOptions {
             bases: vec![("pay.test".into(), format!("http://127.0.0.1:{port}"))],
             cas: vec![],
@@ -3088,7 +3118,8 @@ mod tests {
                 let _ = conn.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok");
             }
         });
-        let app = charge_app(Host::new("pay.test"));
+        let dir = Scratch::new("outbound");
+        let app = charge_app(&dir, Host::new("pay.test"));
         let opts = OutboundOptions {
             bases: vec![("pay.test".into(), format!("http://127.0.0.1:{port}"))],
             cas: vec![],
@@ -3145,8 +3176,9 @@ mod tests {
             std::env::set_var("SERVE_TEST_BASIC_USER", "basic_user_1");
             std::env::set_var("SERVE_TEST_BASIC_PASS", "basic_pass_1\r\n");
         }
+        let dir = Scratch::new("outbound");
         let refusal = |host: Host| {
-            let err = ProdOutbound::new(&charge_app(host), &OutboundOptions::default())
+            let err = ProdOutbound::new(&charge_app(&dir, host), &OutboundOptions::default())
                 .err()
                 .unwrap();
             assert!(Refusal::of(&err).is_some());
@@ -3201,7 +3233,9 @@ mod tests {
             std::env::set_var("SERVE_TEST_EMPTY_PASS", "");
         }
         let (port, server) = one_shot(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n".to_vec());
+        let dir = Scratch::new("outbound");
         let app = charge_app(
+            &dir,
             Host::new("pay.test").basic_env("SERVE_TEST_KEY_AS_USER", "SERVE_TEST_EMPTY_PASS"),
         );
         let opts = OutboundOptions {
@@ -3228,7 +3262,8 @@ mod tests {
     #[test]
     fn a_remote_that_closes_without_answering_is_a_neutral_failure() {
         let (port, _server) = one_shot(Vec::new());
-        let app = charge_app(Host::new("pay.test"));
+        let dir = Scratch::new("outbound");
+        let app = charge_app(&dir, Host::new("pay.test"));
         let opts = OutboundOptions {
             bases: vec![("pay.test".into(), format!("http://127.0.0.1:{port}"))],
             cas: vec![],
@@ -3247,7 +3282,11 @@ mod tests {
 
     #[test]
     fn outbound_setup_refusals_name_the_fix() {
-        let app = charge_app(Host::new("pay.test").bearer_env("SERVE_TEST_UNSET_VAR"));
+        let dir = Scratch::new("outbound");
+        let app = charge_app(
+            &dir,
+            Host::new("pay.test").bearer_env("SERVE_TEST_UNSET_VAR"),
+        );
         let err = ProdOutbound::new(&app, &OutboundOptions::default())
             .err()
             .unwrap();
@@ -3257,7 +3296,7 @@ mod tests {
         );
         assert!(Refusal::of(&err).is_some());
 
-        let app = charge_app(Host::new("pay.test"));
+        let app = charge_app(&dir, Host::new("pay.test"));
         let bad = |base: &str| {
             let opts = OutboundOptions {
                 bases: vec![("pay.test".into(), base.into())],
@@ -3314,7 +3353,8 @@ mod tests {
 
     #[test]
     fn an_app_with_no_outbound_job_gets_no_client() {
-        let app = temp_app("plain");
+        let dir = Scratch::new("plain");
+        let app = temp_app(&dir);
         assert!(
             ProdOutbound::new(&app, &OutboundOptions::default())
                 .unwrap()
@@ -3336,13 +3376,14 @@ mod tests {
             assert!(Refusal::of(&err).is_some(), "{err}");
             err.to_string()
         };
-        let unentered = temp_app("unentered").mount_jobs(crate::jobs![ServeTestCharge]);
+        let dir = Scratch::new("mismatch");
+        let unentered = temp_app(&dir).mount_jobs(crate::jobs![ServeTestCharge]);
         assert_eq!(
             refusal(&unentered),
             "kernel: job ServeTestCharge calls pay.test, which has no Host entry — add \
              app.outbound(Host::new(\"pay.test\")) with the credentials it needs (GUIDE §6)"
         );
-        let uncalled = charge_app(Host::new("pay.test")).outbound(Host::new("extra.test"));
+        let uncalled = charge_app(&dir, Host::new("pay.test")).outbound(Host::new("extra.test"));
         assert_eq!(
             refusal(&uncalled),
             "kernel: app.outbound(Host::new(\"extra.test\")) declares a host no mounted job calls \
@@ -3355,7 +3396,8 @@ mod tests {
     /// a failed start.
     #[test]
     fn a_malformed_base_is_a_refusal() {
-        let app = charge_app(Host::new("pay.test"));
+        let dir = Scratch::new("outbound");
+        let app = charge_app(&dir, Host::new("pay.test"));
         let opts = OutboundOptions {
             bases: vec![("pay.test".into(), "http://10.0.0.5:80".into())],
             cas: vec![],
@@ -3389,7 +3431,8 @@ mod tests {
     /// is the second job's.
     #[test]
     fn a_credential_refusal_names_the_job_that_calls_its_host() {
-        let app = temp_app("two-hosts")
+        let dir = Scratch::new("two-hosts");
+        let app = temp_app(&dir)
             .mount_jobs(crate::jobs![ServeTestCharge, ServeTestLedger])
             .outbound(Host::new("pay.test"))
             .outbound(Host::new("ledger.test").bearer_env("SERVE_TEST_UNSET_LEDGER_KEY"));
@@ -3418,7 +3461,8 @@ mod tests {
             std::env::set_var("SERVE_TEST_ROUTE_PAY_KEY", "sk_pay");
             std::env::set_var("SERVE_TEST_ROUTE_LEDGER_KEY", "sk_ledger");
         }
-        let app = temp_app("two-bases")
+        let dir = Scratch::new("two-bases");
+        let app = temp_app(&dir)
             .mount_jobs(crate::jobs![ServeTestCharge, ServeTestLedger])
             .outbound(Host::new("pay.test").bearer_env("SERVE_TEST_ROUTE_PAY_KEY"))
             .outbound(Host::new("ledger.test").bearer_env("SERVE_TEST_ROUTE_LEDGER_KEY"));
@@ -3486,7 +3530,8 @@ mod tests {
     /// than its outbound tick.
     #[test]
     fn the_production_client_never_names_its_next_wake() {
-        let app = charge_app(Host::new("pay.test"));
+        let dir = Scratch::new("outbound");
+        let app = charge_app(&dir, Host::new("pay.test"));
         let ob = ProdOutbound::new(&app, &OutboundOptions::default())
             .unwrap()
             .unwrap();
@@ -3550,7 +3595,8 @@ mod tests {
     #[test]
     fn serve_with_supplies_the_production_client() {
         let (port, remote) = one_shot(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n".to_vec());
-        let mut app = temp_app("served")
+        let dir = Scratch::new("served");
+        let mut app = temp_app(&dir)
             .mount_jobs(crate::jobs![ServeTestPing])
             .outbound(Host::new("pay.test"));
         app.transact_for_tests(|tx| {
@@ -3586,12 +3632,8 @@ mod tests {
     /// refuses to build (and the edge would answer 500, the kernel gone).
     #[test]
     fn serve_replicated_starts_an_app_that_calls_out() {
-        let mut suffix = [0u8; 8];
-        ProdEntropy::new().unwrap().fill(&mut suffix);
-        let root = std::env::temp_dir().join(format!(
-            "charpente-repl-ob-{:016x}",
-            u64::from_le_bytes(suffix)
-        ));
+        let dir = Scratch::new("repl-ob");
+        let root = dir.fresh();
         let app = App::open(
             Box::new(ProdDisk::new(&root).unwrap()),
             Schema::new(),
@@ -3629,22 +3671,20 @@ mod tests {
         let refusal = "outbound: SERVE_TEST_UNSET_VAR is unset — host pay.test needs it for job \
                        ServeTestCharge";
         let unbindable = "no-such-address";
-        let app = || charge_app(Host::new("pay.test").bearer_env("SERVE_TEST_UNSET_VAR"));
+        let dir = Scratch::new("refuse");
+        let app = || {
+            charge_app(
+                &dir,
+                Host::new("pay.test").bearer_env("SERVE_TEST_UNSET_VAR"),
+            )
+        };
         let repl_cfg = || repl::ReplConfig {
             listen: Some(format!("127.0.0.1:{}", free_port())),
             initial_role: Role::Primary,
             peer_secret: Some(String::new()),
             strict_witnesses: false,
         };
-        let repl_disk = || -> Box<dyn Disk> {
-            let mut suffix = [0u8; 8];
-            ProdEntropy::new().unwrap().fill(&mut suffix);
-            let root = std::env::temp_dir().join(format!(
-                "charpente-serve-refuse-repl-{:016x}",
-                u64::from_le_bytes(suffix)
-            ));
-            Box::new(ProdDisk::new(root).unwrap())
-        };
+        let repl_disk = || -> Box<dyn Disk> { Box::new(ProdDisk::new(dir.fresh()).unwrap()) };
 
         assert!(bind_http(unbindable).is_err());
         let err = serve_with(unbindable, app(), OutboundOptions::default())
@@ -3662,17 +3702,7 @@ mod tests {
         assert_eq!(err.to_string(), refusal);
         let err = backup(app(), repl_disk(), repl_cfg()).unwrap_err();
         assert_eq!(err.to_string(), refusal);
-        let bucket = || {
-            let mut suffix = [0u8; 8];
-            ProdEntropy::new().unwrap().fill(&mut suffix);
-            Box::new(
-                crate::prod::FsObjectStore::new(std::env::temp_dir().join(format!(
-                    "charpente-serve-refuse-bucket-{:016x}",
-                    u64::from_le_bytes(suffix)
-                )))
-                .unwrap(),
-            )
-        };
+        let bucket = || Box::new(crate::prod::FsObjectStore::new(dir.fresh()).unwrap());
         let cfg = || ArchiveConfig {
             prefix: "refuse".into(),
             writer: "serve-test".into(),
