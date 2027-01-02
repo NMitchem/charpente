@@ -351,7 +351,8 @@ fn a_scaffolded_app_is_fmt_clean_clippy_clean_under_the_fence_and_green_under_th
     let out = support::without_package_env(Command::new("cargo"))
         .current_dir(&app)
         .env("CARGO_TARGET_DIR", &target)
-        .args(["clippy", "--lib"])
+        // CARGO_TERM_COLOR=always, as on CI, would put escapes into "error: ".
+        .args(["clippy", "--lib", "--color", "never"])
         .output()
         .unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
